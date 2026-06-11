@@ -492,6 +492,10 @@ func (ResponsesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 		return translator.NewResponsesViaChatCompletionTranslator(
 			translator.NewChatCompletionOpenAIToAWSAnthropicTranslator(schema.Version, modelNameOverride),
 		), nil
+	case filterapi.APISchemaAWSBedrock:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToAWSBedrockTranslator(modelNameOverride),
+		), nil
 	case filterapi.APISchemaGCPVertexAI:
 		return translator.NewResponsesViaChatCompletionTranslator(
 			translator.NewChatCompletionOpenAIToGCPVertexAITranslator(modelNameOverride),
