@@ -931,7 +931,7 @@ func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error
 	if err != nil {
 		var streamErr *anthropicStreamError
 		if errors.As(err, &streamErr) {
-			if serializeErr := serializeOpenAIStreamError(streamErr, buf); serializeErr != nil {
+			if serializeErr := serializeOpenAIStreamError(openai.ErrorType{Type: streamErr.Type, Message: streamErr.Message}, buf); serializeErr != nil {
 				return serializeErr
 			}
 			if streamErr.Type == overloadedErrorType {
@@ -950,11 +950,11 @@ func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error
 	return nil
 }
 
-func serializeOpenAIStreamError(streamErr *anthropicStreamError, buf *[]byte) error {
+func serializeOpenAIStreamError(streamErr openai.ErrorType, buf *[]byte) error {
 	errorBytes, err := json.Marshal(struct {
 		Error openai.ErrorType `json:"error"`
 	}{
-		Error: openai.ErrorType{Type: streamErr.Type, Message: streamErr.Message},
+		Error: streamErr,
 	})
 	if err != nil {
 		return fmt.Errorf("failed to marshal stream error: %w", err)

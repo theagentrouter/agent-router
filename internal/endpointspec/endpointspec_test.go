@@ -525,6 +525,7 @@ func TestResponsesEndpointSpec_GetTranslator(t *testing.T) {
 	for _, schema := range []filterapi.VersionedAPISchema{
 		{Name: filterapi.APISchemaOpenAI},
 		{Name: filterapi.APISchemaAWSAnthropic},
+		{Name: filterapi.APISchemaAWSBedrock},
 		{Name: filterapi.APISchemaAzureOpenAI},
 		{Name: filterapi.APISchemaGCPVertexAI},
 		{Name: filterapi.APISchemaGCPAnthropic},
@@ -604,7 +605,7 @@ func TestResponsesEndpointSpec_ResponsesTranslation(t *testing.T) {
 		_, err := (ResponsesEndpointSpec{}).GetTranslator(schema, "")
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	}
-	for _, name := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPVertexAI, filterapi.APISchemaGCPAnthropic} {
+	for _, name := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI, filterapi.APISchemaGCPAnthropic} {
 		for _, mode := range []string{"", "Responses", "ChatCompletions"} {
 			_, err := (ResponsesEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: name, ResponsesTranslation: mode}, "")
 			if mode == "" {
