@@ -554,6 +554,8 @@ spec:
                       - InputToken
                       - CachedInputToken
                       - CacheCreationInputToken
+                      - CacheCreation5mInputToken
+                      - CacheCreation1hInputToken
                       - TotalToken
                       - ReasoningToken
                       - CEL
@@ -1176,6 +1178,8 @@ spec:
                       - InputToken
                       - CachedInputToken
                       - CacheCreationInputToken
+                      - CacheCreation5mInputToken
+                      - CacheCreation1hInputToken
                       - TotalToken
                       - ReasoningToken
                       - CEL
