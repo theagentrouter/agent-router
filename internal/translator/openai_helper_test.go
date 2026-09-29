@@ -1017,6 +1017,49 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenText(t *testing.
 	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
 }
 
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallResumesAfterText(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	state.buffer.WriteString(`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-read","function":{"name":"Read","arguments":"{\"file_path\":"},"type":"function"}]}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"content":"Checking the file."}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 12)
+	require.JSONEq(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[1].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking the file."}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":2,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[7].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":2,"delta":{"type":"input_json_delta","partial_json":"\"README.md\"}"}}`, events[8].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":2}`, events[9].data)
+	require.JSONEq(t, `{"type":"message_stop"}`, events[11].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ConsecutiveToolCalls(t *testing.T) {
+	state := &openAIStreamToAnthropicState{activeTools: make(map[int64]*streamToolCall)}
+	state.buffer.WriteString(`data: {"id":"chatcmpl-tools","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"First","arguments":"{}"}},{"index":1,"id":"call-2","function":{"name":"Second","arguments":"{}"}}]}}]}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-2","name":"Second","input":{}}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+}
+
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenReasoning(t *testing.T) {
 	state := &openAIStreamToAnthropicState{
 		activeTools:  make(map[int64]*streamToolCall),
@@ -1122,9 +1165,9 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_MalformedChunkSkipped(t *tes
 
 func TestOpenAIStreamToAnthropicState_handleToolCallDelta_OpenBlock(t *testing.T) {
 	state := &openAIStreamToAnthropicState{
-		activeTools:  make(map[int64]*streamToolCall),
-		hasOpenBlock: true,
-		blockIndex:   0,
+		activeTools: make(map[int64]*streamToolCall),
+		openBlock:   anthropicStreamBlockText,
+		blockIndex:  0,
 	}
 	toolID := "test_id"
 	toolCall := &openai.ChatCompletionChunkChoiceDeltaToolCall{
@@ -1612,7 +1655,7 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenText(t *testing.
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenToolCall(t *testing.T) {
 	// Verify that a thinking block is properly closed when a tool call arrives,
-	// and that hasThinkingBlock is reset so subsequent text doesn't corrupt state.
+	// and that subsequent text doesn't reuse the thinking block.
 	state := &openAIStreamToAnthropicState{
 		activeTools:  make(map[int64]*streamToolCall),
 		requestModel: "claude-3",
