@@ -15,6 +15,7 @@ import (
 	"log/slog"
 	"mime/multipart"
 	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -75,6 +76,22 @@ func TestNewFactory(t *testing.T) {
 		require.Equal(t, headers, upstream.requestHeaders)
 		require.IsType(t, &mockMetrics{}, upstream.metrics)
 	})
+}
+
+func TestNewFactory_routerKeepsSpecValue(t *testing.T) {
+	factory := NewFactory(&mockMetricsFactory{}, tracingapi.NoopConverseTracer{}, endpointspec.ConverseEndpointSpec{ModelID: "model-from-spec"})
+	proc, err := factory(&filterapi.RuntimeConfig{}, map[string]string{":path": "/x"}, slog.Default(), false, false)
+	require.NoError(t, err)
+
+	resp, err := proc.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: []byte(`{}`)})
+	require.NoError(t, err)
+	var model string
+	for _, h := range resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders() {
+		if h.GetHeader().GetKey() == internalapi.ModelNameHeaderKeyDefault {
+			model = string(h.GetHeader().GetRawValue())
+		}
+	}
+	require.Equal(t, "model-from-spec", model)
 }
 
 type (
@@ -2732,5 +2749,83 @@ func Test_createUserFacingErrorResponse(t *testing.T) {
 			}, headers)
 			require.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"BadRequest","code":"%d","message":"temperature \"bad\" at 20°C ☃"}}`, statusCode), string(imm.Body))
 		})
+	}
+}
+
+func Test_upstreamProcessor_ProcessRequestHeaders_RequestHeadersRemover(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	for _, tc := range []struct {
+		name          string
+		remover       bool
+		authHeaders   []internalapi.Header
+		wantRemoved   []string
+		wantNotRemove []string
+		wantSet       map[string]string
+	}{
+		{
+			name:        "auth sets nothing",
+			remover:     true,
+			wantRemoved: removed,
+		},
+		{
+			name:          "auth sets a listed header",
+			remover:       true,
+			authHeaders:   []internalapi.Header{{"X-Amz-Security-Token", "gw-token"}},
+			wantRemoved:   []string{"x-amz-content-sha256"},
+			wantNotRemove: []string{"x-amz-security-token"},
+			wantSet:       map[string]string{"X-Amz-Security-Token": "gw-token"},
+		},
+		{
+			name:          "translator without the interface",
+			wantNotRemove: removed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := openai.ChatCompletionRequest{Model: "m"}
+			var tr translator.OpenAIChatCompletionTranslator = &mockTranslator{t: t, expRequestBody: &body}
+			if tc.remover {
+				tr = &mockRemovingTranslator{mockTranslator: tr.(*mockTranslator), removed: removed}
+			}
+			p := &chatCompletionProcessorUpstreamFilter{
+				requestHeaders: map[string]string{},
+				metrics:        &mockMetrics{},
+				translator:     tr,
+				handler:        &mockBackendAuthHandlerHeaders{headers: tc.authHeaders},
+				parent: &chatCompletionProcessorRouterFilter{
+					originalRequestBody:    &body,
+					originalRequestBodyRaw: []byte(`{"model":"m"}`),
+					logger:                 slog.New(slog.DiscardHandler),
+					config:                 &filterapi.RuntimeConfig{},
+				},
+			}
+			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+			requireHeaderMutation(t, hm, tc.wantRemoved, tc.wantNotRemove, tc.wantSet)
+			if !tc.remover {
+				require.Equal(t, []string{internalapi.UpstreamHostHeader}, hm.RemoveHeaders)
+			}
+		})
+	}
+}
+
+func requireHeaderMutation(t *testing.T, hm *extprocv3.HeaderMutation, wantRemoved, wantNotRemoved []string, wantSet map[string]string) {
+	t.Helper()
+	lower := make([]string, 0, len(hm.RemoveHeaders))
+	for _, h := range hm.RemoveHeaders {
+		lower = append(lower, strings.ToLower(h))
+	}
+	for _, name := range wantRemoved {
+		require.Contains(t, lower, name)
+	}
+	for _, name := range wantNotRemoved {
+		require.NotContains(t, lower, name)
+	}
+	set := map[string]string{}
+	for _, h := range hm.SetHeaders {
+		set[h.Header.Key] = string(h.Header.RawValue)
+	}
+	for k, v := range wantSet {
+		require.Equal(t, v, set[k])
 	}
 }

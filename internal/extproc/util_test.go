@@ -258,3 +258,27 @@ func TestHeaderMutationCarrier(t *testing.T) {
 		}, mutation)
 	})
 }
+
+func TestMutationSetsHeader(t *testing.T) {
+	m := &extprocv3.HeaderMutation{SetHeaders: []*corev3.HeaderValueOption{
+		{Header: &corev3.HeaderValue{Key: "X-Amz-Security-Token", RawValue: []byte("v")}},
+		{Header: &corev3.HeaderValue{Key: "foo", RawValue: []byte("v")}},
+		{},
+	}}
+	for _, tc := range []struct {
+		name string
+		m    *extprocv3.HeaderMutation
+		in   string
+		want bool
+	}{
+		{"exact", m, "foo", true},
+		{"case-insensitive", m, "x-amz-security-token", true},
+		{"no match", m, "x-amz-content-sha256", false},
+		{"empty mutation", &extprocv3.HeaderMutation{}, "foo", false},
+		{"nil mutation", nil, "foo", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, mutationSetsHeader(tc.m, tc.in))
+		})
+	}
+}

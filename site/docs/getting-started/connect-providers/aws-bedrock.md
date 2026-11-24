@@ -208,6 +208,8 @@ Expected output:
 }
 ```
 
+AWS SDK clients can also call the native Bedrock Converse API through the gateway. See [AWS Bedrock Converse (native)](../../capabilities/llm-integrations/supported-endpoints.md#aws-bedrock-converse-native).
+
 ## Troubleshooting
 
 If you encounter issues:

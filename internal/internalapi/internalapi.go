@@ -424,6 +424,8 @@ type EndpointPrefixes struct {
 	Anthropic string
 	// TypeSafe defaults to "/typesafe"
 	TypeSafe string
+	// AWSBedrock defaults to "/aws-bedrock"
+	AWSBedrock string
 }
 
 // ParseEndpointPrefixes parses a comma-separated list of key:value pairs to populate EndpointPrefixes.
@@ -433,18 +435,20 @@ type EndpointPrefixes struct {
 //   - cohere
 //   - anthropic
 //   - typesafe
+//   - awsbedrock
 //
 // Format example:
 //
-//	"openai:/,cohere:/cohere,anthropic:/anthropic,typesafe:/typesafe"
+//	"openai:/,cohere:/cohere,anthropic:/anthropic,typesafe:/typesafe,awsbedrock:/aws-bedrock"
 //
-// Unknown keys cause an error; values must be non-empty.
+// Unknown keys cause an error. An empty value is allowed and drops that provider's path segment.
 func ParseEndpointPrefixes(s string) (EndpointPrefixes, error) {
 	out := EndpointPrefixes{
-		OpenAI:    "/",
-		Cohere:    "/cohere",
-		Anthropic: "/anthropic",
-		TypeSafe:  "/typesafe",
+		OpenAI:     "/",
+		Cohere:     "/cohere",
+		Anthropic:  "/anthropic",
+		TypeSafe:   "/typesafe",
+		AWSBedrock: "/aws-bedrock",
 	}
 	if s == "" {
 		return out, nil
@@ -474,8 +478,10 @@ func ParseEndpointPrefixes(s string) (EndpointPrefixes, error) {
 			out.Anthropic = value
 		case "typesafe":
 			out.TypeSafe = value
+		case "awsbedrock":
+			out.AWSBedrock = value
 		default:
-			return EndpointPrefixes{}, fmt.Errorf("unknown endpointPrefixes key %q at position %d (allowed: openai, cohere, anthropic, typesafe)", key, i+1)
+			return EndpointPrefixes{}, fmt.Errorf("unknown endpointPrefixes key %q at position %d (allowed: openai, cohere, anthropic, typesafe, awsbedrock)", key, i+1)
 		}
 	}
 	return out, nil

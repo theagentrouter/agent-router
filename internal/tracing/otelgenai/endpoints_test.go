@@ -15,6 +15,7 @@ import (
 	oteltrace "go.opentelemetry.io/otel/trace"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -685,4 +686,90 @@ func mustStartName[ReqT, RespT, ChunkT any](t *testing.T, r tracingapi.SpanRecor
 	name, opts := r.StartParams(req, nil)
 	require.NotEmpty(t, opts)
 	return name
+}
+
+func TestConverseRecorder_records(t *testing.T) {
+	r := NewConverseRecorder(NewConfig())
+	req := &awsbedrock.ConverseRequest{ModelID: "anthropic.claude-3"}
+	usage := &awsbedrock.TokenUsage{InputTokens: 10, OutputTokens: 20, TotalTokens: 30}
+	stop := "end_turn"
+	expectedResp := []attribute.KeyValue{
+		attribute.Int(UsageInputTokens, 10),
+		attribute.Int(UsageOutputTokens, 20),
+		attribute.StringSlice(ResponseFinishReasons, []string{"end_turn"}),
+	}
+
+	t.Run("request model", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordRequest(span, req, nil)
+			return false
+		})
+		testotel.RequireAttributesEqual(t, []attribute.KeyValue{
+			attribute.String(OperationName, "chat"),
+			attribute.String(RequestModel, "anthropic.claude-3"),
+		}, span.Attributes)
+	})
+
+	t.Run("response", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponse(span, &awsbedrock.ConverseResponse{Usage: usage, StopReason: &stop})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, expectedResp, span.Attributes)
+		require.Equal(t, codes.Ok, span.Status.Code)
+	})
+
+	t.Run("response with cache tokens counts them as input", func(t *testing.T) {
+		cached := &awsbedrock.TokenUsage{InputTokens: 10, OutputTokens: 20, CacheReadInputTokens: ptr(int64(5)), CacheWriteInputTokens: ptr(int64(7))}
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponse(span, &awsbedrock.ConverseResponse{Usage: cached})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, []attribute.KeyValue{
+			attribute.Int(UsageInputTokens, 22),
+			attribute.Int(UsageOutputTokens, 20),
+		}, span.Attributes)
+	})
+
+	for _, tc := range []struct {
+		name        string
+		read, write *int64
+		wantInput   int
+	}{
+		{name: "read and write", read: ptr(int64(5)), write: ptr(int64(7)), wantInput: 22},
+		{name: "read only", read: ptr(int64(5)), wantInput: 15},
+		{name: "write only", write: ptr(int64(7)), wantInput: 17},
+	} {
+		t.Run("cache tokens "+tc.name, func(t *testing.T) {
+			u := &awsbedrock.TokenUsage{InputTokens: 10, OutputTokens: 20, CacheReadInputTokens: tc.read, CacheWriteInputTokens: tc.write}
+			span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+				r.RecordResponse(span, &awsbedrock.ConverseResponse{Usage: u})
+				return false
+			})
+			testotel.RequireAttributesEqual(t, []attribute.KeyValue{
+				attribute.Int(UsageInputTokens, tc.wantInput),
+				attribute.Int(UsageOutputTokens, 20),
+			}, span.Attributes)
+		})
+	}
+
+	t.Run("chunks with usage only on the last event", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponseChunks(span, []*awsbedrock.ConverseStreamEvent{
+				{EventType: "messageStart"},
+				{EventType: "messageStop", StopReason: &stop},
+				{EventType: "metadata", Usage: usage},
+			})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, expectedResp, span.Attributes)
+	})
+
+	t.Run("error", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponseOnError(span, 429, []byte(`{"message":"slow down"}`))
+			return false
+		})
+		require.Equal(t, codes.Error, span.Status.Code)
+	})
 }

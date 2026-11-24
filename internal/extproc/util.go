@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 
 	"github.com/andybalholm/brotli"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -166,4 +167,13 @@ func (c *headerMutationCarrier) Set(key, value string) {
 // Keys implements the same method as defined on propagation.TextMapCarrier.
 func (c *headerMutationCarrier) Keys() []string {
 	panic("unexpected as this carrier is write-only for injection")
+}
+
+func mutationSetsHeader(m *extprocv3.HeaderMutation, name string) bool {
+	for _, h := range m.GetSetHeaders() {
+		if strings.EqualFold(h.GetHeader().GetKey(), name) {
+			return true
+		}
+	}
+	return false
 }

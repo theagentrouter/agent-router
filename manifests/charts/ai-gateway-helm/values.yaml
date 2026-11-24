@@ -33,10 +33,15 @@ endpointConfig:
   #   cohere: "/cohere"   # results in /cohere/v2/...
   #   anthropic: "/anthropic" # results in /anthropic/v1/...
   #   typesafe: "/typesafe"   # results in /typesafe/v1/...
+  #   awsbedrock: "/aws-bedrock" # results in /aws-bedrock/model/{modelId}/converse (native Bedrock Converse)
+  #
+  # An empty awsbedrock is not passed to the extproc at all, so an extproc image older than the chart
+  # (which rejects the unknown key) keeps starting: set awsbedrock: "" when pinning one.
   openai: ""
   cohere: "/cohere"
   anthropic: "/anthropic"
   typesafe: "/typesafe"
+  awsbedrock: "/aws-bedrock"
 
 extProc:
   image:
