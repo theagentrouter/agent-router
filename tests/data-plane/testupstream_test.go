@@ -1781,7 +1781,8 @@ func testGeminiZeroArgumentToolRoundTrip(t *testing.T, listenerPort int) {
 				invocations++
 				return "12:00:00Z"
 			}
-			for _, call := range message.ToolCalls {
+			for i := range message.ToolCalls {
+				call := &message.ToolCalls[i]
 				require.NotEmpty(t, call.ID)
 				require.Equal(t, "now", call.Function.Name)
 				require.JSONEq(t, "{}", call.Function.Arguments)
