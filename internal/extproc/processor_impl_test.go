@@ -90,10 +90,12 @@ type mockTracer struct {
 	tracingapi.NoopChatCompletionTracer
 	startSpanCalled bool
 	returnedSpan    tracingapi.ChatCompletionSpan
+	gotBody         []byte
 }
 
-func (m *mockTracer) StartSpanAndInjectHeaders(_ context.Context, _ map[string]string, carrier propagation.TextMapCarrier, _ *openai.ChatCompletionRequest, _ []byte) tracingapi.ChatCompletionSpan {
+func (m *mockTracer) StartSpanAndInjectHeaders(_ context.Context, _ map[string]string, carrier propagation.TextMapCarrier, _ *openai.ChatCompletionRequest, body []byte) tracingapi.ChatCompletionSpan {
 	m.startSpanCalled = true
+	m.gotBody = body
 	carrier.Set("tracing-header", "1")
 	if m.returnedSpan != nil {
 		return m.returnedSpan
@@ -258,6 +260,8 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 	t.Run("ok_stream_without_include_usage", func(t *testing.T) {
 		for _, opt := range []*openai.StreamOptions{nil, {IncludeUsage: false}} {
 			headers := map[string]string{":path": "/foo"}
+			tracer := &mockTracer{}
+			clientBody := bodyFromModel(t, "some-model", true, opt)
 			p := &chatCompletionProcessorRouterFilter{
 				config: &filterapi.RuntimeConfig{
 					// Ensure that the stream_options.include_usage be forced to true.
@@ -265,9 +269,9 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 				},
 				requestHeaders: headers,
 				logger:         slog.Default(),
-				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				tracer:         tracer,
 			}
-			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, "some-model", true, opt)})
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: clientBody})
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.NotNil(t, p.originalRequestBody.StreamOptions)
@@ -275,12 +279,18 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 			require.True(t, p.originalRequestBody.StreamOptions.IncludeUsage)
 			require.Equal(t, "some-model", p.originalModel)
 			require.Contains(t, string(p.originalRequestBodyRaw), `"stream_options":{"include_usage":true}`)
+			// Tracing must see the client body; include_usage injection is only for upstream replay.
+			require.True(t, tracer.startSpanCalled)
+			require.Equal(t, clientBody, tracer.gotBody)
+			require.NotEqual(t, string(clientBody), string(p.originalRequestBodyRaw))
 		}
 	})
 
 	t.Run("ok_stream_without_include_usage_global_costs_only", func(t *testing.T) {
 		for _, opt := range []*openai.StreamOptions{nil, {IncludeUsage: false}} {
 			headers := map[string]string{":path": "/foo"}
+			tracer := &mockTracer{}
+			clientBody := bodyFromModel(t, "some-model", true, opt)
 			p := &chatCompletionProcessorRouterFilter{
 				config: &filterapi.RuntimeConfig{
 					// Gateway-level defaults alone must still force include_usage for streaming token accounting.
@@ -288,15 +298,19 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 				},
 				requestHeaders: headers,
 				logger:         slog.Default(),
-				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				tracer:         tracer,
 			}
-			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, "some-model", true, opt)})
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: clientBody})
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.NotNil(t, p.originalRequestBody.StreamOptions)
 			require.True(t, p.forceBodyMutation)
 			require.True(t, p.originalRequestBody.StreamOptions.IncludeUsage)
 			require.Contains(t, string(p.originalRequestBodyRaw), `"stream_options":{"include_usage":true}`)
+			// Tracing must see the client body; include_usage injection is only for upstream replay.
+			require.True(t, tracer.startSpanCalled)
+			require.Equal(t, clientBody, tracer.gotBody)
+			require.NotEqual(t, string(clientBody), string(p.originalRequestBodyRaw))
 		}
 	})
 }
