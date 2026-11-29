@@ -275,10 +275,9 @@ func (a *anthropicToAWSAnthropicTranslator) ResponseBody(_ map[string]string, bo
 	}
 	a.buffered = append(a.buffered, buf...)
 	a.convertMessagesEventWrappedInAmazonEventStreamEvent(&newBody, span)
-	if endOfStream {
-		// Recalculate total tokens before returning
-		a.updateTotalTokens()
-	}
+	// Recalculate total tokens on every chunk, as the AnthropicToAnthropic translator does, since
+	// dynamic metadata can be built from this chunk's usage before end of stream is observed.
+	a.updateTotalTokens()
 	return nil, newBody, a.streamingTokenUsage, cmp.Or(a.streamingResponseModel, a.requestModel), nil
 }
 
