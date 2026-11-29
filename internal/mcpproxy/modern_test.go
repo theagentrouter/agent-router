@@ -331,6 +331,33 @@ func TestHandleServerDiscover_MergesBackends(t *testing.T) {
 	require.Equal(t, `"public"`, string(result["cacheScope"]))
 }
 
+func TestHandleServerDiscover_MergesBackendInstructions(t *testing.T) {
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{
+			SupportedVersions: []string{protocolVersion20260728},
+			Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			Instructions:      "Use the tools of " + backend + ".",
+		}
+	}
+	server := httptest.NewServer(modernBackendHandler(t, &perBackendCallCount{}, nil, respFn))
+	defer server.Close()
+
+	proxy := newTestMCPProxy()
+	proxy.backendListenerAddr = server.URL
+	rr := httptest.NewRecorder()
+	req := modernReq(t, "server/discover", nil)
+
+	_, err := proxy.handleServerDiscover(context.Background(), rr, req, "test-route", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 2 backends"+
+		"\n\n[backend1]\nUse the tools of backend1."+
+		"\n\n[backend2]\nUse the tools of backend2.", instructions)
+}
+
 func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
 	respFn := func(_, _ string) any {
 		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}}

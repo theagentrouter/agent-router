@@ -514,6 +514,7 @@ func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.
 	result.ServerInfo.Name = "envoy-ai-gateway"
 	result.ServerInfo.Version = version.Parse()
 	result.Capabilities = s.mergedCapabilities()
+	result.Instructions = s.mergedInstructions()
 
 	marshal, err := json.Marshal(result)
 	if err != nil {

@@ -286,6 +286,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 				backendName:     backend.Name,
 				capabilities:    initResult.result.Capabilities,
 				protocolVersion: initResult.result.ProtocolVersion,
+				instructions:    initResult.result.Instructions,
 			}
 		})
 	}
