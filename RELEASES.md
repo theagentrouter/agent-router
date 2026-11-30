@@ -63,17 +63,10 @@ We guarantee that simply upgrading the controller will not break the existing co
 
 Since Agent Router is built on top of Envoy Gateway, the compatibility between the two is important.
 
-Each Agent Router minor release is built on one Envoy Gateway minor release, as listed in the [compatibility matrix](site/docs/compatibility.md).
-Upgrade Agent Router first, then upgrade Envoy Gateway to that version.
-Until Envoy Gateway is upgraded, the new Agent Router release runs on the previous Envoy Gateway minor, and features that need the new Envoy Gateway minor start working once it's upgraded.
+We use the latest released version of Envoy Gateway as the base of the Agent Router when we release a new version.
 
-CI runs the end-to-end tests on main against three Envoy Gateway versions:
-
-- The one main is built on.
-- The previous minor, skipping the tests for features that need a newer one. This covers upgrading Agent Router first.
-- Envoy Gateway main. This covers upgrading Envoy Gateway first, or both at the same time, for the code that goes into the next release.
-
-Separately, the upgrade end-to-end test installs the latest Agent Router release on the Envoy Gateway minor it's built on, sends traffic, and then upgrades Agent Router to main while the traffic keeps flowing.
+Since Envoy Gateway is a stable project and supposed to work across versions, we do not expect any compatibility issue as long as the Envoy Gateway version is also up-to-date prior to the upgrade of the Agent Router.
+CI also runs the end-to-end tests on main against the previous Envoy Gateway minor and Envoy Gateway main, to catch breakage in either upgrade order.
 
 ## Release Process
 
