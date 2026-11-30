@@ -11,12 +11,15 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"net/http"
 	"testing"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	openai "github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -44,7 +47,7 @@ func runtimeConfigWithSchema(ns, name, route string, schema filterapi.VersionedA
 	key := internalapi.PerRouteRuleRefBackendName(ns, name, route, 0, 0)
 	return &filterapi.RuntimeConfig{
 		Backends: map[string]*filterapi.RuntimeBackend{
-			key: {Backend: &filterapi.Backend{Name: key, Schema: schema}},
+			key: {Backend: &filterapi.Backend{Name: key, AIServiceBackendName: ns + "/" + name, Schema: schema}},
 		},
 	}
 }
@@ -59,8 +62,9 @@ func runtimeConfigWithBackends(t *testing.T, specs ...[3]string) *filterapi.Runt
 		key := internalapi.PerRouteRuleRefBackendName(s[0], s[1], s[2], 0, i)
 		backends[key] = &filterapi.RuntimeBackend{
 			Backend: &filterapi.Backend{
-				Name:   key,
-				Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI},
+				Name:                 key,
+				AIServiceBackendName: s[0] + "/" + s[1],
+				Schema:               filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI},
 			},
 		}
 	}
@@ -639,8 +643,9 @@ func TestSetBackend_DecodedBackendMismatch_Error(t *testing.T) {
 	upstreamProcessor := &filesProcessor{isUpstreamFilter: true, logger: slog.Default()}
 	newBackend := &filterapi.RuntimeBackend{
 		Backend: &filterapi.Backend{
-			Name:   internalapi.PerRouteRuleRefBackendName("ns", "other", "route", 0, 0),
-			Schema: openAISchema,
+			Name:                 internalapi.PerRouteRuleRefBackendName("ns", "other", "route", 0, 0),
+			AIServiceBackendName: "ns" + "/" + "other",
+			Schema:               openAISchema,
 		},
 	}
 	err := upstreamProcessor.SetBackend(context.Background(), newBackend, "route", routeProcessor)
@@ -657,8 +662,9 @@ func TestSetBackend_DecodedBackendMatch(t *testing.T) {
 	upstreamProcessor := &filesProcessor{isUpstreamFilter: true, logger: slog.Default()}
 	newBackend := &filterapi.RuntimeBackend{
 		Backend: &filterapi.Backend{
-			Name:   internalapi.PerRouteRuleRefBackendName("ns", "apple", "route", 0, 0),
-			Schema: openAISchema,
+			Name:                 internalapi.PerRouteRuleRefBackendName("ns", "apple", "route", 0, 0),
+			AIServiceBackendName: "ns" + "/" + "apple",
+			Schema:               openAISchema,
 		},
 	}
 	require.NoError(t, upstreamProcessor.SetBackend(context.Background(), newBackend, "route", routeProcessor))
@@ -684,10 +690,33 @@ func TestSetBackend_MultipleBackendsInRule_Error(t *testing.T) {
 	require.Equal(t, "cherry", routeProcessor.backend.name)
 }
 
+func TestSetBackend_UploadSameRouteNameInDifferentNamespaces(t *testing.T) {
+	schema := filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}
+	config := runtimeConfigWithSchema("team-a", "openai", "chat", schema)
+	teamB := runtimeConfigWithSchema("team-b", "openai", "chat", schema)
+	maps.Copy(config.Backends, teamB.Backends)
+
+	for _, namespace := range []string{"team-a", "team-b"} {
+		t.Run(namespace, func(t *testing.T) {
+			route := &filesProcessor{op: filesOpUpload, config: config, logger: slog.Default()}
+			upstream := &filesProcessor{isUpstreamFilter: true, logger: slog.Default()}
+			key := internalapi.PerRouteRuleRefBackendName(namespace, "openai", "chat", 0, 0)
+			require.NoError(t, upstream.SetBackend(t.Context(), config.Backends[key], "chat", route))
+			require.Equal(t, &backendKey{namespace: namespace, name: "openai"}, route.backend)
+		})
+	}
+}
+
 func TestRouteRuleKey(t *testing.T) {
-	k, ok := routeRuleKey(internalapi.PerRouteRuleRefBackendName("ns", "apple", "my-route", 2, 3))
+	k, ok := routeRuleKey(internalapi.PerRouteRuleRefBackendName("ns", "apple", "ref", 2, 3))
 	require.True(t, ok)
-	require.Equal(t, "route/my-route/rule/2", k)
+	require.Equal(t, routeRuleID{namespace: "ns", rulePath: "route/ref/rule/2"}, k)
+	other, ok := routeRuleKey(internalapi.PerRouteRuleRefBackendName("ns", "route", "ref", 2, 4))
+	require.True(t, ok)
+	require.Equal(t, k, other)
+	otherNS, ok := routeRuleKey(internalapi.PerRouteRuleRefBackendName("other-ns", "apple", "ref", 2, 3))
+	require.True(t, ok)
+	require.NotEqual(t, k, otherNS)
 	_, ok = routeRuleKey("testupstream-openai")
 	require.False(t, ok)
 }
@@ -701,8 +730,9 @@ func TestSetBackend_NonOpenAISchema_Error(t *testing.T) {
 	upstreamProcessor := &filesProcessor{isUpstreamFilter: true, logger: slog.Default()}
 	newBackend := &filterapi.RuntimeBackend{
 		Backend: &filterapi.Backend{
-			Name:   internalapi.PerRouteRuleRefBackendName("ns", "aws-b", "route", 0, 0),
-			Schema: awsSchema,
+			Name:                 internalapi.PerRouteRuleRefBackendName("ns", "aws-b", "route", 0, 0),
+			AIServiceBackendName: "ns" + "/" + "aws-b",
+			Schema:               awsSchema,
 		},
 	}
 	err := upstreamProcessor.SetBackend(context.Background(), newBackend, "route", routeProcessor)
@@ -719,8 +749,9 @@ func TestSetBackend_SetsBackend(t *testing.T) {
 	upstreamProcessor := &filesProcessor{isUpstreamFilter: true, logger: slog.Default()}
 	newBackend := &filterapi.RuntimeBackend{
 		Backend: &filterapi.Backend{
-			Name:   internalapi.PerRouteRuleRefBackendName("ns", "apple", "myroute", 0, 0),
-			Schema: openAISchema,
+			Name:                 internalapi.PerRouteRuleRefBackendName("ns", "apple", "myroute", 0, 0),
+			AIServiceBackendName: "ns" + "/" + "apple",
+			Schema:               openAISchema,
 		},
 	}
 	err := upstreamProcessor.SetBackend(context.Background(), newBackend, "myroute", routeProcessor)
@@ -1122,4 +1153,144 @@ func TestContentResponse_Translated(t *testing.T) {
 	resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte("wrapped")})
 	require.NoError(t, err)
 	require.Equal(t, []byte("unwrapped"), resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
+}
+
+// TestHandleIDBearingRequestHeaders_UnsafeNativeID verifies that a decodable gateway id whose
+// backend-native id is not a single safe path segment is rejected instead of being used in the
+// upstream :path.
+func TestHandleIDBearingRequestHeaders_UnsafeNativeID(t *testing.T) {
+	for _, nativeID := range []string{
+		"../../v1/chat/completions",
+		"..",
+		".",
+		"a/b",
+		`a\b`,
+		"file-1%2F..",
+		"file-\x00",
+		"file-\x7f",
+		"file-\n",
+	} {
+		t.Run(nativeID, func(t *testing.T) {
+			codec := newTestCodec()
+			config := runtimeConfigWithSchema("ns", "apple", "myroute", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+			gatewayID := encodeGatewayFileID(t, codec, "ns", "apple", nativeID)
+			for _, tc := range []struct {
+				method, suffix string
+			}{
+				{http.MethodGet, ""},
+				{http.MethodGet, "/content"},
+				{http.MethodDelete, ""},
+			} {
+				p := &filesProcessor{
+					codec:          codec,
+					config:         config,
+					requestHeaders: map[string]string{":method": tc.method, ":path": "/v1/files/" + gatewayID + tc.suffix},
+					logger:         slog.Default(),
+				}
+				resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+				require.NoError(t, err)
+				require.NotNil(t, resp.GetImmediateResponse(), "%s %s must be rejected", tc.method, tc.suffix)
+				require.Equal(t, typev3.StatusCode_NotFound, resp.GetImmediateResponse().GetStatus().GetCode())
+				_, ok := responseHeaderValue(resp, ":path")
+				require.False(t, ok, "path must not be rewritten")
+			}
+		})
+	}
+}
+
+// TestProcessRequestHeaders_List_UnsafeAfterNativeID verifies that an "after" cursor decoding to an
+// unsafe native id is rejected.
+func TestProcessRequestHeaders_List_UnsafeAfterNativeID(t *testing.T) {
+	codec := newTestCodec()
+	after := encodeGatewayFileID(t, codec, "ns", "apple", "../../admin")
+	p := &filesProcessor{
+		codec:          codec,
+		requestHeaders: map[string]string{":method": http.MethodGet, ":path": "/v1/files?model=m1&after=" + after},
+		logger:         slog.Default(),
+	}
+	resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+	require.NoError(t, err)
+	require.NotNil(t, resp.GetImmediateResponse())
+	require.Equal(t, typev3.StatusCode_BadRequest, resp.GetImmediateResponse().GetStatus().GetCode())
+}
+
+// TestReEncode_UnsafeUpstreamNativeID verifies that the gateway refuses to mint a gateway id for an
+// unsafe native id returned by the upstream, so a malicious or compromised backend cannot plant a
+// traversal id that is later spliced into an upstream path.
+func TestReEncode_UnsafeUpstreamNativeID(t *testing.T) {
+	newP := func(op filesOperation) *filesProcessor {
+		return &filesProcessor{
+			codec:   newTestCodec(),
+			op:      op,
+			backend: &backendKey{namespace: "ns", name: "apple"},
+			logger:  slog.Default(),
+		}
+	}
+	resp := newP(filesOpUpload).reEncodeResponse([]byte(`{"id":"../../v1/chat/completions","object":"file"}`))
+	require.NotNil(t, resp.GetImmediateResponse())
+	require.Equal(t, typev3.StatusCode_BadGateway, resp.GetImmediateResponse().GetStatus().GetCode())
+
+	resp = newP(filesOpList).reEncodeListResponse([]byte(`{"object":"list","data":[{"id":"file-ok","object":"file"},{"id":"a/../b","object":"file"}]}`))
+	require.NotNil(t, resp.GetImmediateResponse())
+	require.Equal(t, typev3.StatusCode_BadGateway, resp.GetImmediateResponse().GetStatus().GetCode())
+}
+
+func TestIsSafeNativeID(t *testing.T) {
+	for _, id := range []string{
+		"file-abc123", "file_ABC-9", "batch_xyz", "3f2a7c1e-0d4b-4b8e-9a6f-1c2d3e4f5a6b",
+		"a.b", "..a", "a:b@c", "file-with|separator", "a?b", "a#b", "a b", "é",
+	} {
+		require.True(t, isSafeNativeID(id), id)
+	}
+	for _, id := range []string{"", ".", "..", "a/b", `a\b`, "a%2Fb", "a%b", "a\tb", "a\nb", "a\x00b", "a\x7fb"} {
+		require.False(t, isSafeNativeID(id), id)
+	}
+}
+
+// TestHandleIDBearingRequestHeaders_EscapesNativeID verifies that native ids with characters that
+// are reserved in a path, but safe once escaped, stay inside a single upstream path segment.
+func TestHandleIDBearingRequestHeaders_EscapesNativeID(t *testing.T) {
+	for nativeID, escaped := range map[string]string{
+		"file-with|separator": "file-with%7Cseparator",
+		"file-1?x=y":          "file-1%3Fx=y",
+		"file-1#frag":         "file-1%23frag",
+		"file 1":              "file%201",
+	} {
+		t.Run(nativeID, func(t *testing.T) {
+			codec := newTestCodec()
+			config := runtimeConfigWithSchema("ns", "apple", "myroute", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+			gatewayID := encodeGatewayFileID(t, codec, "ns", "apple", nativeID)
+			p := &filesProcessor{
+				codec:          codec,
+				config:         config,
+				requestHeaders: map[string]string{":method": http.MethodGet, ":path": "/v1/files/" + gatewayID + "/content?limit=1"},
+				logger:         slog.Default(),
+			}
+			resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			require.Nil(t, resp.GetImmediateResponse())
+			newPath, ok := responseHeaderValue(resp, ":path")
+			require.True(t, ok)
+			require.Equal(t, "/v1/files/"+escaped+"/content?limit=1", newPath)
+			require.Equal(t, nativeID, p.filesRequestMetadata.NativeID)
+		})
+	}
+}
+
+// TestReEncode_EscapableUpstreamNativeID verifies that an upstream native id with characters that
+// are safe once escaped is still re-encoded into a gateway id.
+func TestReEncode_EscapableUpstreamNativeID(t *testing.T) {
+	codec := newTestCodec()
+	p := &filesProcessor{
+		codec:   codec,
+		op:      filesOpUpload,
+		backend: &backendKey{namespace: "ns", name: "apple"},
+		logger:  slog.Default(),
+	}
+	resp := p.reEncodeResponse([]byte(`{"id":"file-with|separator","object":"file"}`))
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+	decoded, err := codec.Decode(gjson.GetBytes(body, "id").String())
+	require.NoError(t, err)
+	require.Equal(t, "file-with|separator", decoded.NativeID)
 }
