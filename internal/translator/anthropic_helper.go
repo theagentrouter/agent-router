@@ -747,6 +747,10 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 	}
 }
 
+// defaultAnthropicMaxTokens supplies the required Anthropic limit when OpenAI omits it.
+// https://docs.anthropic.com/en/api/messages
+const defaultAnthropicMaxTokens int64 = 4096
+
 // buildAnthropicParams is a helper function that translates an OpenAI request
 // into the parameter struct required by the Anthropic SDK.
 // The apiSchema parameter indicates the backend API schema (e.g., APISchemaAWSAnthropic,
@@ -754,8 +758,8 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema filterapi.APISchemaName, modelNameOverride internalapi.ModelNameOverride) (params *anthropic.MessageNewParams, err error) {
 	// 1. Handle simple parameters.
 	// max_tokens is required by the Anthropic API but optional in the OpenAI API.
-	// If not set, pass 0 and let the Anthropic API reject the request.
-	var maxTokensVal int64
+	// Use the same default for Chat Completions and Responses requests.
+	maxTokensVal := defaultAnthropicMaxTokens
 	if maxTokens := cmp.Or(openAIReq.MaxCompletionTokens, openAIReq.MaxTokens); maxTokens != nil {
 		maxTokensVal = *maxTokens
 	}

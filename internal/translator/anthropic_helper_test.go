@@ -45,6 +45,29 @@ func TestHelperFunctions(t *testing.T) {
 	})
 }
 
+func TestBuildAnthropicParams_MaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		completion, legacy *int64
+		want               int64
+	}{
+		{"default", nil, nil, defaultAnthropicMaxTokens},
+		{"completion", ptr.To(int64(123)), nil, 123},
+		{"legacy", nil, ptr.To(int64(456)), 456},
+		{"precedence", ptr.To(int64(123)), ptr.To(int64(456)), 123},
+		{"explicit zero", ptr.To(int64(0)), nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{MaxCompletionTokens: tc.completion, MaxTokens: tc.legacy}
+			params, err := buildAnthropicParams(req, filterapi.APISchemaAWSAnthropic, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, params.MaxTokens)
+			require.Equal(t, tc.completion, req.MaxCompletionTokens)
+			require.Equal(t, tc.legacy, req.MaxTokens)
+		})
+	}
+}
+
 func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 	anthropicTestTool := []anthropic.ToolUnionParam{
 		{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
