@@ -16,7 +16,7 @@ func TestMarshalDeterministic(t *testing.T) {
 	for range 32 {
 		encoded, err := MarshalDeterministic(value)
 		require.NoError(t, err)
-		require.Equal(t, `{"a":"<value>","z":[{"a":1,"b":2}]}`, string(encoded))
+		require.Equal(t, `{"a":"<value>","z":[{"a":1,"b":2}]}`, string(encoded)) //nolint:testifylint // Exact encoding verifies map key order, which JSONEq ignores.
 	}
 	_, err := MarshalDeterministic(map[string]any{"unsupported": make(chan int)})
 	require.Error(t, err)
