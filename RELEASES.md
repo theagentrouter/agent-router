@@ -5,13 +5,11 @@
 Since Agent Router depends on Envoy Gateway and Envoy Proxy, every time there is a minor Envoy Gateway release, an Agent Router one will follow.
 Agent Router runs on top of an Envoy Gateway installation, and many users serve both their regular traffic and their AI traffic from that same installation. Those users can't upgrade Envoy Gateway to a new minor until an Agent Router release supports it, even if their regular traffic needs the upgrade. To keep that wait short:
 
-- When Envoy Gateway cuts a release candidate for a new minor, we bump main to that release candidate and cut an Agent Router release candidate from it.
+- When Envoy Gateway cuts a release candidate for a new minor, we bump main to that release candidate and cut an Agent Router release candidate from it within a few days.
 - When Envoy Gateway releases the new minor, we bump main to it and cut the Agent Router minor release within about a week.
 
-Each Agent Router minor is built on and tested against exactly one Envoy Gateway minor, so the [compatibility matrix](site/docs/compatibility.md) maps them one to one.
-
-Given the rapidly changing nature of the AI ecosystem, we may also cut feature releases between Envoy Gateway releases, as soon as features are available.
-The main branch of Agent Router is tested against the Envoy Gateway release it builds on, the previous Envoy Gateway minor, and Envoy Gateway main, allowing us to confidently release the Agent Router at any time if needed.
+However, given the rapidly changing nature of the AI ecosystem, we aim to release frequently, as soon as features are available.
+The main branch of Agent Router is tested against both the latest stable version of Envoy Gateway and its main branch, allowing us to confidently release Agent Router at any time if needed.
 
 ## Versioning
 
@@ -67,9 +65,11 @@ Since Agent Router is built on top of Envoy Gateway, the compatibility between t
 
 Each Agent Router minor release is built on one Envoy Gateway minor release, as listed in the [compatibility matrix](site/docs/compatibility.md).
 Upgrade Envoy Gateway to that version before upgrading Agent Router.
+Until Agent Router is upgraded, its previous release runs on the new Envoy Gateway minor.
+The upgrade end-to-end test covers that window: it installs the latest Agent Router release on the Envoy Gateway minor main is built on, sends traffic, and then upgrades Agent Router to main while the traffic keeps flowing.
 
-CI also runs the end-to-end tests against the previous Envoy Gateway minor, to catch breakage while the two are being upgraded one after the other.
-That combination is meant for the upgrade window, not for long-term use.
+CI also runs the end-to-end tests on main against the previous Envoy Gateway minor, to catch breakage before main moves to a new one.
+That combination isn't meant for long-term use.
 
 ## Release Process
 
@@ -80,7 +80,7 @@ This section is for maintainers of the project. Let's say we are going to releas
 Each non-patch release should start with Release Candidate (RC) phase as follows:
 
 1. Make sure main builds on the target Envoy Gateway version: the Envoy Gateway release candidate if Envoy Gateway has not released the new minor yet, otherwise the release itself.
-   Bumping it means updating `go.mod`, the `EG_VERSION` pins in `.github/workflows` (including the previous-minor end-to-end test row), and the `main` row of the compatibility matrix.
+   Bumping it means updating `go.mod`, the Envoy Gateway versions in `.github/workflows` (the `EG_VERSION` pins and the `envoy_gateway_version` matrix rows, including the previous-minor row and the upgrade test), and the `main` row of the compatibility matrix.
 
 2. Notify the community that we are going to cut the release candidate and therefore the main branch is frozen.
    The main branch should only accept the bug fixes, the security fixes, and documentation changes.
@@ -135,6 +135,7 @@ Each non-patch release should start with Release Candidate (RC) phase as follows
    Edit the release note nicely by hand to reflect the changes in the release.
 4. Announce the release in the community.
 5. Create `release/v0.50` branch from the tag for the future backports, bug fixes, etc.
+6. On main, set the starting version of the control-plane upgrade test in `tests/e2e-upgrade/upgrade_test.go` to `v0.50.0`, so the upgrade test keeps starting from the latest release.
 
 ### Backport Phase
 
