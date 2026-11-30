@@ -320,6 +320,10 @@ jobs:
     #   Envoy Gateway first: the old Agent Router runs on the new Envoy Gateway for a while.
     #   Bump it whenever main moves to a new Envoy Gateway version.
     #
+    # For example, once main moves to Envoy Gateway v1.11 while v1.3 (built on v1.10) is the latest
+    # release, RELEASE_EG_VERSION stays v1.10.0 and MAIN_EG_VERSION becomes v1.11.0. One job upgrades
+    # v1.3 to main on v1.10; the other starts v1.3 on v1.11 and then upgrades it to main.
+    #
     # Between releases the two are the same, and the "main EG" job skips the test instead of
     # running it twice. It starts testing on its own once main moves to a new Envoy Gateway minor.
     env:
