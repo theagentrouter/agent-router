@@ -215,7 +215,8 @@ func (s *Server) backendOfBackendRef(
 //
 // Unlike a per-rule cluster, its endpoints get no backend name: they are shared by every route that
 // uses the Backend. The upstream external processor resolves the name from the route's index and the
-// Backend stamped here.
+// Backend stamped here. They do get the upstream host, as on a per-rule cluster, since it depends only
+// on the endpoint and is the same for every route.
 //
 // TODO: apply the GatewayConfig forward proxy to merged clusters.
 func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, backend string, metadataForwardingNamespaces []string) error {
@@ -234,5 +235,11 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, backend 
 		m.Fields = make(map[string]*structpb.Value)
 	}
 	m.Fields[internalapi.InternalMetadataMergedBackendKey] = structpb.NewStringValue(backend)
+	// The AWS backend auth handler signs requests for this host, e.g. a VPC endpoint.
+	for _, endpoints := range cluster.GetLoadAssignment().GetEndpoints() {
+		for _, endpoint := range endpoints.GetLbEndpoints() {
+			stampUpstreamHostMetadata(endpoint)
+		}
+	}
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, true)
 }

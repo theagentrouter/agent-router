@@ -252,6 +252,9 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 func TestPostTranslateModify_MergedBackendClusters(t *testing.T) {
 	s := newMergedBackendsTestServer(t)
 	merged := testCluster("backend/ns/openai/0")
+	merged.LoadAssignment.Endpoints[0].LbEndpoints[0].HostIdentifier = &endpointv3.LbEndpoint_Endpoint{
+		Endpoint: &endpointv3.Endpoint{Hostname: "bedrock.vpce.example.com"},
+	}
 	foreignOnly := testCluster("backend/ns/other/0")
 	routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", merged.Name)
 	plain := withClusters(&routev3.Route{Name: "httproute/ns/plain/rule/0/match/0/*"}, foreignOnly.Name)
@@ -263,10 +266,13 @@ func TestPostTranslateModify_MergedBackendClusters(t *testing.T) {
 	require.NoError(t, err)
 
 	// The merged cluster an AIGatewayRoute reaches gets the Backend identifier and the upstream filters
-	// requesting the index, but no endpoint metadata, since its endpoints are shared.
+	// requesting the index. Its shared endpoints get the upstream host, which is the same for every
+	// route, but no backend name.
 	require.Equal(t, "ns/openai/0", merged.GetMetadata().GetFilterMetadata()[internalapi.InternalEndpointMetadataNamespace].
 		GetFields()[internalapi.InternalMetadataMergedBackendKey].GetStringValue())
-	require.Nil(t, merged.LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata)
+	endpointMetadata := merged.LoadAssignment.Endpoints[0].LbEndpoints[0].GetMetadata().GetFilterMetadata()[internalapi.InternalEndpointMetadataNamespace]
+	require.Equal(t, "bedrock.vpce.example.com", endpointMetadata.GetFields()[internalapi.InternalMetadataUpstreamHostKey].GetStringValue())
+	require.NotContains(t, endpointMetadata.GetFields(), internalapi.InternalMetadataBackendNameKey)
 	attrs := upstreamExtProcRequestAttributes(t, merged)
 	require.Contains(t, attrs, internalapi.XDSClusterMetadataMergedBackendPath)
 	require.Contains(t, attrs, internalapi.XDSRouteMetadataMergedBackendNamesPath)
