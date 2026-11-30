@@ -78,7 +78,6 @@ Each non-patch release should start with Release Candidate (RC) phase as follows
 
 1. Make sure main builds on the target Envoy Gateway version: the Envoy Gateway release candidate if Envoy Gateway has not released the new minor yet, otherwise the release itself.
    Bumping it means updating `go.mod`, the Envoy Gateway versions in `.github/workflows` (the `EG_VERSION` pins and the `envoy_gateway_version` matrix rows, including the previous-minor row), and the `main` row of the compatibility matrix.
-   Leave the upgrade test's `EG_VERSION` alone: it follows the latest release, not main (see the Release Phase).
 
 2. Notify the community that we are going to cut the release candidate and therefore the main branch is frozen.
    The main branch should only accept the bug fixes, the security fixes, and documentation changes.
