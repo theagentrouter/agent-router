@@ -37,6 +37,23 @@ func TestWithTestUpstream(t *testing.T) {
 	const egSelector = "gateway.envoyproxy.io/owning-gateway-name=translation-testupstream"
 	e2elib.RequireWaitForGatewayPodReady(t, egSelector)
 
+	if e2elib.EnvoyGatewayMergeBackends() {
+		// Make sure the AI routes really run on merged clusters, so that the tests below exercise them.
+		require.Eventually(t, func() bool {
+			names, err := e2elib.EnvoyClusterNames(t.Context(), egSelector)
+			if err != nil {
+				t.Logf("failed to get the Envoy cluster names: %v", err)
+				return false
+			}
+			for _, name := range names {
+				if strings.HasPrefix(name, "backend/default/testupstream/") {
+					return true
+				}
+			}
+			return false
+		}, 2*time.Minute, 5*time.Second, "no merged cluster for the testupstream Backend")
+	}
+
 	const dummyToken = "dummy-token"
 	t.Run("/chat/completions", func(t *testing.T) {
 		for _, tc := range []struct {
