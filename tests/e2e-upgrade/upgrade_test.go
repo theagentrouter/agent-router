@@ -109,8 +109,9 @@ func TestUpgrade(t *testing.T) {
 		{
 			name: "control-plane upgrade",
 			initFunc: func(ctx context.Context) string {
-				// Start from the latest release, so it also runs on the Envoy Gateway minor main
-				// is built on before the upgrade. Users upgrading Envoy Gateway first go through this.
+				// Start from the latest release. When main moves to a new Envoy Gateway minor, this runs
+				// that release on the new minor before upgrading, which is what users go through when
+				// they upgrade Envoy Gateway first. Bump this after each release.
 				const previousEnvoyAIGatewayVersion = "v1.3.0"
 				const kindClusterName = "envoy-ai-gateway-cp-upgrade"
 				require.NoError(t, e2elib.SetupAll(ctx, kindClusterName, e2elib.AIGatewayHelmOption{
