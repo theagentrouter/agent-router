@@ -64,6 +64,7 @@ We guarantee that simply upgrading the controller will not break the existing co
 Since Agent Router is built on top of Envoy Gateway, the compatibility between the two is important.
 
 We use the latest released version of Envoy Gateway as the base of the Agent Router when we release a new version.
+Each Agent Router minor is built on a single Envoy Gateway minor, which the compatibility matrix lists. Feature releases between Envoy Gateway minors stay on the current one.
 
 Since Envoy Gateway is a stable project and supposed to work across versions, we do not expect any compatibility issue as long as the Envoy Gateway version is also up-to-date prior to the upgrade of the Agent Router.
 CI also runs the end-to-end tests on main against the previous Envoy Gateway minor and Envoy Gateway main, to catch breakage in either upgrade order.
@@ -133,8 +134,7 @@ Each non-patch release should start with Release Candidate (RC) phase as follows
 4. Announce the release in the community.
 5. Create `release/v0.50` branch from the tag for the future backports, bug fixes, etc.
 6. On main, set the starting version of the control-plane upgrade test in `tests/e2e-upgrade/upgrade_test.go` to `v0.50.0`,
-   and the upgrade test's `EG_VERSION` in `.github/workflows/build_and_test.yaml` to the Envoy Gateway version `v0.50.0` is built on.
-   This keeps the upgrade test starting from the latest release on its own Envoy Gateway minor.
+   so the upgrade test always starts from the latest release.
 
 ### Backport Phase
 
@@ -155,4 +155,4 @@ Each non-patch release should start with Release Candidate (RC) phase as follows
 5. Update the documentation on the main branch to reflect the new version. This has the following items:
    - Change `v0.50.0` to `v0.50.1` in site/versioned_docs/version-0.50 directory.
    - Update the site/src/pages/release-notes.md to add the new release note.
-   - If `v0.50` is the latest minor, set the starting version of the control-plane upgrade test in `tests/e2e-upgrade/upgrade_test.go` to `v0.50.1`, and the upgrade test's `EG_VERSION` to the Envoy Gateway version it's built on.
+   - If `v0.50` is the latest minor, set the starting version of the control-plane upgrade test in `tests/e2e-upgrade/upgrade_test.go` to `v0.50.1`.
