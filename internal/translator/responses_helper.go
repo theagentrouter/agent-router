@@ -27,10 +27,12 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
-var defaultTextConfig = openai.ResponseTextConfig{
-	Format: openai.ResponseFormatTextConfigUnionParam{
-		OfText: &openai.ResponseFormatTextParam{Type: "text"},
-	},
+func defaultTextConfig() openai.ResponseTextConfig {
+	return openai.ResponseTextConfig{
+		Format: openai.ResponseFormatTextConfigUnionParam{
+			OfText: &openai.ResponseFormatTextParam{Type: "text"},
+		},
+	}
 }
 
 func chatCompletionToResponse(chatResp *openai.ChatCompletionResponse, requestModel string) *openai.Response {
@@ -44,7 +46,7 @@ func chatCompletionToResponse(chatResp *openai.ChatCompletionResponse, requestMo
 		Model:       cmp.Or(chatResp.Model, requestModel),
 		CreatedAt:   chatResp.Created,
 		Status:      "completed",
-		Text:        defaultTextConfig,
+		Text:        defaultTextConfig(),
 		Output:      []openai.ResponseOutputItemUnion{},
 		ServiceTier: chatResp.ServiceTier,
 	}
@@ -55,9 +57,14 @@ func chatCompletionToResponse(chatResp *openai.ChatCompletionResponse, requestMo
 
 	for i := range chatResp.Choices {
 		choice := &chatResp.Choices[i]
+		messageID, reasoningID := "msg_"+chatResp.ID, "rs_"+chatResp.ID
+		if len(chatResp.Choices) > 1 {
+			messageID = fmt.Sprintf("%s_%d", messageID, choice.Index)
+			reasoningID = fmt.Sprintf("%s_%d", reasoningID, choice.Index)
+		}
 		status := applyResponsesFinishReason(resp, choice.FinishReason)
 		if text := responsesReasoningText(choice.Message.ReasoningContent); text != "" {
-			resp.Output = append(resp.Output, responsesReasoningItem("rs_"+chatResp.ID, text, status))
+			resp.Output = append(resp.Output, responsesReasoningItem(reasoningID, text, status))
 		}
 		content := []openai.ResponseOutputMessageContentArrayUnion{}
 		if text := choice.Message.Content; text != nil && *text != "" {
@@ -67,7 +74,7 @@ func chatCompletionToResponse(chatResp *openai.ChatCompletionResponse, requestMo
 			content = append(content, openai.ResponseOutputMessageContentArrayUnion{OfRefusal: &openai.ResponseOutputRefusalParam{Type: "refusal", Refusal: *refusal}})
 		}
 		if len(content) > 0 {
-			resp.Output = append(resp.Output, responsesMessageItem("msg_"+chatResp.ID, content, status))
+			resp.Output = append(resp.Output, responsesMessageItem(messageID, content, status))
 		}
 
 		for _, tc := range choice.Message.ToolCalls {
@@ -125,7 +132,7 @@ func applyResponsesRequestSettings(resp *openai.Response, req *openai.ResponseRe
 	resp.Reasoning = req.Reasoning
 	resp.Text = openai.ResponseTextConfig{Format: req.Text.Format, Verbosity: req.Text.Verbosity}
 	if resp.Text.Format == (openai.ResponseFormatTextConfigUnionParam{}) {
-		resp.Text.Format = defaultTextConfig.Format
+		resp.Text.Format = defaultTextConfig().Format
 	}
 }
 
@@ -208,27 +215,31 @@ type streamingRefusalState struct {
 }
 
 type chatCompletionStreamToResponsesConverter struct {
-	started        bool
-	responseID     string
-	model          string
-	serviceTier    string
-	created        openai.JSONUNIXTime
-	seqNum         int64
-	messageStarted bool
-	messageID      string
-	accText        strings.Builder
-	textStarted    bool
-	textIndex      int64
-	refusal        *streamingRefusalState
-	messageIndex   int64
-	itemCount      int64
-	toolCalls      map[int64]*streamingToolCallState
-	reasoning      *streamingReasoningState
-	finished       bool
-	pendingStatus  string
-	stopReason     openai.ChatCompletionChoicesFinishReason
-	requestModel   string
-	requestConfig  *openai.ResponseRequest
+	started         bool
+	responseID      string
+	model           string
+	serviceTier     string
+	created         openai.JSONUNIXTime
+	seqNum          int64
+	messageStarted  bool
+	messageID       string
+	accText         strings.Builder
+	textStarted     bool
+	textIndex       int64
+	refusal         *streamingRefusalState
+	messageIndex    int64
+	itemCount       int64
+	toolCalls       map[int64]*streamingToolCallState
+	reasoning       *streamingReasoningState
+	finished        bool
+	pendingStatus   string
+	stopReason      openai.ChatCompletionChoicesFinishReason
+	requestModel    string
+	requestConfig   *openai.ResponseRequest
+	lastUsage       *openai.Usage
+	terminalEmitted bool
+	receivedError   bool
+	err             error
 }
 
 func (c *chatCompletionStreamToResponsesConverter) nextSeq() int64 {
@@ -243,7 +254,7 @@ func (c *chatCompletionStreamToResponsesConverter) ensureMessage(output []byte) 
 	c.messageStarted = true
 	c.messageIndex = c.itemCount
 	c.itemCount++
-	return append(output, marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
+	return append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 		Item:        responsesMessageItem(c.messageID, []openai.ResponseOutputMessageContentArrayUnion{}, "in_progress"),
 		OutputIndex: c.messageIndex, SequenceNumber: c.nextSeq(), Type: "response.output_item.added",
 	})...)
@@ -260,28 +271,39 @@ func formatSSEEvent(eventType string, data []byte) []byte {
 	return buf
 }
 
-func marshalSSEEvent(eventType string, v any) []byte {
+func (c *chatCompletionStreamToResponsesConverter) marshalSSEEvent(eventType string, v any) []byte {
+	if c.err != nil {
+		return nil
+	}
 	data, err := json.Marshal(v)
 	if err != nil {
+		c.err = fmt.Errorf("failed to marshal %s: %w", eventType, err)
 		return nil
 	}
 	return formatSSEEvent(eventType, data)
 }
 
 func (c *chatCompletionStreamToResponsesConverter) appendTerminalEvent(output []byte, status string, usage *openai.Usage) []byte {
+	if c.terminalEmitted {
+		return output
+	}
 	resp := c.buildFinalResponse(status, usage)
 	eventType := "response." + status
-	output = append(output, marshalSSEEvent(eventType, openai.ResponseCompletedEvent{
+	output = append(output, c.marshalSSEEvent(eventType, openai.ResponseCompletedEvent{
 		Response:       resp,
 		SequenceNumber: c.nextSeq(),
 		Type:           eventType,
 	})...)
 	c.finished = false
 	c.pendingStatus = ""
+	c.terminalEmitted = true
 	return output
 }
 
 func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (output []byte) {
+	if c.terminalEmitted || c.err != nil {
+		return nil
+	}
 	if !bytes.HasPrefix(line, sseDataPrefix) {
 		return nil
 	}
@@ -298,9 +320,10 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		return nil
 	}
 	if chunk.Error != nil {
+		c.receivedError = true
 		c.finished = false
 		c.pendingStatus = ""
-		return marshalSSEEvent("error", openai.ResponseErrorEvent{
+		return c.marshalSSEEvent("error", openai.ResponseErrorEvent{
 			Type: "error", SequenceNumber: c.nextSeq(),
 			Code:    cmp.Or(ptr.Deref(chunk.Error.Code, ""), chunk.Error.Type),
 			Message: chunk.Error.Message, Param: ptr.Deref(chunk.Error.Param, ""),
@@ -321,12 +344,12 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		c.messageID = fmt.Sprintf("msg_%s", c.responseID)
 
 		resp := c.buildFinalResponse("in_progress", nil)
-		output = append(output, marshalSSEEvent("response.created", openai.ResponseCreatedEvent{
+		output = append(output, c.marshalSSEEvent("response.created", openai.ResponseCreatedEvent{
 			Response:       resp,
 			SequenceNumber: c.nextSeq(),
 			Type:           "response.created",
 		})...)
-		output = append(output, marshalSSEEvent("response.in_progress", openai.ResponseInProgressEvent{
+		output = append(output, c.marshalSSEEvent("response.in_progress", openai.ResponseInProgressEvent{
 			Response:       resp,
 			SequenceNumber: c.nextSeq(),
 			Type:           "response.in_progress",
@@ -335,6 +358,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 
 	usage := chunk.Usage
 	if usage != nil {
+		c.lastUsage = usage
 		if c.finished {
 			output = c.appendTerminalEvent(output, c.pendingStatus, usage)
 		}
@@ -352,11 +376,11 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		if c.reasoning == nil {
 			c.reasoning = &streamingReasoningState{outputIndex: c.itemCount}
 			c.itemCount++
-			output = append(output, marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
+			output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 				Type: "response.output_item.added", SequenceNumber: c.nextSeq(), OutputIndex: c.reasoning.outputIndex,
 				Item: responsesReasoningItem(id, "", "in_progress"),
 			})...)
-			output = append(output, marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
+			output = append(output, c.marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
 				Type: "response.content_part.added", SequenceNumber: c.nextSeq(), ItemID: id,
 				OutputIndex: c.reasoning.outputIndex, ContentIndex: 0,
 				Part: openai.ResponseContentPartAddedEventPartUnion{
@@ -365,7 +389,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			})...)
 		}
 		c.reasoning.text.WriteString(delta.ReasoningContent.Text)
-		output = append(output, marshalSSEEvent("response.reasoning_text.delta", openai.ResponseReasoningTextDeltaEvent{
+		output = append(output, c.marshalSSEEvent("response.reasoning_text.delta", openai.ResponseReasoningTextDeltaEvent{
 			Type: "response.reasoning_text.delta", SequenceNumber: c.nextSeq(),
 			ItemID: id, OutputIndex: c.reasoning.outputIndex, ContentIndex: 0, Delta: delta.ReasoningContent.Text,
 		})...)
@@ -378,7 +402,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			if c.refusal != nil {
 				c.textIndex = 1
 			}
-			output = append(output, marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
+			output = append(output, c.marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
 				ContentIndex: c.textIndex,
 				ItemID:       c.messageID,
 				OutputIndex:  c.messageIndex,
@@ -393,7 +417,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			})...)
 		}
 		c.accText.WriteString(*delta.Content)
-		output = append(output, marshalSSEEvent("response.output_text.delta", openai.ResponseTextDeltaEvent{
+		output = append(output, c.marshalSSEEvent("response.output_text.delta", openai.ResponseTextDeltaEvent{
 			ContentIndex:   c.textIndex,
 			Delta:          *delta.Content,
 			ItemID:         c.messageID,
@@ -410,14 +434,14 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			if c.textStarted {
 				c.refusal.contentIndex = 1
 			}
-			output = append(output, marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
+			output = append(output, c.marshalSSEEvent("response.content_part.added", openai.ResponseContentPartAddedEvent{
 				Type: "response.content_part.added", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
 				OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex,
 				Part: openai.ResponseContentPartAddedEventPartUnion{OfResponseOutputRefusal: &openai.ResponseOutputRefusalParam{Type: "refusal"}},
 			})...)
 		}
 		c.refusal.text.WriteString(*delta.Refusal)
-		output = append(output, marshalSSEEvent("response.refusal.delta", openai.ResponseRefusalDeltaEvent{
+		output = append(output, c.marshalSSEEvent("response.refusal.delta", openai.ResponseRefusalDeltaEvent{
 			Type: "response.refusal.delta", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
 			OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex, Delta: *delta.Refusal,
 		})...)
@@ -444,7 +468,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 				state.name = tc.Function.Name
 			}
 			if !exists {
-				output = append(output, marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
+				output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 					Item: openai.ResponseOutputItemUnion{
 						OfFunctionCall: &openai.ResponseFunctionToolCall{
 							ID:        state.itemID,
@@ -462,7 +486,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			}
 			if tc.Function.Arguments != "" {
 				state.arguments.WriteString(tc.Function.Arguments)
-				output = append(output, marshalSSEEvent("response.function_call_arguments.delta", openai.ResponseFunctionCallArgumentsDeltaEvent{
+				output = append(output, c.marshalSSEEvent("response.function_call_arguments.delta", openai.ResponseFunctionCallArgumentsDeltaEvent{
 					Delta:          tc.Function.Arguments,
 					ItemID:         state.itemID,
 					OutputIndex:    state.outputIndex,
@@ -476,74 +500,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 	if choice.FinishReason != "" {
 		c.stopReason = choice.FinishReason
 		response := c.buildFinalResponse("completed", nil)
-		if c.reasoning != nil {
-			output = append(output, marshalSSEEvent("response.reasoning_text.done", openai.ResponseReasoningTextDoneEvent{
-				Type: "response.reasoning_text.done", SequenceNumber: c.nextSeq(),
-				ItemID: "rs_" + c.responseID, OutputIndex: c.reasoning.outputIndex, ContentIndex: 0, Text: c.reasoning.text.String(),
-			})...)
-			output = append(output, marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
-				Type: "response.content_part.done", SequenceNumber: c.nextSeq(), ItemID: "rs_" + c.responseID,
-				OutputIndex: c.reasoning.outputIndex, ContentIndex: 0,
-				Part: openai.ResponseContentPartDoneEventPartUnion{
-					OfResponsContentPartDoneEventPartReasoningText: &openai.ResponseContentPartDoneEventPartReasoningText{Type: "reasoning_text", Text: c.reasoning.text.String()},
-				},
-			})...)
-		}
-		if c.textStarted {
-			output = append(output, marshalSSEEvent("response.output_text.done", openai.ResponseTextDoneEvent{
-				ContentIndex:   c.textIndex,
-				ItemID:         c.messageID,
-				OutputIndex:    c.messageIndex,
-				SequenceNumber: c.nextSeq(),
-				Text:           c.accText.String(),
-				Type:           "response.output_text.done",
-			})...)
-			output = append(output, marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
-				ContentIndex: c.textIndex,
-				ItemID:       c.messageID,
-				OutputIndex:  c.messageIndex,
-				Part: openai.ResponseContentPartDoneEventPartUnion{
-					OfResponseOutputText: &openai.ResponseOutputTextParam{
-						Text: c.accText.String(),
-						Type: "output_text",
-					},
-				},
-				SequenceNumber: c.nextSeq(),
-				Type:           "response.content_part.done",
-			})...)
-		}
-		if c.refusal != nil {
-			text := c.refusal.text.String()
-			output = append(output, marshalSSEEvent("response.refusal.done", openai.ResponseRefusalDoneEvent{
-				Type: "response.refusal.done", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
-				OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex, Refusal: text,
-			})...)
-			output = append(output, marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
-				Type: "response.content_part.done", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
-				OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex,
-				Part: openai.ResponseContentPartDoneEventPartUnion{OfResponseOutputRefusal: &openai.ResponseOutputRefusalParam{Type: "refusal", Refusal: text}},
-			})...)
-		}
-		items := response.Output
-		for i := range items {
-			item := &items[i]
-			if tool := item.OfFunctionCall; tool != nil {
-				output = append(output, marshalSSEEvent("response.function_call_arguments.done", openai.ResponseFunctionCallArgumentsDoneEvent{
-					Arguments:      tool.Arguments,
-					ItemID:         tool.ID,
-					Name:           tool.Name,
-					OutputIndex:    int64(i),
-					SequenceNumber: c.nextSeq(),
-					Type:           "response.function_call_arguments.done",
-				})...)
-			}
-			output = append(output, marshalSSEEvent("response.output_item.done", openai.ResponseOutputItemDoneEvent{
-				Item:           *item,
-				OutputIndex:    int64(i),
-				SequenceNumber: c.nextSeq(),
-				Type:           "response.output_item.done",
-			})...)
-		}
+		output = c.appendOutputDoneEvents(output, response.Status)
 		if usage != nil {
 			output = c.appendTerminalEvent(output, response.Status, usage)
 		} else {
@@ -551,7 +508,79 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			c.pendingStatus = response.Status
 		}
 	}
+	return output
+}
 
+func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output []byte, status string) []byte {
+	response := c.buildFinalResponse(status, nil)
+	if c.reasoning != nil {
+		output = append(output, c.marshalSSEEvent("response.reasoning_text.done", openai.ResponseReasoningTextDoneEvent{
+			Type: "response.reasoning_text.done", SequenceNumber: c.nextSeq(),
+			ItemID: "rs_" + c.responseID, OutputIndex: c.reasoning.outputIndex, ContentIndex: 0, Text: c.reasoning.text.String(),
+		})...)
+		output = append(output, c.marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
+			Type: "response.content_part.done", SequenceNumber: c.nextSeq(), ItemID: "rs_" + c.responseID,
+			OutputIndex: c.reasoning.outputIndex, ContentIndex: 0,
+			Part: openai.ResponseContentPartDoneEventPartUnion{
+				OfResponsContentPartDoneEventPartReasoningText: &openai.ResponseContentPartDoneEventPartReasoningText{Type: "reasoning_text", Text: c.reasoning.text.String()},
+			},
+		})...)
+	}
+	if c.textStarted {
+		output = append(output, c.marshalSSEEvent("response.output_text.done", openai.ResponseTextDoneEvent{
+			ContentIndex:   c.textIndex,
+			ItemID:         c.messageID,
+			OutputIndex:    c.messageIndex,
+			SequenceNumber: c.nextSeq(),
+			Text:           c.accText.String(),
+			Type:           "response.output_text.done",
+		})...)
+		output = append(output, c.marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
+			ContentIndex: c.textIndex,
+			ItemID:       c.messageID,
+			OutputIndex:  c.messageIndex,
+			Part: openai.ResponseContentPartDoneEventPartUnion{
+				OfResponseOutputText: &openai.ResponseOutputTextParam{
+					Text: c.accText.String(),
+					Type: "output_text",
+				},
+			},
+			SequenceNumber: c.nextSeq(),
+			Type:           "response.content_part.done",
+		})...)
+	}
+	if c.refusal != nil {
+		text := c.refusal.text.String()
+		output = append(output, c.marshalSSEEvent("response.refusal.done", openai.ResponseRefusalDoneEvent{
+			Type: "response.refusal.done", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
+			OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex, Refusal: text,
+		})...)
+		output = append(output, c.marshalSSEEvent("response.content_part.done", openai.ResponseContentPartDoneEvent{
+			Type: "response.content_part.done", SequenceNumber: c.nextSeq(), ItemID: c.messageID,
+			OutputIndex: c.messageIndex, ContentIndex: c.refusal.contentIndex,
+			Part: openai.ResponseContentPartDoneEventPartUnion{OfResponseOutputRefusal: &openai.ResponseOutputRefusalParam{Type: "refusal", Refusal: text}},
+		})...)
+	}
+	items := response.Output
+	for i := range items {
+		item := &items[i]
+		if tool := item.OfFunctionCall; tool != nil {
+			output = append(output, c.marshalSSEEvent("response.function_call_arguments.done", openai.ResponseFunctionCallArgumentsDoneEvent{
+				Arguments:      tool.Arguments,
+				ItemID:         tool.ID,
+				Name:           tool.Name,
+				OutputIndex:    int64(i),
+				SequenceNumber: c.nextSeq(),
+				Type:           "response.function_call_arguments.done",
+			})...)
+		}
+		output = append(output, c.marshalSSEEvent("response.output_item.done", openai.ResponseOutputItemDoneEvent{
+			Item:           *item,
+			OutputIndex:    int64(i),
+			SequenceNumber: c.nextSeq(),
+			Type:           "response.output_item.done",
+		})...)
+	}
 	return output
 }
 
@@ -562,7 +591,7 @@ func (c *chatCompletionStreamToResponsesConverter) buildFinalResponse(status str
 		Model:       cmp.Or(c.model, c.requestModel),
 		CreatedAt:   c.created,
 		Status:      status,
-		Text:        defaultTextConfig,
+		Text:        defaultTextConfig(),
 		ServiceTier: c.serviceTier,
 	}
 	itemStatus := status
@@ -1008,6 +1037,7 @@ type responsesViaChatCompletionTranslator struct {
 	stream          bool
 	buffered        []byte
 	streamConverter chatCompletionStreamToResponsesConverter
+	tokenUsage      metrics.TokenUsage
 }
 
 func (t *responsesViaChatCompletionTranslator) RequestBody(_ []byte, req *openai.ResponseRequest, _ bool) (
@@ -1027,12 +1057,6 @@ func (t *responsesViaChatCompletionTranslator) RequestBody(_ []byte, req *openai
 	if err != nil {
 		return nil, nil, err
 	}
-	if chatReq.MaxCompletionTokens == nil {
-		switch t.inner.(type) {
-		case *openAIToAWSAnthropicTranslatorV1ChatCompletion, *openAIToGCPAnthropicTranslatorV1ChatCompletion:
-			chatReq.MaxCompletionTokens = ptr.To(int64(4096))
-		}
-	}
 	t.streamConverter.requestConfig.MaxOutputTokens = chatReq.MaxCompletionTokens
 
 	raw, err := json.Marshal(chatReq)
@@ -1040,14 +1064,14 @@ func (t *responsesViaChatCompletionTranslator) RequestBody(_ []byte, req *openai
 		return nil, nil, fmt.Errorf("failed to marshal chat completion request: %w", err)
 	}
 
-	newHeaders, newBody, err = t.inner.RequestBody(raw, &chatReq, false)
+	// Bridging always changes the wire format, so require a body even from passthrough translators.
+	newHeaders, newBody, err = t.inner.RequestBody(raw, &chatReq, true)
 	if err != nil {
 		return nil, nil, err
 	}
 
 	if len(newBody) == 0 {
-		newBody = raw
-		newHeaders = append(newHeaders, internalapi.Header{contentLengthHeaderName, strconv.Itoa(len(newBody))})
+		return nil, nil, fmt.Errorf("inner translator returned an empty request body")
 	}
 
 	return
@@ -1117,16 +1141,51 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 		t.buffered = t.buffered[i+1:]
 		newBody = append(newBody, t.streamConverter.processLine(line)...)
 	}
-	if endOfStream && t.streamConverter.finished {
-		newBody = t.streamConverter.appendTerminalEvent(newBody, t.streamConverter.pendingStatus, nil)
+	t.tokenUsage.Override(tokenUsage)
+	if endOfStream {
+		if len(t.buffered) > 0 {
+			newBody = append(newBody, t.streamConverter.processLine(t.buffered)...)
+			t.buffered = nil
+		}
+		if t.streamConverter.started && !t.streamConverter.finished && !t.streamConverter.terminalEmitted && !t.streamConverter.receivedError {
+			t.streamConverter.stopReason = openai.ChatCompletionChoicesFinishReasonError
+			newBody = t.streamConverter.appendOutputDoneEvents(newBody, "failed")
+			t.streamConverter.finished = true
+			t.streamConverter.pendingStatus = "failed"
+		}
+		if t.streamConverter.finished {
+			usage := t.streamConverter.lastUsage
+			if usage == nil && !t.tokenUsage.IsZero() {
+				input, _ := t.tokenUsage.InputTokens()
+				output, _ := t.tokenUsage.OutputTokens()
+				total, hasTotal := t.tokenUsage.TotalTokens()
+				if !hasTotal {
+					total = input + output
+				}
+				usage = &openai.Usage{PromptTokens: int(input), CompletionTokens: int(output), TotalTokens: int(total)}
+				cached, hasCached := t.tokenUsage.CachedInputTokens()
+				written, hasWritten := t.tokenUsage.CacheCreationInputTokens()
+				if hasCached || hasWritten {
+					usage.PromptTokensDetails = &openai.PromptTokensDetails{CachedTokens: int(cached), CacheWriteTokens: int(written)}
+				}
+				if reasoning, ok := t.tokenUsage.ReasoningTokens(); ok {
+					usage.CompletionTokensDetails = &openai.CompletionTokensDetails{ReasoningTokens: int(reasoning)}
+				}
+			}
+			newBody = t.streamConverter.appendTerminalEvent(newBody, t.streamConverter.pendingStatus, usage)
+		}
+	}
+	if t.streamConverter.err != nil {
+		return innerHeaders, newBody, tokenUsage, cmp.Or(innerModel, t.requestModel), t.streamConverter.err
 	}
 	if span != nil {
 		for line := range bytes.SplitSeq(newBody, []byte("\n")) {
 			if data, ok := cutSSEDataPrefix(line); ok {
 				var event openai.ResponseStreamEventUnion
-				if err := json.Unmarshal(data, &event); err == nil {
-					span.RecordResponseChunk(&event)
+				if err := json.Unmarshal(data, &event); err != nil {
+					return innerHeaders, newBody, tokenUsage, cmp.Or(innerModel, t.requestModel), fmt.Errorf("failed to decode converted response event: %w", err)
 				}
+				span.RecordResponseChunk(&event)
 			}
 		}
 	}

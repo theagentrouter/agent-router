@@ -7,6 +7,7 @@ package translator
 
 import (
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -16,6 +17,8 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 func requirePathHeader(t *testing.T, headers []internalapi.Header, expectedPath string) {
@@ -42,6 +45,20 @@ func requireJSONFields(t *testing.T, expectedJSON string, body []byte) {
 
 func newResponsesChatCompletionTestTranslator() OpenAIResponsesTranslator {
 	return NewResponsesViaChatCompletionTranslator(NewChatCompletionOpenAIToOpenAITranslator("v1", ""))
+}
+
+type responsesTestInnerTranslator struct {
+	OpenAIChatCompletionTranslator
+	usage       metrics.TokenUsage
+	responseErr error
+}
+
+func (t *responsesTestInnerTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, _ tracingapi.ChatCompletionSpan) ([]internalapi.Header, []byte, metrics.TokenUsage, string, error) {
+	data, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, t.usage, "model", err
+	}
+	return nil, data, t.usage, "model", t.responseErr
 }
 
 func TestResponsesViaChatCompletion_UnsupportedRequests(t *testing.T) {
@@ -1084,7 +1101,10 @@ func TestResponsesViaChatCompletion_Termination(t *testing.T) {
 			for _, tool := range []bool{false, true} {
 				for _, usage := range []bool{false, true} {
 					t.Run(fmt.Sprintf("tool=%t/usage=%t", tool, usage), func(t *testing.T) {
-						translator := newResponsesChatCompletionTestTranslator()
+						inner := &responsesTestInnerTranslator{OpenAIChatCompletionTranslator: NewChatCompletionOpenAIToOpenAITranslator("v1", "")}
+						inner.usage.SetInputTokens(10)
+						inner.usage.SetOutputTokens(5)
+						translator := NewResponsesViaChatCompletionTranslator(inner)
 						_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "model", Stream: true}, false)
 						require.NoError(t, err)
 						delta := `{"content":"partial"}`
@@ -1107,6 +1127,10 @@ func TestResponsesViaChatCompletion_Termination(t *testing.T) {
 						require.NoError(t, json.Unmarshal([]byte(events[len(events)-1].data), &terminal))
 						require.Equal(t, "response."+expectedStatus, terminal.Type)
 						require.Equal(t, expectedStatus, terminal.Response.Status)
+						require.NotNil(t, terminal.Response.Usage)
+						require.EqualValues(t, 10, terminal.Response.Usage.InputTokens)
+						require.EqualValues(t, 5, terminal.Response.Usage.OutputTokens)
+						require.EqualValues(t, 15, terminal.Response.Usage.TotalTokens)
 						require.Equal(t, expectedReason, terminal.Response.IncompleteDetails.Reason)
 						if expectedStatus == "failed" {
 							require.Equal(t, "server_error", terminal.Response.Error.Code)
@@ -1126,6 +1150,57 @@ func TestResponsesViaChatCompletion_Termination(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestResponsesViaChatCompletion_UnterminatedLine(t *testing.T) {
+	for _, tail := range []struct {
+		name, line, terminal string
+		streamErr            error
+	}{
+		{"finish", `data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`, "response.completed", nil},
+		{"error", `data: {"error":{"message":"overloaded","type":"server_error"}}`, "error", &StreamResponseError{}},
+	} {
+		t.Run(tail.name, func(t *testing.T) {
+			inner := &responsesTestInnerTranslator{OpenAIChatCompletionTranslator: NewChatCompletionOpenAIToOpenAITranslator("v1", "")}
+			translator := NewResponsesViaChatCompletionTranslator(inner)
+			_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "model", Stream: true}, false)
+			require.NoError(t, err)
+			_, first, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n"), false, nil)
+			require.NoError(t, err)
+			inner.responseErr = tail.streamErr
+			_, last, _, _, err := translator.ResponseBody(nil, strings.NewReader(tail.line), true, nil)
+			require.ErrorIs(t, err, tail.streamErr)
+			events := parseSSEEventsFromBytes(append(first, last...))
+			require.Equal(t, tail.terminal, events[len(events)-1].eventType)
+		})
+	}
+}
+
+func TestResponsesViaChatCompletion_UsageWithoutFinalChunk(t *testing.T) {
+	inner := &responsesTestInnerTranslator{OpenAIChatCompletionTranslator: NewChatCompletionOpenAIToOpenAITranslator("v1", "")}
+	inner.usage.SetInputTokens(10)
+	inner.usage.SetOutputTokens(5)
+	inner.usage.SetCachedInputTokens(2)
+	inner.usage.SetCacheCreationInputTokens(1)
+	inner.usage.SetReasoningTokens(3)
+	translator := NewResponsesViaChatCompletionTranslator(inner)
+	_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "model", Stream: true}, false)
+	require.NoError(t, err)
+	_, _, _, _, err = translator.ResponseBody(nil, strings.NewReader("data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hello\"}}]}\n\n"), false, nil)
+	require.NoError(t, err)
+	inner.usage = metrics.TokenUsage{}
+	_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(`data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`), true, nil)
+	require.NoError(t, err)
+	events := parseSSEEventsFromBytes(body)
+	var terminal openai.ResponseCompletedEvent
+	require.NoError(t, json.Unmarshal([]byte(events[len(events)-1].data), &terminal))
+	require.NotNil(t, terminal.Response.Usage)
+	require.EqualValues(t, 10, terminal.Response.Usage.InputTokens)
+	require.EqualValues(t, 5, terminal.Response.Usage.OutputTokens)
+	require.EqualValues(t, 15, terminal.Response.Usage.TotalTokens)
+	require.EqualValues(t, 2, terminal.Response.Usage.InputTokensDetails.CachedTokens)
+	require.EqualValues(t, 1, terminal.Response.Usage.InputTokensDetails.CacheWriteTokens)
+	require.EqualValues(t, 3, terminal.Response.Usage.OutputTokensDetails.ReasoningTokens)
 }
 
 func TestResponsesRequestToChatCompletionRequest_ConversationWithTools(t *testing.T) {
