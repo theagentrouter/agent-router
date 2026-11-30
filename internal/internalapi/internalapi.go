@@ -33,6 +33,17 @@ const (
 	InternalMetadataUpstreamHostKey = "upstream_host"
 	// InternalMetadataRouteNameKey is the key used to store the route name.
 	InternalMetadataRouteNameKey = "aigw_route_name"
+	// InternalMetadataShortBackendNameKey is the key used to store the short "namespace/name"
+	// backend identity on endpoint metadata. It is the primary host key the Envoy host_allowlist
+	// load balancing policy matches against the rate limit service's backend_name descriptor in the
+	// passedBackends candidate list for quota-aware routing. Its value must match the rate limit
+	// descriptor value produced by the translator (translator.BackendDomainValue).
+	InternalMetadataShortBackendNameKey = "backend_name"
+	// InternalMetadataModelNameOverrideKey is the key used to store the backend's model name override
+	// on endpoint metadata. It is the secondary host key the Envoy host_allowlist load balancing
+	// policy matches against the rate limit service's model_name_override descriptor in the
+	// passedBackends candidate list for quota-aware routing.
+	InternalMetadataModelNameOverrideKey = "model_name_override"
 	// UpstreamHostHeader carries the upstream host resolved at config time from the upstream ext_proc
 	// filter to backend auth handlers. The AWS handler derives its SigV4 signing region from this host,
 	// so there is no separate region header.
@@ -44,6 +55,19 @@ const (
 	// MCPSubjectHeader carries the authenticated subject (the JWT "sub" claim) as extracted
 	// and verified by Envoy's JWT filter via a claimToHeaders mapping.
 	MCPSubjectHeader = EnvoyAIGatewayHeaderPrefix + "mcp-subject"
+	// MCPJWTClaimsHeader carries the JSON payload of the JWT that Envoy's JWT filter verified for the
+	// request. The gateway renders it from the jwt_authn filter's dynamic metadata (see
+	// MCPJWTProviderName) and always overwrites any client-supplied value, so it is the only source of
+	// JWT claims and scopes the MCP proxy trusts for authorization. The proxy must never parse the
+	// client-controlled Authorization header for that purpose: Envoy may have verified a different
+	// token (e.g. one passed in the access_token query parameter) than the one in that header.
+	MCPJWTClaimsHeader = EnvoyAIGatewayHeaderPrefix + "mcp-jwt-claims"
+	// MCPJWTProviderName is the name of the JWT provider in the SecurityPolicy generated for an
+	// MCPRoute with OAuth configured. Envoy Gateway uses it as the key of the verified payload in the
+	// jwt_authn filter's dynamic metadata.
+	MCPJWTProviderName = "mcp-jwt-provider"
+	// EnvoyJWTAuthnFilterMetadataNamespace is the dynamic metadata namespace of Envoy's jwt_authn filter.
+	EnvoyJWTAuthnFilterMetadataNamespace = "envoy.filters.http.jwt_authn"
 	// MCPBackendSubsetHeader is the trusted, shim-supplied comma-separated backend subset a request may fan out to.
 	MCPBackendSubsetHeader = EnvoyAIGatewayHeaderPrefix + "mcp-backend-subset"
 	// MCPBackendSubsetMetadataKey is the dynamic metadata key the shim sets; Envoy renders it into MCPBackendSubsetHeader.
