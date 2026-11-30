@@ -1888,6 +1888,35 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 			require.Empty(t, r.Filters)
 		}
 	})
+	t.Run("only Envoy Gateway Backend refs are considered", func(t *testing.T) {
+		pool := gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{
+			Group: ptr.To(gwapiv1.Group("inference.networking.k8s.io")),
+			Kind:  ptr.To(gwapiv1.Kind("InferencePool")),
+			Name:  "pool",
+		}}}
+		service := gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{
+			Name: "svc", Port: ptr.To(gwapiv1.PortNumber(80)),
+		}}}
+
+		// A repeated InferencePool or Service is not a repeated Backend, and gets no filter: the priority
+		// index does not count it, so the filter would be garbage collected while in use.
+		for name, refs := range map[string][]gwapiv1.HTTPBackendRef{
+			"repeated InferencePool": {pool, pool, backendRef("openai", 0, nil)},
+			"repeated Service":       {service, service},
+		} {
+			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			for _, r := range refs {
+				require.Empty(t, r.Filters, name)
+			}
+		}
+
+		// A repeated Backend next to an InferencePool: only the Backend refs get the filter.
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), pool, backendRef("openai", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.Equal(t, zero, refs[0].Filters)
+		require.Empty(t, refs[1].Filters)
+		require.Equal(t, zero, refs[2].Filters)
+	})
 	t.Run("a rule with a fallback backend is left alone", func(t *testing.T) {
 		for name, refs := range map[string][]gwapiv1.HTTPBackendRef{
 			"the repeated backend is the fallback": {backendRef("standby", 0, nil), backendRef("standby", 0, nil), backendRef("openai", 0, nil)},

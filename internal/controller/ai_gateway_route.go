@@ -343,9 +343,14 @@ func (c *AIGatewayRouteController) deleteUnusedBackendPriorityHTTPRouteFilters(c
 	return nil
 }
 
-// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a backendPriority filter to every backendRef of a
-// rule in which two backendRefs reference the same backend object and port, unless one is already
-// attached. Envoy Gateway keeps such a rule out of MergeBackends.
+// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a backendPriority filter to every Envoy Gateway
+// Backend backendRef of a rule in which two backendRefs reference the same Backend and port, unless one is
+// already attached. Envoy Gateway keeps such a rule out of MergeBackends.
+//
+// Only Backend refs are considered, since an AIServiceBackend can only reference a Backend. Other refs,
+// such as InferencePools, are extension backends that Envoy Gateway never merges, and the priority index
+// (aiGatewayRouteToBackendPriorityIndexFunc) does not count them, so a filter attached for them would be
+// garbage collected while the HTTPRoute still references it.
 //
 // Under MergeBackends, both backendRefs would share one cluster, and Envoy Gateway would route to it
 // through two weighted cluster entries with the same cluster name. Nothing in the request would then
@@ -368,6 +373,9 @@ func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ct
 	repeats := false
 	for i := range backendRefs {
 		ref := &backendRefs[i].BackendObjectReference
+		if !isEnvoyGatewayBackendRef(ref) {
+			continue
+		}
 		key := backendKey{
 			kind:      string(ptr.Deref(ref.Kind, "Service")),
 			namespace: string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(routeNamespace))),
@@ -393,15 +401,20 @@ func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ct
 		}
 	}
 	for i := range backendRefs {
-		if len(backendRefs[i].Filters) == 0 {
+		if isEnvoyGatewayBackendRef(&backendRefs[i].BackendObjectReference) && len(backendRefs[i].Filters) == 0 {
 			backendRefs[i].Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}
 		}
 	}
 	return nil
 }
 
+// isEnvoyGatewayBackendRef reports whether ref references an Envoy Gateway Backend.
+func isEnvoyGatewayBackendRef(ref *gwapiv1.BackendObjectReference) bool {
+	return string(ptr.Deref(ref.Group, "")) == egv1a1.GroupName && string(ptr.Deref(ref.Kind, "")) == egv1a1.KindBackend
+}
+
 func (c *AIGatewayRouteController) isFallbackBackend(ctx context.Context, ref *gwapiv1.BackendObjectReference, routeNamespace string) (bool, error) {
-	if string(ptr.Deref(ref.Group, "")) != egv1a1.GroupName || string(ptr.Deref(ref.Kind, "")) != egv1a1.KindBackend {
+	if !isEnvoyGatewayBackendRef(ref) {
 		return false, nil
 	}
 	var backend egv1a1.Backend
