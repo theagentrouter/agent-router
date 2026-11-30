@@ -13,6 +13,8 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -609,16 +611,36 @@ func openAIToolChoiceToGeminiToolConfig(toolChoice *openai.ChatCompletionToolCho
 // Check and Update these functions when new Gemini model versions are released
 // and their feature support changes.
 
+// geminiVersionPattern captures the major version that follows "gemini-" in a model name,
+// e.g. 3 in "gemini-3.1-pro-preview" and 4 in "publishers/google/models/gemini-4-neon".
+var geminiVersionPattern = regexp.MustCompile(`gemini-(\d+)`)
+
+// geminiMajorVersion returns the major version of a Gemini model name, or 0 when the name has no
+// "gemini-<number>" part (e.g. "gemini-pro", "gemini-embedding-001").
+func geminiMajorVersion(requestModel internalapi.RequestModel) int {
+	m := geminiVersionPattern.FindStringSubmatch(strings.ToLower(requestModel))
+	if m == nil {
+		return 0
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
 // mediaResolutionAvailable checks if the model supports media resolution settings.
-// Only Gemini 3.0+ models support this feature for controlling image/video quality.
+// Gemini 3 and later models support this feature for controlling image/video quality.
+// https://ai.google.dev/gemini-api/docs/media-resolution
 func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // reasoningEffortAvailable checks if the model supports reasoning effort.
-// Only Gemini 3.0+ models support this feature for controlling reasoning depth.
+// Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth.
+// https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
 func reasoningEffortAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // isGeminiFlashModel checks if the model is a Gemini Flash model.
@@ -1078,11 +1100,28 @@ func geminiLogprobsToOpenAILogprobs(logprobsResult genai.LogprobsResult) openai.
 }
 
 // buildGCPModelPathSuffix constructs a path Suffix with an optional queryParams where each string is in the form of "%s=%s".
-func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) string {
-	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisher, model, gcpMethod)
+func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) (string, error) {
+	publisherSegment, err := gcpPathSegment(publisher)
+	if err != nil {
+		return "", err
+	}
+	modelSegment, err := gcpPathSegment(model)
+	if err != nil {
+		return "", err
+	}
+	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod)
 
 	if len(queryParams) > 0 {
 		pathSuffix += "?" + strings.Join(queryParams, "&")
 	}
-	return pathSuffix
+	return pathSuffix, nil
+}
+
+// gcpPathSegment escapes s as one path segment, with ':' escaped too so only the gateway's method follows a ':'.
+func gcpPathSegment(s string) (string, error) {
+	segment, err := modelPathSegment(s)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(segment, ":", "%3A"), nil
 }
