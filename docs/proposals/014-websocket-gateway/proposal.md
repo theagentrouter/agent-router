@@ -1,10 +1,42 @@
 # WebSocket Gateway (Realtime and Responses WebSocket)
 
+## Table of Contents
+
+- [WebSocket Gateway (Realtime and Responses WebSocket)](#websocket-gateway-realtime-and-responses-websocket)
+  - [Table of Contents](#table-of-contents)
+  - [Status](#status)
+  - [Summary](#summary)
+  - [Goals](#goals)
+  - [Non-goals](#non-goals)
+  - [Background](#background)
+  - [Why not use Envoy's native mechanisms](#why-not-use-envoys-native-mechanisms)
+  - [Architecture](#architecture)
+    - [Connection lifecycle](#connection-lifecycle)
+    - [Per-response tracking](#per-response-tracking)
+  - [Session policy hook](#session-policy-hook)
+    - [Enforcement semantics](#enforcement-semantics)
+    - [Interrupted responses](#interrupted-responses)
+    - [Implementations](#implementations)
+    - [Model and tool authorization](#model-and-tool-authorization)
+  - [Credentials and identity](#credentials-and-identity)
+  - [API and configuration](#api-and-configuration)
+    - [Interaction with other policies](#interaction-with-other-policies)
+  - [Compatibility](#compatibility)
+  - [Observability](#observability)
+  - [Operational concerns](#operational-concerns)
+  - [Phasing](#phasing)
+    - [Scope](#scope)
+    - [Deferred](#deferred)
+    - [Sequencing](#sequencing)
+  - [Alternatives considered](#alternatives-considered)
+  - [Open questions](#open-questions)
+  - [Testing](#testing)
+
 ## Status
 
-Draft
+Proposed
 
-## Introduction
+## Summary
 
 A growing share of model APIs are WebSocket-based:
 
@@ -13,18 +45,17 @@ A growing share of model APIs are WebSocket-based:
   long-lived connection.
 - Other vendors' realtime APIs, such as Azure OpenAI Realtime and the Gemini Live API.
 
-Agent Router currently supports HTTP and SSE only. On `AIGatewayRoute` routes today, a WebSocket upgrade either gets
+The gateway currently supports HTTP and SSE only. On `AIGatewayRoute` routes today, a WebSocket upgrade either gets
 `404` (paths without a processor, such as `/v1/realtime`) or hangs (registered paths such as `/v1/responses`, because
 the router-level ExtProc buffers a request body that never ends). Even if the upgrade went through, none of the
 gateway's LLM features would apply after it: model routing, quota, usage metrics and tracing all work per HTTP request.
 
 This proposal describes a **WebSocket Proxy**, modeled on the [MCP Gateway] design. It terminates client WebSocket
-connections inside the existing Agent Router sidecar, understands the message protocol, and enforces policy and
+connections inside the existing sidecar, understands the message protocol, and enforces policy and
 accounting **per response**, not per connection. It is meant as a shared foundation for WebSocket APIs, so Realtime
 and Responses WebSocket become two protocol adapters on top of it.
 
-The authors need Realtime and intend to implement it, along with the shared foundation and the external session
-policy hook.
+We need Realtime and intend to implement it, along with the shared foundation and the external session policy hook.
 
 Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secrets, closed).
 
@@ -40,7 +71,7 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
   clients reconnect. Charging once on close is not acceptable: the caller can overrun a budget by the whole
   connection's cost before any charge happens.
 - Make per-response admission and accounting **pluggable**. The built-in `QuotaPolicy` is one implementation; an
-  external gRPC service is another, for deployments that keep budgets outside Agent Router.
+  external gRPC service is another, for deployments that keep budgets outside the gateway.
 - Emit response-level metrics and spans alongside connection-level telemetry.
 - Leave existing HTTP and SSE behavior unchanged, and make WebSocket upgrades on routes without WebSocket enabled fail
   fast instead of hanging.
@@ -51,7 +82,7 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
 - WebRTC and SIP transports for Realtime, and the client secrets endpoint ([#1594]). The other Realtime handshake modes
   are out of scope too: `call_id` (attach to a WebRTC/SIP call, whose audio never passes through the gateway) and
   `intent=transcription`. They are rejected at the handshake.
-- Realtime input audio transcription, in the first phases. It needs two things the first phases don't have:
+- Realtime input audio transcription, initially. It needs two things this proposal doesn't provide:
   - authorization of its model, which the client chooses in-band (see [Open questions](#open-questions));
   - accounting for its usage, which arrives outside `response.done` and is sometimes billed by duration.
 
@@ -59,9 +90,9 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
   that update's other settings either. Clients that enable transcription by default, as some samples do, need to turn
   it off. Realtime translation sessions, a separate endpoint (`/v1/realtime/translations`), are out of scope too.
 
-- Browser clients that send credentials in `Sec-WebSocket-Protocol`. The first phases target server-side clients.
-- Translating between WebSocket protocols, for example OpenAI Realtime to Gemini Live. The first phases support
-  passthrough-compatible upstreams only.
+- Browser clients that send credentials in `Sec-WebSocket-Protocol`. Initially, server-side clients are the target.
+- Translating between WebSocket protocols, for example OpenAI Realtime to Gemini Live. Initially only
+  passthrough-compatible upstreams are supported.
 - Storing conversation state, executing tools, or replaying requests on reconnect. That stays with the upstream, as
   #2810 proposes.
 - Inspecting or changing message content (guardrails, redaction). The proxy only touches messages where accounting
@@ -71,9 +102,9 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
   - session configuration that would change the session's model or type, or turn on transcription;
   - tool declarations of a type that isn't authorized, wherever they appear (see
     [Model and tool authorization](#model-and-tool-authorization));
-  - references to stored prompt templates (`prompt`), in the first phases;
+  - references to stored prompt templates (`prompt`), initially;
   - a known model or tool field without the expected shape, and client events of a type it doesn't recognize;
-  - on Responses WebSocket (phase 2), a `response.create` without a `model`, with a `stream_id`, or a
+  - on Responses WebSocket (phase 3), a `response.create` without a `model`, with a `stream_id`, or a
     `response.steer`.
 
 ## Background
@@ -140,7 +171,7 @@ flowchart TB
         wsrule{"WebSocket rule of the<br/>AIGatewayRoute<br/>(path + upgrade: websocket)"}
     end
 
-    subgraph sidecar["Agent Router sidecar"]
+    subgraph sidecar["Gateway sidecar"]
         proxy["WebSocket Proxy<br/>protocol adapter (Realtime / Responses)<br/>per-response tracking"]
         hook["Session policy hook"]
     end
@@ -211,7 +242,7 @@ checked on its own.
 
 - **Realtime.** Responses can run in parallel, so correlation uses an identifier carried in the response's
   `metadata`.
-- **Responses WebSocket.** The first phase supports only the default lane, which upstream runs one response at a time,
+- **Responses WebSocket.** Initially only the default lane is supported, which upstream runs one response at a time,
   in order. Named lanes (`stream_id`) and `response.steer` are rejected with a clear error and left for later. So
   Responses should have no server-started responses; any unmatched response is still checked as one.
 
@@ -340,7 +371,7 @@ counts, so external billing can price them too.
 - **Charging event.** `ResponseEnd` is delivered at least once, with identifiers the service uses to deduplicate. It
   doesn't block the connection.
 
-The message definitions are left to a dedicated API review (phase 1b). Both implementations can be enabled together,
+The message definitions are left to a dedicated API review (phase 2). Both implementations can be enabled together,
 for example gateway quotas plus external billing; a deny from either is a deny.
 
 ### Model and tool authorization
@@ -355,8 +386,8 @@ Every model a session uses, and every tool it declares, is authorized, whether c
   its handshake was authorized for.
 - **Stored prompt templates.** A `prompt` reference pulls in configuration stored in the upstream account, which the
   gateway can't see or check. `model` is optional in a Responses request, so a template may supply it. Such references
-  are refused in the first phases.
-- **The Responses WebSocket model** (phase 2) is part of every `ResponseStart`, together with the other fields that
+  are refused initially.
+- **The Responses WebSocket model** (phase 3) is part of every `ResponseStart`, together with the other fields that
   choose a model in a Responses request: `moderation.model`, and the model setting of tools such as image generation.
   A `response.create` without a `model` is refused, since routing and backend affinity need it.
   An external hook can authorize them; how the built-in path should, so that the route's per-caller policies apply,
@@ -450,7 +481,7 @@ spec:
     maxSessionsPerPod: 1000
     maxResponsesInFlight: 4 # per session
     drainGracePeriod: 30s
-    sessionPolicy: # phase 1b
+    sessionPolicy: # phase 2
       backendRefs:
         - group: gateway.envoyproxy.io
           kind: Backend
@@ -461,8 +492,8 @@ spec:
 ```
 
 - `AIGatewayRoute.spec.webSocket` enables WebSocket on the route, for every endpoint that supports it: `/v1/realtime`
-  in phase 1, and `/v1/responses` from phase 2. Only upgrade requests are affected; HTTP requests on the same paths
-  behave as before. The explicit opt-in means no route gets the new transport just by upgrading Agent Router.
+  in phase 1, and `/v1/responses` from phase 3. Only upgrade requests are affected; HTTP requests on the same paths
+  behave as before. The explicit opt-in means no route gets the new transport just by upgrading the gateway.
   - **Endpoints added later.** A route that already has `webSocket` gets WebSocket on endpoints added in later
     releases, the same way every route gets new HTTP endpoints today. Release notes will call this out.
   - **Settings.** Its only setting is `allowedToolTypes` (see
@@ -488,7 +519,7 @@ spec:
 Each existing feature that meets a WebSocket rule is either refused, documented as behaving differently, or a
 documented requirement. None is served silently with different semantics.
 
-**Refused** (`WebSocketAccepted=False`, for the affected endpoints) in the first phases:
+**Refused** (`WebSocketAccepted=False`, for the affected endpoints) initially:
 
 - usage-based rate limiting from `llmRequestCosts`, set on the route or in `GatewayConfig.spec.globalLLMRequestCosts`.
   Its charge reads a cost that is never filled in on WebSocket.
@@ -500,7 +531,7 @@ documented requirement. None is served silently with different semantics.
 - `InferencePool` backends, whose endpoint picker needs the request body;
 - upstream clusters that use HTTP/2;
 - a `BackendTrafficPolicy` with `requestBuffer`, for which Envoy Gateway disables WebSocket upgrades on the route;
-- in phase 2, Responses WebSocket on routes that authorize on the model, unless an external hook is configured (see
+- in phase 3, Responses WebSocket on routes that authorize on the model, unless an external hook is configured (see
   [Phasing](#phasing)).
 
 **Different on WebSocket** (documented):
@@ -523,8 +554,21 @@ documented requirement. None is served silently with different semantics.
   `SecurityPolicy` rules, but not inside an external service.
 
 The #2810 example deployment uses llm-d (`InferencePool`) behind an upstream that implements Responses WebSocket.
-Through Agent Router, that upstream can be an ordinary backend; picking endpoints per connection with an
+Through the gateway, that upstream can be an ordinary backend; picking endpoints per connection with an
 `InferencePool` is later work.
+
+## Compatibility
+
+All changes are additive. Existing `AIGatewayRoute` and `GatewayConfig` objects, and HTTP and SSE traffic, behave as
+before, with two exceptions:
+
+- A WebSocket upgrade on a route without `webSocket` gets an immediate `400` on paths the gateway serves, where it
+  hangs today. Paths without a processor keep returning `404`.
+- Enabling `webSocket` on the first route of a Gateway changes the sidecar's configuration and rolls that Gateway's
+  Envoy pods, as enabling MCP does.
+
+The Envoy behavior this design relies on was tested on 1.40.2; the data-plane tests pin it, so an Envoy upgrade that
+changes it is caught.
 
 ## Observability
 
@@ -550,36 +594,47 @@ Through Agent Router, that upstream can be an ordinary backend; picking endpoint
   `maxSessionsPerPod` bounds it, and scaling is horizontal, as for MCP. Enabling the first WebSocket route on a
   Gateway changes the sidecar's configuration and rolls its pods, as MCP does.
 - **Standalone mode.** `aigw run` runs the WebSocket Proxy. The built-in quota hook isn't available there, as
-  `QuotaPolicy` isn't today; the external hook needs `aigw` support, as part of phase 1b.
+  `QuotaPolicy` isn't today; the external hook needs `aigw` support, as part of phase 2.
 
 ## Phasing
 
-1. **Phase 0: fast failure.** WebSocket upgrades on routes without WebSocket enabled get an immediate `400` on endpoint
-   paths, instead of hanging. Paths without a processor keep returning `404` as today. Small and independent.
-2. **Phase 1: foundation and Realtime.** The WebSocket Proxy, inbound rules, loopback listener and upstream
-   integration; the Realtime adapter; the session policy hook with the built-in `QuotaPolicy` implementation; metrics,
-   tracing, drain and `aigw run` support. Delivered as a series of PRs. The API that enables WebSocket routes is only
-   exposed once quota enforcement is in, so the feature never ships in a state where quotas can be bypassed.
-3. **Phase 1b: external session policy.** The gRPC API and its configuration, reviewed as an API on its own.
-4. **Phase 2: Responses WebSocket.** Deferred upstream connect, model affinity, the default lane only, and model
-   authorization per response through the hook ([#2810] acceptance criteria). Until the built-in policy for it is
-   agreed, Responses WebSocket is refused on routes that authorize on the model, unless an external hook is
-   configured.
-5. **Later, each as its own proposal or PR:** Realtime transcription first, once in-band model authorization and its
-   accounting are settled;
-   stored prompt templates; named lanes and `response.steer`; quota-aware routing at connect time; HTTP/2 upstreams;
-   `llmRequestCosts` rate limiting; browser clients; a per-message inspection and mutation hook (guardrails,
-   redaction); protocol translation (for example Gemini Live); WebRTC/SIP and client secrets.
+### Scope
+
+| Phase       | Objective                                                                                                                                                                                                         | Outcome                                                                                                                                 |
+| ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
+| **Phase 0** | WebSocket upgrades on routes without WebSocket get an immediate `400` on paths the gateway serves                                                                                                                 | Fast failure instead of a hang; small and independent                                                                                   |
+| **Phase 1** | The WebSocket Proxy, inbound rules, loopback listener and upstream integration; the Realtime adapter; the session policy hook with the built-in `QuotaPolicy` implementation; metrics, tracing, drain, `aigw run` | Realtime WebSocket with per-response quota; delivered as a series of PRs                                                                |
+| **Phase 2** | The external session policy: gRPC API and configuration, reviewed as an API on its own                                                                                                                            | Deployments with their own billing or access control can enforce per response                                                           |
+| **Phase 3** | Responses WebSocket: deferred upstream connect, model affinity, default lane only, per-response model authorization through the hook ([#2810] acceptance criteria)                                                | Responses over WebSocket; refused on model-authorized routes until the built-in policy is agreed, unless an external hook is configured |
+
+The API that enables WebSocket routes is only exposed once quota enforcement is in, so the feature never ships in a
+state where quotas can be bypassed.
+
+### Deferred
+
+Each of these is its own proposal or PR:
+
+- Realtime transcription, first, once in-band model authorization and its accounting are settled;
+- stored prompt templates;
+- named lanes and `response.steer`;
+- quota-aware routing at connect time and HTTP/2 upstreams;
+- `llmRequestCosts` rate limiting;
+- browser clients;
+- a per-message inspection and mutation hook (guardrails, redaction);
+- protocol translation (for example Gemini Live);
+- WebRTC/SIP and client secrets.
+
+### Sequencing
 
 Delivering one endpoint at a time, complete with its user-facing docs, follows how the maintainers have sequenced
 earlier endpoint work ([#1594 comment][1594-comment]).
 
-Realtime comes first: it's what the authors will implement (phases 0, 1 and 1b), and it is also the simpler first
-protocol: it knows its model at the handshake, so it exercises the whole foundation (proxy,
-listeners, upstream integration and per-response quota) without also needing deferred connects and per-message model
-authorization. Responses WebSocket is then mostly a new adapter on that foundation. [#2810] asks for it, and a
-contributor has offered to work on it there. Once the foundation and the hook are agreed, the Responses adapter can be
-built in parallel with the Realtime one, and we'd welcome coordinating on it in #2810.
+Realtime comes first because it's what we will implement (phases 0, 1 and 2). It is also the simpler first protocol:
+it knows its model at the handshake, so it exercises the whole foundation (proxy, listeners, upstream integration and
+per-response quota) without also needing deferred connects and per-message model authorization. Responses WebSocket
+is then mostly a new adapter on that foundation. [#2810] asks for it, and a contributor has offered to work on it
+there. Once the foundation and the hook are agreed, the Responses adapter can be built in parallel with the Realtime
+one, and we'd welcome coordinating on it in #2810.
 
 ## Alternatives considered
 
@@ -601,7 +656,7 @@ built in parallel with the Realtime one, and we'd welcome coordinating on it in 
 
 ## Open questions
 
-- **Built-in authorization of in-band model choices.** This covers the Responses WebSocket model (phase 2), and the
+- **Built-in authorization of in-band model choices.** This covers the Responses WebSocket model (phase 3), and the
   transcription model once transcription is supported. An external hook can authorize them, but the route's
   `SecurityPolicy` only runs at the handshake, and model access is often granted per caller, not per route. Options
   for the built-in path:
@@ -637,7 +692,7 @@ built in parallel with the Realtime one, and we'd welcome coordinating on it in 
     items, and the same when the external hook denies them;
   - session model or type changes, `prompt` references, malformed model or tool fields and unknown client events
     refused;
-  - `call_id` and `intent` handshakes rejected, and, in phase 2, `stream_id`, `response.steer` and a missing `model`;
+  - `call_id` and `intent` handshakes rejected, and, in phase 3, `stream_id`, `response.steer` and a missing `model`;
   - `maxResponsesInFlight` enforced with parallel out-of-band responses;
   - disconnecting during a long Responses response still charges it;
   - provider-side tool calls counted and charged;
