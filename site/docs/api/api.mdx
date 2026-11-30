@@ -2704,7 +2704,7 @@ the ai-gateway, but by the vendor via proper versioning.
   name="responsesTranslation"
   type="string"
   required="false"
-  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Defaults to Responses. Set ChatCompletions for backends that only support Chat Completions."
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 
@@ -5491,7 +5491,7 @@ the ai-gateway, but by the vendor via proper versioning.
   name="responsesTranslation"
   type="string"
   required="false"
-  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Defaults to Responses. Set ChatCompletions for backends that only support Chat Completions."
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 

@@ -444,36 +444,54 @@ func (ResponsesEndpointSpec) ParseMultipartBody([]byte, string, bool) (internala
 	return "", nil, false, nil, errMultipartNotSupported
 }
 
+var nativeResponsesTranslators = map[filterapi.APISchemaName]struct {
+	native func(string, string) translator.OpenAIResponsesTranslator
+	chat   func(string, string) translator.OpenAIResponsesTranslator
+}{
+	filterapi.APISchemaOpenAI: {
+		native: translator.NewResponsesOpenAIToOpenAITranslator,
+		chat:   translator.NewResponsesOpenAIToChatCompletionTranslator,
+	},
+	filterapi.APISchemaAWSOpenAI: {
+		native: translator.NewResponsesOpenAIToAWSOpenAITranslator,
+		chat: func(prefix, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAWSOpenAITranslator(prefix, model))
+		},
+	},
+	filterapi.APISchemaAzureOpenAI: {
+		native: translator.NewResponsesOpenAIToAzureOpenAITranslator,
+		chat: func(version, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAzureOpenAITranslator(version, model))
+		},
+	},
+}
+
 // GetTranslator implements [EndpointSpec.GetTranslator].
 func (ResponsesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, modelNameOverride string) (translator.OpenAIResponsesTranslator, error) {
+	factories, native := nativeResponsesTranslators[schema.Name]
 	if mode := schema.ResponsesTranslation; mode != "" {
 		if mode != "Responses" && mode != "ChatCompletions" {
 			return nil, fmt.Errorf("%w: unsupported responsesTranslation: %s", internalapi.ErrInvalidRequestBody, mode)
 		}
-		if schema.Name != filterapi.APISchemaOpenAI && schema.Name != filterapi.APISchemaAWSOpenAI && schema.Name != filterapi.APISchemaAzureOpenAI {
-			return nil, fmt.Errorf("%w: responsesTranslation is only supported for OpenAI, AWSOpenAI, and AzureOpenAI", internalapi.ErrInvalidRequestBody)
+		if !native {
+			return nil, fmt.Errorf("%w: responsesTranslation cannot select the backend API for %s; leave it unset to use the schema's default translation", internalapi.ErrInvalidRequestBody, schema.Name)
 		}
 	}
+	if native {
+		version := schema.OpenAIPrefix()
+		if schema.Name == filterapi.APISchemaAzureOpenAI {
+			version = schema.Version
+		}
+		if schema.ResponsesTranslation == "ChatCompletions" {
+			return factories.chat(version, modelNameOverride), nil
+		}
+		return factories.native(version, modelNameOverride), nil
+	}
 	switch schema.Name {
-	case filterapi.APISchemaOpenAI:
-		if schema.ResponsesTranslation == "ChatCompletions" {
-			return translator.NewResponsesOpenAIToChatCompletionTranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-		}
-		return translator.NewResponsesOpenAIToOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaAWSOpenAI:
-		if schema.ResponsesTranslation == "ChatCompletions" {
-			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAWSOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride)), nil
-		}
-		return translator.NewResponsesOpenAIToAWSOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
 	case filterapi.APISchemaAWSAnthropic:
 		return translator.NewResponsesViaChatCompletionTranslator(
 			translator.NewChatCompletionOpenAIToAWSAnthropicTranslator(schema.Version, modelNameOverride),
 		), nil
-	case filterapi.APISchemaAzureOpenAI:
-		if schema.ResponsesTranslation == "ChatCompletions" {
-			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAzureOpenAITranslator(schema.Version, modelNameOverride)), nil
-		}
-		return translator.NewResponsesOpenAIToAzureOpenAITranslator(schema.Version, modelNameOverride), nil
 	case filterapi.APISchemaGCPVertexAI:
 		return translator.NewResponsesViaChatCompletionTranslator(
 			translator.NewChatCompletionOpenAIToGCPVertexAITranslator(modelNameOverride),

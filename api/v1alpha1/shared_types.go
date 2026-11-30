@@ -48,7 +48,9 @@ type VersionedAPISchema struct {
 	Prefix *string `json:"prefix,omitempty"`
 
 	// ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.
-	// Defaults to Responses. Set ChatCompletions for backends that only support Chat Completions.
+	// Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.
+	// Set ChatCompletions to use their Chat Completions API instead.
+	// Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge.
 	// +kubebuilder:validation:Enum=Responses;ChatCompletions
 	// +optional
 	ResponsesTranslation string `json:"responsesTranslation,omitempty"`

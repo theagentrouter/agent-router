@@ -16,6 +16,8 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	testsinternal "github.com/envoyproxy/ai-gateway/tests/internal"
 )
 
@@ -148,8 +150,16 @@ func TestAIServiceBackendResponsesTranslation(t *testing.T) {
 			{"OpenAI", "", ""},
 			{"OpenAI", "invalid", "Unsupported value"},
 			{"Anthropic", "ChatCompletions", "responsesTranslation is only supported"},
+			{"AWSAnthropic", "Responses", "responsesTranslation is only supported"},
+			{"AWSAnthropic", "ChatCompletions", "responsesTranslation is only supported"},
+			{"GCPAnthropic", "Responses", "responsesTranslation is only supported"},
+			{"GCPAnthropic", "ChatCompletions", "responsesTranslation is only supported"},
+			{"GCPVertexAI", "Responses", "responsesTranslation is only supported"},
+			{"GCPVertexAI", "ChatCompletions", "responsesTranslation is only supported"},
 		} {
 			t.Run(version+"/"+tc.schema+"/"+tc.mode, func(t *testing.T) {
+				_, translatorErr := (endpointspec.ResponsesEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaName(tc.schema), ResponsesTranslation: tc.mode}, "")
+				require.Equal(t, tc.errorText != "", translatorErr != nil, "CRD and runtime validation must agree")
 				var backend aigv1b1.AIServiceBackend
 				require.NoError(t, yaml.UnmarshalStrict(data, &backend))
 				backend.Spec.APISchema.Name = aigv1b1.APISchema(tc.schema)
