@@ -272,13 +272,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # Envoy Gateway main: covers users who upgrade Envoy Gateway before Agent Router.
           - name: latest
             envoy_gateway_version: v0.0.0-latest
-          # The Envoy Gateway version main is built on.
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
-          # The previous minor: covers users who upgrade Agent Router before Envoy Gateway.
           - name: v1.9.4
             envoy_gateway_version: v1.9.4
     steps:
@@ -337,9 +334,7 @@ jobs:
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - run: make test-e2e-upgrade
         env:
-          # The Envoy Gateway version the latest release is built on, so the test upgrades that
-          # release to main the way users would. Bump it after each release, together with the
-          # starting version in tests/e2e-upgrade, not when main moves to a new Envoy Gateway.
+          # We only need to test the upgrade from the latest stable version of EG.
           EG_VERSION: v1.10.0
           K8S_VERSION: ${{ matrix.k8s-version }}
 
