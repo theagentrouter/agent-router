@@ -6,7 +6,6 @@
 package bodymutator
 
 import (
-	"bytes"
 	"fmt"
 	"strings"
 
@@ -88,16 +87,14 @@ func (b *BodyMutator) Mutate(requestBody []byte) ([]byte, error) {
 		return requestBody, nil
 	}
 
-	// Clone before in-place sjson edits so callers that share requestBody with
-	// span attributes (input.value) keep the original prompt intact.
-	mutatedBody := bytes.Clone(requestBody)
+	// The span can still reference requestBody. Use non-in-place edits throughout.
+	mutatedBody := requestBody
 	var err error
 
 	// Apply removals first
 	if len(b.bodyMutations.Remove) > 0 {
 		for _, fieldName := range b.bodyMutations.Remove {
 			if fieldName != "" {
-				// TODO optimize by using SetBytesOption to avoid underlying sjson copy.
 				mutatedBody, err = sjson.DeleteBytes(mutatedBody, fieldName)
 				if err != nil {
 					return nil, fmt.Errorf("failed to remove field %s: %w", fieldName, err)
@@ -114,10 +111,10 @@ func (b *BodyMutator) Mutate(requestBody []byte) ([]byte, error) {
 				// TODO handle JSON value check in configuration load time too.
 				if isJSONValue(field.Value) {
 					// Use SetRawBytes for JSON values (quoted strings, numbers, booleans, objects, arrays)
-					mutatedBody, err = sjson.SetRawBytesOptions(mutatedBody, field.Path, []byte(field.Value), &sjson.Options{ReplaceInPlace: true})
+					mutatedBody, err = sjson.SetRawBytes(mutatedBody, field.Path, []byte(field.Value))
 				} else {
 					// Use SetBytes for plain string values
-					mutatedBody, err = sjson.SetBytesOptions(mutatedBody, field.Path, field.Value, &sjson.Options{ReplaceInPlace: true})
+					mutatedBody, err = sjson.SetBytes(mutatedBody, field.Path, field.Value)
 				}
 				if err != nil {
 					return nil, fmt.Errorf("failed to set field %s: %w", field.Path, err)

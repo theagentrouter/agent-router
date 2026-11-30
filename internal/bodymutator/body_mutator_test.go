@@ -192,17 +192,36 @@ func TestBodyMutator_Mutate_InvalidJSONValue(t *testing.T) {
 }
 
 func TestBodyMutator_Mutate_DoesNotMutateInput(t *testing.T) {
-	bodyMutations := &filterapi.HTTPBodyMutation{
-		Set: []filterapi.HTTPBodyField{
-			{Path: "service_tier", Value: "\"scale\""},
+	const original = `{"model":"gpt-4","service_tier":"default"}`
+	for _, tc := range []struct {
+		name   string
+		remove []string
+		value  string
+		want   string
+	}{
+		{
+			name:  "shorter quoted value",
+			value: `"scale"`,
+			want:  `{"model":"gpt-4","service_tier":"scale"}`,
 		},
-	}
-	mutator := NewBodyMutator(bodyMutations, nil)
-	requestBody := []byte(`{"model":"gpt-4","service_tier":"default"}`)
-	original := string(requestBody)
+		{
+			name:   "longer plain value after removing an absent key",
+			remove: []string{"absent_key"},
+			value:  "priority",
+			want:   `{"model":"gpt-4","service_tier":"priority"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutator := NewBodyMutator(&filterapi.HTTPBodyMutation{
+				Remove: tc.remove,
+				Set:    []filterapi.HTTPBodyField{{Path: "service_tier", Value: tc.value}},
+			}, nil)
+			requestBody := []byte(original)
 
-	mutatedBody, err := mutator.Mutate(requestBody)
-	require.NoError(t, err)
-	require.NotEqual(t, original, string(mutatedBody))
-	require.Equal(t, original, string(requestBody), "Mutate must not modify the caller's buffer")
+			mutatedBody, err := mutator.Mutate(requestBody)
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.want), mutatedBody)
+			require.Equal(t, []byte(original), requestBody, "Mutate must not modify the caller's buffer")
+		})
+	}
 }
