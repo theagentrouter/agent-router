@@ -128,3 +128,31 @@ func TestOpenAIFilesTranslators_RequestPathPrefix(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIFilesTranslators_EscapeNativeID(t *testing.T) {
+	for op, tc := range map[string]struct {
+		newTranslator func(filterapi.VersionedAPISchema) (FilesTranslator, error)
+		suffix        string
+	}{
+		"retrieve": {NewFileRetrieveTranslator, ""},
+		"content":  {NewFileContentTranslator, "/content"},
+		"delete":   {NewFileDeleteTranslator, ""},
+	} {
+		for nativeID, escaped := range map[string]string{
+			"file-1?x=y":  "file-1%3Fx=y",
+			"file-1#frag": "file-1%23frag",
+			"file 1":      "file%201",
+			"file-é":      "file-%C3%A9",
+		} {
+			t.Run(op+"/"+nativeID, func(t *testing.T) {
+				tr, err := tc.newTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "/compat/v1"})
+				require.NoError(t, err)
+				req := &FilesRequest{NativeID: nativeID, Path: "/v1/files/" + escaped + tc.suffix + "?tag=a%2Fb"}
+				headers, body, err := tr.RequestBody(nil, req, false)
+				require.NoError(t, err)
+				require.Nil(t, body)
+				require.Equal(t, []internalapi.Header{{":path", "/compat/v1/files/" + escaped + tc.suffix + "?tag=a%2Fb"}}, headers)
+			})
+		}
+	}
+}

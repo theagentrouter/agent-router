@@ -51,8 +51,9 @@ func immediateStatus(resp *extprocv3.ProcessingResponse) int {
 
 func openAIBackend(ns, name string, ref int) *filterapi.RuntimeBackend {
 	return &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
-		Name:   internalapi.PerRouteRuleRefBackendName(ns, name, "route", 0, ref),
-		Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI},
+		Name:                 internalapi.PerRouteRuleRefBackendName(ns, name, "route", 0, ref),
+		AIServiceBackendName: ns + "/" + name,
+		Schema:               filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI},
 	}}
 }
 
@@ -68,6 +69,10 @@ func TestClassifyBatchesRequest(t *testing.T) {
 		{http.MethodGet, "/prefix/v1/batches/", batchesOpList, "", false},
 		{http.MethodGet, "/v1/batches/batch-x", batchesOpRetrieve, "batch-x", false},
 		{http.MethodPost, "/v1/batches/batch-x/cancel", batchesOpCancel, "batch-x", false},
+		{http.MethodPost, "/proxy/v1/batches/v1/batches", batchesOpCreate, "", false},
+		{http.MethodGet, "/proxy/v1/batches/v1/batches/?model=m", batchesOpList, "", false},
+		{http.MethodGet, "/proxy/v1/batches/v1/batches/batch-x", batchesOpRetrieve, "batch-x", false},
+		{http.MethodPost, "/proxy/v1/batches/v1/batches/batch-x/cancel?tag=/v1/batches", batchesOpCancel, "batch-x", false},
 		{http.MethodDelete, "/v1/batches/batch-x", 0, "", true},
 		{http.MethodGet, "/v1/batches/batch-x/cancel", 0, "", true},
 		{http.MethodPost, "/v1/batches/batch-x", 0, "", true},
@@ -174,6 +179,8 @@ func TestBatches_RetrieveAndCancel_RewritePath(t *testing.T) {
 	tests := []struct{ method, path, want string }{
 		{http.MethodGet, "/v1/batches/" + id, "/v1/batches/batch_native"},
 		{http.MethodPost, "/root/v1/batches/" + id + "/cancel?x=1", "/root/v1/batches/batch_native/cancel?x=1"},
+		{http.MethodGet, "/proxy/v1/batches/v1/batches/" + id + "?tag=a%2Fb", "/proxy/v1/batches/v1/batches/batch_native?tag=a%2Fb"},
+		{http.MethodPost, "/proxy/v1/batches/v1/batches/" + id + "/cancel?tag=a%2Fb", "/proxy/v1/batches/v1/batches/batch_native/cancel?tag=a%2Fb"},
 	}
 	for _, tc := range tests {
 		p := newBatchesProcessorForPath(codec, tc.method, tc.path)
@@ -197,6 +204,74 @@ func TestBatches_Retrieve_InvalidOrWrongKindID(t *testing.T) {
 		resp, err := p.ProcessRequestHeaders(context.Background(), nil)
 		require.NoError(t, err)
 		require.Equal(t, http.StatusNotFound, immediateStatus(resp))
+	}
+}
+
+func TestBatches_RetrieveAndCancel_EscapeNativeID(t *testing.T) {
+	codec := newTestCodec()
+	for nativeID, escaped := range map[string]string{
+		"batch-1?x=y":  "batch-1%3Fx=y",
+		"batch-1#frag": "batch-1%23frag",
+		"batch 1":      "batch%201",
+		"batch-é":      "batch-%C3%A9",
+	} {
+		for _, tc := range []struct{ method, suffix string }{{http.MethodGet, ""}, {http.MethodPost, "/cancel"}} {
+			t.Run(tc.method+"/"+nativeID, func(t *testing.T) {
+				responseProcessor := newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+				response, err := responseProcessor.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{
+					Body: []byte(fmt.Sprintf(`{"id":%q}`, nativeID)),
+				})
+				require.NoError(t, err)
+				require.Nil(t, response.GetImmediateResponse())
+				body := response.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+				id := gjson.GetBytes(body, "id").String()
+				decodeOrFail(t, codec, id, idcodec.KindBatch, nativeID)
+
+				path := "/proxy/v1/batches/v1/batches/" + id + tc.suffix + "?tag=a%2Fb"
+				router := newBatchesProcessorForPath(codec, tc.method, path)
+				response, err = router.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				require.Nil(t, response.GetImmediateResponse())
+				gotPath, ok := responseHeaderValue(response, ":path")
+				require.True(t, ok)
+				require.Equal(t, "/proxy/v1/batches/v1/batches/"+escaped+tc.suffix+"?tag=a%2Fb", gotPath)
+
+				backend := openAIBackend("ns", "apple", 0)
+				backend.Backend.Schema.Prefix = "/compat/v1"
+				upstream := &batchesProcessor{isUpstreamFilter: true, requestHeaders: map[string]string{}, logger: slog.Default()}
+				require.NoError(t, upstream.SetBackend(t.Context(), backend, "route", router))
+				response, err = upstream.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				gotPath, ok = responseHeaderValue(response, ":path")
+				require.True(t, ok)
+				require.Equal(t, "/compat/v1/batches/"+escaped+tc.suffix+"?tag=a%2Fb", gotPath)
+			})
+		}
+	}
+}
+
+func TestBatches_RejectUnsafeRequestIDs(t *testing.T) {
+	codec := newTestCodec()
+	for _, nativeID := range []string{".", "..", "a/b", `a\b`, "a%2Fb", "a\nb", "a\x00b"} {
+		t.Run(nativeID, func(t *testing.T) {
+			batchID := encodeGatewayID(t, codec, idcodec.KindBatch, "ns", "apple", "m1", nativeID)
+			for _, tc := range []struct{ method, suffix string }{{http.MethodGet, ""}, {http.MethodPost, "/cancel"}} {
+				p := newBatchesProcessorForPath(codec, tc.method, "/v1/batches/"+batchID+tc.suffix)
+				response, err := p.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				require.Equal(t, http.StatusNotFound, immediateStatus(response))
+			}
+			p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?after="+batchID)
+			response, err := p.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(response))
+
+			fileID := encodeGatewayID(t, codec, idcodec.KindFile, "ns", "apple", "m1", nativeID)
+			p = newBatchesProcessorForPath(codec, http.MethodPost, "/v1/batches")
+			response, err = p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: []byte(`{"input_file_id":"` + fileID + `"}`)})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(response))
+		})
 	}
 }
 
@@ -341,6 +416,31 @@ func TestBatches_ResponseBody_Failures(t *testing.T) {
 	})
 }
 
+func TestBatches_ResponseBody_RejectUnsafeNativeIDs(t *testing.T) {
+	for name, tc := range map[string]struct {
+		op   batchesOperation
+		body string
+	}{
+		"batch path separator": {batchesOpRetrieve, `{"id":"batch/other"}`},
+		"batch dot segment":    {batchesOpRetrieve, `{"id":".."}`},
+		"batch encoded slash":  {batchesOpRetrieve, `{"id":"batch%2Fother"}`},
+		"batch control":        {batchesOpRetrieve, `{"id":"batch\nother"}`},
+		"input file":           {batchesOpRetrieve, `{"id":"batch-ok","input_file_id":"file/other"}`},
+		"output file":          {batchesOpRetrieve, `{"id":"batch-ok","output_file_id":"file/other"}`},
+		"error file":           {batchesOpRetrieve, `{"id":"batch-ok","error_file_id":"file/other"}`},
+		"list batch":           {batchesOpList, `{"data":[{"id":"batch/other"}]}`},
+		"first cursor":         {batchesOpList, `{"data":[],"first_id":"batch/other"}`},
+		"last cursor":          {batchesOpList, `{"data":[],"last_id":"batch/other"}`},
+	} {
+		t.Run(name, func(t *testing.T) {
+			p := newResponseBatchesProcessor(newTestCodec(), tc.op, "200")
+			response, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(tc.body)})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadGateway, immediateStatus(response))
+		})
+	}
+}
+
 func TestBatches_ProcessResponseHeaders_Captures(t *testing.T) {
 	p := newBatchesProcessorForPath(newTestCodec(), http.MethodGet, "/v1/batches")
 	_, err := p.ProcessResponseHeaders(context.Background(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
@@ -369,6 +469,13 @@ func TestBatches_SetBackend(t *testing.T) {
 		rp := &batchesProcessor{op: batchesOpList, config: config, logger: slog.Default()}
 		err := upstream.SetBackend(context.Background(), openAIBackend("ns", "a", 0), "route", rp)
 		require.ErrorContains(t, err, "exactly one backend per route rule")
+	})
+	t.Run("same route name in different namespaces", func(t *testing.T) {
+		config := runtimeConfigWithBackends(t, [3]string{"team-a", "openai", "route"}, [3]string{"team-b", "openai", "route"})
+		for key, b := range config.Backends {
+			rp := &batchesProcessor{op: batchesOpList, config: config, logger: slog.Default()}
+			require.NoError(t, upstream.SetBackend(context.Background(), b, "route", rp), key)
+		}
 	})
 	t.Run("non-openai schema", func(t *testing.T) {
 		rp := &batchesProcessor{op: batchesOpRetrieve, logger: slog.Default()}

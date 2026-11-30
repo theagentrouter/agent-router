@@ -7,6 +7,7 @@ package translator
 
 import (
 	"io"
+	"net/url"
 	"path"
 	"strings"
 
@@ -97,7 +98,7 @@ func (*openAIFileUploadTranslator) ResponseError(_ map[string]string, _ io.Reade
 func (t *openAIFileRetrieveTranslator) RequestBody(_ []byte, req *FilesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	return pathHeader(t.filesPath + "/" + req.NativeID + requestQuery(req.Path)), nil, nil
+	return pathHeader(t.filesPath + "/" + url.PathEscape(req.NativeID) + requestQuery(req.Path)), nil, nil
 }
 
 // ResponseHeaders implements [Translator.ResponseHeaders]. The OpenAI response headers need no
@@ -135,7 +136,7 @@ func (*openAIFileRetrieveTranslator) ResponseError(_ map[string]string, _ io.Rea
 func (t *openAIFileContentTranslator) RequestBody(_ []byte, req *FilesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	return pathHeader(t.filesPath + "/" + req.NativeID + "/content" + requestQuery(req.Path)), nil, nil
+	return pathHeader(t.filesPath + "/" + url.PathEscape(req.NativeID) + "/content" + requestQuery(req.Path)), nil, nil
 }
 
 // ResponseHeaders implements [Translator.ResponseHeaders]. The OpenAI response headers need no
@@ -173,7 +174,7 @@ func (*openAIFileContentTranslator) ResponseError(_ map[string]string, _ io.Read
 func (t *openAIFileDeleteTranslator) RequestBody(_ []byte, req *FilesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	return pathHeader(t.filesPath + "/" + req.NativeID + requestQuery(req.Path)), nil, nil
+	return pathHeader(t.filesPath + "/" + url.PathEscape(req.NativeID) + requestQuery(req.Path)), nil, nil
 }
 
 // ResponseHeaders implements [Translator.ResponseHeaders]. The OpenAI response headers need no

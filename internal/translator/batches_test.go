@@ -160,3 +160,30 @@ func TestOpenAIBatchCreateTranslator_StripsExtensionFields(t *testing.T) {
 	require.Equal(t, []internalapi.Header{{":path", "/v1/batches"}}, hdrs)
 	require.JSONEq(t, `{"input_file_id":"file-1","endpoint":"/v1/chat/completions","completion_window":"24h","metadata":{"k":"v"}}`, string(body))
 }
+
+func TestOpenAIBatchesTranslators_EscapeNativeID(t *testing.T) {
+	for op, tc := range map[string]struct {
+		newTranslator func(filterapi.VersionedAPISchema) (BatchesTranslator, error)
+		suffix        string
+	}{
+		"retrieve": {NewBatchRetrieveTranslator, ""},
+		"cancel":   {NewBatchCancelTranslator, "/cancel"},
+	} {
+		for nativeID, escaped := range map[string]string{
+			"batch-1?x=y":  "batch-1%3Fx=y",
+			"batch-1#frag": "batch-1%23frag",
+			"batch 1":      "batch%201",
+			"batch-é":      "batch-%C3%A9",
+		} {
+			t.Run(op+"/"+nativeID, func(t *testing.T) {
+				tr, err := tc.newTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "/compat/v1"})
+				require.NoError(t, err)
+				req := &BatchesRequest{NativeID: nativeID, Path: "/v1/batches/" + escaped + tc.suffix + "?tag=a%2Fb"}
+				headers, body, err := tr.RequestBody(nil, req, false)
+				require.NoError(t, err)
+				require.Nil(t, body)
+				require.Equal(t, []internalapi.Header{{":path", "/compat/v1/batches/" + escaped + tc.suffix + "?tag=a%2Fb"}}, headers)
+			})
+		}
+	}
+}

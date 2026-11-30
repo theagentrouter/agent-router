@@ -46,6 +46,12 @@ type mcpRequestContext struct {
 	extraHeaders           map[string]string
 	perBackendExtraHeaders map[filterapi.MCPBackendName]map[string]string
 	forwardHeadersResolved bool
+	// httpRequest is the incoming client request. It is used to populate the HTTP-level
+	// attributes (method, host, path) of authorization requests for MCP methods whose
+	// handlers do not otherwise receive the *http.Request. It is set by servePOST and may
+	// be nil in tests that invoke handlers directly; authorization then falls back to
+	// requestHeaders.
+	httpRequest *http.Request
 }
 
 // defaultMaxRequestBodySize is the default maximum allowed POST body size in bytes (4 MiB).
@@ -90,23 +96,42 @@ func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingap
 				requestHeaders: r.Header,
 				originalPath:   originalPathForRequest(r),
 			}
+			var serve http.HandlerFunc
+			switch {
 			// The OAuth Protected Resource Metadata document is served from here rather than
 			// as a static direct response so that the resource identifier it advertises can be
 			// derived from the scheme, authority and path the client actually used.
-			if isProtectedResourceMetadataRequest(externalPath(r)) {
-				proxy.serveOAuthProtectedResourceMetadata(w, r)
-				return
-			}
-			switch r.Method {
-			case http.MethodGet:
-				proxy.serveGET(w, r)
-			case http.MethodPost:
-				proxy.servePOST(w, r)
-			case http.MethodDelete:
-				proxy.serverDELETE(w, r)
+			case isProtectedResourceMetadataRequest(externalPath(r)):
+				serve = proxy.serveOAuthProtectedResourceMetadata
+			case r.Method == http.MethodGet:
+				// Modern Streamable HTTP removed the GET session stream. Reject
+				// before the legacy handler so a 2026-07-28 client does not get
+				// a confusing "missing session ID" 400.
+				if isModernProtocolVersion(r.Header.Get(mcpProtocolVersionHeader)) {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				serve = proxy.serveGET
+			case r.Method == http.MethodPost:
+				serve = proxy.servePOST
+			case r.Method == http.MethodDelete:
+				// Modern Streamable HTTP removed DELETE session teardown.
+				if isModernProtocolVersion(r.Header.Get(mcpProtocolVersionHeader)) {
+					http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+					return
+				}
+				serve = proxy.serverDELETE
 			default:
 				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
 			}
+			// The config bundle watcher tolerates an incomplete bundle on the initial load and retries on the next tick,
+			// so requests can arrive before any config is loaded, when there are no routes to serve them.
+			if !cfg.configLoaded.Load() {
+				http.Error(w, "MCP proxy config is not loaded yet", http.StatusServiceUnavailable)
+				return
+			}
+			serve(w, r)
 		})
 	return cfg, mux, nil
 }
@@ -414,6 +439,8 @@ type backendReportedVersions struct {
 // minimum is a best-effort "honest floor" rather than a correctness guarantee;
 // mismatches across a breaking boundary are surfaced via the warnings below.
 func mergedProtocolVersion(l *slog.Logger, clientVersion string, backends []backendReportedVersions) string {
+	// floor is the oldest version this gateway will advertise. Keep it aligned
+	// with legacyProtocolVersions in era.go.
 	const floor = protocolVersion20250618
 
 	// Compute the minimum, across backends, of each backend's best (highest)

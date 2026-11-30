@@ -15,6 +15,7 @@ import (
 	"mime"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,7 @@ import (
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/headermutator"
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
@@ -124,6 +126,9 @@ type filesProcessor struct {
 	routeProcessor *filesProcessor
 	// handler is the backend auth handler of the selected backend, set by SetBackend on the upstream filter.
 	handler filterapi.BackendAuthHandler
+	// headerMutator applies the selected backend's configured header mutation, set by SetBackend on
+	// the upstream filter.
+	headerMutator *headermutator.HeaderMutator
 }
 
 var _ Processor = (*filesProcessor)(nil)
@@ -174,7 +179,7 @@ func (p *filesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingRespon
 
 	if after := queryParam(path, "after"); after != "" {
 		decoded, err := p.codec.Decode(after)
-		if err != nil || decoded.Kind != idcodec.KindFile {
+		if err != nil || decoded.Kind != idcodec.KindFile || !isSafeNativeID(decoded.NativeID) {
 			p.logger.Error("rejecting files list request with undecodable after id", slog.String("after", after))
 			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "invalid after cursor"), nil
 		}
@@ -190,7 +195,7 @@ func (p *filesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingRespon
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'model' query parameter is required"), nil
 	}
 	p.routeByModel(headerMutation, model)
-	setHeader(headerMutation, ":path", upstreamPath)
+	setOverwriteHeader(headerMutation, ":path", upstreamPath)
 	p.filesRequestMetadata.Path = upstreamPath
 	_, p.filesRequestMetadata.Query = splitQuery(upstreamPath)
 	return requestHeadersResponse(headerMutation, true), nil
@@ -202,7 +207,8 @@ func (p *filesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingRespon
 // 404.
 func (p *filesProcessor) handleIDBearingRequestHeaders(op filesOperation, gatewayID string) (*extprocv3.ProcessingResponse, error) {
 	decoded, err := p.codec.Decode(gatewayID)
-	if err != nil || decoded.Kind != idcodec.KindFile {
+	// The native id is used in the upstream :path, so it must be a single safe path segment.
+	if err != nil || decoded.Kind != idcodec.KindFile || !isSafeNativeID(decoded.NativeID) {
 		p.logger.Error("rejecting files request with undecodable id", slog.String("id", gatewayID))
 		return createUserFacingErrorResponse(http.StatusNotFound, "NotFoundError", fmt.Sprintf("No such File object: %s", gatewayID)), nil
 	}
@@ -211,7 +217,7 @@ func (p *filesProcessor) handleIDBearingRequestHeaders(op filesOperation, gatewa
 
 	headerMutation := p.newRequestHeaderMutation()
 	nativePath := p.rewrittenPath(op, decoded.NativeID)
-	setHeader(headerMutation, ":path", nativePath)
+	setOverwriteHeader(headerMutation, ":path", nativePath)
 	p.filesRequestMetadata.NativeID = decoded.NativeID
 	p.filesRequestMetadata.Path = nativePath
 	if decoded.Model != "" {
@@ -226,7 +232,7 @@ func (p *filesProcessor) handleIDBearingRequestHeaders(op filesOperation, gatewa
 // request-phase mutation emitted by the router filter starts from it.
 func (p *filesProcessor) newRequestHeaderMutation() *extprocv3.HeaderMutation {
 	headerMutation := &extprocv3.HeaderMutation{}
-	setHeader(headerMutation, originalPathHeader, p.requestHeaders[":path"])
+	setOverwriteHeader(headerMutation, originalPathHeader, p.requestHeaders[":path"])
 	return headerMutation
 }
 
@@ -234,7 +240,7 @@ func (p *filesProcessor) newRequestHeaderMutation() *extprocv3.HeaderMutation {
 // matching, both on the outgoing mutation and on the locally tracked request headers.
 func (p *filesProcessor) routeByModel(headerMutation *extprocv3.HeaderMutation, model string) {
 	p.routingModel = model
-	setHeader(headerMutation, internalapi.ModelNameHeaderKeyDefault, model)
+	setOverwriteHeader(headerMutation, internalapi.ModelNameHeaderKeyDefault, model)
 	p.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = model
 }
 
@@ -275,7 +281,7 @@ func (p *filesProcessor) ProcessRequestBody(_ context.Context, rawBody *extprocv
 		p.logger.Warn("failed to strip model field from upload body, forwarding as-is", slog.String("error", err.Error()))
 		p.requestBody = rawBody.Body
 	} else {
-		setHeader(headerMutation, "content-length", strconv.Itoa(len(stripped)))
+		setOverwriteHeader(headerMutation, "content-length", strconv.Itoa(len(stripped)))
 		common.BodyMutation = &extprocv3.BodyMutation{Mutation: &extprocv3.BodyMutation_Body{Body: stripped}}
 		p.requestBody = stripped
 	}
@@ -324,19 +330,37 @@ func (p *filesProcessor) ProcessResponseBody(_ context.Context, body *extprocv3.
 	if p.isUpstreamFilter {
 		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{}}, nil
 	}
-	if !p.isSuccessResponse() {
+	if p.op == filesOpContent && p.isSuccessResponse() {
+		// Raw file bytes with no ids to re-encode. They are passed to the translator as received,
+		// without decompressing a potentially large file in memory, so a pass-through keeps the
+		// original encoding.
+		return p.translateContentResponse(body.GetBody())
+	}
+	// Upstreams may compress the response. Every rewrite below works on the decoded body, so decode
+	// once and drop content-encoding when the body is replaced. A pass-through response keeps the
+	// original encoded body and headers.
+	raw, isEncoded, err := decodeResponseBody(body.GetBody(), p.responseHeaders["content-encoding"])
+	if err != nil {
+		p.logger.Error("failed to decode files response body", slog.String("error", err.Error()))
+		if !p.isSuccessResponse() {
+			// Keep the provider's error rather than masking it with a gateway error.
+			return passThroughResponseBody(), nil
+		}
+		return filesReEncodeError("failed to decode upstream files response"), nil
+	}
+	var resp *extprocv3.ProcessingResponse
+	switch {
+	case !p.isSuccessResponse():
 		// Errors have no file id to re-encode; let the translator convert them to OpenAI errors.
-		return p.translateResponseError(body.Body)
-	}
-	switch p.op {
-	case filesOpContent:
-		// Raw file bytes; no ids to re-encode.
-		return p.translateContentResponse(body.Body)
-	case filesOpList:
-		return p.reEncodeListResponse(body.Body), nil
+		if resp, err = p.translateResponseError(raw); err != nil {
+			return nil, err
+		}
+	case p.op == filesOpList:
+		resp = p.reEncodeListResponse(raw)
 	default: // upload, retrieve, delete
-		return p.reEncodeResponse(body.Body), nil
+		resp = p.reEncodeResponse(raw)
 	}
+	return withDecodedBody(resp, isEncoded), nil
 }
 
 // translateResponseError runs translator.ResponseError on a non-2xx response body.
@@ -371,7 +395,7 @@ func translatedBodyResponse(newHeaders []internalapi.Header, newBody []byte) *ex
 	}
 	headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
 	if newBody != nil {
-		setHeader(headerMutation, "content-length", strconv.Itoa(len(newBody)))
+		setOverwriteHeader(headerMutation, "content-length", strconv.Itoa(len(newBody)))
 	}
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_ResponseBody{
@@ -448,7 +472,12 @@ func (p *filesProcessor) translatedResponseBody(raw []byte, kind string) ([]byte
 }
 
 // encodeFileID encodes a backend-native file id into a gateway file id for the current backend.
+// It refuses native ids that are not safe path segments, so an upstream cannot get the gateway to
+// mint an id that would later be spliced into an upstream path as something other than an id.
 func (p *filesProcessor) encodeFileID(nativeID string) (string, error) {
+	if !isSafeNativeID(nativeID) {
+		return "", fmt.Errorf("unsafe backend-native file id %q", nativeID)
+	}
 	return p.codec.Encode(&idcodec.BackendID{
 		Namespace: p.backend.namespace,
 		Name:      p.backend.name,
@@ -528,16 +557,17 @@ func (p *filesProcessor) SetBackend(_ context.Context, backend *filterapi.Runtim
 		return fmt.Errorf("files API supports exactly one backend per route rule, but the rule serving %q has %d backends", backend.Backend.Name, n)
 	}
 
-	ns, name, ok := internalapi.NamespaceAndNameFromBackendName(backend.Backend.Name)
+	identity, ok := backendIdentity(backend.Backend)
 	if !ok {
 		return fmt.Errorf("could not parse backend identity %q for files request", backend.Backend.Name)
 	}
+	ns, name := identity.namespace, identity.name
 	if d := rp.decodedBackend; d != nil && (d.namespace != ns || d.name != name) {
 		rp.logger.Error("file id belongs to a different backend than the one serving the route",
 			slog.String("id_backend", d.namespace+"/"+d.name), slog.String("selected_backend", ns+"/"+name))
 		return fmt.Errorf("file id belongs to backend %s/%s, but the request was routed to %s/%s", d.namespace, d.name, ns, name)
 	}
-	rp.backend = &backendKey{namespace: ns, name: name}
+	rp.backend = &identity
 
 	if err := rp.resolveTranslator(backend.Backend.Schema); err != nil {
 		rp.logger.Info("unsupported schema for files operation", slog.String("schema", string(backend.Backend.Schema.Name)), slog.Int("op", int(rp.op)))
@@ -545,6 +575,7 @@ func (p *filesProcessor) SetBackend(_ context.Context, backend *filterapi.Runtim
 	}
 	p.routeProcessor = rp
 	p.handler = backend.Handler
+	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
 	return nil
 }
 
@@ -565,6 +596,7 @@ func (p *filesProcessor) translateUpstreamRequest(ctx context.Context) (*extproc
 		return nil, fmt.Errorf("failed to transform files request: %w", err)
 	}
 	headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
+	applyBackendHeaderMutation(p.headerMutator, p.requestHeaders, headerMutation)
 	authBody := newBody
 	if authBody == nil {
 		authBody = rp.requestBody
@@ -584,7 +616,7 @@ func (p *filesProcessor) translateUpstreamRequest(ctx context.Context) (*extproc
 			},
 		}, nil
 	}
-	setHeader(headerMutation, "content-length", strconv.Itoa(len(newBody)))
+	setOverwriteHeader(headerMutation, "content-length", strconv.Itoa(len(newBody)))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
@@ -605,7 +637,9 @@ func (p *filesProcessor) rewrittenPath(op filesOperation, nativeID string) strin
 	pathOnly, query := splitQuery(p.requestHeaders[":path"])
 	idx := strings.Index(pathOnly, filesPathMarker)
 	base := pathOnly[:idx+len(filesPathMarker)]
-	suffix := "/" + nativeID
+	// Callers validate nativeID with isSafeNativeID; escaping keeps any remaining reserved
+	// characters (e.g. "?", "#") inside the path segment.
+	suffix := "/" + url.PathEscape(nativeID)
 	if op == filesOpContent {
 		suffix += "/content"
 	}

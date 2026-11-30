@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -122,7 +121,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 	}
 
 	// URL encode the model name for the path to handle ARNs with special characters
-	encodedModelName := url.PathEscape(o.requestModel)
+	encodedModelName, err := modelPathSegment(o.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var bedrockReq awsbedrock.ConverseInput
 	// Convert InferenceConfiguration.
@@ -317,8 +319,16 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) bedrockStopReasonToOpenAI
 		return openai.ChatCompletionChoicesFinishReasonContentFilter
 	case awsbedrock.StopReasonToolUse:
 		return openai.ChatCompletionChoicesFinishReasonToolCalls
+	case awsbedrock.StopReasonModelContextWindowExceeded:
+		return openai.ChatCompletionChoicesFinishReasonContextWindowExceeded
+	case awsbedrock.StopReasonMalformedToolUse:
+		return openai.ChatCompletionChoicesFinishReasonMalformedFunctionCall
+	case awsbedrock.StopReasonMalformedModelOutput:
+		return openai.ChatCompletionChoicesFinishReasonError
 	default:
-		return openai.ChatCompletionChoicesFinishReasonStop
+		// Unknown stop reasons are surfaced as an error rather than silently
+		// reported as a normal completion.
+		return openai.ChatCompletionChoicesFinishReasonError
 	}
 }
 
@@ -773,6 +783,8 @@ func redactAWSBedrockResponseMessage(msg *openai.ChatCompletionResponseChoiceMes
 	if msg.ReasoningContent != nil {
 		redactedMsg.ReasoningContent = redactReasoningContent(msg.ReasoningContent)
 	}
+	redactedMsg.ThinkingBlocks = redactThinkingBlocks(msg.ThinkingBlocks)
+	redactRefusalAndSources(msg, &redactedMsg)
 
 	return redactedMsg
 }

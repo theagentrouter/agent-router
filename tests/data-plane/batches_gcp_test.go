@@ -43,8 +43,9 @@ func gcpBatchTestConfig() string {
 		Version: version.Parse(),
 		Backends: []filterapi.Backend{
 			{
-				Name:   gcpBatchTestBackendName,
-				Schema: gcpVertexAISchema,
+				Name:                 gcpBatchTestBackendName,
+				AIServiceBackendName: "test-ns/gcp-batch-backend",
+				Schema:               gcpVertexAISchema,
 				Auth: &filterapi.BackendAuth{GCPAuth: &filterapi.GCPAuth{
 					AccessToken: fakeGCPAuthToken,
 					Region:      "gcp-region",
@@ -52,9 +53,10 @@ func gcpBatchTestConfig() string {
 				}},
 			},
 			{
-				Name:   filesTestBackendName1,
-				Schema: openAISchema,
-				Auth:   &filterapi.BackendAuth{APIKey: &filterapi.APIKeyAuth{Key: filesTestAPIKey}},
+				Name:                 filesTestBackendName1,
+				AIServiceBackendName: "test-ns/files-backend",
+				Schema:               openAISchema,
+				Auth:                 &filterapi.BackendAuth{APIKey: &filterapi.APIKeyAuth{Key: filesTestAPIKey}},
 			},
 		},
 		Models: []filterapi.Model{{Name: gcpBatchTestModel}, {Name: filesTestModel}},
