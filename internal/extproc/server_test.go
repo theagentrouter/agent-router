@@ -1475,7 +1475,7 @@ func TestServer_ProcessorForPath_Prefix(t *testing.T) {
 func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
 	s, err := NewServer(slog.Default(), false)
 	require.NoError(t, err)
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 	codec, err := idcodec.NewCodec("server-test-seed", 4096, "", 0)
 	require.NoError(t, err)
 	s.RegisterPrefix("/root/v1/files", NewFilesProcessorFactory(codec))
