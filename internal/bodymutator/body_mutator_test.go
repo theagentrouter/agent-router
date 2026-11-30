@@ -6,6 +6,7 @@
 package bodymutator
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,9 +51,11 @@ func TestBodyMutator_Mutate_Remove(t *testing.T) {
 	mutator := NewBodyMutator(bodyMutations, originalBody)
 
 	requestBody := []byte(`{"model": "gpt-4", "service_tier": "default", "internal_flag": true, "messages": []}`)
+	before := bytes.Clone(requestBody)
 
 	mutatedBody, err := mutator.Mutate(requestBody)
 	require.NoError(t, err)
+	require.Equal(t, before, requestBody, "removing fields must preserve the caller's request body")
 
 	var result map[string]interface{}
 	err = json.Unmarshal(mutatedBody, &result)
