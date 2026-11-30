@@ -623,6 +623,56 @@ func TestBatches_Upstream_NoBodyMutationKeepsBody(t *testing.T) {
 	require.Equal(t, "file-native", gjson.GetBytes(h.gotBody, "input_file_id").String())
 }
 
+func TestBatches_Upstream_EmitsAccessLogMetadata(t *testing.T) {
+	originalAttributes := LogRequestHeaderAttributes
+	LogRequestHeaderAttributes = map[string]string{"agent-session-id": "session.id"}
+	t.Cleanup(func() { LogRequestHeaderAttributes = originalAttributes })
+
+	for name, tc := range map[string]struct {
+		op          batchesOperation
+		replaceBody bool
+	}{
+		"create passthrough": {op: batchesOpCreate},
+		"create mutation":    {op: batchesOpCreate, replaceBody: true},
+		"list":               {op: batchesOpList},
+		"retrieve":           {op: batchesOpRetrieve},
+		"cancel":             {op: batchesOpCancel},
+	} {
+		t.Run(name, func(t *testing.T) {
+			headers := map[string]string{"agent-session-id": "session-123"}
+			router := &batchesProcessor{
+				op: tc.op, logger: slog.Default(), requestHeaders: headers,
+				requestBody:            []byte(`{"input_file_id":"file-native"}`),
+				batchesRequestMetadata: translator.BatchesRequest{NativeID: "batch-native", Path: "/v1/batches"},
+			}
+			backend := openAIBackend("ns", "apple", 0)
+			if tc.replaceBody {
+				backend.Backend.BodyMutation = &filterapi.HTTPBodyMutation{
+					Set: []filterapi.HTTPBodyField{{Path: "completion_window", Value: `"48h"`}},
+				}
+			}
+			upstream := &batchesProcessor{isUpstreamFilter: true, requestHeaders: headers, logger: slog.Default()}
+			require.NoError(t, upstream.SetBackend(t.Context(), backend, "route", router))
+			response, err := upstream.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			require.Nil(t, response.GetImmediateResponse())
+			metadata := response.GetDynamicMetadata().GetFields()[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+			require.NotNil(t, metadata)
+			require.Equal(t, backend.Backend.Name, metadata.Fields["backend_name"].GetStringValue())
+			require.Equal(t, "session-123", metadata.Fields["session.id"].GetStringValue())
+			common := response.GetRequestHeaders().GetResponse()
+			if tc.replaceBody {
+				require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, common.GetStatus())
+				require.Equal(t, float64(len(common.GetBodyMutation().GetBody())), metadata.Fields["content_length"].GetNumberValue())
+			} else {
+				require.Equal(t, extprocv3.CommonResponse_CONTINUE, common.GetStatus())
+				require.Nil(t, common.GetBodyMutation())
+				require.NotContains(t, metadata.Fields, "content_length")
+			}
+		})
+	}
+}
+
 func TestBatches_SetBackend_BodyMutatorOnlyForCreate(t *testing.T) {
 	mutation := &filterapi.HTTPBodyMutation{Remove: []string{"metadata"}}
 	for _, op := range []batchesOperation{batchesOpList, batchesOpRetrieve, batchesOpCancel} {

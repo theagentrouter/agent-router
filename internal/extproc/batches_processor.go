@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 
@@ -110,6 +111,8 @@ type batchesProcessor struct {
 	routeProcessor *batchesProcessor
 	// handler is the backend auth handler of the selected backend, set by SetBackend on the upstream filter.
 	handler filterapi.BackendAuthHandler
+	// backendName is the selected composite backend name used in access-log metadata.
+	backendName string
 	// headerMutator applies the selected backend's configured header mutation, set by SetBackend on
 	// the upstream filter.
 	headerMutator *headermutator.HeaderMutator
@@ -191,6 +194,10 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 	if resp, err := applyUpstreamBackendAuth(ctx, p.handler, p.requestHeaders, headerMutation, authBody); err != nil || resp != nil {
 		return resp, err
 	}
+	dm := mergeDynamicMetadata(
+		buildBackendDynamicMetadata(p.backendName),
+		buildRequestHeaderDynamicMetadata(p.requestHeaders),
+	)
 	if bodyMutation == nil {
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -201,6 +208,7 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 					},
 				},
 			},
+			DynamicMetadata: dm,
 		}, nil
 	}
 	setOverwriteHeader(headerMutation, "content-length", strconv.Itoa(len(newBody)))
@@ -214,7 +222,7 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 				},
 			},
 		},
-		DynamicMetadata: buildContentLengthDynamicMetadataOnRequest(len(newBody)),
+		DynamicMetadata: mergeDynamicMetadata(dm, buildContentLengthDynamicMetadataOnRequest(len(newBody))),
 	}, nil
 }
 
@@ -230,7 +238,7 @@ func (p *batchesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingResp
 
 	if after := queryParam(path, "after"); after != "" {
 		decoded, err := p.codec.Decode(after)
-		if err != nil || decoded.Kind != idcodec.KindBatch {
+		if err != nil || decoded.Kind != idcodec.KindBatch || !isSafeNativeID(decoded.NativeID) {
 			p.logger.Error("rejecting batches list request with undecodable after id", slog.String("after", after))
 			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "invalid after cursor"), nil
 		}
@@ -258,7 +266,7 @@ func (p *batchesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingResp
 // kind yields a 404.
 func (p *batchesProcessor) handleIDBearingRequestHeaders(op batchesOperation, gatewayID string) (*extprocv3.ProcessingResponse, error) {
 	decoded, err := p.codec.Decode(gatewayID)
-	if err != nil || decoded.Kind != idcodec.KindBatch {
+	if err != nil || decoded.Kind != idcodec.KindBatch || !isSafeNativeID(decoded.NativeID) {
 		p.logger.Error("rejecting batches request with undecodable id", slog.String("id", gatewayID))
 		return createUserFacingErrorResponse(http.StatusNotFound, "NotFoundError", fmt.Sprintf("No such Batch object: %s", gatewayID)), nil
 	}
@@ -320,7 +328,7 @@ func (p *batchesProcessor) ProcessRequestBody(_ context.Context, rawBody *extpro
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'input_file_id' field is required"), nil
 	}
 	decoded, err := p.codec.Decode(inputFileID)
-	if err != nil || decoded.Kind != idcodec.KindFile {
+	if err != nil || decoded.Kind != idcodec.KindFile || !isSafeNativeID(decoded.NativeID) {
 		p.logger.Info("rejecting batch create with undecodable input_file_id", slog.String("input_file_id", inputFileID))
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
 			fmt.Sprintf("invalid input_file_id: %s", inputFileID)), nil
@@ -424,6 +432,9 @@ func (p *batchesProcessor) translatedResponseBody(raw []byte) ([]byte, *extprocv
 
 // encodeID encodes a backend-native id of the given kind into a gateway id for the current backend.
 func (p *batchesProcessor) encodeID(kind, nativeID string) (string, error) {
+	if !isSafeNativeID(nativeID) {
+		return "", fmt.Errorf("unsafe backend-native %s id %q", kind, nativeID)
+	}
 	return p.codec.Encode(&idcodec.BackendID{
 		Namespace: p.backend.namespace,
 		Name:      p.backend.name,
@@ -521,6 +532,7 @@ func (p *batchesProcessor) SetBackend(_ context.Context, backend *filterapi.Runt
 	rp.backend = &identity
 	p.routeProcessor = rp
 	p.handler = backend.Handler
+	p.backendName = backend.Backend.Name
 	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
 	if rp.op == batchesOpCreate {
 		// Only create carries a JSON body; the other operations have none to mutate.
@@ -560,9 +572,9 @@ func (p *batchesProcessor) resolveTranslator(schema filterapi.VersionedAPISchema
 // id, preserving any configured prefix before the "/v1/batches" marker and the query.
 func (p *batchesProcessor) rewrittenPath(op batchesOperation, nativeID string) string {
 	pathOnly, query := splitQuery(p.requestHeaders[":path"])
-	idx := strings.Index(pathOnly, batchesPathMarker)
+	idx := strings.LastIndex(pathOnly, batchesPathMarker)
 	base := pathOnly[:idx+len(batchesPathMarker)]
-	suffix := "/" + nativeID
+	suffix := "/" + url.PathEscape(nativeID)
 	if op == batchesOpCancel {
 		suffix += "/cancel"
 	}
@@ -572,7 +584,7 @@ func (p *batchesProcessor) rewrittenPath(op batchesOperation, nativeID string) s
 // classifyBatchesRequest determines the Batch API operation and (where present) the path id.
 func classifyBatchesRequest(method, rawPath string) (op batchesOperation, id string, err error) {
 	pathOnly, _ := splitQuery(rawPath)
-	idx := strings.Index(pathOnly, batchesPathMarker)
+	idx := strings.LastIndex(pathOnly, batchesPathMarker)
 	if idx == -1 {
 		return 0, "", fmt.Errorf("not a batches path: %s", rawPath)
 	}

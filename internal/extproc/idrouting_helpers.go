@@ -35,6 +35,23 @@ type backendKey struct {
 	name      string
 }
 
+// isSafeNativeID reports whether a backend-native id can be used as a single path segment of the
+// upstream request once escaped with url.PathEscape. It rejects empty ids, the dot segments "." and
+// "..", path separators ("/" and backslash), and control characters, which escaping does not make
+// safe. It also rejects "%", so an upstream that decodes the path more than once cannot turn an
+// escaped id back into a path separator. Any other character is escaped in the upstream path.
+func isSafeNativeID(id string) bool {
+	if id == "" || id == "." || id == ".." {
+		return false
+	}
+	for _, r := range id {
+		if r == '/' || r == '\\' || r == '%' || r < 0x20 || r == 0x7f {
+			return false
+		}
+	}
+	return true
+}
+
 // backendIdentity returns the canonical namespace/name of the AIServiceBackend served by backend,
 // taken from Backend.AIServiceBackendName. Backend.Name is not used: it carries the route
 // namespace and the reference name, which differ from the target for cross-namespace backendRefs.

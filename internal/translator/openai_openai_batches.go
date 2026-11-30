@@ -7,6 +7,7 @@ package translator
 
 import (
 	"io"
+	"net/url"
 	"path"
 
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -55,14 +56,14 @@ func (t *openAIBatchCreateTranslator) RequestBody(_ []byte, req *BatchesRequest,
 func (t *openAIBatchRetrieveTranslator) RequestBody(_ []byte, req *BatchesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	return pathHeader(t.batchesPath + "/" + req.NativeID + requestQuery(req.Path)), nil, nil
+	return pathHeader(t.batchesPath + "/" + url.PathEscape(req.NativeID) + requestQuery(req.Path)), nil, nil
 }
 
 // RequestBody implements [Translator.RequestBody] for cancel: POST {prefix}/batches/{native_id}/cancel.
 func (t *openAIBatchCancelTranslator) RequestBody(_ []byte, req *BatchesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	return pathHeader(t.batchesPath + "/" + req.NativeID + "/cancel" + requestQuery(req.Path)), nil, nil
+	return pathHeader(t.batchesPath + "/" + url.PathEscape(req.NativeID) + "/cancel" + requestQuery(req.Path)), nil, nil
 }
 
 // RequestBody implements [Translator.RequestBody] for list: GET {prefix}/batches with the
