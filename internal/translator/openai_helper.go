@@ -765,13 +765,15 @@ type openAIStreamToAnthropicState struct {
 	tokenUsage       metrics.TokenUsage
 	blockIndex       int                       // current Anthropic content block index
 	activeTools      map[int64]*streamToolCall // keyed by OpenAI tool_call index
+	deferredDeltas   []*openai.ChatCompletionResponseChunkChoiceDelta
+	toolsStarted     bool
 	requestModel     string
 }
 
 type streamToolCall struct {
-	blockIdx int
-	id       string
-	name     string
+	id        string
+	name      string
+	arguments strings.Builder
 }
 
 // processBuffer processes the buffered OpenAI SSE data and emits Anthropic SSE events.
@@ -883,41 +885,6 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	}
 
 	if delta != nil {
-		// Handle reasoning/thinking content (must come before text).
-		if delta.ReasoningContent != nil {
-			if err := s.handleReasoningDelta(delta.ReasoningContent, out); err != nil {
-				return err
-			}
-		}
-		// Signatures ride on thinking_blocks (reasoning_content is a plain string).
-		for i := range delta.ThinkingBlocks {
-			tb := &delta.ThinkingBlocks[i]
-			if err := s.handleReasoningDelta(&openai.StreamReasoningContent{
-				Text: tb.Thinking, Signature: tb.Signature,
-			}, out); err != nil {
-				return err
-			}
-		}
-
-		// Handle text content.
-		if delta.Content != nil && *delta.Content != "" {
-			// Close any open non-text block before starting a text block.
-			if s.openBlock != anthropicStreamBlockNone && s.openBlock != anthropicStreamBlockText {
-				if err := s.closeOpenBlock(out); err != nil {
-					return err
-				}
-			}
-			// Emit textblockstart if not started
-			if s.openBlock == anthropicStreamBlockNone {
-				if err := s.emitTextBlockStart(out); err != nil {
-					return err
-				}
-			}
-			if err := s.emitTextDelta(*delta.Content, out); err != nil {
-				return err
-			}
-		}
-
 		// OpenAI emits structured-output refusal explanations separately from content.
 		// Preserve any content already emitted and include the explanation in the final
 		// Anthropic message_delta stop_details object.
@@ -925,20 +892,112 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 			s.refusal.WriteString(*delta.Refusal)
 			s.stopReason = string(anthropic.StopReasonRefusal)
 		}
-
-		// Handle tool call deltas.
-		for i := range delta.ToolCalls {
-			if err := s.handleToolCallDelta(&delta.ToolCalls[i], out); err != nil {
-				return err
-			}
+		if s.toolsStarted || len(delta.ToolCalls) > 0 {
+			s.deferToolDelta(delta)
+		} else if err := s.handleDelta(delta, out); err != nil {
+			return err
 		}
 	}
 
 	// Store finish_reason for use in the closing events.
-	if choice.FinishReason != "" && s.stopReason != string(anthropic.StopReasonRefusal) {
-		s.stopReason = string(openAIFinishReasonToAnthropic(choice.FinishReason))
+	if choice.FinishReason != "" {
+		if s.stopReason != string(anthropic.StopReasonRefusal) {
+			s.stopReason = string(openAIFinishReasonToAnthropic(choice.FinishReason))
+		}
+		return s.flushDeferredDeltas(out)
+	}
+	return nil
+}
+
+// deferToolDelta assembles each tool once, keeping later content in first-appearance order.
+// OpenAI can interleave arguments, but Anthropic consumers assemble JSON per block index.
+func (s *openAIStreamToAnthropicState) deferToolDelta(delta *openai.ChatCompletionResponseChunkChoiceDelta) {
+	s.toolsStarted = true
+	content := *delta
+	content.ToolCalls = nil
+	if content.Content != nil || content.ReasoningContent != nil || len(content.ThinkingBlocks) > 0 {
+		s.deferredDeltas = append(s.deferredDeltas, &content)
+	}
+	for _, tc := range delta.ToolCalls {
+		tool := s.activeTools[tc.Index]
+		if tool == nil {
+			tool = &streamToolCall{}
+			s.activeTools[tc.Index] = tool
+			s.deferredDeltas = append(s.deferredDeltas, &openai.ChatCompletionResponseChunkChoiceDelta{
+				ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{Index: tc.Index}},
+			})
+		}
+		if tc.ID != nil {
+			tool.id = *tc.ID
+		}
+		if tc.Function.Name != "" {
+			tool.name = tc.Function.Name
+		}
+		tool.arguments.WriteString(tc.Function.Arguments)
+	}
+}
+
+// flushDeferredDeltas emits one complete tool block per OpenAI tool index.
+func (s *openAIStreamToAnthropicState) flushDeferredDeltas(out *[]byte) error {
+	for _, delta := range s.deferredDeltas {
+		for i := range delta.ToolCalls {
+			tc := &delta.ToolCalls[i]
+			tool := s.activeTools[tc.Index]
+			tc.ID = ptr.To(tool.id)
+			tc.Function.Name = tool.name
+			tc.Function.Arguments = tool.arguments.String()
+		}
+		if err := s.handleDelta(delta, out); err != nil {
+			return err
+		}
+	}
+	s.deferredDeltas = nil
+	return nil
+}
+
+// handleDelta emits reasoning, text and tool content in an OpenAI delta.
+func (s *openAIStreamToAnthropicState) handleDelta(delta *openai.ChatCompletionResponseChunkChoiceDelta, out *[]byte) error {
+	// Handle reasoning/thinking content (must come before text).
+	if delta.ReasoningContent != nil {
+		if err := s.handleReasoningDelta(delta.ReasoningContent, out); err != nil {
+			return err
+		}
+	}
+	// Signatures ride on thinking_blocks (reasoning_content is a plain string).
+	for i := range delta.ThinkingBlocks {
+		tb := &delta.ThinkingBlocks[i]
+		if err := s.handleReasoningDelta(&openai.StreamReasoningContent{
+			Text: tb.Thinking, Signature: tb.Signature,
+		}, out); err != nil {
+			return err
+		}
 	}
 
+	// Handle text content.
+	if delta.Content != nil && *delta.Content != "" {
+		// Close any open non-text block before starting a text block.
+		if s.openBlock != anthropicStreamBlockText {
+			if err := s.closeOpenBlock(out); err != nil {
+				return err
+			}
+		}
+		// Emit textblockstart if not started
+		if s.openBlock == anthropicStreamBlockNone {
+			if err := s.emitTextBlockStart(out); err != nil {
+				return err
+			}
+		}
+		if err := s.emitTextDelta(*delta.Content, out); err != nil {
+			return err
+		}
+	}
+
+	// Handle tool call deltas.
+	for i := range delta.ToolCalls {
+		if err := s.handleToolCallDelta(&delta.ToolCalls[i], out); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -1082,6 +1141,8 @@ func (s *openAIStreamToAnthropicState) emitSignatureDelta(signature string, out 
 	return nil
 }
 
+// closeOpenBlock emits content_block_stop and advances the block index.
+// It is a no-op when no block is open.
 func (s *openAIStreamToAnthropicState) closeOpenBlock(out *[]byte) error {
 	if s.openBlock == anthropicStreamBlockNone {
 		return nil
@@ -1094,50 +1155,35 @@ func (s *openAIStreamToAnthropicState) closeOpenBlock(out *[]byte) error {
 	return nil
 }
 
-// handleToolCallDelta handles an OpenAI tool call delta and emits Anthropic tool_use content block events.
+// handleToolCallDelta emits a single Anthropic tool_use block with assembled arguments.
 func (s *openAIStreamToAnthropicState) handleToolCallDelta(tc *openai.ChatCompletionChunkChoiceDeltaToolCall, out *[]byte) error {
-	tool, exists := s.activeTools[tc.Index]
-	if !exists {
-		id := ""
-		if tc.ID != nil {
-			id = *tc.ID
-		}
-		tool = &streamToolCall{
-			id:   id,
-			name: tc.Function.Name,
-		}
-		s.activeTools[tc.Index] = tool
+	if err := s.closeOpenBlock(out); err != nil {
+		return err
 	}
-	if !exists || s.openBlock != anthropicStreamBlockTool || tool.blockIdx != s.blockIndex {
-		if err := s.closeOpenBlock(out); err != nil {
-			return err
-		}
-		tool.blockIdx = s.blockIndex
-		s.openBlock = anthropicStreamBlockTool
+	s.openBlock = anthropicStreamBlockTool
 
-		// Emit content_block_start for the new tool_use block.
-		payload := sseContentBlockStartTool{
-			Type:  "content_block_start",
-			Index: tool.blockIdx,
-			ContentBlock: sseToolBlock{
-				Type:  "tool_use",
-				ID:    tool.id,
-				Name:  tool.name,
-				Input: map[string]any{},
-			},
-		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("failed to marshal tool content_block_start: %w", err)
-		}
-		appendAnthropicSSEEvent(out, "content_block_start", data)
+	// Emit content_block_start for the new tool_use block.
+	payload := sseContentBlockStartTool{
+		Type:  "content_block_start",
+		Index: s.blockIndex,
+		ContentBlock: sseToolBlock{
+			Type:  "tool_use",
+			ID:    ptr.Deref(tc.ID, ""),
+			Name:  tc.Function.Name,
+			Input: map[string]any{},
+		},
 	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal tool content_block_start: %w", err)
+	}
+	appendAnthropicSSEEvent(out, "content_block_start", data)
 
 	// Emit input_json_delta for accumulated tool arguments.
 	if tc.Function.Arguments != "" {
 		payload := sseContentBlockDeltaTool{
 			Type:  "content_block_delta",
-			Index: tool.blockIdx,
+			Index: s.blockIndex,
 			Delta: sseInputJSONDelta{Type: "input_json_delta", PartialJSON: tc.Function.Arguments},
 		}
 		data, err := json.Marshal(payload)
@@ -1168,6 +1214,9 @@ func (s *openAIStreamToAnthropicState) emitClosingEvents(out *[]byte) error {
 	}
 	s.closingEmitted = true
 
+	if err := s.flushDeferredDeltas(out); err != nil {
+		return err
+	}
 	if err := s.closeOpenBlock(out); err != nil {
 		return err
 	}
