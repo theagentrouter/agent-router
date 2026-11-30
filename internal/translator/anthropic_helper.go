@@ -1493,7 +1493,7 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 			}
 		}
 	}
-	if anthropicResp.StopReason == anthropic.StopReasonRefusal {
+	if anthropicResp.StopReason == anthropic.StopReasonRefusal && choice.Message.Refusal == nil {
 		choice.Message.Refusal = choice.Message.Content
 		choice.Message.Content = nil
 	}

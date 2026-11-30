@@ -347,6 +347,29 @@ func TestResponsesBridge_InnerStreamErrors(t *testing.T) {
 	}
 }
 
+func TestResponsesBridge_ContextLimit(t *testing.T) {
+	response := chatCompletionToResponse(&openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
+		FinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
+		Message:      openai.ChatCompletionResponseChoiceMessage{Content: ptr.To("partial")},
+	}}}, "model")
+	require.Equal(t, "incomplete", response.Status)
+	require.Equal(t, "max_output_tokens", response.IncompleteDetails.Reason)
+	inner := &responsesBridgeTestTranslator{requestBody: []byte(`{}`), responseBodyCalls: []responsesBridgeBodyCall{{
+		body: []byte("data: {\"id\":\"chat_1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":\"context_window_exceeded\"}]}"),
+	}}}
+	translator := NewResponsesViaChatCompletionTranslator(inner)
+	_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "model", Stream: true}, false)
+	require.NoError(t, err)
+	_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("ignored"), true, nil)
+	require.NoError(t, err)
+	events := parseSSEEventsFromBytes(body)
+	require.Equal(t, "response.incomplete", events[len(events)-1].eventType)
+	var terminal openai.ResponseIncompleteEvent
+	require.NoError(t, json.Unmarshal([]byte(events[len(events)-1].data), &terminal))
+	require.Equal(t, "max_output_tokens", terminal.Response.IncompleteDetails.Reason)
+	require.Equal(t, "incomplete", terminal.Response.Output[0].OfOutputMessage.Status)
+}
+
 func responsesBridgeEventTypes(events []sseEvent) []string {
 	types := make([]string, len(events))
 	for i, event := range events {
