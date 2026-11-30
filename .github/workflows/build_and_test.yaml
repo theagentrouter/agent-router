@@ -325,10 +325,11 @@ jobs:
     # v1.3 to main on v1.10; the other starts v1.3 on v1.11 and then upgrades it to main.
     #
     # Between releases the two are the same, and the "main EG" job skips the test instead of
-    # running it twice. It starts testing on its own once main moves to a new Envoy Gateway minor.
+    # running it twice. It starts testing when main is bumped to the next Envoy Gateway release
+    # candidate (RC step 1 in RELEASES.md).
     env:
-      RELEASE_EG_VERSION: v1.10.0
-      MAIN_EG_VERSION: v1.10.0
+      RELEASE_EG_VERSION: v1.10.0 # What the latest release (v1.3.0) is built on.
+      MAIN_EG_VERSION: v1.10.0 # What main is built on, e.g. v1.11.0-rc.1 once main moves to the next EG RC.
     strategy:
       fail-fast: false
       matrix:
