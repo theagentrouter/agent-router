@@ -271,13 +271,23 @@ func (ChatCompletionsEndpointSpec) RedactSensitiveInfoFromRequest(req *openai.Ch
 // ParseBody implements [EndpointSpec.ParseBody].
 func (CompletionsEndpointSpec) ParseBody(
 	body []byte,
-	_ bool,
+	costConfigured bool,
 ) (internalapi.OriginalModel, *openai.CompletionRequest, bool, []byte, error) {
 	var openAIReq openai.CompletionRequest
 	if err := json.Unmarshal(body, &openAIReq); err != nil {
 		return "", nil, false, nil, fmt.Errorf("%w: failed to parse JSON for /v1/completions: %w", internalapi.ErrMalformedRequest, err)
 	}
-	return openAIReq.Model, &openAIReq, openAIReq.Stream, nil, nil
+	var mutatedBody []byte
+	if openAIReq.Stream && costConfigured && (openAIReq.StreamOptions == nil || !openAIReq.StreamOptions.IncludeUsage) {
+		// Same as /v1/chat/completions: without the usage chunk every token cost evaluates to 0.
+		openAIReq.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+		var err error
+		mutatedBody, err = forceStreamOptionsIncludeUsage(body)
+		if err != nil {
+			return "", nil, false, nil, fmt.Errorf("%w: failed to set stream_options.include_usage", internalapi.ErrMalformedRequest)
+		}
+	}
+	return openAIReq.Model, &openAIReq, openAIReq.Stream, mutatedBody, nil
 }
 
 // ParseMultipartBody implements [Spec.ParseMultipartBody].
@@ -756,7 +766,7 @@ func (MessagesCountTokensEndpointSpec) GetTranslator(schema filterapi.VersionedA
 	case filterapi.APISchemaAWSAnthropic, filterapi.APISchemaAWSBedrock:
 		return translator.NewCountTokensToAWSAnthropicTranslator(schema.Version, modelNameOverride), nil
 	case filterapi.APISchemaAnthropic:
-		return translator.NewCountTokensToAnthropicTranslator(modelNameOverride), nil
+		return translator.NewCountTokensToAnthropicTranslator(schema.AnthropicPrefix(), modelNameOverride), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported API schema for /v1/messages/count_tokens: backend=%s", internalapi.ErrInvalidRequestBody, schema)
 	}
@@ -994,6 +1004,7 @@ func redactAssistantMessage(msg openai.ChatCompletionMessageParamUnion) openai.C
 	// Name identifies the participant; Refusal is model-generated text, redacted like refusal content parts.
 	redactedMsg.Name = redaction.RedactString(msg.OfAssistant.Name)
 	redactedMsg.Refusal = redaction.RedactString(msg.OfAssistant.Refusal)
+	redactedMsg.ReasoningContent = nil
 	// Redact tool call arguments (may contain data derived from user messages).
 	// Function name is kept — it is the tool API name, not user data.
 	if len(msg.OfAssistant.ToolCalls) > 0 {
