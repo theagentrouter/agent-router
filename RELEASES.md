@@ -156,3 +156,4 @@ Each non-patch release should start with Release Candidate (RC) phase as follows
 5. Update the documentation on the main branch to reflect the new version. This has the following items:
    - Change `v0.50.0` to `v0.50.1` in site/versioned_docs/version-0.50 directory.
    - Update the site/src/pages/release-notes.md to add the new release note.
+   - If `v0.50` is the latest minor, set the starting version of the control-plane upgrade test in `tests/e2e-upgrade/upgrade_test.go` to `v0.50.1`.
