@@ -535,18 +535,33 @@ func aiGatewayRouteIndexFunc(o client.Object) []string {
 	return ret
 }
 
-// aiGatewayRouteToBackendPriorityIndexFunc returns the distinct non-zero priorities of the AIGatewayRoute's
-// backendRefs, i.e. those that get a backendPriority HTTPRouteFilter. InferencePool backendRefs are skipped
-// since their priority is ignored.
+// aiGatewayRouteToBackendPriorityIndexFunc returns the distinct priorities whose backendPriority
+// HTTPRouteFilter the AIGatewayRoute may reference, so that the filter is not garbage collected while it is
+// in use. InferencePool backendRefs are skipped since their priority is ignored.
 func aiGatewayRouteToBackendPriorityIndexFunc(o client.Object) []string {
 	aiGatewayRoute := o.(*aigv1b1.AIGatewayRoute)
 	priorities := sets.New[string]()
 	for _, rule := range aiGatewayRoute.Spec.Rules {
+		var backendRefs int
 		for i := range rule.BackendRefs {
 			br := &rule.BackendRefs[i]
-			if p := ptr.Deref(br.Priority, 0); p != 0 && !br.IsInferencePool() {
+			if br.IsInferencePool() {
+				continue
+			}
+			backendRefs++
+			if p := ptr.Deref(br.Priority, 0); p != 0 {
 				priorities.Insert(strconv.FormatUint(uint64(p), 10))
 			}
+		}
+		// The controller also attaches the priority 0 filter, without any priority set, to a rule whose
+		// backendRefs reference the same backend twice, to keep it out of MergeBackends (see
+		// keepRuleOutOfMergeBackendsIfBackendRepeats). Whether they do depends on the AIServiceBackends,
+		// which an index function cannot read, and an index is only recomputed when the AIGatewayRoute
+		// changes, so it could not follow a change to them either. So 0 is kept for every rule with more
+		// than one backendRef. At worst an unused priority 0 filter stays in the namespace, which no
+		// HTTPRoute references and so changes nothing.
+		if backendRefs > 1 {
+			priorities.Insert("0")
 		}
 	}
 	return sets.List(priorities)

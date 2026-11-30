@@ -1803,23 +1803,137 @@ func Test_referencedBackendPriorities(t *testing.T) {
 }
 
 func Test_aiGatewayRouteToBackendPriorityIndexFunc(t *testing.T) {
-	route := &aigv1b1.AIGatewayRoute{Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
-		{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-			{Name: "a"}, // nil is treated as 0, which gets no filter.
-			{Name: "b", Priority: ptr.To[uint32](2)},
-		}},
-		{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-			{Name: "c", Priority: ptr.To[uint32](2)}, // Deduplicated.
-			{Name: "d", Priority: ptr.To[uint32](0)}, // 0 gets no filter.
-			{
-				Name:     "pool",
-				Group:    ptr.To("inference.networking.k8s.io"),
-				Kind:     ptr.To("InferencePool"),
-				Priority: ptr.To[uint32](7), // Ignored for InferencePool.
+	pool := aigv1b1.AIGatewayRouteRuleBackendRef{
+		Name:     "pool",
+		Group:    ptr.To("inference.networking.k8s.io"),
+		Kind:     ptr.To("InferencePool"),
+		Priority: ptr.To[uint32](7), // Ignored for InferencePool.
+	}
+	for _, tc := range []struct {
+		name  string
+		rules []aigv1b1.AIGatewayRouteRule
+		exp   []string
+	}{
+		{
+			name: "non-zero priorities, deduplicated, and 0 for a rule with several backendRefs",
+			rules: []aigv1b1.AIGatewayRouteRule{
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "a"}, {Name: "b", Priority: ptr.To[uint32](2)}}},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "c", Priority: ptr.To[uint32](2)}, pool}},
 			},
-		}},
-	}}}
-	require.Equal(t, []string{"2"}, aiGatewayRouteToBackendPriorityIndexFunc(route))
+			exp: []string{"0", "2"},
+		},
+		{
+			name: "a single backendRef per rule gets no 0",
+			rules: []aigv1b1.AIGatewayRouteRule{
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "a"}}},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "b", Priority: ptr.To[uint32](0)}, pool}},
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := &aigv1b1.AIGatewayRoute{Spec: aigv1b1.AIGatewayRouteSpec{Rules: tc.rules}}
+			actual := aiGatewayRouteToBackendPriorityIndexFunc(route)
+			if len(tc.exp) == 0 {
+				require.Empty(t, actual)
+				return
+			}
+			require.Equal(t, tc.exp, actual)
+		})
+	}
+}
+
+func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *testing.T) {
+	backendRef := func(name string, port int32, ns *string) gwapiv1.HTTPBackendRef {
+		ref := gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{
+			Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io")),
+			Kind:  ptr.To(gwapiv1.Kind("Backend")),
+			Name:  gwapiv1.ObjectName(name),
+		}}}
+		if port != 0 {
+			ref.Port = ptr.To(port)
+		}
+		if ns != nil {
+			ref.Namespace = ptr.To(gwapiv1.Namespace(*ns))
+		}
+		return ref
+	}
+	zero := []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}
+	s, fakeClient := newBackendPriorityTestController(t)
+	require.NoError(t, fakeClient.Create(t.Context(), &egv1a1.Backend{
+		ObjectMeta: metav1.ObjectMeta{Name: "openai", Namespace: "ns"},
+	}))
+	require.NoError(t, fakeClient.Create(t.Context(), &egv1a1.Backend{
+		ObjectMeta: metav1.ObjectMeta{Name: "standby", Namespace: "ns"},
+		Spec:       egv1a1.BackendSpec{Fallback: ptr.To(true)},
+	}))
+
+	t.Run("repeated backend gets the priority 0 filter on every backendRef", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil), backendRef("openai", 0, ptr.To("ns"))}
+		refs[1].Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}
+		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.Equal(t, zero, refs[0].Filters)
+		require.Equal(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}, refs[1].Filters, "an existing priority filter is kept")
+		require.Equal(t, zero, refs[2].Filters)
+	})
+	t.Run("distinct backends are left alone", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.Empty(t, refs[0].Filters)
+		require.Empty(t, refs[1].Filters)
+	})
+	t.Run("same backend on different ports or namespaces is not a repeat", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 443, nil), backendRef("openai", 8443, nil), backendRef("openai", 443, ptr.To("other"))}
+		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		for _, r := range refs {
+			require.Empty(t, r.Filters)
+		}
+	})
+	t.Run("a rule with a fallback backend is left alone", func(t *testing.T) {
+		for name, refs := range map[string][]gwapiv1.HTTPBackendRef{
+			"the repeated backend is the fallback": {backendRef("standby", 0, nil), backendRef("standby", 0, nil), backendRef("openai", 0, nil)},
+			"another backend is the fallback":      {backendRef("openai", 0, nil), backendRef("openai", 0, nil), backendRef("standby", 0, nil)},
+		} {
+			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			for _, r := range refs {
+				require.Empty(t, r.Filters, name)
+			}
+		}
+	})
+}
+
+func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackend(t *testing.T) {
+	const ns = "ns1"
+	s, fakeClient := newBackendPriorityTestController(t)
+	// Two AIServiceBackends with, say, different credentials, pointing at the same Backend.
+	for _, name := range []string{"key-a", "key-b"} {
+		require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+				Name:  "openai",
+				Group: ptr.To(gwapiv1.Group(egv1a1.GroupVersion.Group)),
+				Kind:  ptr.To(gwapiv1.Kind(egv1a1.KindBackend)),
+			}},
+		}))
+	}
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "key-a"}, {Name: "key-b"}},
+		}}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+	require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+
+	var hr gwapiv1.HTTPRoute
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+	for _, br := range hr.Spec.Rules[0].BackendRefs {
+		require.Equal(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}, br.Filters)
+	}
+	// The shared priority 0 filter is created and survives the garbage collection that runs in the
+	// same reconcile.
+	var f egv1a1.HTTPRouteFilter
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: getBackendPriorityFilterName(0), Namespace: ns}, &f))
+	require.Equal(t, ptr.To[int32](0), f.Spec.BackendPriority)
 }
 
 func TestAIGatewayRouteController_backendPriorityFilterToAIGatewayRoutes(t *testing.T) {

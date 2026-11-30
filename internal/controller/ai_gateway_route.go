@@ -343,6 +343,78 @@ func (c *AIGatewayRouteController) deleteUnusedBackendPriorityHTTPRouteFilters(c
 	return nil
 }
 
+// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a backendPriority filter to every backendRef of a
+// rule in which two backendRefs reference the same backend object and port, unless one is already
+// attached. Envoy Gateway keeps such a rule out of MergeBackends.
+//
+// Under MergeBackends, both backendRefs would share one cluster, and Envoy Gateway would route to it
+// through two weighted cluster entries with the same cluster name. Nothing in the request would then
+// tell the upstream external processor which of the two was picked, and they can carry different
+// settings, for example a different modelNameOverride or a different BackendSecurityPolicy. Kept out
+// of merging, the rule gets one cluster in which each backendRef has its own endpoints, as without
+// MergeBackends.
+//
+// Priority 0 does not change the locality priority, which defaults to 0, but it overrides the lower
+// priority that Envoy Gateway gives a Backend with spec.fallback. So no filter is attached to a rule that
+// references a fallback Backend: Envoy Gateway already keeps the whole rule out of merging, and the
+// filter would make the fallback Backend take traffic alongside the others. With that, the filter does not
+// change how traffic is routed when MergeBackends is off.
+func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ctx context.Context, backendRefs []gwapiv1.HTTPBackendRef, routeNamespace string) error {
+	type backendKey struct {
+		kind, namespace, name string
+		port                  gwapiv1.PortNumber
+	}
+	seen := make(map[backendKey]struct{}, len(backendRefs))
+	repeats := false
+	for i := range backendRefs {
+		ref := &backendRefs[i].BackendObjectReference
+		key := backendKey{
+			kind:      string(ptr.Deref(ref.Kind, "Service")),
+			namespace: string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(routeNamespace))),
+			name:      string(ref.Name),
+			port:      ptr.Deref(ref.Port, 0),
+		}
+		if _, ok := seen[key]; ok {
+			repeats = true
+			break
+		}
+		seen[key] = struct{}{}
+	}
+	if !repeats {
+		return nil
+	}
+	for i := range backendRefs {
+		fallback, err := c.isFallbackBackend(ctx, &backendRefs[i].BackendObjectReference, routeNamespace)
+		if err != nil {
+			return err
+		}
+		if fallback {
+			return nil
+		}
+	}
+	for i := range backendRefs {
+		if len(backendRefs[i].Filters) == 0 {
+			backendRefs[i].Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}
+		}
+	}
+	return nil
+}
+
+func (c *AIGatewayRouteController) isFallbackBackend(ctx context.Context, ref *gwapiv1.BackendObjectReference, routeNamespace string) (bool, error) {
+	if string(ptr.Deref(ref.Group, "")) != egv1a1.GroupName || string(ptr.Deref(ref.Kind, "")) != egv1a1.KindBackend {
+		return false, nil
+	}
+	var backend egv1a1.Backend
+	key := client.ObjectKey{Namespace: string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(routeNamespace))), Name: string(ref.Name)}
+	if err := c.client.Get(ctx, key, &backend); err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to get Backend %s: %w", key, err)
+	}
+	return ptr.Deref(backend.Spec.Fallback, false), nil
+}
+
 // generateHTTPRouteFilters returns two HTTPRouteFilter with the given AIGatewayRoute.
 func generateHTTPRouteFilters(aiGatewayRoute *aigv1b1.AIGatewayRoute) []*egv1a1.HTTPRouteFilter {
 	ns := aiGatewayRoute.Namespace
@@ -592,6 +664,9 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 				}
 				backendRefs = append(backendRefs, httpBackendRef)
 			}
+		}
+		if err := c.keepRuleOutOfMergeBackendsIfBackendRepeats(ctx, backendRefs, aiGatewayRoute.Namespace); err != nil {
+			errs = append(errs, err)
 		}
 		var matches []gwapiv1.HTTPRouteMatch
 		for j := range rule.Matches {
