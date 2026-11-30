@@ -109,9 +109,9 @@ func TestUpgrade(t *testing.T) {
 		{
 			name: "control-plane upgrade",
 			initFunc: func(ctx context.Context) string {
-				// The latest Agent Router release. Bump it after each release.
-				// Once main moves to a newer Envoy Gateway minor, the test runs this release on it
-				// before upgrading, just like users who upgrade Envoy Gateway first.
+				// The latest Agent Router release. Bump it after each release, along with the upgrade
+				// job's EG_VERSION. The test upgrades this release to main on the Envoy Gateway it's
+				// built on, just like users who upgrade Agent Router before Envoy Gateway.
 				const previousEnvoyAIGatewayVersion = "v1.3.0"
 				const kindClusterName = "envoy-ai-gateway-cp-upgrade"
 				require.NoError(t, e2elib.SetupAll(ctx, kindClusterName, e2elib.AIGatewayHelmOption{
