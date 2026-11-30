@@ -309,6 +309,22 @@ jobs:
     if: ${{ needs.changes.outputs.code == 'true' }}
     name: E2E Test for Upgrades (k8s ${{ matrix.k8s-version }}${{ matrix.eg == 'main' && ', main EG' || '' }})
     runs-on: ubuntu-latest
+    # This test installs the latest Agent Router release, sends traffic, and upgrades it to main.
+    # Users upgrade Agent Router and Envoy Gateway one after the other, so for a while one of them
+    # is a version ahead. Running the test on two Envoy Gateway versions covers both cases:
+    #
+    # - RELEASE_EG_VERSION is what the latest release is built on. Upgrading on it is like upgrading
+    #   Agent Router first: the new Agent Router runs on the old Envoy Gateway for a while.
+    #   Bump it after each release, together with the starting version in tests/e2e-upgrade.
+    # - MAIN_EG_VERSION is what main is built on. Starting the old release on it is like upgrading
+    #   Envoy Gateway first: the old Agent Router runs on the new Envoy Gateway for a while.
+    #   Bump it whenever main moves to a new Envoy Gateway version.
+    #
+    # Between releases the two are the same, and the "main EG" job skips the test instead of
+    # running it twice. It starts testing on its own once main moves to a new Envoy Gateway minor.
+    env:
+      RELEASE_EG_VERSION: v1.10.0
+      MAIN_EG_VERSION: v1.10.0
     strategy:
       fail-fast: false
       matrix:
@@ -320,16 +336,9 @@ jobs:
         eg:
           - release
         include:
-          # The Envoy Gateway version the latest release is built on: the release is upgraded to main
-          # on it, like users who upgrade Agent Router first. Bump it after each release along with
-          # the starting version in tests/e2e-upgrade, not when main moves to a new Envoy Gateway.
-          - eg: release
-            eg-version: v1.10.0
-          # The Envoy Gateway version main is built on: the release runs on it before the upgrade,
-          # like users who upgrade Envoy Gateway first. Same as above until main moves to a new minor.
+          # One extra job for the main Envoy Gateway version, on a single Kubernetes version.
           - k8s-version: v1.35.0
             eg: main
-            eg-version: v1.10.0
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
@@ -345,9 +354,12 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - run: make test-e2e-upgrade
+      - if: ${{ matrix.eg == 'main' && env.MAIN_EG_VERSION == env.RELEASE_EG_VERSION }}
+        run: echo "main is built on the same Envoy Gateway as the latest release (${MAIN_EG_VERSION}), so the other jobs already cover this. Skipping."
+      - if: ${{ matrix.eg == 'release' || env.MAIN_EG_VERSION != env.RELEASE_EG_VERSION }}
+        run: make test-e2e-upgrade
         env:
-          EG_VERSION: ${{ matrix.eg-version }}
+          EG_VERSION: ${{ matrix.eg == 'main' && env.MAIN_EG_VERSION || env.RELEASE_EG_VERSION }}
           K8S_VERSION: ${{ matrix.k8s-version }}
 
   test_e2e_inference_extension:
