@@ -17,6 +17,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	ctrlutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
@@ -89,6 +90,11 @@ func (c *InferencePoolController) Reconcile(ctx context.Context, req reconcile.R
 // syncInferencePool is the main logic for reconciling the InferencePool resource.
 // This is decoupled from the Reconcile method to centralize the error handling and status updates.
 func (c *InferencePoolController) syncInferencePool(ctx context.Context, inferencePool *gwaiev1.InferencePool) error {
+	// Before the endpoint picker is validated: a FailOpen pool must be served without it.
+	if err := c.syncFallbackService(ctx, inferencePool); err != nil {
+		return err
+	}
+
 	// Check if the ExtensionReference service exists.
 	if err := c.validateExtensionReference(ctx, inferencePool); err != nil {
 		return err
@@ -106,6 +112,56 @@ func (c *InferencePoolController) syncInferencePool(ctx context.Context, inferen
 		c.gatewayEventChan <- event.GenericEvent{Object: gw}
 	}
 	return nil
+}
+
+// syncFallbackService keeps the headless Service that gives Envoy the Pods of a FailOpen pool
+// (inferencepool.FallbackServiceName). It has the pool's selector and target ports, is controlled
+// by the pool, and is deleted when the pool no longer fails open. A Service of that name that the
+// pool doesn't control is someone else's and is never touched.
+func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool *gwaiev1.InferencePool) error {
+	var service corev1.Service
+	key := client.ObjectKey{Namespace: pool.Namespace, Name: inferencepool.FallbackServiceName(pool.Name)}
+	err := c.client.Get(ctx, key, &service)
+	if client.IgnoreNotFound(err) != nil {
+		return err
+	}
+	exists := err == nil
+	owned := exists && metav1.IsControlledBy(&service, pool)
+
+	if !inferencepool.FailsOpen(pool) {
+		if !owned {
+			return nil
+		}
+		c.logger.Info("deleting fallback Service", "namespace", key.Namespace, "name", key.Name)
+		return client.IgnoreNotFound(c.client.Delete(ctx, &service))
+	}
+	if exists && !owned {
+		return fmt.Errorf("failureMode FailOpen needs Service %s, which exists and is not controlled by InferencePool %s", key, pool.Name)
+	}
+
+	service.Spec.Selector = make(map[string]string)
+	for k, v := range pool.Spec.Selector.MatchLabels {
+		service.Spec.Selector[string(k)] = string(v)
+	}
+	service.Spec.Ports = nil
+	for _, targetPort := range pool.Spec.TargetPorts {
+		// A Service with several ports needs them named. Protocol and targetPort are defaulted.
+		service.Spec.Ports = append(service.Spec.Ports, corev1.ServicePort{
+			Name: fmt.Sprintf("port-%d", targetPort.Number), Port: int32(targetPort.Number),
+		})
+	}
+	if exists {
+		return c.client.Update(ctx, &service)
+	}
+
+	service.Name, service.Namespace = key.Name, key.Namespace
+	// Headless, so that its DNS name resolves to every ready Pod instead of to one virtual IP.
+	service.Spec.ClusterIP = corev1.ClusterIPNone
+	if err = ctrlutil.SetControllerReference(pool, &service, c.client.Scheme()); err != nil {
+		return err
+	}
+	c.logger.Info("creating fallback Service", "namespace", key.Namespace, "name", key.Name)
+	return c.client.Create(ctx, &service)
 }
 
 // routeReferencesInferencePool checks if an AIGatewayRoute references the given InferencePool.

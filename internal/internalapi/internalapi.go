@@ -200,6 +200,9 @@ const (
 	// This is the default header name in the reference implementation:
 	// https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/2b5b337b45c3289e5f9367b2c19deef021722fcd/pkg/epp/server/runserver.go#L63
 	EndpointPickerHeaderKey = "x-gateway-destination-endpoint"
+	// EndpointPickerMetadataNamespace is the dynamic metadata namespace in which the endpoint picker
+	// repeats its choice, under the EndpointPickerHeaderKey key. Unlike the header, a client can't set it.
+	EndpointPickerMetadataNamespace = "envoy.lb"
 )
 
 const (

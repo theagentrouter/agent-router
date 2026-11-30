@@ -22,6 +22,7 @@ import (
 	httpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	upstreamsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/upstreams/http/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
@@ -61,6 +62,8 @@ const (
 	processingBodyModeAnnotation = "aigateway.envoyproxy.io/processing-body-mode"
 	// allowModeOverrideAnnotation is the annotation key for configuring allow mode override
 	allowModeOverrideAnnotation = "aigateway.envoyproxy.io/allow-mode-override"
+	// failOpenMetadataPrefix precedes the appProtocol segment in the encoded metadata of a FailOpen pool.
+	failOpenMetadataPrefix = string(gwaiev1.EndpointPickerFailOpen) + "/"
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -169,12 +172,20 @@ func getInferencePoolsByMetadata(meta *corev3.Metadata) []*gwaiev1.InferencePool
 // buildEPPMetadata as "namespace/name/serviceName/port/bodyMode/allowModeOverride/appProtocol".
 // The appProtocol segment is last because its value can itself contain "/" (e.g.
 // "kubernetes.io/h2c"), and is empty when the pool doesn't set one.
+//
+// A FailOpen pool has "FailOpen/" in front of the appProtocol segment, which no appProtocol value
+// starts with. Every other pool keeps the format above, so its metadata is unchanged.
 func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
 	result := strings.SplitN(metadata, "/", 7)
 	if len(result) != 7 {
 		return nil
 	}
-	appProtocol := gwaiev1.AppProtocol(result[6])
+	var failureMode gwaiev1.EndpointPickerFailureMode
+	lastSegment, failOpen := strings.CutPrefix(result[6], failOpenMetadataPrefix)
+	if failOpen {
+		failureMode = gwaiev1.EndpointPickerFailOpen
+	}
+	appProtocol := gwaiev1.AppProtocol(lastSegment)
 	ns := result[0]
 	name := result[1]
 	serviceName := result[2]
@@ -196,8 +207,9 @@ func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
 		Spec: gwaiev1.InferencePoolSpec{
 			AppProtocol: appProtocol,
 			EndpointPickerRef: &gwaiev1.EndpointPickerRef{
-				Name: gwaiev1.ObjectName(serviceName),
-				Port: ptr.To(gwaiev1.Port{Number: gwaiev1.PortNumber(port)}),
+				Name:        gwaiev1.ObjectName(serviceName),
+				Port:        ptr.To(gwaiev1.Port{Number: gwaiev1.PortNumber(port)}),
+				FailureMode: failureMode,
 			},
 		},
 	}
@@ -246,6 +258,11 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 		processingBodyMode := getProcessingBodyModeStringFromAnnotations(inferencePool)
 		// Read allow mode override from annotations, default to false
 		allowModeOverride := getAllowModeOverrideStringFromAnnotations(inferencePool)
+		appProtocol := string(inferencePool.Spec.AppProtocol)
+		if inferencepool.FailsOpen(inferencePool) {
+			// The endpoint picker's cluster and filter are built from this metadata alone.
+			appProtocol = failOpenMetadataPrefix + appProtocol
+		}
 		values = append(values, structpb.NewStringValue(
 			clusterRefInferencePool(
 				inferencePool.Namespace,
@@ -254,7 +271,7 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 				portForInferencePool(inferencePool),
 				processingBodyMode,
 				allowModeOverride,
-				string(inferencePool.Spec.AppProtocol),
+				appProtocol,
 			),
 		))
 	}
@@ -333,6 +350,22 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 				}},
 			}},
 		},
+	}
+
+	if inferencepool.FailsOpen(pool) {
+		// In the default FULL_DUPLEX_STREAMED mode Envoy keeps no copy of the body it hands to the
+		// endpoint picker, and a failed connection is only reported after that, too late to fail
+		// open. With a health check and no panic mode, an unreachable endpoint picker leaves the
+		// cluster without a host, so the stream fails at once, while Envoy still has the body.
+		c.HealthChecks = []*corev3.HealthCheck{{
+			Timeout:            durationpb.New(time.Second),
+			Interval:           durationpb.New(time.Second),
+			NoTrafficInterval:  durationpb.New(time.Second), // Otherwise 60s until the first request.
+			UnhealthyThreshold: wrapperspb.UInt32(1),
+			HealthyThreshold:   wrapperspb.UInt32(1),
+			HealthChecker:      &corev3.HealthCheck_TcpHealthCheck_{TcpHealthCheck: &corev3.HealthCheck_TcpHealthCheck{}},
+		}}
+		c.CommonLbConfig = &clusterv3.Cluster_CommonLbConfig{HealthyPanicThreshold: &typev3.Percent{Value: 0}}
 	}
 
 	http2Opts := &upstreamsv3.HttpProtocolOptions{
@@ -449,7 +482,7 @@ func buildHTTPFilterForInferencePool(pool *gwaiev1.InferencePool) *extprocv3.Ext
 	// Read allow mode override from annotations, default to false
 	allowModeOverride := getAllowModeOverrideFromAnnotations(pool)
 
-	return &extprocv3.ExternalProcessor{
+	filter := &extprocv3.ExternalProcessor{
 		GrpcService: &corev3.GrpcService{
 			TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
 				EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
@@ -468,8 +501,16 @@ func buildHTTPFilterForInferencePool(pool *gwaiev1.InferencePool) *extprocv3.Ext
 		},
 		AllowModeOverride: allowModeOverride,
 		MessageTimeout:    durationpb.New(300 * time.Second),
-		FailureModeAllow:  false,
+		FailureModeAllow:  inferencepool.FailsOpen(pool),
 	}
+	if inferencepool.FailsOpen(pool) {
+		// A FailOpen pool's cluster reads the endpoint picker's choice from this dynamic metadata
+		// (configureFailOpenCluster), which Envoy drops unless its namespace is listed here.
+		filter.MetadataOptions = &extprocv3.MetadataOptions{
+			ReceivingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{Untyped: []string{internalapi.EndpointPickerMetadataNamespace}},
+		}
+	}
+	return filter
 }
 
 // getProcessingBodyModeFromAnnotations reads the processing body mode from InferencePool annotations.
