@@ -307,7 +307,7 @@ jobs:
   test_e2e_upgrade:
     needs: changes
     if: ${{ needs.changes.outputs.code == 'true' }}
-    name: E2E Test for Upgrades (k8s ${{ matrix.k8s-version }})
+    name: E2E Test for Upgrades (k8s ${{ matrix.k8s-version }}${{ matrix.eg == 'main' && ', main EG' || '' }})
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -317,6 +317,19 @@ jobs:
           - v1.34.3
           - v1.33.4
           - v1.32.8
+        eg:
+          - release
+        include:
+          # The Envoy Gateway version the latest release is built on: the release is upgraded to main
+          # on it, like users who upgrade Agent Router first. Bump it after each release along with
+          # the starting version in tests/e2e-upgrade, not when main moves to a new Envoy Gateway.
+          - eg: release
+            eg-version: v1.10.0
+          # The Envoy Gateway version main is built on: the release runs on it before the upgrade,
+          # like users who upgrade Envoy Gateway first. Same as above until main moves to a new minor.
+          - k8s-version: v1.35.0
+            eg: main
+            eg-version: v1.10.0
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
@@ -334,10 +347,7 @@ jobs:
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - run: make test-e2e-upgrade
         env:
-          # The Envoy Gateway version the latest release is built on, so the test upgrades that release
-          # to main on the same Envoy Gateway, like users who upgrade Agent Router first. Bump it after
-          # each release along with the starting version in tests/e2e-upgrade, not when main moves to a new EG.
-          EG_VERSION: v1.10.0
+          EG_VERSION: ${{ matrix.eg-version }}
           K8S_VERSION: ${{ matrix.k8s-version }}
 
   test_e2e_inference_extension:
