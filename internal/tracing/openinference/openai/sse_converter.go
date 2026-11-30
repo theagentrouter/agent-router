@@ -33,7 +33,10 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 		role         string
 		obfuscation  string
 		finishReason openai.ChatCompletionChoicesFinishReason
-		model        string
+		// nativeFinishReason carries the upstream provider's finish reason when it has
+		// no exact OpenAI equivalent, so streaming traces match non-streaming ones.
+		nativeFinishReason string
+		model              string
 	)
 
 	for _, chunk := range chunks {
@@ -68,6 +71,9 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 			// Capture finish_reason from any chunk that has it.
 			if chunk.Choices[0].FinishReason != "" {
 				finishReason = chunk.Choices[0].FinishReason
+			}
+			if chunk.Choices[0].NativeFinishReason != "" {
+				nativeFinishReason = chunk.Choices[0].NativeFinishReason
 			}
 		}
 
@@ -131,8 +137,9 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 				Content:     &contentStr,
 				Annotations: annotationsPtr,
 			},
-			Index:        0,
-			FinishReason: finishReason,
+			Index:              0,
+			FinishReason:       finishReason,
+			NativeFinishReason: nativeFinishReason,
 		}},
 	}
 

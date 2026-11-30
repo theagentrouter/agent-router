@@ -146,6 +146,19 @@ data: [DONE]
 `,
 			expected: `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"Hi","role":"assistant"}}],"created":0,"model":"gpt-first","object":"chat.completion.chunk","usage":{"completion_tokens":1,"prompt_tokens":5,"total_tokens":6}}`,
 		},
+		{
+			// Gemini finish reasons without an exact OpenAI equivalent (e.g. SAFETY)
+			// are approximated in finish_reason and surfaced verbatim through
+			// native_finish_reason; the streaming trace must keep both.
+			name: "response with native_finish_reason",
+			input: `data: {"id":"test","object":"chat.completion.chunk","created":123,"model":"gemini-2.5-flash","choices":[{"delta":{"role":"assistant","content":"Partial"}}]}
+
+data: {"id":"test","object":"chat.completion.chunk","created":123,"model":"gemini-2.5-flash","choices":[{"delta":{},"finish_reason":"content_filter","native_finish_reason":"SAFETY"}]}
+
+data: [DONE]
+`,
+			expected: `{"id":"test","choices":[{"finish_reason":"content_filter","native_finish_reason":"SAFETY","index":0,"message":{"content":"Partial","role":"assistant"}}],"created":123,"model":"gemini-2.5-flash","object":"chat.completion.chunk"}`,
+		},
 	}
 
 	for _, tt := range tests {
