@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -190,6 +191,45 @@ func TestCompletionsEndpointSpec_ParseBody(t *testing.T) {
 		require.True(t, stream)
 		require.NotNil(t, parsed)
 		require.Nil(t, mutated)
+	})
+
+	t.Run("streaming with cost configured forces include_usage", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"no stream_options":    `{"model":"m","prompt":"hi","stream":true}`,
+			"include_usage false":  `{"model":"m","prompt":"hi","stream":true,"stream_options":{"include_usage":false}}`,
+			"other options kept":   `{"model":"m","prompt":"hi","stream":true,"stream_options":{"continuous_usage_stats":true}}`,
+			"include_usage before": `{"stream_options":{"include_usage":false},"model":"m","prompt":"hi","stream":true}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, parsed, stream, mutated, err := spec.ParseBody([]byte(body), true)
+				require.NoError(t, err)
+				require.True(t, stream)
+				require.NotNil(t, parsed.StreamOptions)
+				require.True(t, parsed.StreamOptions.IncludeUsage)
+				require.NotNil(t, mutated)
+				require.Equal(t, 1, strings.Count(string(mutated), `"stream_options"`))
+				var mutatedReq openai.CompletionRequest
+				require.NoError(t, json.Unmarshal(mutated, &mutatedReq))
+				require.Equal(t, "m", mutatedReq.Model)
+				require.True(t, mutatedReq.Stream)
+				require.NotNil(t, mutatedReq.StreamOptions)
+				require.True(t, mutatedReq.StreamOptions.IncludeUsage)
+			})
+		}
+	})
+
+	t.Run("no rewrite when usage is already requested or not streaming", func(t *testing.T) {
+		for name, body := range map[string]string{
+			"already true":  `{"model":"m","prompt":"hi","stream":true,"stream_options":{"include_usage":true}}`,
+			"not streaming": `{"model":"m","prompt":"hi"}`,
+			"stream false":  `{"model":"m","prompt":"hi","stream":false,"stream_options":{"include_usage":false}}`,
+		} {
+			t.Run(name, func(t *testing.T) {
+				_, _, _, mutated, err := spec.ParseBody([]byte(body), true)
+				require.NoError(t, err)
+				require.Nil(t, mutated)
+			})
+		}
 	})
 }
 
@@ -1983,10 +2023,11 @@ func TestRedactSensitiveInfoFromRequest_EndUserIdentifiers(t *testing.T) {
 
 	t.Run("chat completions assistant thinking_blocks", func(t *testing.T) {
 		const thinkingMarker = "The user asked about account marker-12345"
+		const reasoningMarker = "streamed-reasoning-marker"
 		const signatureMarker = "sig-marker"
 		const dataMarker = "ZGF0YS1tYXJrZXI="
 		body := `{"model":"m","messages":[{"role":"user","content":"u"},` +
-			`{"role":"assistant","content":"a","thinking_blocks":[` +
+			`{"role":"assistant","content":"a","reasoning_content":"` + reasoningMarker + `","thinking_blocks":[` +
 			`{"type":"thinking","thinking":"` + thinkingMarker + `","signature":"` + signatureMarker + `"},` +
 			`{"type":"redacted_thinking","data":"` + dataMarker + `"}]}]}`
 		_, req, _, _, err := ChatCompletionsEndpointSpec{}.ParseBody([]byte(body), false)
@@ -1995,6 +2036,7 @@ func TestRedactSensitiveInfoFromRequest_EndUserIdentifiers(t *testing.T) {
 		require.NoError(t, err)
 		out := mustMarshal(t, redacted)
 		require.NotContains(t, out, thinkingMarker)
+		require.NotContains(t, out, reasoningMarker)
 		require.NotContains(t, out, signatureMarker)
 		require.NotContains(t, out, dataMarker)
 		require.Equal(t, []openai.ThinkingBlock{
@@ -2002,6 +2044,7 @@ func TestRedactSensitiveInfoFromRequest_EndUserIdentifiers(t *testing.T) {
 			{Type: "redacted_thinking", Data: redaction.RedactString(dataMarker)},
 		}, redacted.Messages[1].OfAssistant.ThinkingBlocks)
 		require.Contains(t, mustMarshal(t, req), thinkingMarker, "original must not be mutated")
+		require.Contains(t, mustMarshal(t, req), reasoningMarker)
 	})
 
 	t.Run("chat completions audio_url and video_url parts", func(t *testing.T) {
@@ -2539,4 +2582,26 @@ func TestMessagesCountTokensEndpointSpec_GetTranslator(t *testing.T) {
 
 	_, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, "override")
 	require.ErrorContains(t, err, "unsupported")
+}
+
+func TestMessagesCountTokensEndpointSpec_GetTranslator_AnthropicPrefix(t *testing.T) {
+	spec := MessagesCountTokensEndpointSpec{}
+	for _, tc := range []struct {
+		name    string
+		prefix  string
+		expPath string
+	}{
+		{name: "default prefix", prefix: "", expPath: "/v1/messages/count_tokens"},
+		{name: "custom prefix", prefix: "gateway/v1", expPath: "/gateway/v1/messages/count_tokens"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaAnthropic, Prefix: tc.prefix}, "")
+			require.NoError(t, err)
+			headers, _, err := tr.RequestBody([]byte(`{"model":"claude-opus-4-6"}`), &anthropic.CountTokensRequest{Model: "claude-opus-4-6"}, false)
+			require.NoError(t, err)
+			require.NotEmpty(t, headers)
+			require.Equal(t, ":path", headers[0].Key())
+			require.Equal(t, tc.expPath, headers[0].Value())
+		})
+	}
 }
