@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"testing"
 
+	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
@@ -68,6 +69,33 @@ func Test_aiGatewayRouteIndexFunc(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, aiGatewayRoutes.Items, 1)
 	require.Equal(t, aiGatewayRoute.Name, aiGatewayRoutes.Items[0].Name)
+}
+
+func Test_aiServiceBackendToEnvoyGatewayBackendIndexFunc(t *testing.T) {
+	egRef := gwapiv1.BackendObjectReference{
+		Name:  "openai",
+		Group: ptr.To(gwapiv1.Group(egv1a1.GroupVersion.Group)),
+		Kind:  ptr.To(gwapiv1.Kind(egv1a1.KindBackend)),
+	}
+	crossNamespace := egRef
+	crossNamespace.Namespace = ptr.To(gwapiv1.Namespace("other"))
+	for _, tc := range []struct {
+		name string
+		ref  gwapiv1.BackendObjectReference
+		exp  []string
+	}{
+		{name: "same namespace", ref: egRef, exp: []string{"openai.ns"}},
+		{name: "cross namespace", ref: crossNamespace, exp: []string{"openai.other"}},
+		{name: "not a Backend", ref: gwapiv1.BackendObjectReference{Name: "svc"}, exp: nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			asb := &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: "asb", Namespace: "ns"},
+				Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: tc.ref},
+			}
+			require.Equal(t, tc.exp, aiServiceBackendToEnvoyGatewayBackendIndexFunc(asb))
+		})
+	}
 }
 
 func Test_backendSecurityPolicyIndexFunc(t *testing.T) {
