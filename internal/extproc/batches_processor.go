@@ -449,7 +449,9 @@ func (p *batchesProcessor) translatedResponseBody(raw []byte) ([]byte, *extprocv
 		}
 		return nil, batchesReEncodeError("backend unknown for upstream batches response")
 	}
-	if len(raw) == 0 {
+	// Cancel translators may synthesize the batch from the request alone (e.g. GCP Vertex AI), so an
+	// empty cancel body is passed to the translator rather than rejected.
+	if len(raw) == 0 && p.op != batchesOpCancel {
 		return nil, batchesReEncodeError("empty body in upstream batches response")
 	}
 	if p.translator == nil || p.responseHeaders == nil {

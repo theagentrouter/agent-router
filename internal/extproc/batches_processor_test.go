@@ -715,3 +715,27 @@ func TestBatches_ResponseBody_GzipEncoded(t *testing.T) {
 		require.NotContains(t, resp.GetResponseBody().Response.HeaderMutation.RemoveHeaders, "content-encoding")
 	})
 }
+
+// A cancel translator may synthesize the batch without a response body (GCP Vertex AI does), so an
+// empty successful cancel body must not be a 502. Other operations still need a body.
+func TestBatches_ResponseBody_EmptyCancelBody(t *testing.T) {
+	codec := newTestCodec()
+	tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.NoError(t, err)
+	_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+	require.NoError(t, err)
+
+	p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+	p.translator = tr
+	resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().Response.BodyMutation.GetBody()
+	decodeOrFail(t, codec, gjson.GetBytes(body, "id").String(), idcodec.KindBatch, "123")
+	require.Equal(t, "cancelling", gjson.GetBytes(body, "status").String())
+
+	p = newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+}
