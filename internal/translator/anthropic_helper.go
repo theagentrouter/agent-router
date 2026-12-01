@@ -19,7 +19,6 @@ import (
 	anthropicParam "github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	openAIconstant "github.com/openai/openai-go/shared/constant"
-	"k8s.io/utils/ptr"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
@@ -873,7 +872,6 @@ func anthropicToolUseToOpenAICalls(block *anthropic.ContentBlockUnion) ([]openai
 var (
 	sseEventPrefixSpace = []byte("event: ")
 	sseEventPrefix      = []byte("event:")
-	emptyStrPtr         = ptr.To("")
 )
 
 // streamingToolCall holds the state for a single tool call that is being streamed.
@@ -1228,16 +1226,17 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 			}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		}
-		if event.ContentBlock.Type == string(constant.ValueOf[constant.Thinking]()) {
-			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: emptyStrPtr}
+		if event.ContentBlock.Type == string(constant.ValueOf[constant.RedactedThinking]()) {
+			// A redacted_thinking block arrives whole in content_block_start (no deltas
+			// follow), so its encrypted data must be forwarded here or it is lost.
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{
+				ThinkingBlocks: []openai.ThinkingBlock{redactedThinkingBlock(event.ContentBlock.Data)},
+			}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		}
 
-		if event.ContentBlock.Type == string(constant.ValueOf[constant.RedactedThinking]()) {
-			// This is a latency-hiding event, ignore it.
-			return nil, nil
-		}
-
+		// A thinking block's text and signature arrive in later thinking_delta and
+		// signature_delta events, so its start, like a text block's, emits no chunk.
 		return nil, nil
 
 	case string(constant.ValueOf[constant.MessageDelta]()):
@@ -1285,16 +1284,17 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 			return nil, fmt.Errorf("unmarshal content_block_delta: %w", err)
 		}
 		switch event.Delta.Type {
-		case string(constant.ValueOf[constant.TextDelta]()), string(constant.ValueOf[constant.ThinkingDelta]()):
-			// Treat thinking_delta just like a text_delta, but read the field
-			// that belongs to the variant: RawContentBlockDeltaUnion.Text is
-			// only populated for text_delta, and .Thinking only for
-			// thinking_delta.
-			text := event.Delta.Text
-			if event.Delta.Type == string(constant.ValueOf[constant.ThinkingDelta]()) {
-				text = event.Delta.Thinking
+		case string(constant.ValueOf[constant.TextDelta]()):
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: &event.Delta.Text}
+			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
+		case string(constant.ValueOf[constant.ThinkingDelta]()):
+			return p.constructOpenAIChatCompletionChunk(reasoningTextDelta(event.Delta.Thinking), ""), nil
+		case string(constant.ValueOf[constant.SignatureDelta]()):
+			// Anthropic sends a thinking block's signature in its own event after the
+			// thinking text; clients need it to continue a thinking + tool-use turn.
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{
+				ThinkingBlocks: []openai.ThinkingBlock{thinkingSignatureBlock(event.Delta.Signature)},
 			}
-			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: &text}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		case string(constant.ValueOf[constant.InputJSONDelta]()):
 			tool, ok := p.activeToolCalls[p.toolIndex]
@@ -1367,8 +1367,7 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 func (p *anthropicStreamParser) constructOpenAIChatCompletionChunk(delta *openai.ChatCompletionResponseChunkChoiceDelta, finishReason openai.ChatCompletionChoicesFinishReason) *openai.ChatCompletionResponseChunk {
 	// Add the 'assistant' role to the very first chunk of the response.
 	if !p.sentFirstChunk {
-		// Only add the role if the delta actually contains content or a tool call.
-		if delta.Content != nil || len(delta.ToolCalls) > 0 {
+		if hasMessagePayload(delta) {
 			delta.Role = openai.ChatMessageRoleAssistant
 			p.sentFirstChunk = true
 		}
