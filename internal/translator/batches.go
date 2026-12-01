@@ -95,8 +95,8 @@ func NewBatchListTranslator(schema filterapi.VersionedAPISchema) (BatchesTransla
 	}
 }
 
-// errUnsupportedBatchesSchema is the selection error the processor maps to HTTP 501 when
-// a Batches route points at a backend whose batch translation does not yet exist.
+// errUnsupportedBatchesSchema is returned when a Batches route points at a backend whose batch
+// translation does not exist.
 func errUnsupportedBatchesSchema(schema filterapi.VersionedAPISchema) error {
 	return fmt.Errorf("unsupported API schema for batches: backend=%s", schema)
 }
