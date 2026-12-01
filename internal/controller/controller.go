@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -162,6 +163,7 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 		false, uuid.NewString, options, isKubernetes133OrLater(versionInfo, logger),
 		mgr.GetEventRecorder("envoy-ai-gateway-controller"))
 	if err = TypedControllerBuilderForCRD(mgr, &gwapiv1.Gateway{}).
+		Watches(&aigv1b1.MCPRoute{}, handler.Funcs{UpdateFunc: enqueueRemovedMCPRouteParents}).
 		WatchesRawSource(source.Channel(
 			gatewayEventChan,
 			&handler.EnqueueRequestForObject{},
@@ -442,6 +444,22 @@ func ApplyIndexing(ctx context.Context, indexer func(ctx context.Context, obj cl
 		return fmt.Errorf("failed to create index from MCPRoute to owned HTTPRoutes: %w", err)
 	}
 	return nil
+}
+
+// The MCPRoute reconciler notifies its current parents. The update event also
+// names gateways that lost the route, even if the generated HTTPRoute is gone.
+func enqueueRemovedMCPRouteParents(_ context.Context, update event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+	oldRoute := update.ObjectOld.(*aigv1b1.MCPRoute)
+	newRoute := update.ObjectNew.(*aigv1b1.MCPRoute)
+	for _, ref := range oldRoute.Spec.ParentRefs {
+		namespace := oldRoute.Namespace
+		if ref.Namespace != nil && *ref.Namespace != "" {
+			namespace = string(*ref.Namespace)
+		}
+		if !parentRefsMatchGateway(newRoute.Namespace, newRoute.Spec.ParentRefs, string(ref.Name), namespace) {
+			queue.Add(ctrl.Request{NamespacedName: client.ObjectKey{Namespace: namespace, Name: string(ref.Name)}})
+		}
+	}
 }
 
 func mcpRouteToAttachedGatewayIndexFunc(o client.Object) []string {
