@@ -261,7 +261,8 @@ func TestGCPBatchPredictionJobToOpenAI_States(t *testing.T) {
 func TestGCPVertexAIBatchList(t *testing.T) {
 	t.Run("request", func(t *testing.T) {
 		tr := &openAIToGCPVertexAIBatchListTranslator{}
-		hdrs, body, err := tr.RequestBody(nil, &BatchesRequest{Model: "gemini-2.5-flash", Query: "?limit=5&after=tok%2Fabc"}, false)
+		cursor := encodeGCPListCursor("tok/abc")
+		hdrs, body, err := tr.RequestBody(nil, &BatchesRequest{Model: "gemini-2.5-flash", Query: "?limit=5&after=" + cursor}, false)
 		require.NoError(t, err)
 		require.Nil(t, body)
 		require.Equal(t, "batchPredictionJobs?pageSize=5&pageToken=tok%2Fabc", headerValue(hdrs, ":path"))
@@ -270,9 +271,19 @@ func TestGCPVertexAIBatchList(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "batchPredictionJobs", headerValue(hdrs, ":path"))
 	})
-	t.Run("numeric after is rejected", func(t *testing.T) {
-		_, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil, &BatchesRequest{Model: "m", Query: "?after=123"}, false)
-		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+	t.Run("after that is not a list cursor is rejected", func(t *testing.T) {
+		// A batch id (e.g. from SDK auto-paging) or a raw page token is not a cursor.
+		for _, after := range []string{"123", "next-tok", gcpListCursorPrefix, gcpListCursorPrefix + "!!"} {
+			_, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil, &BatchesRequest{Model: "m", Query: "?after=" + after}, false)
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody, after)
+		}
+	})
+	t.Run("all-digit page token round-trips", func(t *testing.T) {
+		// An all-numeric page token must not be mistaken for a job id.
+		hdrs, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil,
+			&BatchesRequest{Model: "m", Query: "?after=" + encodeGCPListCursor("12345")}, false)
+		require.NoError(t, err)
+		require.Equal(t, "batchPredictionJobs?pageToken=12345", headerValue(hdrs, ":path"))
 	})
 	t.Run("malformed query", func(t *testing.T) {
 		_, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil, &BatchesRequest{Model: "m", Query: "?%zz"}, false)
@@ -294,7 +305,9 @@ func TestGCPVertexAIBatchList(t *testing.T) {
 		require.NoError(t, json.Unmarshal(body, &got))
 		require.Len(t, got.Data, 2)
 		require.Equal(t, "1", got.FirstID)
-		require.Equal(t, "next-tok", got.LastID)
+		token, ok := decodeGCPListCursor(got.LastID)
+		require.True(t, ok, "last_id is a list cursor")
+		require.Equal(t, "next-tok", token)
 		require.True(t, got.HasMore)
 	})
 	t.Run("last page", func(t *testing.T) {
@@ -362,6 +375,18 @@ func TestGCPVertexAIBatchCreate_LabelCapReservesEndpointLabel(t *testing.T) {
 	require.NoError(t, json.Unmarshal(body, &job))
 	require.Len(t, job.Labels, gcpMaxLabels, "within the Vertex AI label limit")
 	require.Equal(t, "embeddings", job.Labels[gcpEndpointLabel], "the endpoint label is never dropped")
+}
+
+func TestGCPListCursor(t *testing.T) {
+	for _, token := range []string{"next-tok", "12345", "a/b+c=", "\u00e9t\u00e9", strings.Repeat("x", 500)} {
+		cursor := encodeGCPListCursor(token)
+		require.True(t, strings.HasPrefix(cursor, gcpListCursorPrefix))
+		require.NotContains(t, cursor, "/", "a cursor is a safe single path segment")
+		require.NotContains(t, cursor, "%")
+		got, ok := decodeGCPListCursor(cursor)
+		require.True(t, ok)
+		require.Equal(t, token, got)
+	}
 }
 
 func TestDefaultGCSOutputPrefix(t *testing.T) {

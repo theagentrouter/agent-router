@@ -6,6 +6,7 @@
 package translator
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"maps"
@@ -42,6 +43,10 @@ const (
 	// which the job itself does not store. Label values cannot hold "/", so the endpoint is stored
 	// by its short name (see gcpEndpointLabelValues).
 	gcpEndpointLabel = "aigw-endpoint"
+	// gcpListCursorPrefix marks a list cursor minted from a Vertex AI page token. The token is
+	// base64url-encoded after it, so the cursor is a safe single path segment for any token value
+	// and is told apart from a batch id exactly rather than by its shape.
+	gcpListCursorPrefix = "pagetoken-"
 )
 
 // gcpEndpointLabelValues maps each batch endpoint Vertex AI supports to its endpoint label value.
@@ -265,11 +270,12 @@ func (t *openAIToGCPVertexAIBatchListTranslator) RequestBody(_ []byte, req *Batc
 		out.Set("pageSize", limit)
 	}
 	if after := in.Get("after"); after != "" {
-		if isGCPBatchJobID(after) {
+		token, ok := decodeGCPListCursor(after)
+		if !ok {
 			return nil, nil, fmt.Errorf("%w: for GCP Vertex AI batches, pass the list response's last_id as 'after'",
 				internalapi.ErrInvalidRequestBody)
 		}
-		out.Set("pageToken", after)
+		out.Set("pageToken", token)
 	}
 	path := gcpBatchPredictionJobsPath
 	if encoded := out.Encode(); encoded != "" {
@@ -308,7 +314,7 @@ func (t *openAIToGCPVertexAIBatchListTranslator) ResponseBody(_ map[string]strin
 	// the processor encrypts into a gateway batch id. A job id is not accepted as "after", so the
 	// last page has no last_id.
 	if resp.NextPageToken != "" {
-		list.LastID = resp.NextPageToken
+		list.LastID = encodeGCPListCursor(resp.NextPageToken)
 	}
 	mutatedBody, err = json.Marshal(list)
 	if err != nil {
@@ -446,14 +452,24 @@ func defaultGCSOutputPrefix(inputURI string) string {
 	return gcsURIScheme + rest + "/output/"
 }
 
-// isGCPBatchJobID reports whether s looks like a numeric Vertex AI job id rather than a page token.
-func isGCPBatchJobID(s string) bool {
-	for _, r := range s {
-		if r < '0' || r > '9' {
-			return false
-		}
+// encodeGCPListCursor turns a Vertex AI page token into a list cursor. Page tokens are opaque and
+// may contain characters such as "/", so the token is base64url-encoded.
+func encodeGCPListCursor(pageToken string) string {
+	return gcpListCursorPrefix + base64.RawURLEncoding.EncodeToString([]byte(pageToken))
+}
+
+// decodeGCPListCursor returns the Vertex AI page token of a list cursor, or false when after is
+// not a cursor minted by encodeGCPListCursor (for example a batch id).
+func decodeGCPListCursor(after string) (string, bool) {
+	encoded, ok := strings.CutPrefix(after, gcpListCursorPrefix)
+	if !ok || encoded == "" {
+		return "", false
 	}
-	return s != ""
+	token, err := base64.RawURLEncoding.DecodeString(encoded)
+	if err != nil || len(token) == 0 {
+		return "", false
+	}
+	return string(token), true
 }
 
 // parseGCPTime parses an RFC3339 Vertex AI timestamp into Unix seconds; "" yields 0.

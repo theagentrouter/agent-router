@@ -8,6 +8,7 @@
 package dataplane
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"testing"
@@ -177,7 +178,7 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 
 		// The next-page cursor is last_id: the encrypted Vertex AI page token.
 		cursor := gjson.GetBytes(listed, "last_id").String()
-		requireGCPBatchID(t, cursor, "page-token-2")
+		requireGCPBatchID(t, cursor, "pagetoken-"+base64.RawURLEncoding.EncodeToString([]byte("page-token-2")))
 		last := doBatchRequest(t, addr, &batchRequest{
 			method:       http.MethodGet,
 			path:         "/v1/batches?limit=2&after=" + cursor,
@@ -189,6 +190,25 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 		require.False(t, gjson.GetBytes(last, "has_more").Bool())
 		require.Equal(t, int64(0), gjson.GetBytes(last, "data.#").Int())
 		require.False(t, gjson.GetBytes(last, "last_id").Exists(), "the last page has no cursor")
+	})
+
+	t.Run("page token with slash and plus", func(t *testing.T) {
+		// Vertex AI page tokens are opaque base64 and can contain "/" and "+". The cursor must survive
+		// the gateway's single-path-segment check on native ids and round-trip exactly.
+		const token = "Cg8x/zQ+Mw=="
+		listed := doBatchRequest(t, addr, &batchRequest{
+			method: http.MethodGet, path: "/v1/batches?model=" + gcpBatchTestModel,
+			expHeaders: gcpBatchTestAuthHeader, expPath: gcpBatchTestJobsPath,
+			responseBody: `{"batchPredictionJobs":[],"nextPageToken":"` + token + `"}`,
+		}, http.StatusOK)
+		cursor := gjson.GetBytes(listed, "last_id").String()
+		require.NotEmpty(t, cursor)
+		doBatchRequest(t, addr, &batchRequest{
+			method: http.MethodGet, path: "/v1/batches?after=" + cursor,
+			expHeaders: gcpBatchTestAuthHeader, expPath: gcpBatchTestJobsPath,
+			expQuery:     "pageToken=Cg8x%2FzQ%2BMw%3D%3D",
+			responseBody: `{"batchPredictionJobs":[]}`,
+		}, http.StatusOK)
 	})
 
 	t.Run("cancel", func(t *testing.T) {
