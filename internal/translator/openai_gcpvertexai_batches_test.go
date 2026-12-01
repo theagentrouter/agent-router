@@ -47,13 +47,12 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 		wantBody string
 	}{
 		{
-			name: "chat completions with defaults",
+			name: "chat completions with defaults; metadata is not copied into labels",
 			body: `{"input_file_id":"gs://bkt/dir/in.jsonl","endpoint":"/v1/chat/completions","completion_window":"24h","model":"gemini-2.5-flash","metadata":{"Team":"ML Ops","1st":"x"}}`,
 			req:  BatchesRequest{Model: "gemini-2.5-flash"},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"publishers/google/models/gemini-2.5-flash",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/dir/in.jsonl"]}},
-				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/dir/output/"}},
-				"labels":{"team":"ml_ops","m_1st":"x"}}`,
+				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/dir/output/"}}}`,
 		},
 		{
 			name: "embeddings with vendor fields",
@@ -168,7 +167,7 @@ func TestGCPVertexAIBatch_ResponseBody(t *testing.T) {
 				"input_file_id":"gs://bkt/in.jsonl","completion_window":"24h","status":"completed",
 				"output_file_id":"gs://bkt/out/prediction-model-2025",
 				"created_at":1700000000,"in_progress_at":1700000010,"completed_at":1700000600,
-				"request_counts":{"total":11,"completed":8,"failed":2},"metadata":{"team":"ml"}}`, string(body))
+				"request_counts":{"total":11,"completed":8,"failed":2}}`, string(body))
 		})
 	}
 

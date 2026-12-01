@@ -167,10 +167,9 @@ func (t *openAIToGCPVertexAIBatchCreateTranslator) RequestBody(raw []byte, req *
 	if displayName == "" {
 		displayName = gcpBatchDefaultDisplayNamePrefix + strconv.FormatInt(gcpBatchNow().Unix(), 10)
 	}
+	// Labels come only from the explicit "labels" field. Batch metadata is not copied into them:
+	// Vertex AI label rules would alter it, and OpenAI returns metadata as stored.
 	labels := vendor.Labels
-	if labels == nil {
-		labels = params.Metadata
-	}
 
 	job := gcp.BatchPredictionJob{
 		DisplayName: displayName,
@@ -310,6 +309,7 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 		return nil, fmt.Errorf("missing name in Vertex AI batch prediction job")
 	}
 	model := strings.TrimPrefix(job.Model, gcpModelResourcePrefix)
+	// Job labels are not returned as metadata: they are Vertex AI labels, not batch metadata.
 	batch := &openai.Batch{
 		ID:               nativeID,
 		Object:           "batch",
@@ -317,7 +317,6 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 		Model:            model,
 		CompletionWindow: string(openai.BatchNewParamsCompletionWindow24h),
 		Status:           gcpJobStateToBatchStatus(job.State),
-		Metadata:         job.Labels,
 	}
 	if in := job.InputConfig; in != nil && in.GCSSource != nil && len(in.GCSSource.URIs) > 0 {
 		batch.InputFileID = in.GCSSource.URIs[0]

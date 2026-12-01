@@ -184,7 +184,10 @@ standard OpenAI fields:
 | `model`             | Yes      | Routes the request, and sets the Vertex AI model. Required because a `gs://` input carries no model. A backend `modelNameOverride` takes precedence. |
 | `output_uri_prefix` | No       | `gs://` prefix Vertex AI writes the results under. Defaults to an `output/` folder next to the input file.                                           |
 | `display_name`      | No       | The Vertex AI job display name. Defaults to `aigw-batch-<unix seconds>`.                                                                             |
-| `labels`            | No       | Vertex AI job labels. Defaults to `metadata`. Keys and values are lowercased, and characters Vertex AI does not allow become `_`.                    |
+| `labels`            | No       | Vertex AI job labels. Keys and values are lowercased, characters Vertex AI does not allow become `_`, and at most 64 are kept, by sorted key.        |
+
+Batch `metadata` is not stored on Vertex AI jobs and is not returned. It is not copied into
+`labels`, because Vertex AI label rules would change it; set `labels` explicitly instead.
 
 With an OpenAI SDK, send them through `extra_body`:
 
@@ -197,10 +200,10 @@ batch = client.batches.create(
     input_file_id="gs://my-bucket/batch/input.jsonl",
     endpoint="/v1/chat/completions",
     completion_window="24h",
-    metadata={"team": "ml"},
     extra_body={
         "model": "gemini-2.5-flash",
         "output_uri_prefix": "gs://my-bucket/batch/output/",
+        "labels": {"team": "ml"},
     },
 )
 batch = client.batches.retrieve(batch.id)

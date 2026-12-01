@@ -113,8 +113,7 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 				expPath:    gcpBatchTestJobsPath,
 				expBody: `{"displayName":"dp-test","model":"publishers/google/models/` + gcpBatchTestModel + `",` +
 					`"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["` + gcpBatchTestInputURI + `"]}},` +
-					`"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://test-bucket/out/"}},` +
-					`"labels":{"team":"ml"}}`,
+					`"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://test-bucket/out/"}}}`,
 				responseType: "gzip",
 				responseBody: gcpBatchJob(tc.nativeID, gcpBatchTestModel, "JOB_STATE_QUEUED", ""),
 			}, http.StatusOK)
@@ -124,6 +123,8 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 			require.Equal(t, gcpBatchTestInputURI, gjson.GetBytes(created, "input_file_id").String())
 			require.Equal(t, gcpBatchTestModel, gjson.GetBytes(created, "model").String())
 			require.Equal(t, int64(1735689600), gjson.GetBytes(created, "created_at").Int())
+			// Metadata is not copied into Vertex AI labels, so it is not returned altered.
+			require.False(t, gjson.GetBytes(created, "metadata").Exists())
 			require.NotContains(t, string(created), "projects/")
 			if tc.nativeID == "1001" {
 				batchID = gjson.GetBytes(created, "id").String()
