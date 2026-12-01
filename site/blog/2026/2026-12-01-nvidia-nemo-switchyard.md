@@ -52,6 +52,21 @@ The gateway is the right place for that decision:
 
 ## How it fits into Agent Router
 
+```mermaid
+%%{init: {"flowchart": {"wrappingWidth": 340}}}%%
+flowchart LR
+    A["<b>Agent</b><br/>asks for model: coding-auto"] --> E
+    subgraph E["Envoy proxy, already in your request path"]
+        direction TB
+        S["<b>Switchyard extension</b><br/>Built On Envoy module<br/>picks the model for this turn<br/>rewrites the model field"] --> R["<b>Agent Router</b><br/>routes to the chosen model<br/>credentials, limits, observability"]
+    end
+    E -->|"routine turn"| M1["<b>Efficient model</b>"]
+    E -->|"hard turn"| M2["<b>Capable model</b>"]
+```
+
+The routing decision happens inside the Envoy proxy that already carries the request. There's no
+extra hop, service or sidecar between your agent and Agent Router.
+
 Your clients ask for a virtual model, such as `coding-auto`. The Switchyard extension chooses the
 real model for that turn and rewrites the request's `model` field. From there, Agent Router routes
 the request exactly as if the client had asked for that model, so your existing backends,
