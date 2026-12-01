@@ -86,7 +86,7 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	input := extProcContainerInput{}
 	baseHash := base.extProcContainerHash(input)
 	require.NotEmpty(t, baseHash)
-	require.Equal(t, 25, reflect.TypeOf(extProcBuilder{}).NumField(),
+	require.Equal(t, 26, reflect.TypeOf(extProcBuilder{}).NumField(),
 		"update drift coverage when extProcBuilder fields change")
 
 	// Helper: mutate a copy of the builder, recompute, expect a different hash.
@@ -126,6 +126,11 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	assertDrifts("enableRedaction", func() *extProcBuilder {
 		b := newTestBuilder()
 		b.enableRedaction = true
+		return b
+	}())
+	assertDrifts("mcpMetricsToolNameAttribute", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.mcpMetricsToolNameAttribute = true
 		return b
 	}())
 	assertDrifts("maxRecvMsgSize", func() *extProcBuilder {
@@ -463,4 +468,12 @@ func TestExtProcBuilder_fileIDEncryption(t *testing.T) {
 
 	b.fileIDFallbackEncryptionSeed = ""
 	require.Equal(t, &filterapi.FileIDEncryption{Seed: "file-seed", Iterations: 100}, b.fileIDEncryption())
+}
+
+func TestBuildExtProcBaseArgs_MCPMetricsToolNameAttribute(t *testing.T) {
+	b := newTestBuilder()
+	require.NotContains(t, b.buildExtProcBaseArgs(true), "-mcpMetricsToolNameAttribute")
+
+	b.mcpMetricsToolNameAttribute = true
+	require.Contains(t, b.buildExtProcBaseArgs(true), "-mcpMetricsToolNameAttribute")
 }
