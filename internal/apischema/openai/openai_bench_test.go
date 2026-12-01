@@ -168,6 +168,38 @@ var (
 	}
 )
 
+func BenchmarkDecodeShortUserMessage(b *testing.B) {
+	const content = "How do I reset my password?"
+	for _, tc := range []struct {
+		label string
+		input string
+		name  string
+	}{
+		{"unnamed", `{"role":"user","content":"` + content + `"}`, ""},
+		{"named", `{"role":"user","name":"alex","content":"` + content + `"}`, "alex"},
+	} {
+		b.Run(tc.label, func(b *testing.B) {
+			data := []byte(tc.input)
+			var check ChatCompletionMessageParamUnion
+			if err := check.UnmarshalJSON(data); err != nil {
+				b.Fatal(err)
+			}
+			if user := check.OfUser; user == nil || user.Role != ChatMessageRoleUser || user.Name != tc.name || user.Content.Value != content {
+				b.Fatalf("unexpected decoded user message: %+v", user)
+			}
+
+			b.ReportAllocs()
+			b.SetBytes(int64(len(data)))
+			for b.Loop() {
+				var message ChatCompletionMessageParamUnion
+				if err := message.UnmarshalJSON(data); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkUnmarshalPromptUnion(b *testing.B) {
 	for _, tc := range promptUnionBenchmarkCases {
 		b.Run(tc.name, func(b *testing.B) {
