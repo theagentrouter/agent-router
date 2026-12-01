@@ -111,6 +111,24 @@ func newMergedBackendsTestServer(t *testing.T) *Server {
 	return s
 }
 
+// backendsOf returns the Backend identifier of each merged cluster.
+func backendsOf(clusters map[string]*mergedClusterUsage) map[string]string {
+	ret := make(map[string]string, len(clusters))
+	for name, c := range clusters {
+		ret[name] = c.backend
+	}
+	return ret
+}
+
+// routeNamesOf returns the names of the AIGatewayRoutes that reach the merged cluster.
+func routeNamesOf(c *mergedClusterUsage) []string {
+	var ret []string
+	for _, r := range c.aiGatewayRoutes {
+		ret = append(ret, r.Name)
+	}
+	return ret
+}
+
 func TestMergedBackendFromCluster(t *testing.T) {
 	for _, tc := range []struct {
 		name, cluster, exp string
@@ -155,7 +173,10 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", openai)
 		used, err := s.resolveMergedBackendClusters(t.Context(), newClusters(), routeConfigOf(routeA, routeB))
 		require.NoError(t, err)
-		require.Equal(t, map[string]string{openai: "ns/openai/0", anthropic: "ns/anthropic/0"}, used)
+		require.Equal(t, map[string]string{openai: "ns/openai/0", anthropic: "ns/anthropic/0"}, backendsOf(used))
+		require.ElementsMatch(t, []string{"A", "B"}, routeNamesOf(used[openai]))
+		require.Equal(t, []string{"A"}, routeNamesOf(used[anthropic]))
+		require.False(t, used[openai].sharedWithForeignRoute)
 		require.Equal(t, "ns/anthropic/0=ns/anthropic/route/A/rule/0/ref/1;ns/openai/0=ns/openai/route/A/rule/0/ref/0", mergedBackendNamesOf(routeA))
 		require.Equal(t, "ns/openai/0=ns/openai/route/B/rule/0/ref/0", mergedBackendNamesOf(routeB))
 	})
@@ -177,6 +198,16 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, used)
 		require.Empty(t, mergedBackendNamesOf(plain))
+	})
+
+	t.Run("a merged cluster shared with a route AI Gateway does not own is flagged", func(t *testing.T) {
+		s := newMergedBackendsTestServer(t)
+		routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", openai)
+		plain := withClusters(&routev3.Route{Name: "httproute/ns/plain/rule/0/match/0/*"}, openai)
+		used, err := s.resolveMergedBackendClusters(t.Context(), newClusters(), routeConfigOf(plain, routeB))
+		require.NoError(t, err)
+		require.True(t, used[openai].sharedWithForeignRoute)
+		require.Equal(t, []string{"B"}, routeNamesOf(used[openai]))
 	})
 
 	t.Run("merged cluster without a matching backendRef is claimed but left out of the index", func(t *testing.T) {
@@ -232,7 +263,7 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		route := aiRoute("httproute/ns/ports/rule/0/match/0/*", c443, c8443)
 		used, err := s.resolveMergedBackendClusters(t.Context(), clusters, routeConfigOf(route))
 		require.NoError(t, err)
-		require.Equal(t, map[string]string{c443: "ns/openai/443", c8443: "ns/openai/8443"}, used)
+		require.Equal(t, map[string]string{c443: "ns/openai/443", c8443: "ns/openai/8443"}, backendsOf(used))
 		require.Equal(t, "ns/openai/443=ns/openai-443/route/ports/rule/0/ref/0;ns/openai/8443=ns/openai-8443/route/ports/rule/0/ref/1",
 			mergedBackendNamesOf(route))
 	})

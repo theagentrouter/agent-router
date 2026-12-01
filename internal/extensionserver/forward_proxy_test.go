@@ -8,8 +8,10 @@ package extensionserver
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 
+	egextension "github.com/envoyproxy/gateway/proto/extension"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
@@ -341,4 +343,119 @@ func TestMaybeModifyCluster_forwardProxyInvalidAddress(t *testing.T) {
 	s := newServerWithForwardProxy(t, "missing-port") // not host:port.
 	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), nil)
 	require.ErrorContains(t, err, "forward proxy")
+}
+
+func TestMaybeWrapMergedClusterInForwardProxy(t *testing.T) {
+	// newServer creates the Gateways "gw-<addr>" with a GatewayConfig configuring that forward proxy,
+	// and "gw-none" with a GatewayConfig configuring none.
+	newServer := func(t *testing.T, addrs ...string) *Server {
+		c := newFakeClient()
+		for _, addr := range append(addrs, "none") {
+			name := "gw-" + strings.NewReplacer(".", "-", ":", "-").Replace(addr)
+			require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: name, Namespace: "default",
+					Annotations: map[string]string{gatewayConfigAnnotationKey: name},
+				},
+				Spec: gwapiv1.GatewaySpec{GatewayClassName: "eg"},
+			}))
+			gc := &aigv1b1.GatewayConfig{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}
+			if addr != "none" {
+				gc.Spec.ForwardProxy = &aigv1b1.GatewayConfigForwardProxy{Address: addr}
+			}
+			require.NoError(t, c.Create(t.Context(), gc))
+		}
+		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		require.NoError(t, err)
+		return s
+	}
+	routeOn := func(name, gateway string) *aigv1b1.AIGatewayRoute {
+		return &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec:       aigv1b1.AIGatewayRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: gwapiv1.ObjectName(gateway)}}},
+		}
+	}
+	mergedCluster := func(t *testing.T) *clusterv3.Cluster {
+		c := clusterWithTLSMatch(t, "api.openai.com")
+		c.Name = "backend/default/openai/443/http"
+		return c
+	}
+	requireWrapped := func(t *testing.T, c *clusterv3.Cluster, host string, port uint32) {
+		wrapper := unwrapHTTP11Proxy(t, c.TransportSocketMatches[0].TransportSocket)
+		requireProxyAddress(t, wrapper, host, port)
+		require.Equal(t, tlsTransportSocketName, wrapper.GetTransportSocket().GetName())
+	}
+	requireUnwrapped := func(t *testing.T, c *clusterv3.Cluster) {
+		require.Equal(t, tlsTransportSocketName, c.TransportSocketMatches[0].TransportSocket.Name)
+	}
+
+	t.Run("routes agreeing on the proxy wrap the cluster", func(t *testing.T) {
+		s := newServer(t, "proxy.corp:3128")
+		c := mergedCluster(t)
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{
+			aiGatewayRoutes: []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-proxy-corp-3128"), routeOn("b", "gw-proxy-corp-3128")},
+		}))
+		requireWrapped(t, c, "proxy.corp", 3128)
+	})
+	t.Run("no proxy leaves the cluster unwrapped", func(t *testing.T) {
+		s := newServer(t)
+		c := mergedCluster(t)
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{
+			aiGatewayRoutes: []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-none")}, sharedWithForeignRoute: true,
+		}))
+		requireUnwrapped(t, c)
+	})
+	t.Run("conflicting proxies leave the cluster unwrapped", func(t *testing.T) {
+		s := newServer(t, "proxy-a.corp:3128", "proxy-b.corp:3128")
+		c := mergedCluster(t)
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{
+			aiGatewayRoutes: []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-proxy-a-corp-3128"), routeOn("b", "gw-proxy-b-corp-3128")},
+		}))
+		requireUnwrapped(t, c)
+	})
+	t.Run("routes without a proxy do not stop the wrapping", func(t *testing.T) {
+		for name, usage := range map[string]*mergedClusterUsage{
+			"an AIGatewayRoute without a proxy": {
+				aiGatewayRoutes: []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-proxy-corp-3128"), routeOn("b", "gw-none")},
+			},
+			"a route AI Gateway does not own": {
+				aiGatewayRoutes:        []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-proxy-corp-3128")},
+				sharedWithForeignRoute: true,
+			},
+		} {
+			t.Run(name, func(t *testing.T) {
+				s := newServer(t, "proxy.corp:3128")
+				c := mergedCluster(t)
+				require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, usage))
+				requireWrapped(t, c, "proxy.corp", 3128)
+			})
+		}
+	})
+	t.Run("invalid address fails", func(t *testing.T) {
+		s := newServer(t, "proxy.corp")
+		c := mergedCluster(t)
+		require.ErrorContains(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{
+			aiGatewayRoutes: []*aigv1b1.AIGatewayRoute{routeOn("a", "gw-proxy-corp")},
+		}), `invalid forward proxy address "proxy.corp"`)
+	})
+}
+
+func TestPostTranslateModify_mergedClusterForwardProxy(t *testing.T) {
+	s := newServerWithForwardProxy(t, "proxy.corp:3128")
+	require.NoError(t, s.k8sClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "backend-a", Namespace: "default"},
+		Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+			Name: "openai", Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io")), Kind: ptr.To(gwapiv1.Kind("Backend")),
+		}},
+	}))
+	merged := clusterWithTLSMatch(t, "api.openai.com")
+	merged.Name = "backend/default/openai/0/http"
+	route := aiRoute("httproute/default/myroute/rule/0/match/0/*", merged.Name)
+
+	_, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
+		Clusters: []*clusterv3.Cluster{merged},
+		Routes:   routeConfigOf(route),
+	})
+	require.NoError(t, err)
+	requireProxyAddress(t, unwrapHTTP11Proxy(t, merged.TransportSocketMatches[0].TransportSocket), "proxy.corp", 3128)
 }
