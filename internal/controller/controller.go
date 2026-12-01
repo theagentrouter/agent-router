@@ -26,6 +26,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	clientgoscheme "k8s.io/client-go/kubernetes/scheme"
 	"k8s.io/client-go/rest"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
@@ -162,6 +163,7 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 		false, uuid.NewString, options, isKubernetes133OrLater(versionInfo, logger),
 		mgr.GetEventRecorder("envoy-ai-gateway-controller"))
 	if err = TypedControllerBuilderForCRD(mgr, &gwapiv1.Gateway{}).
+		Watches(&aigv1b1.AIGatewayRoute{}, handler.Funcs{UpdateFunc: enqueueRemovedAIGatewayRouteParents}).
 		WatchesRawSource(source.Channel(
 			gatewayEventChan,
 			&handler.EnqueueRequestForObject{},
@@ -492,6 +494,23 @@ func gatewayToGatewayConfigIndexFunc(o client.Object) []string {
 		return nil
 	}
 	return []string{configName}
+}
+
+// The route reconciler notifies current parents. Use the old route from the
+// update event to refresh gateways that no longer have this route.
+func enqueueRemovedAIGatewayRouteParents(_ context.Context, update event.UpdateEvent, queue workqueue.TypedRateLimitingInterface[ctrl.Request]) {
+	oldRoute := update.ObjectOld.(*aigv1b1.AIGatewayRoute)
+	newRoute := update.ObjectNew.(*aigv1b1.AIGatewayRoute)
+	for _, parent := range oldRoute.Spec.ParentRefs {
+		namespace := oldRoute.Namespace
+		if parent.Namespace != nil && *parent.Namespace != "" {
+			namespace = string(*parent.Namespace)
+		}
+		name := string(parent.Name)
+		if !parentRefsMatchGateway(newRoute.Namespace, newRoute.Spec.ParentRefs, name, namespace) {
+			queue.Add(ctrl.Request{NamespacedName: client.ObjectKey{Namespace: namespace, Name: name}})
+		}
+	}
 }
 
 func aiGatewayRouteToAttachedGatewayIndexFunc(o client.Object) []string {

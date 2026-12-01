@@ -20,6 +20,7 @@ import (
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
@@ -39,6 +40,7 @@ import (
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 	testsinternal "github.com/envoyproxy/ai-gateway/tests/internal"
@@ -58,6 +60,7 @@ func TestStartControllers(t *testing.T) {
 	c, cfg, _ := testsinternal.NewEnvTest(t)
 	opts := controller.Options{
 		ExtProcImage:           "envoyproxy/ai-gateway-extproc:foo",
+		EnvoyGatewayNamespace:  "default",
 		EnableLeaderElection:   false,
 		DisableMutatingWebhook: true,
 		RootPrefix:             "/root-prefix",
@@ -192,6 +195,100 @@ func TestStartControllers(t *testing.T) {
 			}, 30*time.Second, 200*time.Millisecond)
 		})
 	}
+
+	t.Run("move AIGatewayRoute between gateways", func(t *testing.T) {
+		testAIGatewayRouteMove(t, c)
+	})
+}
+
+func testAIGatewayRouteMove(t *testing.T, c client.Client) {
+	const ns = "default"
+	ctx := t.Context()
+	metadata := func(name string) metav1.ObjectMeta { return metav1.ObjectMeta{Namespace: ns, Name: name} }
+	require.NoError(t, c.Create(ctx, &corev1.ServiceAccount{ObjectMeta: metadata("route-move")}))
+	for _, name := range []string{"gateway-a", "gateway-b"} {
+		// A labeled pod tells the Gateway controller where to publish its filter config.
+		pod := &corev1.Pod{ObjectMeta: metadata(name), Spec: corev1.PodSpec{
+			ServiceAccountName: "route-move",
+			Containers:         []corev1.Container{{Name: "envoy", Image: "envoy:test"}},
+		}}
+		pod.Labels = map[string]string{"gateway.envoyproxy.io/owning-gateway-name": name, "gateway.envoyproxy.io/owning-gateway-namespace": ns}
+		require.NoError(t, c.Create(ctx, pod))
+		require.NoError(t, c.Create(ctx, &gwapiv1.Gateway{ObjectMeta: metadata(name), Spec: gwapiv1.GatewaySpec{
+			GatewayClassName: "envoy",
+			Listeners:        []gwapiv1.Listener{{Name: "http", Protocol: gwapiv1.HTTPProtocolType, Port: 80}},
+		}}))
+	}
+	for _, route := range []struct{ name, parent string }{
+		{"resident-a", "gateway-a"}, {"resident-b", "gateway-b"}, {"traveler", "gateway-a"},
+	} {
+		require.NoError(t, c.Create(ctx, &egv1a1.Backend{ObjectMeta: metadata(route.name), Spec: egv1a1.BackendSpec{
+			Endpoints: []egv1a1.BackendEndpoint{{IP: &egv1a1.IPEndpoint{Address: "192.0.2.1", Port: 8080}}},
+		}}))
+		require.NoError(t, c.Create(ctx, &aigv1b1.AIServiceBackend{ObjectMeta: metadata(route.name), Spec: aigv1b1.AIServiceBackendSpec{
+			APISchema:  defaultSchema,
+			BackendRef: gwapiv1.BackendObjectReference{Name: gwapiv1.ObjectName(route.name), Kind: ptr.To(gwapiv1.Kind("Backend")), Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io"))},
+		}}))
+		require.NoError(t, c.Create(ctx, &aigv1b1.AIGatewayRoute{ObjectMeta: metadata(route.name), Spec: aigv1b1.AIGatewayRouteSpec{
+			ParentRefs: []gwapiv1.ParentReference{{Name: gwapiv1.ObjectName(route.parent)}},
+			Rules: []aigv1b1.AIGatewayRouteRule{{
+				Matches: []aigv1b1.AIGatewayRouteRuleMatch{{Headers: []gwapiv1.HTTPHeaderMatch{
+					{Name: internalapi.ModelNameHeaderKeyDefault, Value: "model-" + route.name},
+				}}},
+				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: route.name}},
+			}},
+		}}))
+	}
+
+	requirePublished := func(gateway string, wantBackends, wantModels []string) {
+		t.Helper()
+		require.EventuallyWithT(t, func(check *assert.CollectT) {
+			readSecret := func(name, key string) ([]byte, error) {
+				var secret corev1.Secret
+				err := c.Get(ctx, client.ObjectKey{Namespace: ns, Name: name}, &secret)
+				return secret.Data[key], err
+			}
+			raw, err := readSecret(controller.FilterConfigBundleIndexSecretName(gateway, ns), controller.FilterConfigBundleIndexKey)
+			require.NoError(check, err)
+			index, err := filterapi.UnmarshalConfigBundleIndex(raw)
+			require.NoError(check, err)
+			cfg, err := filterapi.ReassembleBundleConfig(index, func(part filterapi.ConfigBundlePart) ([]byte, error) {
+				return readSecret(part.Name, controller.FilterConfigBundlePartKey)
+			})
+			require.NoError(check, err)
+			var backends, models []string
+			for _, backend := range cfg.Backends {
+				backends = append(backends, backend.AIServiceBackendName)
+			}
+			for _, model := range cfg.Models {
+				models = append(models, model.Name)
+			}
+			assert.ElementsMatch(check, wantBackends, backends, "%s published backends", gateway)
+			assert.ElementsMatch(check, wantModels, models, "%s published models", gateway)
+		}, 30*time.Second, 200*time.Millisecond)
+	}
+	requirePublished("gateway-a", []string{"default/resident-a", "default/traveler"}, []string{"model-resident-a", "model-traveler"})
+	requirePublished("gateway-b", []string{"default/resident-b"}, []string{"model-resident-b"})
+
+	var traveler aigv1b1.AIGatewayRoute
+	require.NoError(t, c.Get(ctx, client.ObjectKey{Namespace: ns, Name: "traveler"}, &traveler))
+	before := traveler.DeepCopy()
+	traveler.Spec.ParentRefs[0].Name = "gateway-b"
+	require.NoError(t, c.Patch(ctx, &traveler, client.MergeFrom(before)))
+
+	requirePublished("gateway-b", []string{"default/resident-b", "default/traveler"}, []string{"model-resident-b", "model-traveler"})
+	requirePublished("gateway-a", []string{"default/resident-a"}, []string{"model-resident-a"})
+
+	// Detach the route completely after both gateways have published the move.
+	detached := &aigv1b1.AIGatewayRoute{ObjectMeta: metadata("traveler")}
+	require.NoError(t, c.Patch(ctx, detached, client.RawPatch(types.JSONPatchType, []byte(`[
+		{"op":"test","path":"/spec/parentRefs/0/name","value":"gateway-b"},
+		{"op":"remove","path":"/spec/parentRefs"}
+	]`))))
+	require.Equal(t, traveler.UID, detached.UID)
+	require.Nil(t, detached.Spec.ParentRefs)
+	requirePublished("gateway-b", []string{"default/resident-b"}, []string{"model-resident-b"})
+	requirePublished("gateway-a", []string{"default/resident-a"}, []string{"model-resident-a"})
 }
 
 func TestNamespaceScopedCache(t *testing.T) {
