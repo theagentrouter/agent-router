@@ -15,6 +15,7 @@ export type Provider = {
 
 export const providers: Provider[] = [
   { name: 'Anthropic', logoUrl: '/img/providers/anthropic.svg', status: 'supported' },
+  { name: 'AssetFeed', logoUrl: '/img/providers/assetfeed.svg', status: 'supported' },
   { name: 'AWS Bedrock', logoUrl: '/img/providers/aws-bedrock.svg', status: 'supported' },
   { name: 'Azure OpenAI', logoUrl: '/img/providers/azure-openai.svg', status: 'supported' },
   { name: 'BitDeer', logoUrl: '/img/providers/bitdeer.svg', status: 'supported' },
