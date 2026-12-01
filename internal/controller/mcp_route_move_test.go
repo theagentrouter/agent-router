@@ -97,7 +97,7 @@ func testMCPRouteMove(t *testing.T, deleteHTTPRoute bool) {
 		},
 	}
 	require.NoError(t, c.Create(ctx, route))
-	req := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+	routeRequest := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(route)}
 
 	// Reproduce Deployment replacement in the fake API only for templates the
 	// gateway reconciler actually patches. Admit each new pod with the real mutator.
@@ -127,7 +127,7 @@ func testMCPRouteMove(t *testing.T, deleteHTTPRoute bool) {
 	}
 	reconcileRoute := func() map[string]int {
 		t.Helper()
-		_, err := routes.Reconcile(ctx, req)
+		_, err := routes.Reconcile(ctx, routeRequest)
 		require.NoError(t, err)
 		for len(events) != 0 {
 			gatewayQueue.Add(ctrl.Request{NamespacedName: client.ObjectKeyFromObject((<-events).Object)})
@@ -156,7 +156,7 @@ func testMCPRouteMove(t *testing.T, deleteHTTPRoute bool) {
 		var published []string
 		if config.MCPConfig != nil {
 			for _, r := range config.MCPConfig.Routes {
-				published = append(published, string(r.Name))
+				published = append(published, r.Name)
 			}
 		}
 		if wantMCP {
@@ -177,7 +177,7 @@ func testMCPRouteMove(t *testing.T, deleteHTTPRoute bool) {
 		require.NoError(t, c.Delete(ctx, child))
 		require.True(t, apierrors.IsNotFound(c.Get(ctx, childKey, child)))
 	}
-	require.NoError(t, c.Get(ctx, req.NamespacedName, route))
+	require.NoError(t, c.Get(ctx, routeRequest.NamespacedName, route))
 	oldRoute := route.DeepCopy()
 	route.Spec.ParentRefs = parents[1:]
 	require.NoError(t, c.Update(ctx, route))
