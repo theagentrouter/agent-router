@@ -490,7 +490,11 @@ func (c *ChatCompletionMessageParamUnion) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		// Sonic can leave either string backed by the entire user-message JSON.
-		userMessage.Role = strings.Clone(userMessage.Role)
+		if userMessage.Role == ChatMessageRoleUser {
+			userMessage.Role = ChatMessageRoleUser
+		} else {
+			userMessage.Role = strings.Clone(userMessage.Role)
+		}
 		userMessage.Name = strings.Clone(userMessage.Name)
 		c.OfUser = &userMessage
 	case ChatMessageRoleAssistant:
