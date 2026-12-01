@@ -10,7 +10,6 @@ import (
 	"cmp"
 	"fmt"
 	"io"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -18,6 +17,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
@@ -141,6 +141,41 @@ func (a *anthropicToAWSAnthropicTranslator) SetHeaderValueFilter(name, mode stri
 	a.betaFilterSet = true
 }
 
+// ResponseError implements [AnthropicMessagesTranslator.ResponseError].
+//
+// Bedrock rejects a Messages request with its own JSON error body ({"message": ...}), which the embedded passthrough
+// translator would hand to the client as is. A JSON body that already is an Anthropic error envelope passes
+// through; any other JSON body is wrapped in one, using Bedrock's message when it has one and the raw body
+// otherwise. Non-JSON bodies are handled by the embedded translator.
+func (a *anthropicToAWSAnthropicTranslator) ResponseError(respHeaders map[string]string, body io.Reader) (
+	newHeaders []internalapi.Header, mutatedBody []byte, err error,
+) {
+	if !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
+		return a.anthropicToAnthropicTranslator.ResponseError(respHeaders, body)
+	}
+	return bedrockJSONErrorToAnthropic(respHeaders[statusHeaderName], body)
+}
+
+// bedrockJSONErrorToAnthropic wraps a Bedrock JSON error body in an Anthropic error envelope. A body that already is
+// one passes through untouched.
+func bedrockJSONErrorToAnthropic(statusCode string, body io.Reader) (newHeaders []internalapi.Header, mutatedBody []byte, err error) {
+	buf, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read error body: %w", err)
+	}
+	var anthropicError anthropicschema.ErrorResponse
+	if json.Unmarshal(buf, &anthropicError) == nil && anthropicError.Type == "error" &&
+		(anthropicError.Error.Type != "" || anthropicError.Error.Message != "") {
+		return nil, nil, nil
+	}
+	message := string(buf)
+	var bedrockError awsbedrock.BedrockException
+	if json.Unmarshal(buf, &bedrockError) == nil && bedrockError.Message != "" {
+		message = bedrockError.Message
+	}
+	return anthropicErrorResponse(statusCode, message)
+}
+
 // ResponseHeaders implements [AnthropicMessagesTranslator.ResponseHeaders].
 func (a *anthropicToAWSAnthropicTranslator) ResponseHeaders(headers map[string]string) (
 	newHeaders []internalapi.Header, err error,
@@ -206,7 +241,10 @@ func (a *anthropicToAWSAnthropicTranslator) RequestBody(rawBody []byte, body *an
 	// URL encode the model ID for the path to handle ARNs with special characters.
 	// AWS Bedrock model IDs can be simple names (e.g., "anthropic.claude-3-5-sonnet-20241022-v2:0")
 	// or full ARNs which may contain special characters.
-	encodedModelID := url.PathEscape(a.requestModel)
+	encodedModelID, err := modelPathSegment(a.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
 	path := fmt.Sprintf(pathTemplate, encodedModelID)
 
 	newHeaders = []internalapi.Header{{pathHeaderName, path}, {contentLengthHeaderName, strconv.Itoa(len(newBody))}}

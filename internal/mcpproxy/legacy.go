@@ -39,6 +39,7 @@ var (
 	errBackendNotFound      = errors.New("backend not found")
 	errInvalidToolName      = errors.New("invalid tool name")
 	errInvalidPromptName    = errors.New("invalid prompt name")
+	errInvalidResourceURI   = errors.New("invalid resource URI")
 	errBackendResponseError = errors.New("one or more backends returned an error response")
 )
 
@@ -230,7 +231,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		if s == nil {
 			errType = metrics.MCPErrorInvalidSessionID
 			err = errors.New("missing session ID")
-			onErrorResponse(w, http.StatusBadRequest, "missing session ID")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "missing session ID")
 			return
 		}
 		if doNotForwardResponseToBackends(msg) {
@@ -253,7 +254,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		if s == nil && msg.Method != "initialize" {
 			errType = metrics.MCPErrorInvalidSessionID
 			err = errors.New("missing session ID")
-			onErrorResponse(w, http.StatusBadRequest, "missing session ID")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "missing session ID")
 			return
 		}
 
@@ -263,7 +264,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			err = m.handleNotificationsRootsListChanged(ctx, s, w, msg, params, span)
@@ -272,7 +273,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleCompletionComplete(ctx, s, w, msg, params.(*mcp.CompleteParams), span)
@@ -282,7 +283,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			m.metrics.RecordProgress(ctx, params)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleClientToServerNotificationsProgress(ctx, s, w, msg, params.(*mcp.ProgressNotificationParams), span)
@@ -293,7 +294,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
 				m.l.Error("Failed to unmarshal initialize params", slog.String("error", err.Error()))
-				onErrorResponse(w, http.StatusBadRequest, "invalid initialize params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid initialize params")
 				return
 			}
 			// The Envoy frontend listener’s HTTPRouteFilter adds the route name header.
@@ -302,7 +303,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			if route == "" {
 				errType = metrics.MCPErrorInternal
 				m.l.Error("cannot find route header in the downstream request")
-				onErrorResponse(w, http.StatusInternalServerError, "missing route header")
+				onLegacyErrorResponse(w, http.StatusInternalServerError, "missing route header")
 				return
 			}
 			err = m.handleInitializeRequest(ctx, w, msg, params.(*mcp.InitializeParams), route, extractSubject(r), span, startAt)
@@ -323,7 +324,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
 				m.l.Error("Failed to unmarshal set logging level params", slog.String("error", err.Error()))
-				onErrorResponse(w, http.StatusBadRequest, "invalid set logging level params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid set logging level params")
 				return
 			}
 			err = m.handleSetLoggingLevel(ctx, s, w, msg, params.(*mcp.SetLoggingLevelParams), span)
@@ -335,7 +336,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			err = m.handlePromptListRequest(ctx, s, w, msg, params.(*mcp.ListPromptsParams), span)
@@ -344,7 +345,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handlePromptGetRequest(ctx, s, w, msg, params.(*mcp.GetPromptParams))
@@ -354,7 +355,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
 				m.l.Error("Failed to unmarshal params", slog.String("method", msg.Method), slog.String("error", err.Error()))
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleToolCallRequest(ctx, s, w, msg, params.(*mcp.CallToolParams), span, r)
@@ -363,7 +364,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			err = m.handleToolsListRequest(ctx, s, w, msg, params.(*mcp.ListToolsParams), span)
@@ -372,7 +373,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			err = m.handleResourceListRequest(ctx, s, w, msg, params.(*mcp.ListResourcesParams), span)
@@ -381,7 +382,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleResourceReadRequest(ctx, s, w, msg, params.(*mcp.ReadResourceParams))
@@ -390,7 +391,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			err = m.handleResourcesTemplatesListRequest(ctx, s, w, msg, params.(*mcp.ListResourceTemplatesParams), span)
@@ -399,7 +400,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleResourcesSubscribeRequest(ctx, s, w, msg, params.(*mcp.SubscribeParams), span)
@@ -408,7 +409,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
 				errType = metrics.MCPErrorInvalidParam
-				onErrorResponse(w, http.StatusBadRequest, "invalid params")
+				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
 			}
 			result, err = m.handleResourcesUnsubscribeRequest(ctx, s, w, msg, params.(*mcp.UnsubscribeParams), span)
@@ -424,14 +425,14 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		default:
 			errType = metrics.MCPErrorUnsupportedMethod
 			err = fmt.Errorf("unsupported method: %s", msg.Method)
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("unsupported method: %s", msg.Method))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("unsupported method: %s", msg.Method))
 			return
 		}
 		errType = errorType(err)
 	default:
 		errType = metrics.MCPErrorUnsupportedResponse
 		err = errors.New("unsupported JSON-RPC message type")
-		onErrorResponse(w, http.StatusBadRequest, "unsupported JSON-RPC message type")
+		onLegacyErrorResponse(w, http.StatusBadRequest, "unsupported JSON-RPC message type")
 	}
 }
 
@@ -458,7 +459,9 @@ func errorType(err error) metrics.MCPErrorType {
 	}
 
 	// Check for specific error types
-	if errors.Is(err, errBackendNotFound) || errors.Is(err, errSessionNotFound) || errors.Is(err, errInvalidToolName) || errors.Is(err, errInvalidPromptName) {
+	if errors.Is(err, errBackendNotFound) || errors.Is(err, errSessionNotFound) ||
+		errors.Is(err, errInvalidToolName) || errors.Is(err, errInvalidPromptName) ||
+		errors.Is(err, errInvalidResourceURI) {
 		return metrics.MCPErrorInvalidParam
 	}
 	var toolCallValidaitonError *errToolCall
@@ -494,9 +497,9 @@ func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.
 		m.l.Error("failed to create new session", slog.String("error", err.Error()))
 		if errors.Is(err, errNoMatchingBackendSelector) {
 			// This is an authorization decision, not a system failure.
-			onErrorResponse(w, http.StatusForbidden, "access denied")
+			onLegacyErrorResponse(w, http.StatusForbidden, "access denied")
 		} else {
-			onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
+			onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
 		}
 		return err
 	}
@@ -515,7 +518,7 @@ func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.
 	marshal, err := json.Marshal(result)
 	if err != nil {
 		m.l.Error("failed to create new session", slog.String("error", err.Error()))
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
 		return err
 	}
 
@@ -526,7 +529,7 @@ func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.
 	})
 	if err != nil {
 		m.l.Error("failed to create new session", slog.String("error", err.Error()))
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
 		return err
 	}
 	if m.l.Enabled(ctx, slog.LevelDebug) {
@@ -547,14 +550,14 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 	clientToServer, ok := res.ID.Raw().(string)
 	// We should've modified the server->client request ID to include the backend name.
 	if !ok {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid response ID type: %v", res.ID.Raw()))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid response ID type: %v", res.ID.Raw()))
 		return handlerResult{}, errors.New("invalid response ID type")
 	}
 	// TODO: we might want to encrypt/sign the ID to prevent tampering just like session in maybeServerToClientRequestModify.
 	//		If we do that, we need to decrypt/verify it here.
 	parts := strings.Split(clientToServer, nameSeparator)
 	if len(parts) != 3 {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid response ID format: %s", clientToServer))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid response ID format: %s", clientToServer))
 		return handlerResult{}, errors.New("invalid response ID format")
 	}
 	originalIDRaw := parts[0]
@@ -566,12 +569,12 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 	case "i": // ID is an int64 encoded as bytes.
 		i64, err := strconv.ParseInt(originalIDRaw, 10, 64)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w", err)
 		}
 		id, err = jsonrpc.MakeID(float64(i64))
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w", err)
 		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
@@ -580,16 +583,16 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 	case "f": // ID is a float64 encoded as bytes.
 		b, err := hex.DecodeString(originalIDRaw)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w: %s", err, originalIDRaw)
 		}
 		if len(b) != 8 {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: float64 ID requires 8 bytes, got %d", len(b))
 		}
 		id, err = jsonrpc.MakeID(math.Float64frombits(binary.LittleEndian.Uint64(b)))
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w", err)
 		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
@@ -598,26 +601,26 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 	case "s": // ID is a string encoded as base64.
 		decoded, err := base64.StdEncoding.DecodeString(originalIDRaw)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w: %s", err, originalIDRaw)
 		}
 		id, err = jsonrpc.MakeID(string(decoded))
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
+			onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID format")
 			return result, fmt.Errorf("invalid response ID format: %w", err)
 		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
 			m.l.Debug("Parsed string ID", slog.String("id", originalIDRaw), slog.Any("jsonrpc_id", id))
 		}
 	default:
-		onErrorResponse(w, http.StatusBadRequest, "invalid response ID type identifier")
+		onLegacyErrorResponse(w, http.StatusBadRequest, "invalid response ID type identifier")
 		return result, fmt.Errorf("invalid response ID type identifier: %s", typeIdentifier)
 	}
 	res.ID = id
 
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s", errBackendNotFound, backendName)
 	}
 
@@ -625,12 +628,12 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 	resp, err := m.invokeJSONRPCRequest(ctx, s.route, backend, cse, res, nil)
 	if err != nil {
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to send: %v", err))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to send: %v", err))
 		return result, err
 	}
 	defer func() {
@@ -657,7 +660,7 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 		var err error
 		backendName, toolName, err = upstreamResourceName(p.Name)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name %s: %v", p.Name, err))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name %s: %v", p.Name, err))
 			return handlerResult{}, err
 		}
 	}
@@ -666,7 +669,7 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s", errBackendNotFound, backendName)
 	}
 
@@ -674,13 +677,13 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 	route := m.routes[s.route]
 	if route == nil {
 		// This should never happen as the route must have been validated when the session is created.
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("route not found: %s", s.route))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("route not found: %s", s.route))
 		return result, fmt.Errorf("route not found: %s", s.route)
 	}
 
 	selector := route.toolSelectors[backendName]
 	if selector != nil && !selector.allows(toolName) {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name: %s", toolName))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name: %s", toolName))
 		return result, fmt.Errorf("%w: %s", errInvalidToolName, toolName)
 	}
 
@@ -701,21 +704,9 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 			Params:     p,
 		})
 		if !allowed {
-			// Specify the minimum required scopes in the WWW-Authenticate header.
-			// Reference: https://mcp.mintlify.app/specification/2025-11-25/basic/authorization#runtime-insufficient-scope-errors
-			if len(requiredScopes) > 0 {
-				// The resource_metadata URL is derived from this request so that it points at
-				// the host the client actually reached, whatever hostname or port that is.
-				var metadataURL string
-				if route.prm != nil {
-					metadataURL = resourceMetadataURL(r, route.prm, externalPath(r))
-				}
-				if challenge := buildInsufficientScopeHeader(requiredScopes, metadataURL); challenge != "" {
-					w.Header().Set("WWW-Authenticate", challenge)
-				}
-			}
-			onErrorResponse(w, http.StatusForbidden, "access denied")
-			return result, fmt.Errorf("authorization failed")
+			m.setInsufficientScopeChallenge(w, r, route, requiredScopes)
+			onLegacyErrorResponse(w, http.StatusForbidden, "access denied")
+			return result, errAuthorizationDenied
 		}
 	}
 
@@ -723,7 +714,7 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 
@@ -766,7 +757,7 @@ func (m *mcpRequestContext) proxyResponseBody(ctx context.Context, s *session, w
 				body, _ = jsonrpc.EncodeMessage(msg)
 			case *jsonrpc.Response:
 				if req != nil {
-					if err = m.maybeResponseModify(ctx, req, msg, backend.Name); err != nil {
+					if err = m.maybeResponseModify(ctx, s, req, msg, backend.Name); err != nil {
 						m.l.Error("failed to modify response", slog.String("error", err.Error()))
 						return err
 					}
@@ -838,7 +829,7 @@ func (m *mcpRequestContext) proxyResponseBody(ctx context.Context, s *session, w
 				case *jsonrpc.Response:
 					// Correct the ID to match the original request if possible.
 					if req != nil {
-						if err = m.maybeResponseModify(ctx, req, msg, backend.Name); err != nil {
+						if err = m.maybeResponseModify(ctx, s, req, msg, backend.Name); err != nil {
 							m.l.Error("failed to modify response", slog.String("error", err.Error()))
 							continue
 						}
@@ -907,34 +898,31 @@ func (m *mcpRequestContext) maybeUpdateProgressTokenMetadata(ctx context.Context
 }
 
 // maybeResponseModify modifies the client->server response to include the backend name where needed.
-func (m *mcpRequestContext) maybeResponseModify(_ context.Context, req *jsonrpc.Request, msg *jsonrpc.Response, backend filterapi.MCPBackendName) error {
+// URI rewriting uses the same raw-JSON helpers as the modern path so unknown
+// fields on tools/call, prompts/get, and resources/read results are preserved.
+//
+// s is the client session the request belongs to; it may be nil, in which case no route-specific
+// rewriting (such as forcing private caching on authorized routes) is applied.
+func (m *mcpRequestContext) maybeResponseModify(_ context.Context, s *session, req *jsonrpc.Request, msg *jsonrpc.Response, backend filterapi.MCPBackendName) error {
 	if msg.Result == nil {
 		return nil
 	}
 	switch req.Method {
 	case "resources/read":
-		result := &mcp.ReadResourceResult{Contents: []*mcp.ResourceContents{}}
-		if err := json.Unmarshal(msg.Result, result); err != nil {
-			return fmt.Errorf("failed to unmarshal resources/read result: %w", err)
+		var route *mcpProxyConfigRoute
+		if s != nil {
+			route = m.routes[s.route]
 		}
-		for _, res := range result.Contents {
-			res.URI = downstreamResourceURI(res.URI, backend)
+		if rewritten, ok := rewriteResourcesReadResult(json.RawMessage(msg.Result), backend, routeHasAuthorization(route)); ok {
+			msg.Result = []byte(rewritten)
 		}
-		// Older backends omit caching hints, which would otherwise be re-encoded as an invalid empty
-		// cacheScope. Read results can be user-specific, so a missing scope defaults to private.
-		if result.CacheScope == "" {
-			result.CacheScope = "private"
-		}
-		msg.Result, _ = json.Marshal(result) // Already decoded result, so ignore error.
 	case "tools/call":
-		result := &mcp.CallToolResult{}
-		if err := json.Unmarshal(msg.Result, result); err != nil {
-			// Non-standard result shape: pass through unchanged since the backend owns this payload.
-			m.l.Debug("tools/call result is not a standard CallToolResult, skipping URI rewrite", slog.String("error", err.Error()))
-			return nil
+		if rewritten, ok := rewriteToolsCallResult(json.RawMessage(msg.Result), backend); ok {
+			msg.Result = []byte(rewritten)
 		}
-		if rewriteToolResultURIs(result, backend) {
-			msg.Result, _ = json.Marshal(result) // Already decoded result, so ignore error.
+	case "prompts/get":
+		if rewritten, ok := rewritePromptsGetResult(json.RawMessage(msg.Result), backend); ok {
+			msg.Result = []byte(rewritten)
 		}
 	}
 	return nil
@@ -1076,20 +1064,23 @@ func (m *mcpRequestContext) recordResponse(ctx context.Context, rawMsg jsonrpc.M
 func (m *mcpRequestContext) handleResourceReadRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ReadResourceParams) (handlerResult, error) {
 	backendName, resourceName, err := upstreamResourceURI(p.URI)
 	if err != nil {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", p.URI, err))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", p.URI, err))
 		return handlerResult{}, err
 	}
 	result := handlerResult{backendName: backendName}
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s in resource name %s", errBackendNotFound, backendName, p.URI)
+	}
+	if !m.authorizeBackendMethod(w, s, req.Method, backendName, p) {
+		return result, errAuthorizationDenied
 	}
 	sess := s.getCompositeSessionEntry(backendName)
 	if sess == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 	// Send the request to the MCP backend listener.
@@ -1129,20 +1120,23 @@ func (m *mcpRequestContext) handleResourcesSubscriptionRequest(ctx context.Conte
 	}
 	backendName, resourceName, err := upstreamResourceURI(uri)
 	if err != nil {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", uri, err))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", uri, err))
 		return handlerResult{}, err
 	}
 	result := handlerResult{backendName: backendName}
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s in resource name %s", errBackendNotFound, backendName, uri)
+	}
+	if !m.authorizeBackendMethod(w, s, req.Method, backendName, p) {
+		return result, errAuthorizationDenied
 	}
 	cse := s.getCompositeSessionEntry(backendName)
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 
@@ -1169,6 +1163,19 @@ func (m *mcpRequestContext) handleResourcesSubscriptionRequest(ctx context.Conte
 	}
 	req.Params = param
 	return result, m.invokeAndProxyResponse(ctx, s, w, backend, cse, req, p, nil)
+}
+
+// authorizeBackendMethod evaluates the session route's authorization policy for a non-tool MCP
+// method addressed to a single backend (resources/read, resources/subscribe, prompts/get,
+// completion/complete, ...). On denial it writes the 403 response and returns false.
+func (m *mcpRequestContext) authorizeBackendMethod(w http.ResponseWriter, s *session, method string, backendName filterapi.MCPBackendName, params mcp.Params) bool {
+	route := m.routes[s.route]
+	allowed, requiredScopes := m.authorizeMethod(route, method, backendName, params)
+	if !allowed {
+		m.setInsufficientScopeChallenge(w, m.httpRequest, route, requiredScopes)
+		onLegacyErrorResponse(w, http.StatusForbidden, "access denied")
+	}
+	return allowed
 }
 
 var emptyJSONRPCMessage = []byte(`{}`)
@@ -1216,24 +1223,27 @@ func (m *mcpRequestContext) promptAllowed(routeName filterapi.MCPRouteName, back
 func (m *mcpRequestContext) handlePromptGetRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.GetPromptParams) (handlerResult, error) {
 	backendName, promptName, err := m.resolvePromptBackend(s.route, p.Name)
 	if err != nil {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name %s: %v", p.Name, err))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name %s: %v", p.Name, err))
 		return handlerResult{}, err
 	}
 	result := handlerResult{backendName: backendName}
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s in prompt name %s", errBackendNotFound, backendName, p.Name)
 	}
 	if !m.promptAllowed(s.route, backendName, promptName) {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name: %s", p.Name))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name: %s", p.Name))
 		return result, fmt.Errorf("%w: %s", errInvalidPromptName, p.Name)
+	}
+	if !m.authorizeBackendMethod(w, s, req.Method, backendName, p) {
+		return result, errAuthorizationDenied
 	}
 	cse := s.getCompositeSessionEntry(backendName)
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 	// Send the request to the MCP backend listener.
@@ -1257,6 +1267,15 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 		// promptName is the client-facing prompt name, kept for error messages.
 		promptName string
 	)
+	if param.Ref == nil {
+		onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params: missing ref")
+		return handlerResult{}, errors.New("invalid params: missing completion ref")
+	}
+	// Authorization sees the params as sent by the client, before the backend prefix is
+	// stripped below, consistent with tools/call, resources/read and prompts/get.
+	authzParams := *param
+	authzRef := *param.Ref
+	authzParams.Ref = &authzRef
 	switch param.Ref.Type {
 	case "ref/prompt":
 		promptName = param.Ref.Name
@@ -1265,7 +1284,7 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 		backendName, param.Ref.URI, err = upstreamResourceURI(param.Ref.URI)
 	}
 	if err != nil {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", cmp.Or(param.Ref.Name, param.Ref.URI), err))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid resource name %s: %v", cmp.Or(param.Ref.Name, param.Ref.URI), err))
 		return handlerResult{}, err
 	}
 	result := handlerResult{backendName: backendName}
@@ -1275,19 +1294,22 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s in resource name %s", errBackendNotFound, backendName, cmp.Or(param.Ref.Name, param.Ref.URI))
 	}
 	if param.Ref.Type == "ref/prompt" && !m.promptAllowed(s.route, backendName, param.Ref.Name) {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name: %s", promptName))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid prompt name: %s", promptName))
 		return result, fmt.Errorf("%w: %s", errInvalidPromptName, promptName)
+	}
+	if !m.authorizeBackendMethod(w, s, req.Method, backendName, &authzParams) {
+		return result, errAuthorizationDenied
 	}
 
 	cse := s.getCompositeSessionEntry(backend.Name)
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 
@@ -1304,13 +1326,13 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 func (m *mcpRequestContext) handleClientToServerNotificationsProgress(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ProgressNotificationParams, span tracingapi.MCPSpan) (handlerResult, error) {
 	pt, ok := p.ProgressToken.(string)
 	if !ok {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken type %T", p.ProgressToken))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken type %T", p.ProgressToken))
 		return handlerResult{}, fmt.Errorf("invalid progressToken type %T", p.ProgressToken)
 	}
 
 	parts := strings.Split(pt, nameSeparator)
 	if len(parts) != 3 {
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s", pt))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s", pt))
 		return handlerResult{}, fmt.Errorf("invalid progressToken %s", pt)
 	}
 
@@ -1325,14 +1347,14 @@ func (m *mcpRequestContext) handleClientToServerNotificationsProgress(ctx contex
 	case "s":
 		decoded, err := base64.StdEncoding.DecodeString(originalPt)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
 			return result, fmt.Errorf("invalid progressToken %s: %w", pt, err)
 		}
 		p.ProgressToken = string(decoded)
 	case "i":
 		v, err := strconv.ParseInt(originalPt, 10, 64)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
 			return result, fmt.Errorf("invalid progressToken %s: %w", pt, err)
 		}
 		p.ProgressToken = v
@@ -1340,29 +1362,29 @@ func (m *mcpRequestContext) handleClientToServerNotificationsProgress(ctx contex
 		// Bytes encoded as hex string.
 		b, err := hex.DecodeString(originalPt)
 		if err != nil {
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: %v", pt, err))
 			return result, fmt.Errorf("invalid progressToken %s: %w", pt, err)
 		}
 		if len(b) != 8 {
-			onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: invalid length", pt))
+			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: invalid length", pt))
 			return result, fmt.Errorf("invalid progressToken %s: invalid length", pt)
 		}
 		v := math.Float64frombits(binary.LittleEndian.Uint64(b))
 		p.ProgressToken = v
 	default:
-		onErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: unknown type %s", pt, originalPtType))
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid progressToken %s: unknown type %s", pt, originalPtType))
 		return result, fmt.Errorf("invalid progressToken %s: unknown type %s", pt, originalPtType)
 	}
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
-		onErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
 		return result, fmt.Errorf("%w: unknown backend %s in progressToken %s", errBackendNotFound, backendName, pt)
 	}
 	cse := s.getCompositeSessionEntry(backend.Name)
 	if cse == nil {
 		// No session for this backend usually means backendSelector excluded it for this
 		// session; treat it as an authorization decision rather than a malformed request.
-		onErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
+		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
 	}
 
@@ -1402,7 +1424,7 @@ func copyProxyHeaders(resp *http.Response, w http.ResponseWriter) {
 func (m *mcpRequestContext) invokeAndProxyResponse(ctx context.Context, s *session, w http.ResponseWriter, backend filterapi.MCPBackend, sess *compositeSessionEntry, req *jsonrpc.Request, params mcp.Params, span tracingapi.MCPSpan) error {
 	resp, err := m.invokeJSONRPCRequest(ctx, s.route, backend, sess, req, params)
 	if err != nil {
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed: %v", backend.Name, err))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed: %v", backend.Name, err))
 		return err
 	}
 	defer func() {
@@ -1411,10 +1433,10 @@ func (m *mcpRequestContext) invokeAndProxyResponse(ctx context.Context, s *sessi
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		body, err := io.ReadAll(resp.Body)
 		if err != nil {
-			onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed and failed to read body: %v", backend.Name, err))
+			onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed and failed to read body: %v", backend.Name, err))
 			return err
 		}
-		onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed with status code %d, body=%s", backend.Name, resp.StatusCode, string(body)))
+		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed with status code %d, body=%s", backend.Name, resp.StatusCode, string(body)))
 		return errors.New("tool call failed with non-200 status code")
 	}
 	copyProxyHeaders(resp, w)
@@ -1431,9 +1453,19 @@ func sendToAllBackendsAndAggregateResponses[responseType any, paramsType mcp.Par
 	// This must be set early to handle any early returns that might occur.
 	m.perBackendMetricsRecorded = true
 
+	// Only backends the route's authorization policy allows for this method are contacted.
+	// Authorization sees the params as sent by the client. tools/list is excluded: it is
+	// authorized per tool in mergeToolsList, and a backend-level check (with no tool name)
+	// would never match tool-targeted rules and hide every allowed tool.
+	authorized := func(filterapi.MCPBackendName) bool { return true }
+	if request.Method != "tools/list" {
+		authorized = m.authorizedBackendFilter(m.routes[s.route], request.Method, p)
+	}
 	encoded, _ := json.Marshal(p)
 	request.Params = encoded
-	backendMsgs := s.sendToBackendsFiltered(ctx, http.MethodPost, request, p, span, filter)
+	backendMsgs := s.sendToBackendsFiltered(ctx, http.MethodPost, request, p, span, func(backendName filterapi.MCPBackendName, cse *compositeSessionEntry) bool {
+		return authorized(backendName) && (filter == nil || filter(cse))
+	})
 	return sendToAllBackendsAndAggregateResponsesImpl(ctx, backendMsgs, m, w, s, request, p, mergeFn, span)
 }
 
@@ -1494,7 +1526,7 @@ func sendToAllBackendsAndAggregateResponsesImpl[responseType any, paramsType mcp
 				if reqMsg, ok := msg.(*jsonrpc.Request); ok {
 					if err := m.maybeServerToClientRequestModify(ctx, reqMsg, event.backend); err != nil {
 						logger.Error("failed to modify server->client request", slog.String("error", err.Error()))
-						onErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to modify server->client request: %v", err))
+						onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to modify server->client request: %v", err))
 						return fmt.Errorf("failed to modify server->client request: %w", err)
 					}
 				}
@@ -1628,13 +1660,24 @@ func parseParamsAndMaybeStartSpan[paramType mcp.Params](ctx context.Context, m *
 	}
 
 	span := m.tracer.StartSpanAndInjectMeta(ctx, req, p, headers)
+	// StartSpanAndInjectMeta mutates p's _meta in place. Write it back onto the
+	// request so outbound forwarding (especially the modern path, which used to
+	// re-parse the original req.Params bytes) carries the gateway's traceparent
+	// instead of the client's original parent or an empty _meta.
+	if encoded, encErr := json.Marshal(p); encErr == nil {
+		req.Params = encoded
+	}
 	return span, nil
 }
 
 // handleNotificationsRootsListChanged handles the "notifications/roots/list_changed" JSON-RPC method.
 func (m *mcpRequestContext) handleNotificationsRootsListChanged(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, params mcp.Params, span tracingapi.MCPSpan) error {
 	// Since notifications request doesn't expect a response, we can just send the request to all backends and return 202 Accepted per the spec.
-	eventChan := s.sendToAllBackends(ctx, http.MethodPost, req, params, span)
+	// Only backends the route's authorization policy allows for this method are notified.
+	authorized := m.authorizedBackendFilter(m.routes[s.route], req.Method, params)
+	eventChan := s.sendToBackendsFiltered(ctx, http.MethodPost, req, params, span, func(backendName filterapi.MCPBackendName, _ *compositeSessionEntry) bool {
+		return authorized(backendName)
+	})
 	w.Header().Set(sessionIDHeader, string(s.clientGatewaySessionID()))
 	w.WriteHeader(http.StatusAccepted)
 	// Just wait for all requests to complete and return 202 Accepted. There should be events sent from the backends per the spec.
