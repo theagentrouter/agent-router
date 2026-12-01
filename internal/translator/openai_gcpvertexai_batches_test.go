@@ -7,6 +7,7 @@ package translator
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -307,9 +308,17 @@ func TestSanitizeGCPLabels(t *testing.T) {
 
 	many := map[string]string{}
 	for i := range 100 {
-		many["k"+strings.Repeat("x", i%10)+string(rune('a'+i%26))+string(rune('a'+i/26))] = "v"
+		many[fmt.Sprintf("k%03d", i)] = "v"
 	}
-	require.Len(t, sanitizeGCPLabels(many), 64)
+	first := sanitizeGCPLabels(many)
+	require.Len(t, first, gcpMaxLabels)
+	// Truncation keeps the lowest sorted keys, the same set on every call.
+	for i := range gcpMaxLabels {
+		require.Contains(t, first, fmt.Sprintf("k%03d", i))
+	}
+	for range 20 {
+		require.Equal(t, first, sanitizeGCPLabels(many))
+	}
 }
 
 func TestDefaultGCSOutputPrefix(t *testing.T) {

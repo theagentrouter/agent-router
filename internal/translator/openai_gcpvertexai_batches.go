@@ -8,7 +8,9 @@ package translator
 import (
 	"fmt"
 	"io"
+	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -440,13 +442,15 @@ func parseGCPTime(s string) (int64, error) {
 
 // sanitizeGCPLabels converts arbitrary key/value pairs to valid Vertex AI labels: lowercase
 // letters, digits, '_' and '-', at most 63 characters, keys starting with a letter, and at most
-// 64 labels. Keys that sanitize to nothing are dropped.
+// 64 labels. Keys that sanitize to nothing are dropped. Keys are visited in sorted order so the
+// labels kept under the cap do not depend on map iteration order.
 func sanitizeGCPLabels(in map[string]string) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string, len(in))
-	for k, v := range in {
+	out := make(map[string]string, min(len(in), gcpMaxLabels))
+	for _, k := range slices.Sorted(maps.Keys(in)) {
+		v := in[k]
 		key := sanitizeGCPLabelPart(k)
 		if key == "" {
 			continue
