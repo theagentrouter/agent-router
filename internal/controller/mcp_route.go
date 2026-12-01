@@ -559,7 +559,7 @@ func (c *MCPRouteController) updateMCPRouteStatus(ctx context.Context, route *ai
 // namespace is shared by every MCPRoute in that namespace, across all the Gateways they attach to.
 // The extension server rewrites the generated cluster to the in-pod proxy regardless of this
 // Backend's endpoint (see modifyMCPGatewayGeneratedCluster), so a single placeholder suffices.
-const mcpProxySharedBackendName = internalapi.MCPGeneratedResourceCommonPrefix + "proxy"
+const mcpProxySharedBackendName = internalapi.MCPProxyBackendName
 
 // ensureMCPProxyBackend ensures that the shared MCP proxy Backend exists in the given namespace.
 // It is referenced by every main HTTPRoute in the namespace and lives in the same namespace as

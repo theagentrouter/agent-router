@@ -33,14 +33,24 @@ import (
 // backendRef port, 0 when unset, which Envoy Gateway merges on, so a Backend referenced on two ports
 // gets two clusters that the port tells apart.
 func mergedBackendFromCluster(cluster *clusterv3.Cluster) (string, bool) {
-	parts := strings.Split(cluster.GetName(), "/")
-	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+	namespace, name, port, ok := parseMergedBackendClusterName(cluster.GetName())
+	if !ok {
 		return "", false
+	}
+	return mergedBackendIdentifier(namespace+"/"+name, port), true
+}
+
+// parseMergedBackendClusterName parses the name of an Envoy Gateway MergeBackends cluster merged from
+// a Backend, "backend/<namespace>/<name>/<port>[/<protocol>]".
+func parseMergedBackendClusterName(clusterName string) (namespace, name, port string, ok bool) {
+	parts := strings.Split(clusterName, "/")
+	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
 	}
 	if _, err := strconv.ParseUint(parts[3], 10, 16); err != nil {
-		return "", false
+		return "", "", "", false
 	}
-	return mergedBackendIdentifier(parts[1]+"/"+parts[2], parts[3]), true
+	return parts[1], parts[2], parts[3], true
 }
 
 // mergedBackendIdentifier returns the identifier of the Backend ("namespace/name") on the port.

@@ -224,7 +224,15 @@ func (s *Server) maybeUpdateMCPRoutes(routes []*routev3.RouteConfiguration) {
 // Only the name segment is tested. A namespace is a DNS-1123 label and may itself start with
 // the prefix, and a cluster wrongly claimed here would send someone else's traffic to the MCP
 // proxy.
+//
+// Under Envoy Gateway MergeBackends, the main HTTPRoutes of a namespace share one cluster merged
+// from the MCP proxy Backend, named after the Backend instead of a route. It is matched on the
+// Backend name. Sharing it is safe, since every main HTTPRoute on the Gateway goes to the same
+// in-process proxy.
 func clusterTargetsMCPProxyBackend(c *clusterv3.Cluster) bool {
+	if _, name, _, ok := parseMergedBackendClusterName(c.GetName()); ok {
+		return name == internalapi.MCPProxyBackendName
+	}
 	// <routeType>/<namespace>/<name>/rule/<N>, per Envoy Gateway's irRoutePrefix.
 	parts := strings.Split(c.GetName(), "/")
 	return len(parts) >= 3 && strings.HasPrefix(parts[2], internalapi.MCPMainHTTPRoutePrefix)

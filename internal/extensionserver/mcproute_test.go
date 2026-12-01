@@ -277,6 +277,33 @@ func TestServer_modifyMCPGatewayGeneratedCluster(t *testing.T) {
 			expectedClusters: []*clusterv3.Cluster{{Name: "httproute/" + internalapi.MCPMainHTTPRoutePrefix + "team/some-route/rule/0"}},
 		},
 		{
+			// Under MergeBackends, the main HTTPRoutes share one cluster merged from the proxy Backend.
+			name: "rewrites the merged MCP proxy cluster",
+			clusters: []*clusterv3.Cluster{
+				{Name: "backend/default/" + internalapi.MCPProxyBackendName + "/9856/http"},
+				{Name: "backend/default/" + internalapi.MCPProxyBackendName + "/9856"},
+			},
+			expectedClusters: []*clusterv3.Cluster{
+				rewritten("backend/default/" + internalapi.MCPProxyBackendName + "/9856/http"),
+				rewritten("backend/default/" + internalapi.MCPProxyBackendName + "/9856"),
+			},
+		},
+		{
+			// A merged cluster of any other Backend, such as a real MCP server of a per-backend route,
+			// keeps its endpoints, even if its name starts with the main route prefix.
+			name: "leaves other merged clusters alone",
+			clusters: []*clusterv3.Cluster{
+				{Name: "backend/default/mcp-server/443/http"},
+				{Name: "backend/default/" + internalapi.MCPMainHTTPRoutePrefix + "x/443/http"},
+				{Name: "backend/" + internalapi.MCPProxyBackendName + "/other/443/http"},
+			},
+			expectedClusters: []*clusterv3.Cluster{
+				{Name: "backend/default/mcp-server/443/http"},
+				{Name: "backend/default/" + internalapi.MCPMainHTTPRoutePrefix + "x/443/http"},
+				{Name: "backend/" + internalapi.MCPProxyBackendName + "/other/443/http"},
+			},
+		},
+		{
 			// The prefix is looked for in the name segment specifically, so a name missing the
 			// leading <routeType>/<namespace> is not matched.
 			name:             "leaves names without the route type and namespace segments alone",
