@@ -301,7 +301,8 @@ func TestGCPVertexAIBatchList(t *testing.T) {
 		tr := &openAIToGCPVertexAIBatchListTranslator{model: "gemini-2.5-flash"}
 		_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(`{"batchPredictionJobs":[{"name":"x/7","model":"publishers/google/models/gemini-2.5-flash"}]}`), true, nil)
 		require.NoError(t, err)
-		require.JSONEq(t, `{"object":"list","has_more":false,"first_id":"7","last_id":"7","data":[{"id":"7","object":"batch",
+		// No next page, so no last_id: a job id is not a usable "after" cursor.
+		require.JSONEq(t, `{"object":"list","has_more":false,"first_id":"7","data":[{"id":"7","object":"batch",
 			"endpoint":"/v1/chat/completions","model":"gemini-2.5-flash","input_file_id":"","completion_window":"24h",
 			"status":"validating","created_at":0}]}`, string(body))
 	})

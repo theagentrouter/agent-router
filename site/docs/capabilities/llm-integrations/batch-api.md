@@ -253,9 +253,10 @@ List works as for OpenAI backends, with two differences:
 - The gateway filters each page to the routed model after Vertex AI returns it. A page can hold
   fewer than `limit` batches, or none, while `has_more` is still `true`; keep paging until
   `has_more` is `false`.
-- The cursor for the next page is the response's `last_id`, an encrypted Vertex AI page token,
-  rather than the id of the last batch. OpenAI SDK auto-paging sends the last batch's id instead,
-  which is rejected with `422`, so page manually with `after=<last_id>`.
+- The cursor for the next page is the response's `last_id`, an encrypted Vertex AI page token
+  rather than the id of the last batch. The last page has no `last_id`. OpenAI SDK auto-paging
+  sends the last batch's id instead, which is rejected with `422`, so page manually with
+  `after=<last_id>`.
 
 ### Configuration
 

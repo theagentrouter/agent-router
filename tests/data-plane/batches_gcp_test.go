@@ -188,6 +188,7 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 		}, http.StatusOK)
 		require.False(t, gjson.GetBytes(last, "has_more").Bool())
 		require.Equal(t, int64(0), gjson.GetBytes(last, "data.#").Int())
+		require.False(t, gjson.GetBytes(last, "last_id").Exists(), "the last page has no cursor")
 	})
 
 	t.Run("cancel", func(t *testing.T) {

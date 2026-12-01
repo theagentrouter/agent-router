@@ -303,10 +303,11 @@ func (t *openAIToGCPVertexAIBatchListTranslator) ResponseBody(_ map[string]strin
 	}
 	if len(list.Data) > 0 {
 		list.FirstID = list.Data[0].ID
-		list.LastID = list.Data[len(list.Data)-1].ID
 	}
+	// last_id is set only when it is a usable "after" cursor: the next Vertex AI page token, which
+	// the processor encrypts into a gateway batch id. A job id is not accepted as "after", so the
+	// last page has no last_id.
 	if resp.NextPageToken != "" {
-		// The cursor for the next page; encrypted into a gateway batch id by the processor.
 		list.LastID = resp.NextPageToken
 	}
 	mutatedBody, err = json.Marshal(list)
