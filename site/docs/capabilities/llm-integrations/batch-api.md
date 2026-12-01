@@ -172,7 +172,9 @@ Vertex AI has no OpenAI-compatible Files API, so the Files API is not used:
   records per-request errors inline in the results.
 
 `input_file_id` and `output_file_id` are returned as `gs://` URIs, not gateway file ids. Batch ids
-are still gateway-issued `batch-...` ids.
+are still gateway-issued `batch-...` ids. Retrieve and list can also return jobs created outside the
+gateway; only a Cloud Storage input is reported, so a job that reads from BigQuery or a Vertex AI
+dataset has an empty `input_file_id`.
 
 Vertex AI jobs do not record the batch `endpoint`, so the gateway stores it in an `aigw-endpoint`
 job label at create time and reads it back on retrieve and list. For jobs without that label, such
