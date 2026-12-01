@@ -52,17 +52,28 @@ The gateway is the right place for that decision:
 
 ## How it fits into Agent Router
 
+<div className="ar-diagram">
+
 ```mermaid
 %%{init: {"flowchart": {"wrappingWidth": 340}}}%%
 flowchart LR
-    A["<b>Agent</b><br/>asks for model: coding-auto"] --> E
+    A["<b>Agent</b><br/>asks for model: coding-auto"] --> S
     subgraph E["Envoy proxy, already in your request path"]
-        direction TB
+        direction LR
         S["<b>Switchyard extension</b><br/>Built On Envoy module<br/>picks the model for this turn<br/>rewrites the model field"] --> R["<b>Agent Router</b><br/>routes to the chosen model<br/>credentials, limits, observability"]
     end
-    E -->|"routine turn"| M1["<b>Efficient model</b>"]
-    E -->|"hard turn"| M2["<b>Capable model</b>"]
+    R -->|"routine turn"| M1["<b>Efficient model</b>"]
+    R -->|"hard turn"| M2["<b>Capable model</b>"]
+
+    classDef arNode stroke-width:1px
+    classDef arBrand stroke-width:2px
+    classDef arZone stroke-width:1px
+    class A,R,M1,M2 arNode
+    class S arBrand
+    class E arZone
 ```
+
+</div>
 
 The routing decision happens inside the Envoy proxy that already carries the request. There's no
 extra hop, service or sidecar between your agent and Agent Router.
