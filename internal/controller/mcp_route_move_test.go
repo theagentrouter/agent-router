@@ -28,6 +28,25 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
 
+func TestEnqueueRemovedMCPRouteParents_QueuesOnlyRemovedGateway(t *testing.T) {
+	oldRoute := &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "routes", Name: "tools"},
+		Spec:       aigv1b1.MCPRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: "a"}, {Name: "b"}}},
+	}
+	newRoute := oldRoute.DeepCopy()
+	newRoute.Spec.ParentRefs = []gwapiv1.ParentReference{{Name: "b"}}
+	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+	t.Cleanup(queue.ShutDown)
+
+	enqueueRemovedMCPRouteParents(t.Context(), event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}, queue)
+
+	require.Equal(t, 1, queue.Len())
+	req, shuttingDown := queue.Get()
+	require.False(t, shuttingDown)
+	defer queue.Done(req)
+	require.Equal(t, client.ObjectKey{Namespace: "routes", Name: "a"}, req.NamespacedName)
+}
+
 func TestMCPRouteController_MoveBetweenGateways(t *testing.T) {
 	t.Run("generated HTTPRoute present", func(t *testing.T) { testMCPRouteMove(t, false) })
 	t.Run("generated HTTPRoute deleted", func(t *testing.T) { testMCPRouteMove(t, true) })
