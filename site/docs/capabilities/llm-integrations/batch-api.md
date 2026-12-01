@@ -174,6 +174,11 @@ Vertex AI has no OpenAI-compatible Files API, so the Files API is not used:
 `input_file_id` and `output_file_id` are returned as `gs://` URIs, not gateway file ids. Batch ids
 are still gateway-issued `batch-...` ids.
 
+Vertex AI jobs do not record the batch `endpoint`, so the gateway stores it in an `aigw-endpoint`
+job label at create time and reads it back on retrieve and list. For jobs without that label, such
+as jobs created outside the gateway, the endpoint is inferred from the model name:
+`/v1/embeddings` when it contains `embedding`, otherwise `/v1/chat/completions`.
+
 ### Extension fields
 
 The create request takes these [extension fields](./vendor-specific-fields.md) in addition to the
@@ -184,10 +189,11 @@ standard OpenAI fields:
 | `model`             | Yes      | Routes the request, and sets the Vertex AI model. Required because a `gs://` input carries no model. A backend `modelNameOverride` takes precedence. |
 | `output_uri_prefix` | No       | `gs://` prefix Vertex AI writes the results under. Defaults to an `output/` folder next to the input file.                                           |
 | `display_name`      | No       | The Vertex AI job display name. Defaults to `aigw-batch-<unix seconds>`.                                                                             |
-| `labels`            | No       | Vertex AI job labels. Keys and values are lowercased, characters Vertex AI does not allow become `_`, and at most 64 are kept, by sorted key.        |
+| `labels`            | No       | Vertex AI job labels. Keys and values are lowercased, characters Vertex AI does not allow become `_`, and at most 63 are kept, by sorted key.        |
 
 Batch `metadata` is not stored on Vertex AI jobs and is not returned. It is not copied into
-`labels`, because Vertex AI label rules would change it; set `labels` explicitly instead.
+`labels`, because Vertex AI label rules would change it; set `labels` explicitly instead. The
+gateway also adds its own `aigw-endpoint` label.
 
 With an OpenAI SDK, send them through `extra_body`:
 

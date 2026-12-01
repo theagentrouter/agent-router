@@ -97,10 +97,10 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 
 	var batchID string
 	for _, tc := range []struct {
-		name, endpoint, nativeID string
+		name, endpoint, label, nativeID string
 	}{
-		{"chat completions", "/v1/chat/completions", "1001"},
-		{"embeddings", "/v1/embeddings", "1002"},
+		{"chat completions", "/v1/chat/completions", "chat_completions", "1001"},
+		{"embeddings", "/v1/embeddings", "embeddings", "1002"},
 	} {
 		t.Run("create/"+tc.name, func(t *testing.T) {
 			created := doBatchRequest(t, addr, &batchRequest{
@@ -113,9 +113,11 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 				expPath:    gcpBatchTestJobsPath,
 				expBody: `{"displayName":"dp-test","model":"publishers/google/models/` + gcpBatchTestModel + `",` +
 					`"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["` + gcpBatchTestInputURI + `"]}},` +
-					`"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://test-bucket/out/"}}}`,
+					`"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://test-bucket/out/"}},` +
+					`"labels":{"aigw-endpoint":"` + tc.label + `"}}`,
 				responseType: "gzip",
-				responseBody: gcpBatchJob(tc.nativeID, gcpBatchTestModel, "JOB_STATE_QUEUED", ""),
+				responseBody: gcpBatchJob(tc.nativeID, gcpBatchTestModel, "JOB_STATE_QUEUED",
+					`,"labels":{"aigw-endpoint":"`+tc.label+`"}`),
 			}, http.StatusOK)
 			requireGCPBatchID(t, gjson.GetBytes(created, "id").String(), tc.nativeID)
 			require.Equal(t, "batch", gjson.GetBytes(created, "object").String())
@@ -123,6 +125,8 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 			require.Equal(t, gcpBatchTestInputURI, gjson.GetBytes(created, "input_file_id").String())
 			require.Equal(t, gcpBatchTestModel, gjson.GetBytes(created, "model").String())
 			require.Equal(t, int64(1735689600), gjson.GetBytes(created, "created_at").Int())
+			// The model name does not say "embedding", so the endpoint must come from the label.
+			require.Equal(t, tc.endpoint, gjson.GetBytes(created, "endpoint").String())
 			// Metadata is not copied into Vertex AI labels, so it is not returned altered.
 			require.False(t, gjson.GetBytes(created, "metadata").Exists())
 			require.NotContains(t, string(created), "projects/")

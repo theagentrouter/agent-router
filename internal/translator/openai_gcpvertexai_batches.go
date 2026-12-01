@@ -38,7 +38,17 @@ const (
 	// gcpMaxLabels and gcpMaxLabelLength are the Vertex AI label limits.
 	gcpMaxLabels      = 64
 	gcpMaxLabelLength = 63
+	// gcpEndpointLabel is the gateway-owned Vertex AI job label that records the batch endpoint,
+	// which the job itself does not store. Label values cannot hold "/", so the endpoint is stored
+	// by its short name (see gcpEndpointLabelValues).
+	gcpEndpointLabel = "aigw-endpoint"
 )
+
+// gcpEndpointLabelValues maps each batch endpoint Vertex AI supports to its endpoint label value.
+var gcpEndpointLabelValues = map[openai.BatchNewParamsEndpoint]string{
+	openai.BatchNewParamsEndpointV1ChatCompletions: "chat_completions",
+	openai.BatchNewParamsEndpointV1Embeddings:      "embeddings",
+}
 
 // gcpBatchNow returns the current time; it is a variable so tests can make it deterministic.
 var gcpBatchNow = time.Now
@@ -169,7 +179,12 @@ func (t *openAIToGCPVertexAIBatchCreateTranslator) RequestBody(raw []byte, req *
 	}
 	// Labels come only from the explicit "labels" field. Batch metadata is not copied into them:
 	// Vertex AI label rules would alter it, and OpenAI returns metadata as stored.
-	labels := vendor.Labels
+	// One label slot is reserved for the endpoint label, so it is never dropped by the cap.
+	labels := sanitizeGCPLabels(vendor.Labels, gcpMaxLabels-1)
+	if labels == nil {
+		labels = make(map[string]string, 1)
+	}
+	labels[gcpEndpointLabel] = gcpEndpointLabelValues[params.Endpoint]
 
 	job := gcp.BatchPredictionJob{
 		DisplayName: displayName,
@@ -182,7 +197,7 @@ func (t *openAIToGCPVertexAIBatchCreateTranslator) RequestBody(raw []byte, req *
 			PredictionsFormat: gcpBatchFormatJSONL,
 			GCSDestination:    &gcp.GCSDestination{OutputURIPrefix: outputPrefix},
 		},
-		Labels: sanitizeGCPLabels(labels),
+		Labels: labels,
 	}
 	mutatedBody, err = json.Marshal(&job)
 	if err != nil {
@@ -313,7 +328,7 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 	batch := &openai.Batch{
 		ID:               nativeID,
 		Object:           "batch",
-		Endpoint:         gcpBatchEndpointForModel(model),
+		Endpoint:         gcpBatchEndpoint(job.Labels[gcpEndpointLabel], model),
 		Model:            model,
 		CompletionWindow: string(openai.BatchNewParamsCompletionWindow24h),
 		Status:           gcpJobStateToBatchStatus(job.State),
@@ -390,8 +405,21 @@ func gcpJobStateToBatchStatus(state gcp.JobState) openai.BatchStatus {
 	}
 }
 
-// gcpBatchEndpointForModel infers the OpenAI batch endpoint from a Vertex AI model name, since
-// the job does not record it.
+// gcpBatchEndpoint returns the batch endpoint recorded in a job's endpoint label. Jobs created
+// outside the gateway have no label; for them, and for the cancel response, which has no job to
+// read, the endpoint is inferred from the model name (see gcpBatchEndpointForModel).
+func gcpBatchEndpoint(label, model string) openai.BatchNewParamsEndpoint {
+	for endpoint, value := range gcpEndpointLabelValues {
+		if value == label {
+			return endpoint
+		}
+	}
+	return gcpBatchEndpointForModel(model)
+}
+
+// gcpBatchEndpointForModel guesses the batch endpoint from a Vertex AI model name, since a job
+// does not record its endpoint. It is a guess: an embeddings model whose name does not contain
+// "embedding" is reported as chat completions.
 func gcpBatchEndpointForModel(model string) openai.BatchNewParamsEndpoint {
 	if strings.Contains(model, "embedding") {
 		return openai.BatchNewParamsEndpointV1Embeddings
@@ -441,13 +469,13 @@ func parseGCPTime(s string) (int64, error) {
 
 // sanitizeGCPLabels converts arbitrary key/value pairs to valid Vertex AI labels: lowercase
 // letters, digits, '_' and '-', at most 63 characters, keys starting with a letter, and at most
-// 64 labels. Keys that sanitize to nothing are dropped. Keys are visited in sorted order so the
-// labels kept under the cap do not depend on map iteration order.
-func sanitizeGCPLabels(in map[string]string) map[string]string {
+// maxLabels labels. Keys that sanitize to nothing are dropped. Keys are visited in sorted order so
+// the labels kept under the cap do not depend on map iteration order.
+func sanitizeGCPLabels(in map[string]string, maxLabels int) map[string]string {
 	if len(in) == 0 {
 		return nil
 	}
-	out := make(map[string]string, min(len(in), gcpMaxLabels))
+	out := make(map[string]string, min(len(in), maxLabels))
 	for _, k := range slices.Sorted(maps.Keys(in)) {
 		v := in[k]
 		key := sanitizeGCPLabelPart(k)
@@ -461,7 +489,7 @@ func sanitizeGCPLabels(in map[string]string) map[string]string {
 			}
 		}
 		out[key] = sanitizeGCPLabelPart(v)
-		if len(out) == gcpMaxLabels {
+		if len(out) == maxLabels {
 			break
 		}
 	}

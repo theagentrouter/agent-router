@@ -52,7 +52,8 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 			req:  BatchesRequest{Model: "gemini-2.5-flash"},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"publishers/google/models/gemini-2.5-flash",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/dir/in.jsonl"]}},
-				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/dir/output/"}}}`,
+				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/dir/output/"}},
+				"labels":{"aigw-endpoint":"chat_completions"}}`,
 		},
 		{
 			name: "embeddings with vendor fields",
@@ -62,7 +63,7 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 			wantBody: `{"displayName":"my job","model":"publishers/google/models/text-embedding-005",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/in.jsonl"]}},
 				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://out/p/"}},
-				"labels":{"env":"prod"}}`,
+				"labels":{"env":"prod","aigw-endpoint":"embeddings"}}`,
 		},
 		{
 			name: "model name override wins",
@@ -70,7 +71,8 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 			req:  BatchesRequest{Model: "alias", ModelNameOverride: "gemini-2.5-pro"},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"publishers/google/models/gemini-2.5-pro",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/in.jsonl"]}},
-				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/output/"}}}`,
+				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/output/"}},
+				"labels":{"aigw-endpoint":"chat_completions"}}`,
 		},
 		{
 			name: "full resource model name kept",
@@ -78,7 +80,8 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 			req:  BatchesRequest{},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"projects/p/locations/l/models/123",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/in.jsonl"]}},
-				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/output/"}}}`,
+				"outputConfig":{"predictionsFormat":"jsonl","gcsDestination":{"outputUriPrefix":"gs://bkt/output/"}},
+				"labels":{"aigw-endpoint":"chat_completions"}}`,
 		},
 	}
 	for _, tc := range tests {
@@ -171,6 +174,29 @@ func TestGCPVertexAIBatch_ResponseBody(t *testing.T) {
 		})
 	}
 
+	t.Run("endpoint comes from the endpoint label", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, model, label, want string
+		}{
+			// The label wins over the model-name guess in both directions.
+			{"embeddings on a model without embedding in its name", "projects/p/locations/l/models/123", "embeddings", "/v1/embeddings"},
+			{"chat on a model with embedding in its name", "text-embedding-005", "chat_completions", "/v1/chat/completions"},
+			// Jobs created outside the gateway have no label, so the endpoint is guessed.
+			{"no label, embedding model", "text-embedding-005", "", "/v1/embeddings"},
+			{"no label, other model", "projects/p/locations/l/models/123", "", "/v1/chat/completions"},
+			{"unknown label value", "text-embedding-005", "bogus", "/v1/embeddings"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				job := &gcp.BatchPredictionJob{Name: "x/1", Model: tc.model}
+				if tc.label != "" {
+					job.Labels = map[string]string{gcpEndpointLabel: tc.label}
+				}
+				b, err := gcpBatchPredictionJobToOpenAI(job)
+				require.NoError(t, err)
+				require.Equal(t, openai.BatchNewParamsEndpoint(tc.want), b.Endpoint)
+			})
+		}
+	})
 	t.Run("failed job with typed error details", func(t *testing.T) {
 		_, body, _, _, err := (&openAIToGCPVertexAIBatchRetrieveTranslator{}).ResponseBody(nil, strings.NewReader(
 			`{"name":"x/9","state":"JOB_STATE_FAILED","error":{"code":3,"message":"bad input",
@@ -301,23 +327,40 @@ func TestGCPVertexAIBatch_ResponseError(t *testing.T) {
 }
 
 func TestSanitizeGCPLabels(t *testing.T) {
-	require.Nil(t, sanitizeGCPLabels(nil))
-	got := sanitizeGCPLabels(map[string]string{"Team": "ML Ops", "9lives": "Cat", "!!!": "x", "": "y", "k": strings.Repeat("a", 100)})
+	require.Nil(t, sanitizeGCPLabels(nil, gcpMaxLabels))
+	got := sanitizeGCPLabels(map[string]string{"Team": "ML Ops", "9lives": "Cat", "!!!": "x", "": "y", "k": strings.Repeat("a", 100)}, gcpMaxLabels)
 	require.Equal(t, map[string]string{"team": "ml_ops", "m_9lives": "cat", "m____": "x", "k": strings.Repeat("a", 63)}, got)
 
 	many := map[string]string{}
 	for i := range 100 {
 		many[fmt.Sprintf("k%03d", i)] = "v"
 	}
-	first := sanitizeGCPLabels(many)
+	first := sanitizeGCPLabels(many, gcpMaxLabels)
 	require.Len(t, first, gcpMaxLabels)
 	// Truncation keeps the lowest sorted keys, the same set on every call.
 	for i := range gcpMaxLabels {
 		require.Contains(t, first, fmt.Sprintf("k%03d", i))
 	}
 	for range 20 {
-		require.Equal(t, first, sanitizeGCPLabels(many))
+		require.Equal(t, first, sanitizeGCPLabels(many, gcpMaxLabels))
 	}
+}
+
+func TestGCPVertexAIBatchCreate_LabelCapReservesEndpointLabel(t *testing.T) {
+	labels := map[string]string{}
+	for i := range 100 {
+		labels[fmt.Sprintf("k%03d", i)] = "v"
+	}
+	raw, err := json.Marshal(map[string]any{
+		"input_file_id": "gs://b/in.jsonl", "endpoint": "/v1/embeddings", "model": "m", "labels": labels,
+	})
+	require.NoError(t, err)
+	_, body, err := (&openAIToGCPVertexAIBatchCreateTranslator{}).RequestBody(raw, &BatchesRequest{}, false)
+	require.NoError(t, err)
+	var job gcp.BatchPredictionJob
+	require.NoError(t, json.Unmarshal(body, &job))
+	require.Len(t, job.Labels, gcpMaxLabels, "within the Vertex AI label limit")
+	require.Equal(t, "embeddings", job.Labels[gcpEndpointLabel], "the endpoint label is never dropped")
 }
 
 func TestDefaultGCSOutputPrefix(t *testing.T) {
