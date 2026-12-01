@@ -29,22 +29,59 @@ import (
 )
 
 func TestEnqueueRemovedMCPRouteParents_QueuesOnlyRemovedGateway(t *testing.T) {
-	oldRoute := &aigv1b1.MCPRoute{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "routes", Name: "tools"},
-		Spec:       aigv1b1.MCPRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: "a"}, {Name: "b"}}},
+	west := gwapiv1.Namespace("west")
+	localShared := gwapiv1.ParentReference{Name: "shared"}
+	westShared := gwapiv1.ParentReference{Name: "shared", Namespace: &west}
+	sameNameParents := []gwapiv1.ParentReference{localShared, westShared}
+
+	for _, tc := range []struct {
+		name           string
+		routeNamespace string
+		oldParents     []gwapiv1.ParentReference
+		retainedParent gwapiv1.ParentReference
+		wantQueued     client.ObjectKey
+	}{
+		{
+			name:           "remove a and retain b",
+			routeNamespace: "routes",
+			oldParents:     []gwapiv1.ParentReference{{Name: "a"}, {Name: "b"}},
+			retainedParent: gwapiv1.ParentReference{Name: "b"},
+			wantQueued:     client.ObjectKey{Namespace: "routes", Name: "a"},
+		},
+		{
+			name:           "remove east/shared and retain west/shared",
+			routeNamespace: "east",
+			oldParents:     sameNameParents,
+			retainedParent: westShared,
+			wantQueued:     client.ObjectKey{Namespace: "east", Name: "shared"},
+		},
+		{
+			name:           "remove west/shared and retain east/shared",
+			routeNamespace: "east",
+			oldParents:     sameNameParents,
+			retainedParent: localShared,
+			wantQueued:     client.ObjectKey{Namespace: "west", Name: "shared"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			oldRoute := &aigv1b1.MCPRoute{
+				ObjectMeta: metav1.ObjectMeta{Namespace: tc.routeNamespace, Name: "tools"},
+				Spec:       aigv1b1.MCPRouteSpec{ParentRefs: tc.oldParents},
+			}
+			newRoute := oldRoute.DeepCopy()
+			newRoute.Spec.ParentRefs = []gwapiv1.ParentReference{tc.retainedParent}
+			queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
+			t.Cleanup(queue.ShutDown)
+
+			enqueueRemovedMCPRouteParents(t.Context(), event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}, queue)
+
+			require.Equal(t, 1, queue.Len())
+			req, shuttingDown := queue.Get()
+			require.False(t, shuttingDown)
+			defer queue.Done(req)
+			require.Equal(t, tc.wantQueued, req.NamespacedName)
+		})
 	}
-	newRoute := oldRoute.DeepCopy()
-	newRoute.Spec.ParentRefs = []gwapiv1.ParentReference{{Name: "b"}}
-	queue := workqueue.NewTypedRateLimitingQueue(workqueue.DefaultTypedControllerRateLimiter[ctrl.Request]())
-	t.Cleanup(queue.ShutDown)
-
-	enqueueRemovedMCPRouteParents(t.Context(), event.UpdateEvent{ObjectOld: oldRoute, ObjectNew: newRoute}, queue)
-
-	require.Equal(t, 1, queue.Len())
-	req, shuttingDown := queue.Get()
-	require.False(t, shuttingDown)
-	defer queue.Done(req)
-	require.Equal(t, client.ObjectKey{Namespace: "routes", Name: "a"}, req.NamespacedName)
 }
 
 func TestMCPRouteController_MoveBetweenGateways(t *testing.T) {
