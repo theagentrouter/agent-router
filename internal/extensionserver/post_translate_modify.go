@@ -1009,10 +1009,11 @@ func (s *Server) endpointGroupBackendRefs(ctx context.Context, cluster *clusterv
 // is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation, so a group
 // is matched only when the Backend named in its Envoy Gateway metadata is the one the AIServiceBackend
 // at that index references. The controller leaves out only cross-namespace backendRefs without a
-// ReferenceGrant and backendRefs whose AIServiceBackend doesn't exist; when the rule has either kind,
-// the group's Backend must also be referenced by no other backendRef of the rule, because an omitted
-// backendRef that shares a Backend with the next one would otherwise match that one's group. It
-// returns false when any group can't be matched this way.
+// ReferenceGrant and backendRefs whose AIServiceBackend doesn't exist, and leaving one out shifts only
+// the indices after it. So a group whose index is at or after the first backendRef of either kind must
+// also have a Backend that no other backendRef of the rule references, because an omitted backendRef
+// that shares a Backend with the next one would otherwise match that one's group. It returns false
+// when any group can't be matched this way.
 func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) ([]int, bool) {
 	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
 	if len(endpointGroups) == 0 {
@@ -1035,14 +1036,13 @@ func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clust
 
 	targets := make([]string, len(backendRefs))
 	backendRefsPerTarget := make(map[string]int, len(backendRefs))
-	mayBeLeftOut := false
+	firstMayBeLeftOut := len(backendRefs)
 	for i := range backendRefs {
-		if backendRefs[i].IsCrossNamespace(routeNamespace) {
-			mayBeLeftOut = true
-		}
 		target, ok := s.backendRefTarget(ctx, routeNamespace, &backendRefs[i])
+		if (!ok || backendRefs[i].IsCrossNamespace(routeNamespace)) && i < firstMayBeLeftOut {
+			firstMayBeLeftOut = i
+		}
 		if !ok {
-			mayBeLeftOut = true
 			continue
 		}
 		targets[i] = target
@@ -1052,7 +1052,7 @@ func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clust
 		if targets[backendRefIndices[i]] != target {
 			return nil, false
 		}
-		if mayBeLeftOut && backendRefsPerTarget[target] != 1 {
+		if backendRefIndices[i] >= firstMayBeLeftOut && backendRefsPerTarget[target] != 1 {
 			return nil, false
 		}
 	}

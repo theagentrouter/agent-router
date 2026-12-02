@@ -882,6 +882,24 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
 			},
 		},
+		{
+			// "missing" has no AIServiceBackend, so the controller leaves it out of the HTTPRoute, but it
+			// comes after the "first" and "second" backendRefs and can't shift their indices. The
+			// translated HTTPRoute still has "first" at weight 0; matching by position would give the
+			// "second" endpoints the "first" name.
+			name: "backendRefs sharing a Backend before any that can be left out are matched by locality",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "first", Weight: ptr.To[int32](50)},
+				{Name: "second", Weight: ptr.To[int32](50)},
+				{Name: "missing", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"first", "second"},
+			backendOf:         map[string]string{"first": "shared", "second": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(1, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newFakeClient()
