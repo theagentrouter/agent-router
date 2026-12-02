@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
@@ -81,6 +82,11 @@ var batchCreateExtensionFields = []string{"model", "output_uri_prefix", "display
 func (t *openAIBatchCreateTranslator) RequestBody(raw []byte, req *BatchesRequest, _ bool) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
+	// OpenAI reads the input from its Files API, so a provider storage URI cannot be used.
+	if input := gjson.GetBytes(raw, "input_file_id").String(); strings.HasPrefix(input, gcsURIScheme) {
+		return nil, nil, fmt.Errorf("%w: input_file_id %q is a Cloud Storage URI, which is supported only on GCP Vertex AI backends; "+
+			"upload the input with the Files API and pass its file id", ErrUnsupportedBatchInput, input)
+	}
 	for _, field := range batchCreateExtensionFields {
 		if !gjson.GetBytes(raw, field).Exists() {
 			continue

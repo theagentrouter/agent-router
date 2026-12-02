@@ -167,6 +167,10 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 				slog.String("endpoint", string(rp.batchesRequestMetadata.Endpoint)), slog.String("error", err.Error()))
 			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", err.Error()), nil
 		}
+		if errors.Is(err, translator.ErrUnsupportedBatchInput) {
+			p.logger.Info("rejecting batch create with input unsupported by backend", slog.String("error", err.Error()))
+			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", err.Error()), nil
+		}
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			p.logger.Info("returning user-facing error for invalid batches request", slog.String("error", err.Error()))
 			return createUserFacingErrorResponse(http.StatusUnprocessableEntity, "UnprocessableEntity", userFacingErr.Error()), nil

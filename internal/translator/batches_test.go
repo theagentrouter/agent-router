@@ -187,3 +187,12 @@ func TestOpenAIBatchesTranslators_EscapeNativeID(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenAIBatchCreateTranslator_RejectsStorageURIInput(t *testing.T) {
+	tr, err := NewBatchCreateTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1"})
+	require.NoError(t, err)
+	_, _, err = tr.RequestBody([]byte(`{"input_file_id":"gs://b/in.jsonl","endpoint":"/v1/chat/completions","model":"gpt-4o"}`),
+		&BatchesRequest{Path: "/v1/batches"}, false)
+	require.ErrorIs(t, err, ErrUnsupportedBatchInput)
+	require.ErrorContains(t, err, "only on GCP Vertex AI backends")
+}

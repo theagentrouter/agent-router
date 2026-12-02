@@ -18,6 +18,11 @@ import (
 // a 400 invalid_request_error. Which endpoints are supported is decided per provider translator.
 var ErrUnsupportedBatchEndpoint = errors.New("unsupported batch endpoint")
 
+// ErrUnsupportedBatchInput is returned (wrapped) by a create translator's RequestBody when the
+// backend's provider cannot read the batch input, for example a Cloud Storage URI sent to an
+// OpenAI backend. The processor answers it with a 400 invalid_request_error.
+var ErrUnsupportedBatchInput = errors.New("unsupported batch input")
+
 // BatchesRequest is the OpenAI-shaped request context passed to a Batches translator
 // as the reused generic Translator's ReqT.
 type BatchesRequest struct {

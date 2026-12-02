@@ -239,6 +239,10 @@ func TestBatchAPI_Rejections(t *testing.T) {
 			method: http.MethodPost, path: "/v1/batches",
 			body: `{"input_file_id":"` + batchID + `","endpoint":"/v1/chat/completions","completion_window":"24h"}`,
 		}, http.StatusBadRequest},
+		{"create - storage URI on an OpenAI backend", batchRequest{
+			method: http.MethodPost, path: "/v1/batches",
+			body: `{"input_file_id":"gs://b/in.jsonl","endpoint":"/v1/chat/completions","completion_window":"24h","model":"` + filesTestModel + `"}`,
+		}, http.StatusBadRequest},
 		{"list - missing model", batchRequest{method: http.MethodGet, path: "/v1/batches"}, http.StatusBadRequest},
 		{"list - file id as cursor", batchRequest{method: http.MethodGet, path: "/v1/batches?model=" + filesTestModel + "&after=" + fileID}, http.StatusBadRequest},
 		{"retrieve - forged id", batchRequest{method: http.MethodGet, path: "/v1/batches/batch-forged"}, http.StatusNotFound},
