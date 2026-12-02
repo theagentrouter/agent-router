@@ -9,12 +9,16 @@ import (
 	"bytes"
 	"errors"
 	"mime/multipart"
+	"os"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/google/cel-go/cel"
 	"github.com/stretchr/testify/require"
+	apiextensionsv1 "k8s.io/apiextensions-apiserver/pkg/apis/apiextensions/v1"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/yaml"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
@@ -518,11 +522,17 @@ func TestResponsesEndpointSpec_ParseBody(t *testing.T) {
 func TestResponsesEndpointSpec_GetTranslator(t *testing.T) {
 	spec := ResponsesEndpointSpec{}
 
-	_, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, "override")
-	require.NoError(t, err)
-
-	_, err = spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI}, "override")
-	require.NoError(t, err)
+	for _, schema := range []filterapi.VersionedAPISchema{
+		{Name: filterapi.APISchemaOpenAI},
+		{Name: filterapi.APISchemaAWSAnthropic},
+		{Name: filterapi.APISchemaAzureOpenAI},
+		{Name: filterapi.APISchemaGCPVertexAI},
+		{Name: filterapi.APISchemaGCPAnthropic},
+	} {
+		translator, err := spec.GetTranslator(schema, "override")
+		require.NoError(t, err)
+		require.NotNil(t, translator)
+	}
 
 	awsTranslator, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSOpenAI}, "us.openai.gpt-5.6-luna")
 	require.NoError(t, err)
@@ -545,6 +555,106 @@ func TestResponsesEndpointSpec_GetTranslator(t *testing.T) {
 	_, err = spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaCohere}, "override")
 	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	require.ErrorContains(t, err, "unsupported API schema")
+}
+
+func TestResponsesEndpointSpec_ResponsesTranslation(t *testing.T) {
+	for _, tc := range []struct {
+		schema               filterapi.VersionedAPISchema
+		nativePath, chatPath string
+	}{
+		{filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "custom/v1"}, "/custom/v1/responses", "/custom/v1/chat/completions"},
+		{filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSOpenAI}, "/openai/v1/responses", "/openai/v1/chat/completions"},
+		{filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI, Version: "2025-03-01-preview"}, "/openai/responses?api-version=2025-03-01-preview", "/openai/deployments/backend/chat/completions?api-version=2025-03-01-preview"},
+	} {
+		for _, mode := range []string{"", "Responses", "ChatCompletions"} {
+			t.Run(string(tc.schema.Name)+"/"+mode, func(t *testing.T) {
+				schema := tc.schema
+				schema.ResponsesTranslation = mode
+				translator, err := (ResponsesEndpointSpec{}).GetTranslator(schema, "backend")
+				require.NoError(t, err)
+				original := []byte(`{"model":"client","input":"Hello"}`)
+				headers, body, err := translator.RequestBody(original, &openai.ResponseRequest{Model: "client", Input: openai.ResponseNewParamsInputUnion{OfString: ptr.To("Hello")}}, false)
+				require.NoError(t, err)
+				path := tc.nativePath
+				if mode == "ChatCompletions" {
+					path = tc.chatPath
+					var chat openai.ChatCompletionRequest
+					require.NoError(t, json.Unmarshal(body, &chat))
+					require.Len(t, chat.Messages, 1)
+					require.Equal(t, "Hello", chat.Messages[0].OfUser.Content.Value)
+					_, responseBody, _, _, err := translator.ResponseBody(nil, strings.NewReader(`{"id":"chat_1","model":"backend","choices":[{"index":0,"message":{"role":"assistant","content":"Hi"},"finish_reason":"stop"}]}`), true, nil)
+					require.NoError(t, err)
+					var response openai.Response
+					require.NoError(t, json.Unmarshal(responseBody, &response))
+					require.Equal(t, "response", response.Object)
+					require.Equal(t, "Hi", response.Output[0].OfOutputMessage.Content.OfContentArray[0].OfOutputText.Text)
+				} else {
+					var request openai.ResponseRequest
+					require.NoError(t, json.Unmarshal(body, &request))
+					require.Equal(t, "Hello", *request.Input.OfString)
+				}
+				require.Contains(t, headers, internalapi.Header{":path", path})
+			})
+		}
+	}
+	for _, schema := range []filterapi.VersionedAPISchema{
+		{Name: filterapi.APISchemaOpenAI, ResponsesTranslation: "invalid"},
+		{Name: filterapi.APISchemaGCPVertexAI, ResponsesTranslation: "ChatCompletions"},
+	} {
+		_, err := (ResponsesEndpointSpec{}).GetTranslator(schema, "")
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+	}
+	for _, name := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPVertexAI, filterapi.APISchemaGCPAnthropic} {
+		for _, mode := range []string{"", "Responses", "ChatCompletions"} {
+			_, err := (ResponsesEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: name, ResponsesTranslation: mode}, "")
+			if mode == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				require.ErrorContains(t, err, "leave it unset")
+			}
+		}
+	}
+}
+
+func TestResponsesEndpointSpec_CRDValidation(t *testing.T) {
+	data, err := os.ReadFile("../../manifests/charts/ai-gateway-crds-helm/templates/aigateway.envoyproxy.io_aiservicebackends.yaml")
+	require.NoError(t, err)
+	var crd apiextensionsv1.CustomResourceDefinition
+	require.NoError(t, yaml.UnmarshalStrict(data, &crd))
+	env, err := cel.NewEnv(cel.Variable("self", cel.DynType))
+	require.NoError(t, err)
+	for _, version := range crd.Spec.Versions {
+		t.Run(version.Name, func(t *testing.T) {
+			schema := version.Schema.OpenAPIV3Schema.Properties["spec"].Properties["schema"]
+			var rule string
+			for _, validation := range schema.XValidations {
+				if strings.Contains(validation.Rule, "responsesTranslation") {
+					rule = validation.Rule
+				}
+			}
+			require.NotEmpty(t, rule)
+			ast, issues := env.Compile(rule)
+			require.NoError(t, issues.Err())
+			program, programErr := env.Program(ast)
+			require.NoError(t, programErr)
+			names := map[filterapi.APISchemaName]bool{}
+			for _, enum := range schema.Properties["name"].Enum {
+				var name filterapi.APISchemaName
+				require.NoError(t, json.Unmarshal(enum.Raw, &name))
+				names[name] = true
+				for _, mode := range []string{"Responses", "ChatCompletions"} {
+					result, _, evalErr := program.Eval(map[string]any{"self": map[string]string{"name": string(name), "responsesTranslation": mode}})
+					require.NoError(t, evalErr)
+					_, supported := nativeResponsesTranslators[name]
+					require.Equal(t, supported, result.Value(), "%s/%s must match runtime support", name, mode)
+				}
+			}
+			for name := range nativeResponsesTranslators {
+				require.True(t, names[name], "%s must be declared in the CRD", name)
+			}
+		})
+	}
 }
 
 func TestDecisionsEndpointSpec(t *testing.T) {
