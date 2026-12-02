@@ -228,6 +228,7 @@ func TestBatchAPI_Rejections(t *testing.T) {
 			body: `{"input_file_id":"` + batchID + `","endpoint":"/v1/chat/completions","completion_window":"24h"}`,
 		}, http.StatusBadRequest},
 		{"list - missing model", batchRequest{method: http.MethodGet, path: "/v1/batches"}, http.StatusBadRequest},
+		{"list - model with control character", batchRequest{method: http.MethodGet, path: "/v1/batches?model=m%0D"}, http.StatusBadRequest},
 		{"list - file id as cursor", batchRequest{method: http.MethodGet, path: "/v1/batches?model=" + filesTestModel + "&after=" + fileID}, http.StatusBadRequest},
 		{"retrieve - forged id", batchRequest{method: http.MethodGet, path: "/v1/batches/batch-forged"}, http.StatusNotFound},
 		{"retrieve - file id", batchRequest{method: http.MethodGet, path: "/v1/batches/" + fileID}, http.StatusNotFound},
