@@ -708,6 +708,18 @@ func TestBatches_ResponseBody_GzipEncoded(t *testing.T) {
 		require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
 	})
 
+	t.Run("corrupt gzip error passes the upstream error through", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "429")
+		p.responseHeaders["content-encoding"] = "gzip"
+		tr, err := translator.NewBatchRetrieveTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		p.translator = tr
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte("\x1f\x8bnot-gzip"), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, resp.GetImmediateResponse(), "the upstream 429 must not become a gateway error")
+		require.Nil(t, resp.GetResponseBody().GetResponse(), "the body and headers are passed through unchanged")
+	})
+
 	t.Run("identity body keeps content-encoding untouched", func(t *testing.T) {
 		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
 		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte(`{"id":"batch_1"}`)})

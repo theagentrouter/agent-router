@@ -412,16 +412,22 @@ func (p *batchesProcessor) ProcessResponseBody(_ context.Context, body *extprocv
 	// Upstreams may compress the response (e.g. Vertex AI answers with gzip). Every rewrite below
 	// works on the decoded JSON, so decode once and drop content-encoding when the body is replaced.
 	raw, isEncoded, err := decodeResponseBody(body.GetBody(), p.responseHeaders["content-encoding"])
-	if err != nil {
-		p.logger.Error("failed to decode batches response body", slog.String("error", err.Error()))
-		return batchesReEncodeError("failed to decode upstream batches response"), nil
-	}
 	if !isSuccessStatus(p.responseHeaders) {
+		if err != nil {
+			// The upstream error must still reach the client: pass it through unchanged rather than
+			// replacing it with a gateway decode error.
+			p.logger.Error("failed to decode batches error response body; passing it through", slog.String("error", err.Error()))
+			return passThroughResponseBody(), nil
+		}
 		resp, translateErr := p.translateResponseError(raw)
 		if translateErr != nil {
 			return nil, translateErr
 		}
 		return withDecodedBody(resp, isEncoded), nil
+	}
+	if err != nil {
+		p.logger.Error("failed to decode batches response body", slog.String("error", err.Error()))
+		return batchesReEncodeError("failed to decode upstream batches response"), nil
 	}
 	workingBody, errResp := p.translatedResponseBody(raw)
 	if errResp != nil {
