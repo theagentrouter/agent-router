@@ -295,6 +295,25 @@ The credentials need these permissions:
   needs read access to the input objects and write access to the output prefix, for example
   `roles/storage.objectViewer` and `roles/storage.objectCreator` on the buckets.
 
+:::danger Clients choose the Cloud Storage locations
+
+The gateway does not restrict which buckets a batch reads from or writes to. Any client that can
+reach a Vertex AI batch route can set `input_file_id` to any `gs://` object and `output_uri_prefix`
+to any `gs://` prefix, and Vertex AI runs the job with the gateway's credentials. Unless you restrict
+them, one client can batch-process another client's data and write the results to a bucket it can
+read.
+
+The only limit is IAM, so grant access narrowly:
+
+- Give the Vertex AI service agent read access only to the buckets or prefixes meant for batch
+  input, and write access only to the ones meant for output, not project-wide storage roles.
+- Use a dedicated project or service account for the batch route, so its credentials cannot reach
+  unrelated buckets.
+- If clients must be isolated from each other, give each a separate route with its own backend and
+  credentials.
+
+:::
+
 ## Error responses
 
 | Status                     | When                                                                                                                                                                                                                                                                       |
@@ -318,6 +337,9 @@ GCP Vertex AI errors are converted to the OpenAI error shape.
 - **Token usage is not metered.** Batch work runs asynchronously on the provider, so the gateway
   does not record token usage for batch requests.
 - **JSONL contents are not inspected.** The `model` in each input line is sent upstream as written.
+- **Cloud Storage locations are not restricted on GCP Vertex AI.** Clients choose the `gs://`
+  input and output, so restrict access with IAM. See
+  [Clients choose the Cloud Storage locations](#configuration-1).
 - **Change the encryption seed.** With the well-known default seed, anyone can
   decrypt and forge batch ids. See [Configuration](#configuration).
 - **Ids are gateway-issued.** Store and reuse exactly what the gateway returns.
