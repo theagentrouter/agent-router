@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"log/slog"
 	"slices"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -3723,4 +3724,74 @@ func TestApplyLegacyBackendRefPriority(t *testing.T) {
 		require.Contains(t, buf.String(), "cluster_name=my-cluster")
 		require.Contains(t, buf.String(), "backend=my-backend")
 	})
+}
+
+func TestServer_SetK8sClient(t *testing.T) {
+	newClientWith := func(t *testing.T, name string) client.Client {
+		c := newFakeClient()
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.GatewayConfig{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"}}))
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{
+			Name: "gw", Namespace: "default", Annotations: map[string]string{gatewayConfigAnnotationKey: name},
+		}}))
+		return c
+	}
+	s, err := New(newClientWith(t, "first"), logr.Discard(), udsPath, true, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+
+	got, err := s.gatewayConfigForGateway(t.Context(), "gw", "default")
+	require.NoError(t, err)
+	require.Equal(t, "first", got.Name)
+
+	s.SetK8sClient(newClientWith(t, "second"))
+
+	got, err = s.gatewayConfigForGateway(t.Context(), "gw", "default")
+	require.NoError(t, err)
+	require.Equal(t, "second", got.Name)
+}
+
+// A reload must not swap the client in the middle of a hook, or one translation could read some
+// resources from the old configuration and some from the new one.
+func TestServer_SetK8sClient_waitsForHooksInProgress(t *testing.T) {
+	listing := make(chan struct{})
+	release := make(chan struct{})
+	var lists atomic.Int32
+	blocking := fake.NewClientBuilder().WithScheme(controller.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if lists.Add(1) == 1 {
+				close(listing)
+				<-release
+			}
+			return c.List(ctx, list, opts...)
+		},
+	}).Build()
+	s, err := New(blocking, logr.Discard(), udsPath, true, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+
+	hookDone := make(chan error, 1)
+	go func() {
+		_, hookErr := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{})
+		hookDone <- hookErr
+	}()
+	<-listing
+
+	swapped := make(chan struct{})
+	replacement := newFakeClient()
+	go func() {
+		s.SetK8sClient(replacement)
+		close(swapped)
+	}()
+	select {
+	case <-swapped:
+		t.Fatal("the client was swapped while a hook was reading from it")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	close(release)
+	require.NoError(t, <-hookDone)
+	select {
+	case <-swapped:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the client was not swapped after the hook finished")
+	}
+	require.Equal(t, replacement, s.kubeClient())
 }

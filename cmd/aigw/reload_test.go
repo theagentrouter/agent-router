@@ -1,0 +1,413 @@
+// Copyright Envoy AI Gateway Authors
+// SPDX-License-Identifier: Apache-2.0
+// The full text of the Apache license is available in the LICENSE file at
+// the root of the repo.
+
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"io/fs"
+	"log/slog"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/require"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/json"
+	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
+)
+
+// reloadTest is a reloader over a run directory laid out like `aigw run`'s, with the previous configuration's
+// resources in place.
+type reloadTest struct {
+	r              *reloader
+	config         atomic.Pointer[string]
+	clients        []client.Client
+	clientsMu      sync.Mutex
+	runDir         string
+	stderr         *bytes.Buffer
+	previousEGFile []byte
+	// initialClient stands for the client of the configuration running before the first reload.
+	initialClient client.Client
+}
+
+func newReloadTest(t *testing.T) *reloadTest {
+	t.Helper()
+	internaltesting.ClearTestEnv(t)
+	t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+	t.Setenv("OPENAI_API_KEY", "unused")
+
+	rt := &reloadTest{
+		runDir: t.TempDir(), stderr: &bytes.Buffer{}, previousEGFile: []byte("previous resources\n"),
+		initialClient: fake.NewClientBuilder().Build(),
+	}
+	egResourcesPath := filepath.Join(rt.runDir, "envoy-ai-gateway-resources", "config.yaml")
+	require.NoError(t, os.MkdirAll(filepath.Dir(egResourcesPath), 0o750))
+	require.NoError(t, os.WriteFile(egResourcesPath, rt.previousEGFile, 0o600))
+
+	config := readFileFromProjectRoot(t, "examples/aigw/ollama.yaml")
+	rt.config.Store(&config)
+	rt.r = &reloader{
+		runCtx: &runCmdContext{
+			stderrLogger: slog.New(slog.DiscardHandler),
+			stderr:       rt.stderr,
+			tmpdir:       rt.runDir,
+		},
+		readConfig: func() (string, error) {
+			return *rt.config.Load(), nil
+		},
+		setClient: func(c client.Client) {
+			rt.clientsMu.Lock()
+			defer rt.clientsMu.Unlock()
+			rt.clients = append(rt.clients, c)
+		},
+		egResourcesPath: egResourcesPath,
+		statusPath:      filepath.Join(rt.runDir, reloadStatusFileName),
+		currentClient:   rt.initialClient,
+	}
+	return rt
+}
+
+func (rt *reloadTest) egResources(t *testing.T) string {
+	t.Helper()
+	raw, err := os.ReadFile(rt.r.egResourcesPath)
+	require.NoError(t, err)
+	return string(raw)
+}
+
+// extProcConfig returns the external processor configuration bundle's parts, or "" if there is none.
+func (rt *reloadTest) extProcConfig(t *testing.T) string {
+	t.Helper()
+	bundle, err := os.OpenRoot(filepath.Join(rt.runDir, "extproc-config-bundle"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return ""
+	}
+	require.NoError(t, err)
+	defer bundle.Close()
+	var all strings.Builder
+	err = fs.WalkDir(bundle.FS(), ".", func(path string, d fs.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return err
+		}
+		raw, err := bundle.ReadFile(path)
+		all.Write(raw)
+		return err
+	})
+	require.NoError(t, err)
+	return all.String()
+}
+
+func (rt *reloadTest) status(t *testing.T) reloadStatus {
+	t.Helper()
+	raw, err := os.ReadFile(rt.r.statusPath)
+	require.NoError(t, err)
+	var status reloadStatus
+	require.NoError(t, json.Unmarshal(raw, &status))
+	return status
+}
+
+// requireUnchanged asserts that a failed reload left the running configuration in place.
+func (rt *reloadTest) requireUnchanged(t *testing.T) {
+	t.Helper()
+	require.Equal(t, string(rt.previousEGFile), rt.egResources(t))
+	require.Empty(t, rt.clients)
+	require.Empty(t, rt.extProcConfig(t))
+}
+
+func TestReloader_reload(t *testing.T) {
+	rt := newReloadTest(t)
+	require.NoError(t, rt.r.reload(t.Context()))
+
+	resources := rt.egResources(t)
+	require.Contains(t, resources, "kind: HTTPRoute")
+	require.Contains(t, resources, "120s")
+	require.Contains(t, rt.extProcConfig(t), "llm_reasoning_token")
+	require.Len(t, rt.clients, 1)
+	var route aigv1b1.AIGatewayRoute
+	require.NoError(t, rt.clients[0].Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "aigw-run"}, &route))
+	status := rt.status(t)
+	require.True(t, status.Success)
+	require.Empty(t, status.Error)
+	require.WithinDuration(t, time.Now(), status.Time, time.Minute)
+
+	t.Run("a changed configuration replaces the previous one", func(t *testing.T) {
+		changed := strings.Replace(*rt.config.Load(), "request: 120s", "request: 121s", 1)
+		changed = strings.Replace(changed, "metadataKey: llm_reasoning_token", "metadataKey: llm_reload_marker", 1)
+		rt.config.Store(&changed)
+
+		require.NoError(t, rt.r.reload(t.Context()))
+
+		require.Contains(t, rt.egResources(t), "121s")
+		require.NotContains(t, rt.egResources(t), "120s")
+		require.Contains(t, rt.extProcConfig(t), "llm_reload_marker")
+		require.NotContains(t, rt.extProcConfig(t), "llm_reasoning_token")
+		require.Len(t, rt.clients, 2)
+		require.True(t, rt.status(t).Success)
+	})
+
+	t.Run("no temporary file is left in the watched directory", func(t *testing.T) {
+		entries, err := os.ReadDir(filepath.Dir(rt.r.egResourcesPath))
+		require.NoError(t, err)
+		require.Len(t, entries, 1)
+		require.Equal(t, "config.yaml", entries[0].Name())
+	})
+}
+
+func TestReloader_reload_keepsRunningConfiguration(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		readConfig func() (string, error)
+		config     string
+		wantErr    string
+	}{
+		{
+			name:       "the configuration cannot be read",
+			readConfig: func() (string, error) { return "", errors.New("no such file") },
+			wantErr:    "failed to read the configuration: no such file",
+		},
+		{
+			name:    "the translation fails",
+			config:  gatewayNoListenersConfig,
+			wantErr: "failed to translate the configuration: gateway aigw-run has no listeners configured",
+		},
+		{
+			name:    "the YAML is invalid",
+			config:  "kind: [",
+			wantErr: "failed to translate the configuration: error collecting: error decoding YAML",
+		},
+		{
+			// The translation panics when a resource does not match its schema.
+			name: "the translation panics",
+			config: `apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: broken
+  namespace: default
+spec: "not an object"
+`,
+			wantErr: "failed to translate the configuration: ",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newReloadTest(t)
+			if tc.readConfig != nil {
+				rt.r.readConfig = tc.readConfig
+			} else {
+				rt.config.Store(&tc.config)
+			}
+
+			err := rt.r.reload(t.Context())
+
+			require.ErrorContains(t, err, tc.wantErr)
+			rt.requireUnchanged(t)
+			status := rt.status(t)
+			require.False(t, status.Success)
+			require.Equal(t, err.Error(), status.Error)
+		})
+	}
+}
+
+func TestReloader_reload_cancelledWhileSettling(t *testing.T) {
+	rt := newReloadTest(t)
+	rt.r.settleTime = time.Hour
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+
+	require.ErrorIs(t, rt.r.reload(ctx), context.Canceled)
+
+	require.Equal(t, string(rt.previousEGFile), rt.egResources(t))
+	require.Empty(t, rt.clients)
+	require.False(t, rt.status(t).Success)
+}
+
+func TestReloader_reload_waitsForTheExtProcBeforeSwitchingEnvoy(t *testing.T) {
+	rt := newReloadTest(t)
+	rt.r.settleTime = 300 * time.Millisecond
+	start := time.Now()
+	var swappedAfter time.Duration
+	var egResourcesAtSwap, extProcConfigAtSwap string
+	rt.r.setClient = func(client.Client) {
+		swappedAfter = time.Since(start)
+		egResourcesAtSwap = rt.egResources(t)
+		extProcConfigAtSwap = rt.extProcConfig(t)
+	}
+
+	require.NoError(t, rt.r.reload(t.Context()))
+
+	require.Equal(t, string(rt.previousEGFile), egResourcesAtSwap, "Envoy Gateway resources replaced before the client")
+	require.Contains(t, extProcConfigAtSwap, "llm_reasoning_token", "client swapped before the extproc config was written")
+
+	require.GreaterOrEqual(t, swappedAfter, rt.r.settleTime)
+	require.Contains(t, rt.egResources(t), "kind: HTTPRoute")
+}
+
+func TestReloader_reload_serialized(t *testing.T) {
+	rt := newReloadTest(t)
+	var inFlight, maxInFlight atomic.Int32
+	config := *rt.config.Load()
+	rt.r.readConfig = func() (string, error) {
+		n := inFlight.Add(1)
+		for {
+			m := maxInFlight.Load()
+			if n <= m || maxInFlight.CompareAndSwap(m, n) {
+				break
+			}
+		}
+		time.Sleep(50 * time.Millisecond)
+		inFlight.Add(-1)
+		return config, nil
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 3)
+	for range 3 {
+		wg.Go(func() {
+			errs <- rt.r.reload(t.Context())
+		})
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		require.NoError(t, err)
+	}
+
+	require.Equal(t, int32(1), maxInFlight.Load())
+	require.Len(t, rt.clients, 3)
+}
+
+func TestReloader_reloadOnSignal(t *testing.T) {
+	rt := newReloadTest(t)
+	signals := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		rt.r.reloadOnSignal(ctx, signals)
+		close(done)
+	}()
+
+	signals <- syscall.SIGHUP
+	require.Eventually(t, func() bool {
+		rt.clientsMu.Lock()
+		defer rt.clientsMu.Unlock()
+		return len(rt.clients) == 1
+	}, 10*time.Second, 10*time.Millisecond)
+
+	broken := "kind: ["
+	rt.config.Store(&broken)
+	signals <- syscall.SIGHUP
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(rt.r.statusPath)
+		return err == nil && !rt.status(t).Success
+	}, 10*time.Second, 10*time.Millisecond)
+
+	cancel()
+	<-done
+	require.Contains(t, rt.stderr.String(), "configuration reloaded\n")
+	require.Contains(t, rt.stderr.String(), "configuration reload failed, keeping the running configuration: ")
+}
+
+func Test_writeFileAtomically(t *testing.T) {
+	dir := t.TempDir()
+	watched := filepath.Join(dir, "watched")
+	require.NoError(t, os.Mkdir(watched, 0o750))
+	path := filepath.Join(watched, "config.yaml")
+	require.NoError(t, os.WriteFile(path, []byte("old"), 0o600))
+
+	require.NoError(t, writeFileAtomically(path, []byte("new"), dir))
+
+	raw, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, "new", string(raw))
+	for _, d := range []string{dir, watched} {
+		entries, err := os.ReadDir(d)
+		require.NoError(t, err)
+		for _, e := range entries {
+			require.False(t, strings.HasPrefix(e.Name(), ".aigw-"), "temporary file %s left in %s", e.Name(), d)
+		}
+	}
+
+	t.Run("missing temporary directory", func(t *testing.T) {
+		require.Error(t, writeFileAtomically(path, []byte("newer"), filepath.Join(dir, "missing")))
+		raw, err := os.ReadFile(path)
+		require.NoError(t, err)
+		require.Equal(t, "new", string(raw))
+	})
+}
+
+// A reload that fails after the external processor configuration was written, or after the extension server was
+// pointed at the new resources, puts both back, so they keep matching Envoy's configuration.
+func TestReloader_reload_restoresRunningConfigurationOnLateFailure(t *testing.T) {
+	changeConfig := func(rt *reloadTest) {
+		changed := strings.Replace(*rt.config.Load(), "metadataKey: llm_reasoning_token", "metadataKey: llm_reload_marker", 1)
+		rt.config.Store(&changed)
+	}
+	for _, tc := range []struct {
+		name    string
+		breakIt func(t *testing.T, rt *reloadTest) context.Context
+		wantErr string
+		// statusUnwritable is set when the run directory, which holds the status file, is read-only.
+		statusUnwritable bool
+	}{
+		{
+			name: "the resources file cannot be replaced",
+			breakIt: func(t *testing.T, rt *reloadTest) context.Context {
+				require.NoError(t, os.Remove(rt.r.egResourcesPath))
+				require.NoError(t, os.MkdirAll(filepath.Join(rt.r.egResourcesPath, "blocker"), 0o750))
+				return t.Context()
+			},
+			wantErr: "failed to write the Envoy Gateway resources: ",
+		},
+		{
+			name: "the resources cannot be staged",
+			breakIt: func(t *testing.T, rt *reloadTest) context.Context {
+				require.NoError(t, os.Chmod(rt.runDir, 0o500))
+				t.Cleanup(func() { _ = os.Chmod(rt.runDir, 0o750) })
+				return t.Context()
+			},
+			wantErr:          "failed to write the Envoy Gateway resources: ",
+			statusUnwritable: true,
+		},
+		{
+			name: "the reload is cancelled while settling",
+			breakIt: func(t *testing.T, rt *reloadTest) context.Context {
+				rt.r.settleTime = time.Hour
+				ctx, cancel := context.WithCancel(t.Context())
+				time.AfterFunc(100*time.Millisecond, cancel)
+				return ctx
+			},
+			wantErr: context.Canceled.Error(),
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rt := newReloadTest(t)
+			require.NoError(t, rt.r.reload(t.Context()))
+			running := rt.clients[0]
+			require.Contains(t, rt.extProcConfig(t), "llm_reasoning_token")
+
+			changeConfig(rt)
+			ctx := tc.breakIt(t, rt)
+			err := rt.r.reload(ctx)
+
+			require.ErrorContains(t, err, tc.wantErr)
+			require.Contains(t, rt.extProcConfig(t), "llm_reasoning_token", "the external processor configuration was not restored")
+			require.NotContains(t, rt.extProcConfig(t), "llm_reload_marker")
+			require.Equal(t, running, rt.clients[len(rt.clients)-1], "the extension server is not pointed at the running resources")
+			require.Equal(t, running, rt.r.currentClient)
+			if !tc.statusUnwritable {
+				require.False(t, rt.status(t).Success)
+			}
+		})
+	}
+}

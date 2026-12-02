@@ -64,6 +64,7 @@ type (
 		ListenAddress string `name:"listen-address" env:"AIGW_LISTEN_ADDRESS" default:"127.0.0.1" help:"IP address the gateway listens on. Defaults to loopback, so only this machine can use the gateway and the credentials it holds. Use 0.0.0.0 to accept connections from other machines or from outside a container (e.g. Docker port publishing)."`
 		RunID         string `name:"run-id" env:"AIGW_RUN_ID" help:"Run identifier for this invocation. Defaults to timestamp-based ID or $AIGW_RUN_ID. Use '0' for Docker/Kubernetes."`
 
+		ReloadOnSIGHUP     bool   `name:"reload-on-sighup" env:"AIGW_RELOAD_ON_SIGHUP" help:"Reload the configuration file on SIGHUP without restarting. A configuration that fails to load keeps the running one. The outcome of each reload is written to reload-status.json in the run directory."`
 		ControllerLogLevel string `name:"controller-log-level" env:"AIGW_CONTROLLER_LOG_LEVEL" enum:"debug,info,warn,error" default:"warn" help:"Lowest level of the Envoy Gateway and AI Gateway controller logs written to stderr, such as unresolved Secrets or rejected policies. Independent of the external processor's log level set by --debug."`
 
 		MCPSessionEncryptionIterations int `name:"mcp-session-encryption-iterations" help:"Number of iterations for MCP session encryption key derivation." default:"100000"`
@@ -184,6 +185,9 @@ func (c *cmdRun) Validate() error {
 	}
 	c.runOpts = opts
 
+	if c.ReloadOnSIGHUP && opts.configPath == "" {
+		return fmt.Errorf("--reload-on-sighup needs a configuration file")
+	}
 	return nil
 }
 

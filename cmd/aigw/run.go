@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -234,6 +236,24 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
 
+	if c.ReloadOnSIGHUP {
+		r := &reloader{
+			runCtx: runCtx,
+			readConfig: func() (string, error) {
+				return readConfig(o.configPath, c.mcpConfig, c.Debug, nil)
+			},
+			setClient:       extSrv.SetK8sClient,
+			currentClient:   fakeClient,
+			egResourcesPath: o.egResourcesPath,
+			statusPath:      filepath.Join(runCtx.tmpdir, reloadStatusFileName),
+			settleTime:      extProcConfigSettleTime,
+		}
+		hangups := make(chan os.Signal, 1)
+		signal.Notify(hangups, syscall.SIGHUP)
+		defer signal.Stop(hangups)
+		go r.reloadOnSignal(ctx, hangups)
+	}
+
 	serverCtx, serverCancel := context.WithCancel(ctx)
 
 	var extProcErr error
@@ -361,6 +381,19 @@ func recreateDir(path string) error {
 // writeEnvoyResourcesAndRunExtProc reads all resources from the given string, writes them to the output file, and runs
 // external processes for EnvoyExtensionPolicy resources.
 func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Context, original string) (client.Client, <-chan error, int, error) {
+	fakeClient, fc, listenerPort, err := runCtx.writeEnvoyResources(ctx, original)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	runCtx.stderrLogger.Info("Running external process", "config", *fc)
+	done := runCtx.mustStartExtProc(ctx, fc)
+	return fakeClient, done, listenerPort, nil
+}
+
+// writeEnvoyResources translates all resources from the given string and writes the Envoy Gateway resources to the
+// output. It returns the client holding the translated resources, the external processor's filter configuration, and
+// the port of the Gateway's first listener.
+func (runCtx *runCmdContext) writeEnvoyResources(ctx context.Context, original string) (client.Client, *filterapi.Config, int, error) {
 	aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSPolicies, referenceGrants, gateways, secrets, _, gatewayConfigs, err := collectObjects(original, runCtx.envoyGatewayResourcesOut, runCtx.stderrLogger)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error collecting: %w", err)
@@ -456,9 +489,7 @@ func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Contex
 		return nil, nil, 0, fmt.Errorf("failed to reassemble filter config bundle: %w", err)
 	}
 
-	runCtx.stderrLogger.Info("Running external process", "config", *fc)
-	done := runCtx.mustStartExtProc(ctx, fc)
-	return fakeClient, done, runCtx.tryFindEnvoyListenerPort(gw), nil
+	return fakeClient, fc, runCtx.tryFindEnvoyListenerPort(gw), nil
 }
 
 const (
@@ -581,14 +612,9 @@ func (runCtx *runCmdContext) mustStartExtProc(
 	ctx context.Context,
 	filterCfg *filterapi.Config,
 ) <-chan error {
-	runCtx.setEncryptionSeeds(filterCfg)
-	marshaled, err := yaml.Marshal(filterCfg)
+	configBundlePath, err := runCtx.writeExtProcConfig(filterCfg)
 	if err != nil {
-		panic(fmt.Sprintf("BUG: failed to marshal filter config: %v", err))
-	}
-	configBundlePath := filepath.Join(runCtx.tmpdir, "extproc-config-bundle")
-	if err = writeExtProcConfigBundle(configBundlePath, marshaled); err != nil {
-		panic(fmt.Sprintf("BUG: failed to write extension proc config bundle: %v", err))
+		panic(fmt.Sprintf("BUG: %v", err))
 	}
 	args := []string{
 		"--configBundlePath", configBundlePath,
@@ -625,6 +651,36 @@ func (runCtx *runCmdContext) mustStartExtProc(
 		close(done)
 	}()
 	return done
+}
+
+// writeExtProcConfig writes the filter configuration to the external processor's config bundle and returns the
+// bundle's path. The external processor watches the bundle, so a running one picks up a rewritten configuration.
+func (runCtx *runCmdContext) writeExtProcConfig(filterCfg *filterapi.Config) (string, error) {
+	runCtx.setEncryptionSeeds(filterCfg)
+	marshaled, err := yaml.Marshal(filterCfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal filter config: %w", err)
+	}
+	configBundlePath := runCtx.extProcConfigBundlePath()
+	if err = writeExtProcConfigBundle(configBundlePath, marshaled); err != nil {
+		return "", fmt.Errorf("failed to write extension proc config bundle: %w", err)
+	}
+	return configBundlePath, nil
+}
+
+// extProcConfigBundlePath is the directory of the external processor's config bundle.
+func (runCtx *runCmdContext) extProcConfigBundlePath() string {
+	return filepath.Join(runCtx.tmpdir, "extproc-config-bundle")
+}
+
+// readExtProcConfigBundle returns the configuration in the bundle that writeExtProcConfigBundle wrote, or nil if
+// there is none.
+func readExtProcConfigBundle(bundlePath string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(bundlePath, filepath.FromSlash(filterapi.ConfigBundlePartPath(0))))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return raw, err
 }
 
 func writeExtProcConfigBundle(bundlePath string, raw []byte) error {

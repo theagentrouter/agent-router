@@ -166,6 +166,11 @@ Flags:
       --run-id=STRING         Run identifier for this invocation. Defaults to
                               timestamp-based ID or $AIGW_RUN_ID. Use '0' for
                               Docker/Kubernetes ($AIGW_RUN_ID).
+      --reload-on-sighup      Reload the configuration file on SIGHUP without
+                              restarting. A configuration that fails to load
+                              keeps the running one. The outcome of each reload
+                              is written to reload-status.json in the run
+                              directory ($AIGW_RELOAD_ON_SIGHUP).
       --controller-log-level="warn"
                               Lowest level of the Envoy Gateway and AI
                               Gateway controller logs written to stderr,
@@ -564,6 +569,30 @@ func TestCmdRun_ValidateListenAddress(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tt.expected, cmd.ListenAddress)
+		})
+	}
+}
+
+func TestCmdRun_ValidateReloadOnSIGHUP(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	configFile := filepath.Join(t.TempDir(), "config.yaml")
+	require.NoError(t, os.WriteFile(configFile, []byte("{}"), 0o600))
+	for _, tt := range []struct {
+		name, path, expectedError string
+		reload                    bool
+	}{
+		{name: "reload with a configuration file", path: configFile, reload: true},
+		{name: "reload without a configuration file", reload: true, expectedError: "--reload-on-sighup needs a configuration file"},
+		{name: "no reload without a configuration file"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd := cmdRun{Path: tt.path, ReloadOnSIGHUP: tt.reload, RunID: "test-run-id", dirs: newTempDirectories(t)}
+			err := cmd.Validate()
+			if tt.expectedError != "" {
+				require.EqualError(t, err, tt.expectedError)
+				return
+			}
+			require.NoError(t, err)
 		})
 	}
 }
