@@ -46,9 +46,9 @@ A growing share of model APIs are WebSocket-based:
 - Other vendors' realtime APIs, such as Azure OpenAI Realtime and the Gemini Live API.
 
 The gateway currently supports HTTP and SSE only. On `AIGatewayRoute` routes today, a WebSocket upgrade either gets
-`404` (paths without a processor, such as `/v1/realtime`) or hangs (registered paths such as `/v1/responses`, because
-the router-level ExtProc buffers a request body that never ends). Even if the upgrade went through, none of the
-gateway's LLM features would apply after it: model routing, quota, usage metrics and tracing all work per HTTP request.
+`404` (paths without a processor, such as `/v1/realtime`) or hangs (registered paths such as `/v1/responses`). Even if
+the upgrade went through, none of the gateway's LLM features would apply after it: model routing, quota, usage metrics
+and tracing all work per HTTP request.
 
 This proposal describes a **WebSocket Proxy**, modeled on the [MCP Gateway] design. It terminates client WebSocket
 connections inside the existing sidecar, understands the message protocol, and enforces policy and
@@ -67,7 +67,7 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
   `AIGatewayRoute`, and keep the caller's identity for the whole connection.
 - Route on the requested model through the existing `AIGatewayRoute` rules, `AIServiceBackend` and
   `BackendSecurityPolicy` resources, so upstream credentials never come from the client.
-- **Enforce quota and account usage per response within a connection.** A connection can last up to an hour, and
+- **Enforce quota and account usage per response within a connection.** A connection can last a long time, and
   clients reconnect. Charging once on close is not acceptable: the caller can overrun a budget by the whole
   connection's cost before any charge happens.
 - Make per-response admission and accounting **pluggable**. The built-in `QuotaPolicy` is one implementation; an
@@ -90,7 +90,8 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
   that update's other settings either. Clients that enable transcription by default, as some samples do, need to turn
   it off. Realtime translation sessions, a separate endpoint (`/v1/realtime/translations`), are out of scope too.
 
-- Browser clients that send credentials in `Sec-WebSocket-Protocol`. Initially, server-side clients are the target.
+- Browser clients. Browsers can't set `Authorization` on a WebSocket, and cookie-authenticated routes would also need an
+  `Origin` policy. Initially, server-side clients are the target.
 - Translating between WebSocket protocols, for example OpenAI Realtime to Gemini Live. Initially only
   passthrough-compatible upstreams are supported.
 - Storing conversation state, executing tools, or replaying requests on reconnect. That stays with the upstream, as
@@ -109,15 +110,14 @@ Related: [#2810] (Responses WebSocket transport), [#1594] (Realtime client secre
 
 ## Background
 
-|                  | Realtime (`/v1/realtime`)                                                                                                                                                                | Responses WebSocket (`/v1/responses`)                                                                |
-| ---------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
-| Model selection  | Query parameter at handshake; OpenAI doesn't allow changing it later, and the proxy enforces that for every upstream                                                                     | `model` field of each `response.create`                                                              |
-| Response start   | Client `response.create`, **or the server**: with turn detection (the default for voice), the server starts a response at the end of each turn                                           | Client `response.create`, or a successor started by `response.steer`                                 |
-| Usage            | `response.done` (always emitted, whatever the final status), with text, audio, image and cached token breakdowns. Transcription (out of scope for now) reports its own usage separately. | Terminal event (`response.completed` / `failed` / `incomplete`)                                      |
-| Concurrency      | One response at a time on the default conversation; out-of-band responses run in parallel                                                                                                | Default lane serial; named lanes (`stream_id`) run in parallel                                       |
-| Cancel           | `response.cancel`                                                                                                                                                                        | None; only closing the socket stops work                                                             |
-| Upstream state   | One session per connection                                                                                                                                                               | Connection-local cache; with `store=false`, `previous_response_id` only works on the same connection |
-| Maximum duration | 60 minutes                                                                                                                                                                               | 60 minutes                                                                                           |
+|                 | Realtime (`/v1/realtime`)                                                                                                                      | Responses WebSocket (`/v1/responses`)                                                                |
+| --------------- | ---------------------------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------- |
+| Model selection | Query parameter at handshake; OpenAI doesn't allow changing it later, and the proxy enforces that for every upstream                           | `model` field of each `response.create`                                                              |
+| Response start  | Client `response.create`, **or the server**: with turn detection (the default for voice), the server starts a response at the end of each turn | Client `response.create`, or a successor started by `response.steer`                                 |
+| Usage           | Reported when a response ends (`response.done`), with audio and text breakdowns. Transcription (out of scope for now) reports separately.      | Terminal event (`response.completed` / `failed` / `incomplete`)                                      |
+| Concurrency     | One response at a time on the default conversation; out-of-band responses run in parallel                                                      | Default lane serial; named lanes (`stream_id`) run in parallel                                       |
+| Cancel          | `response.cancel`                                                                                                                              | None; only closing the socket stops work                                                             |
+| Upstream state  | One session per connection                                                                                                                     | Connection-local cache; with `store=false`, `previous_response_id` only works on the same connection |
 
 Two properties shape the design:
 
@@ -129,11 +129,11 @@ Two properties shape the design:
 ## Why not use Envoy's native mechanisms
 
 The current LLM path routes from the request body in the router-level ExtProc, and charges quota through the
-rate-limit filter with `apply_on_stream_done`. Tests on Envoy 1.40.2 (the pinned version) show that none of this fits
+rate-limit filter with `apply_on_stream_done`. Tests on the pinned Envoy version show that none of this fits
 WebSocket:
 
 - **Routing.** An upgrade request has no body. With a `BUFFERED` request body mode, Envoy waits for one indefinitely
-  and never contacts the upstream; in the test, the client gave up after its own timeout. For Responses WebSocket, the
+  and never contacts the upstream. For Responses WebSocket, the
   model only arrives in later messages, after Envoy has already picked and connected to an upstream.
 - **Message visibility.** After the upgrade, an ExtProc only gets raw WebSocket frame bytes, with client frames
   masked, so it would have to parse frames itself. Enforcement also needs to hold back a client event until a policy
@@ -141,8 +141,8 @@ WebSocket:
   round trip.
 - **Accounting.** `apply_on_stream_done` fires once, when the connection ends: quota is checked at the handshake and
   charged at the end, which is exactly the overrun this proposal must prevent. It is worse than that in practice. The
-  charged cost comes from metadata the ExtProc fills in from response bodies, which a WebSocket connection never has,
-  so the charge at the end is effectively zero.
+  charged cost is derived from response bodies, which a WebSocket connection never has, so the charge at the end is
+  effectively zero.
 - **Sending messages.** Enforcing quota mid-connection means sending protocol messages (an `error` event, a
   `response.cancel`, a close frame) on an open stream, on the proxy's own initiative. ExtProc can only modify chunks
   that are passing through; the MCP proposal describes the same limitation for SSE.
@@ -157,8 +157,7 @@ because the work needs to:
 - stay symmetric with the MCP Proxy.
 
 The hook API and the configuration are independent of where the proxy runs, so it could move into a dynamic module
-later without user-facing changes. The two extra loopback hops through Envoy are non-blocking and add far less latency
-than a blocking gRPC round trip per chunk.
+later without user-facing changes. The extra loopback hops through Envoy add small, constant latency.
 
 ## Architecture
 
@@ -168,7 +167,7 @@ flowchart TB
 
     subgraph envoy_in["Envoy: main listener"]
         sec["Route's security policies<br/>(authentication, authorization)"]
-        wsrule{"WebSocket rule of the<br/>AIGatewayRoute<br/>(path + upgrade: websocket)"}
+        wsrule["WebSocket rule of the<br/>AIGatewayRoute<br/>(path + upgrade: websocket)"]
     end
 
     subgraph sidecar["Gateway sidecar"]
@@ -200,20 +199,25 @@ flowchart TB
   loopback or a Unix socket only.
   It terminates the client WebSocket, runs the protocol adapter, and opens one upstream WebSocket per client
   connection.
-- **Inbound rule.** For an `AIGatewayRoute` with WebSocket enabled, the controller adds a WebSocket rule (endpoint
-  path plus `upgrade: websocket`) to the `HTTPRoute` it already generates, pointing at the proxy. Because it is a rule
+- **Inbound rule.** For an `AIGatewayRoute` with WebSocket enabled, the controller adds a single WebSocket rule
+  to the `HTTPRoute` it already generates, pointing at the proxy. Because it is a rule
   of the route's own `HTTPRoute`, the `SecurityPolicy` authentication and authorization attached to the route or
   Gateway apply to the handshake as they do to HTTP requests. The one difference is that checks that read the request
   body see an empty body (see [Interaction with other policies](#interaction-with-other-policies)).
-  - The router-level AI ExtProc runs on the handshake without buffering. For Realtime, it sets the model header from
-    `?model=`, so model-based authorization works as on HTTP.
-  - Envoy never charges quota on this rule; the proxy does it per response.
+  - The router-level AI ExtProc runs on the handshake without buffering. For Realtime, the model from `?model=` is
+    visible to authorization that runs after it (such as RBAC rules on the model header), as on HTTP; earlier filters
+    see it only in the request path.
+  - Envoy never charges quota for WebSocket traffic, on this rule or on the loopback listener; the proxy does it per
+    response.
+  - The rule must not capture upgrades meant for another `AIGatewayRoute` on the same Gateway, and a connection must
+    reach the route that serves its model, as HTTP requests do. How the generated rule achieves that is left to the
+    implementation; configurations where it can't are refused.
 - **Loopback listener.** Outbound, the proxy goes back through Envoy, as the MCP Proxy does. A loopback listener carries
   the route's rules, so Envoy still selects the backend (weights, priorities, retry on connect failure). The existing
-  upstream ExtProc on the backend cluster injects credentials from the `BackendSecurityPolicy` and rewrites the path
-  for the backend schema. Because the proxy runs in the same process as the ExtProc server, it can provide the
-  request context that filter expects. The upstream connection gets Envoy's TLS, connection handling and
-  observability.
+  upstream ExtProc on the backend cluster injects credentials from the `BackendSecurityPolicy` and rewrites the path for
+  the backend schema. The upstream connection gets Envoy's TLS, connection handling and observability. The listener is
+  pod-local, as the MCP backend listener is, so whatever else runs in the pod is trusted to the same degree as the
+  sidecar.
 
 ### Connection lifecycle
 
@@ -243,9 +247,9 @@ checked on its own.
 
 - **Realtime.** Responses can run in parallel, so correlation uses an identifier carried in the response's
   `metadata`. The proxy reserves one metadata key for it and removes it from events sent to the client. A
-  `response.create` that already uses the key, or that has no free slot (Realtime allows 16 metadata pairs), is refused
-  with an `error` event. There is no out-of-band alternative: Realtime echoes the client's `event_id` only in errors,
-  not on `response.created`.
+  `response.create` that cannot carry the key (it is already in use, or metadata is at the protocol's limit) is
+  refused with an `error` event. There is no out-of-band alternative: the protocol offers no other correlation
+  channel.
 - **Responses WebSocket.** Initially only the default lane is supported, which upstream runs one response at a time,
   in order. Named lanes (`stream_id`) and `response.steer` are rejected with a clear error and left for later. So
   Responses should have no server-started responses; any unmatched response is still checked as one.
@@ -304,12 +308,15 @@ sequenceDiagram
 
 ### Enforcement semantics
 
-- **Client-started responses.** Each `response.create` is checked before it is forwarded, adding one hook round trip.
-  On deny, it is not forwarded; the client gets an `error` event and the connection stays open, so a later request
-  succeeds once the quota window resets. Client events sent while the decision is pending are held in order, except
-  audio appends, which are forwarded right away to avoid jitter. The wait is bounded by the hook's timeout, and the held
-  events by size (`maxHeldBytes`, on top of `maxMessageSize` per event): a connection that exceeds it is closed with
-  code 1013 (try again later).
+- **Handshake.** `SessionStart` applies the same pre-check an HTTP request would, as far as it can be evaluated before
+  a backend is chosen, so a caller whose quota is exhausted is refused at the handshake, as on HTTP.
+- **Client-started responses.** Each `response.create` is checked before it is forwarded, adding one hook round trip. On
+  deny, it is not forwarded; the client gets an `error` event and the connection stays open, so a later request succeeds
+  once the quota window resets. Client events sent while the decision is pending are held in order. Audio appends are
+  forwarded right away to avoid jitter, unless an earlier held event could change how they are interpreted; then they
+  queue in order too. The wait is bounded by the hook's timeout, and the held events by size, which is never smaller
+  than the per-event limit, so any single allowed event can be held. A connection that exceeds it is closed, whatever
+  the hook's failure mode. A `response.create` that is still held when the client disconnects is dropped, not forwarded.
 - **Server-started responses (Realtime).** These are already running, so their events are relayed while the decision
   is pending and voice turns get no added latency. On deny, the proxy cancels the response, waits a bounded time for
   its final usage and charges it, sends an `error` event, then closes the connection. Closing immediately would lose
@@ -322,25 +329,33 @@ sequenceDiagram
 - **Overshoot.** Usage is known only when a response ends, so each admitted response can finish over the remaining
   quota by up to its own cost. Responses admitted concurrently against the same quota can each overshoot. On HTTP that
   is bounded by how many requests a caller runs at once. A single WebSocket connection could start many out-of-band
-  Realtime responses at no extra cost, so each session also has a limit on responses in flight
-  (`maxResponsesInFlight`). Responses beyond it are refused with an `error` event.
+  Realtime responses at no extra cost, so each session also has a limit on responses in flight.
+  Client-started responses beyond it are refused with an `error` event; a server-started response beyond it is
+  cancelled, charged and reported.
 
 ### Interrupted responses
 
 - **Client disconnect.** The proxy keeps the upstream side open to collect the final usage of responses in flight:
   - **Realtime.** It cancels them, then waits a bounded time for their `response.done`.
   - **Responses WebSocket.** There is no cancel, so a response keeps running upstream. The proxy keeps reading until
-    its terminal event, bounded only by `maxSessionDuration`, and charges it.
+    its terminal event, or until the upstream's own session limit, and charges it. `maxSessionDuration` is set below
+    that limit, so the proxy ends sessions itself, with time to settle.
 
-  A client can't avoid charges by disconnecting.
+  A client can't avoid charges by disconnecting. A session that is settling still counts toward the session limits
+  until it ends, and settling has a hard time bound.
+
+- **Other ends.** Every end initiated by the proxy (an idle or duration limit, drain, exhaustion, a limit violation)
+  settles responses in flight the same way, within the same bounds. For Responses WebSocket, where nothing can be
+  cancelled, the client is closed right away and the upstream is read to the terminal event. Responses still unsettled
+  at drain, or after a crash, are recorded as interrupted.
 
 - **Charging.** A response that still ends without usage, because the upstream failed or timed out, is charged nothing
   rather than an arbitrary estimate. It is recorded with an interrupted outcome, never as a success, and counted in a
   metric, so operators can see how often it happens.
-- **Attributed once.** Each response's usage is attributed exactly once. Built-in charges are not retried. If one
-  fails, failing open means the usage is not charged (logged and counted in a metric); failing closed means the session
-  is treated as exhausted. Deliveries to an external hook may repeat, and carry an idempotency key so the
-  service counts them once.
+- **Attributed once.** Each response's usage is attributed exactly once. A failed built-in charge follows the
+  configured failure mode: failing open means the usage is not charged (logged and counted in a metric); failing
+  closed means the session is treated as exhausted. Deliveries to an external hook may repeat, and carry an
+  idempotency key so the service counts them once.
 - **Sidecar crash.** Usage for responses in flight is lost; the under-count is bounded by those responses. Every
   admission and charge is logged, so the loss can be found afterwards.
 
@@ -348,33 +363,25 @@ sequenceDiagram
 
 **Built-in (`QuotaPolicy`).** Existing `QuotaPolicy` objects apply to WebSocket traffic, using the same buckets and
 cost expressions as the HTTP path. `ResponseStart` is a zero-cost check; `ResponseEnd` charges the evaluated cost. It
-keeps the existing quota timeout (5 s by default) and failure mode (fail open by default), so WebSocket and HTTP
+keeps the existing quota timeout and failure mode, so WebSocket and HTTP
 traffic are enforced the same way. A slow rate-limit service therefore delays every client `response.create` by up to
-that timeout. Three additions are needed:
+that timeout. A few additions are needed:
 
-- **New cost-expression variables.** Audio and image tokens (including cached text, audio and image tokens
-  separately), so they can be priced differently from text. With the default expression (`total_tokens`), audio
-  counts the same as text.
+- **New cost-expression variables.** For audio and image tokens, so they can be priced differently from text. With
+  the default expression, audio counts the same as text.
 - **Tool call counts.** Provider-side tools (web search, code interpreter and so on) are billed separately from
-  tokens. The proxy counts each response's tool-call output items by type (`web_search_call`, `mcp_call`, ...) and
-  exposes the counts to cost expressions, for example `tool_calls["web_search_call"]`.
-  - Types that didn't occur count as `0`.
-  - The HTTP Responses path fills the same variable, so one expression prices both.
-  - Counts are a first approximation: some tools aren't billed per call (code interpreter is billed per container,
-    image generation by quality and size).
-- **Descriptors in the sidecar.** The sidecar needs the route's quota descriptor rules, which today exist only as
-  Envoy configuration, so the proxy can charge the same buckets Envoy would.
+  tokens. The proxy counts each response's tool calls by type and exposes the counts to cost expressions. Types that
+  didn't occur count as `0`, and the HTTP Responses path fills the same variable, so one expression prices both. The
+  counts are a first approximation, since not every tool is billed per call.
+- **Descriptors in the sidecar.** The sidecar needs the route's quota descriptor rules, so the proxy can charge the
+  same buckets Envoy would.
 - **Limits from dynamic metadata.** A `QuotaPolicy` can take its limit per request from metadata that a preceding
-  filter produces during the handshake (`fromMetadata`). That metadata never reaches the proxy on its own, and falling
-  back to the static limit would ignore per-caller limits, including suspension (a limit of zero). Two ways to handle
-  it are acceptable, and the choice is left to the implementation:
-  - forward the metadata to the proxy with the handshake, and apply it for the whole session;
-  - refuse such routes (`WebSocketAccepted=False`) until it can be forwarded.
+  filter produces during the handshake (`fromMetadata`). Such limits must apply for the whole session, or the route is
+  refused (`WebSocketAccepted=False`). Falling back to the static limit, which would ignore per-caller limits including
+  suspension (a limit of zero), is not acceptable. The choice is left to the implementation.
 
-  Silently using the static limit is not acceptable.
-
-**External (gRPC).** One bidirectional gRPC stream per WebSocket connection carries the five events, much as ExtProc
-uses one stream per HTTP request. This is what lets deployments with their own billing, budget or access-control
+**External (gRPC).** A gRPC service receives the five events; the message and stream shape are left to the phase 2
+review. This is what lets deployments with their own billing, budget or access-control
 service enforce per-response limits, authorize in-band model and tool choices, and bound concurrent sessions across
 all pods (in `SessionStart`). `ResponseEnd` includes the tool call counts, so external billing can price them too.
 
@@ -386,7 +393,8 @@ all pods (in `SessionStart`). `ResponseEnd` includes the tool call counts, so ex
   doesn't block the connection.
 
 The message definitions are left to a dedicated API review (phase 2). Both implementations can be enabled together,
-for example gateway quotas plus external billing; a deny from either is a deny.
+for example gateway quotas plus external billing; a deny from either is a deny. Whether the two checks run in
+parallel or in series is left to the implementation.
 
 ### Model and tool authorization
 
@@ -394,7 +402,8 @@ Every model a session uses, and every tool it declares, is authorized, whether c
 
 **Models:**
 
-- **The handshake model** (Realtime `?model=`) is authorized by the route's `SecurityPolicy`, as on HTTP.
+- **The handshake model** (Realtime `?model=`) is authorized as on HTTP by authorization that runs after the AI
+  filter, such as RBAC rules on the model header.
 - **No other model choices in phase 1.** Changing the session's own model is always refused, and transcription,
   whose model the client would choose in the session configuration, is off. So a Realtime session uses only the model
   its handshake was authorized for.
@@ -422,8 +431,7 @@ Tool types are checked wherever a client declares them, before the event is forw
 - in the Realtime session configuration (`CapabilitySelection`);
 - in every `response.create`, in both protocols (`ResponseStart`): Realtime responses can declare their own tools,
   including remote MCP servers;
-- in Responses input items that carry tool definitions (`additional_tools`, `tool_search_output`), including tools
-  nested in a `namespace`.
+- in Responses input items that carry tool definitions, including nested ones.
 
 Tools declared in stored state, through `previous_response_id` or `conversation`, can't be seen by the gateway. That is
 a known limit, shared with HTTP.
@@ -434,32 +442,33 @@ are refused too. Unknown fields pass, as noted above.
 **Deciding what is allowed:**
 
 - **Built-in:** a route-level `allowedToolTypes` list, defaulting to `[function]` only. `["*"]` (on its own) allows
-  anything. Every other type is refused unless listed, including other client-executed ones (`custom`, `shell`,
-  `apply_patch`, `computer`, ...). Agentic clients such as coding assistants typically need several of these, so their
-  routes have to list them. A new provider-side tool type is refused until an operator allows it.
+  anything. Every other type is refused unless listed, including other client-executed ones. Agentic clients such as
+  coding assistants typically need several of these, so their routes have to list them. A new provider-side tool type is
+  refused until an operator allows it.
 - **External hook:** the operator's own access-control service decides, so a deployment with central model or tool
   allowlists applies them to in-band choices too. The built-in list is applied first; the hook still receives the
   event, and a deny from either is a deny.
 
 ## Credentials and identity
 
-- **Header trust.** Internal headers supplied by the client are stripped on the handshake. The proxy trusts only a
-  fixed set of headers that Envoy sets, including identity that other filters produce, such as ext_authz results.
+- **Header trust.** Internal headers supplied by the client are stripped on the handshake. The proxy trusts only
+  headers that Envoy sets and headers named in configuration, such as the caller identity header. A configured header
+  must be set or overwritten by a filter the client can't bypass; otherwise a client could forge another caller's
+  identity, and the per-caller limit would be meaningless.
 - **No client credentials upstream.** The proxy never forwards client credentials upstream. `Authorization`,
-  `api-key`, an `api-key` query parameter (which Azure documents for browsers) and credential-carrying subprotocols are
-  stripped. The query parameter is removed from the path on the handshake, before access logs see it, and all of them
-  are redacted from the proxy's logs. Upstream credentials always come
-  from the `BackendSecurityPolicy`. Unlike HTTP rules, a WebSocket route to a backend without a
+  `api-key`, a query-string credential and credential-carrying subprotocols are
+  stripped, and redacted from the proxy's logs. Envoy's own access logs, and the filters that run before the proxy, can
+  still see a query parameter, so operators should keep query strings out of access logs. Upstream credentials always
+  come from the `BackendSecurityPolicy`. Unlike HTTP rules, a WebSocket route to a backend without a
   `BackendSecurityPolicy` therefore connects without credentials.
 - **Upstream handshake.** The proxy builds the upstream handshake itself: path and query come from the authorized
   model and the backend's schema, never copied from the client. So a client can't smuggle a second `model`, a
-  `call_id` or an `intent` past the checks.
+  `call_id` or an `intent` past the checks. It passes through only what the protocol needs, such as the negotiated
+  subprotocol and beta opt-ins.
 - **Identity lifetime.** Authentication happens once, at the handshake, and holds for the session, which
   `maxSessionDuration` bounds. Token expiry, revocation and policy changes take effect on the next connection. Closing
   sessions when the client's token expires is possible later work.
-- **Browser clients.** Browsers can't set `Authorization` on a WebSocket. OpenAI's browser pattern puts the key inside
-  the comma-separated `Sec-WebSocket-Protocol` list, from which Envoy Gateway's authentication can't extract a
-  credential. Browser support, and ephemeral client secrets ([#1594]), are left for later.
+- **Browser clients.** Left for later (see [Non-goals](#non-goals)), together with ephemeral client secrets ([#1594]).
 
 ## API and configuration
 
@@ -488,15 +497,14 @@ kind: GatewayConfig
 metadata:
   name: my-gateway-config # referenced by the Gateway's aigateway.envoyproxy.io/gateway-config annotation
 spec:
-  webSocket:
-    maxSessionDuration: 60m
+  webSocket: # illustrative values
+    maxSessionDuration: 55m # keep below the upstreams' own session limits
     idleTimeout: 5m
-    maxMessageSize: 16Mi
-    maxSessionsPerPod: 1000
+    maxSessionsPerPod: 500
     maxSessionsPerCaller: 20 # per pod; needs callerIdentityHeader
     callerIdentityHeader: x-caller-id # trusted header set by an authentication filter
     maxResponsesInFlight: 4 # per session
-    maxHeldBytes: 4Mi # per session, events held while a decision is pending
+    # plus size limits for messages and held events; every limit has a finite default
     drainGracePeriod: 30s
     sessionPolicy: # phase 2
       backendRefs:
@@ -519,31 +527,47 @@ spec:
 - `GatewayConfig.spec.webSocket` holds gateway-wide session settings and the external hook reference.
 - **Session limits.**
   - `idleTimeout` is enforced by the proxy: a session with no application messages in either direction for that long
-    is closed. Pings don't count.
-  - Envoy's own idle timeouts on the WebSocket routes are set higher and kept from firing by the proxy's pings.
+    is closed. Pings don't count; a response in flight keeps the session from counting as idle.
+  - Envoy-level idle timeouts don't cut healthy sessions.
+  - `maxSessionDuration` is set below the shortest session limit of the upstreams in use, so that the proxy ends
+    sessions itself and can settle responses in flight.
   - When `maxSessionsPerPod` is reached, new handshakes get `503`.
   - `maxSessionsPerCaller` bounds concurrent sessions per caller on a pod, so that one caller can't use up
     `maxSessionsPerPod` and leave everyone else with `503`. A caller is identified by the value of
     `callerIdentityHeader`, a header that an authentication filter sets; without it the limit isn't applied. Handshake
     rate limiting can't do this, because sessions can be held open for up to `maxSessionDuration`. The count is per pod;
     an external hook can enforce a limit across all pods.
+  - Settings from several `GatewayConfig`s that apply to the same Envoy deployment (for example with `mergeGateways`)
+    must not conflict. How they are resolved (the most restrictive wins, or the route is refused) is left to the
+    implementation.
 - **Status.** Today an `AIGatewayRoute` carries a single condition, of type `Accepted` or `NotAccepted`; that stays as
   it is. A second, independent condition type, `WebSocketAccepted`, is added:
   - `True` when every WebSocket endpoint is served;
-  - `False` with a reason naming the endpoints that aren't.
+  - `False` with a reason naming the endpoints, rules or backends that aren't.
 
-  Refusal is per endpoint: a route whose Responses WebSocket can't be served keeps its Realtime WebSocket rule. HTTP
-  rules are never affected.
+  Refusal is per endpoint: a route whose Responses WebSocket can't be served keeps its Realtime WebSocket match. HTTP
+  rules are never affected. A refused endpoint behaves as on a route without WebSocket: upgrades get the immediate
+  `400` and are never connected. Policy changes, including a refusal that starts to apply, affect new sessions only, as
+  with identity. Condition handling changes accordingly: the controller keeps both conditions instead of replacing the
+  list, and the documentation that says at most one condition is set is updated. A route that isn't accepted, or has
+  no `webSocket`, has no `WebSocketAccepted` condition.
 
 ### Interaction with other policies
 
 Each existing feature that meets a WebSocket rule is either refused, documented as behaving differently, or a
 documented requirement. None is served silently with different semantics.
 
+Refusals cover configuration the controller can see (policies that target the route's `HTTPRoute` or its Gateway, as
+far as that can be resolved); for anything else, the operator requirements below are the guarantee. Whether a refusal
+applies to the whole route or only to the rules WebSocket can reach is left to the implementation, and a route that
+mixes unsupported and supported configuration may need to be split.
+
 **Refused** (`WebSocketAccepted=False`, for the affected endpoints) initially:
 
 - usage-based rate limiting from `llmRequestCosts`, set on the route or in `GatewayConfig.spec.globalLLMRequestCosts`.
-  Its charge reads a cost that is never filled in on WebSocket.
+  Its charge reads a cost that is never filled in on WebSocket. `globalLLMRequestCosts` applies to every route on the
+  Gateway, so it refuses all of that Gateway's WebSocket routes. That is deliberately conservative, since the
+  controller can't tell whether a rate limit reads the costs.
 - `bodyMutation`, on `backendRefs[]` or on the `AIServiceBackend`. Operators use it to enforce settings (for example
   forcing `store: false` or removing fields), and it can't apply to WebSocket messages, so serving the route would
   silently drop the control.
@@ -551,15 +575,19 @@ documented requirement. None is served silently with different semantics.
 - backend schemas other than OpenAI and Azure OpenAI;
 - `InferencePool` backends, whose endpoint picker needs the request body;
 - upstream clusters that use HTTP/2;
-- a `BackendTrafficPolicy` with `requestBuffer`, for which Envoy Gateway disables WebSocket upgrades on the route;
-- in phase 3, Responses WebSocket on routes that authorize on the model, unless an external hook is configured (see
-  [Phasing](#phasing));
+- a `BackendTrafficPolicy` that disables WebSocket upgrades on the route (for example with `requestBuffer`);
+- in phase 3, Responses WebSocket on routes that authorize on the model (as far as that can be detected), unless an
+  external hook is configured (see [Phasing](#phasing));
 - `QuotaPolicy` limits taken from dynamic metadata (`fromMetadata`), unless the implementation forwards that metadata
   to the proxy (see [Implementations](#implementations)).
 
 **Different on WebSocket** (documented):
 
 - request-count rate limits count a whole connection as one request;
+- the backend is chosen once, at connect, by weight and priority. A session stays on it and is denied once its quota is
+  exhausted, where HTTP requests would fall back (quota-aware routing, see [Deferred](#deferred));
+- a rule's request `timeouts` and `streamIdleTimeout` don't end WebSocket sessions; the session limits govern them,
+  while Envoy's idle timeouts still apply and the proxy's pings keep them from firing;
 - `headerMutation`, on `backendRefs[]` or on the `AIServiceBackend`, applies to the upstream handshake only.
 
 **Requirements for operators:**
@@ -569,12 +597,14 @@ documented requirement. None is served silently with different semantics.
   reads the body (for example ext_authz `with_request_body`) therefore check nothing on a WebSocket connection. The
   gateway can't detect such filters, so operators who rely on one should not enable WebSocket on those routes. A
   per-message inspection hook (see [Phasing](#phasing)) is the way to support them later.
+- **Stream duration limits must exceed `maxSessionDuration`.** Limits on the total duration of a stream, such as a
+  `BackendTrafficPolicy` `maxStreamDuration`, reset WebSocket sessions without a close frame. Request timeouts and
+  connection duration limits don't end an upgraded session (tested).
 - **Buffering filters stall the upgrade.** Another ExtProc attached to the Gateway that buffers request bodies must
   skip body processing on WebSocket handshakes.
 - **Model checks must deny a missing model.** A Responses WebSocket handshake carries no model. Authorization that
-  checks the model, such as an ext_authz service reading the header or body, must deny a `/v1/responses` upgrade
-  without one, or WebSocket must stay off that route. The controller can detect model authorization in
-  `SecurityPolicy` rules, but not inside an external service.
+  checks the model, such as an ext_authz service, must deny a `/v1/responses` upgrade without one, or WebSocket must
+  stay off that route. The gateway can't see model authorization inside an external service.
 
 The #2810 example deployment uses llm-d (`InferencePool`) behind an upstream that implements Responses WebSocket.
 Through the gateway, that upstream can be an ordinary backend; picking endpoints per connection with an
@@ -585,13 +615,19 @@ Through the gateway, that upstream can be an ordinary backend; picking endpoints
 All changes are additive. Existing `AIGatewayRoute` and `GatewayConfig` objects, and HTTP and SSE traffic, behave as
 before, with two exceptions:
 
-- A WebSocket upgrade on a route without `webSocket` gets an immediate `400` on paths the gateway serves, where it
-  hangs today. Paths without a processor keep returning `404`.
+- A WebSocket upgrade on a route without `webSocket` gets an immediate `400` on paths the gateway serves, where it hangs
+  today. Paths without a processor keep returning `404`, until phase 1 adds `/v1/realtime`, which then gets the same
+  `400`.
 - Enabling `webSocket` on the first route of a Gateway changes the sidecar's configuration and rolls that Gateway's
   Envoy pods, as enabling MCP does.
 
-The Envoy behavior this design relies on was tested on 1.40.2; the data-plane tests pin it, so an Envoy upgrade that
-changes it is caught.
+A route that enables `webSocket` has one fewer routing rule available than usual (14 instead of 15). The WebSocket rule
+shares the 16 rules an `HTTPRoute` allows with the rule the controller already adds for unmatched requests. It also
+uses part of the match budget Gateway API allows per rule and per route, so routes close to those limits may not be
+able to enable WebSocket. Validation reflects the limits. They don't affect how many backends a rule can have.
+
+The Envoy behavior this design relies on was tested on the pinned version; the data-plane tests pin it, so an Envoy
+upgrade that changes it is caught.
 
 ## Observability
 
@@ -600,22 +636,28 @@ changes it is caught.
   new `realtime` operation and a modality attribute for audio and image tokens.
 - **Tracing:** one span per connection and a child span per response.
 - **Access logs:** Envoy logs a connection as one upgraded request on each of its two listeners, so per-response usage
-  appears in the proxy's logs and spans, not in Envoy access logs.
+  appears in the proxy's logs and spans, not in Envoy access logs. A long session appears in Envoy access logs only
+  when it ends.
 
 ## Operational concerns
 
 - **Graceful drain.** On shutdown, the proxy stops accepting sessions, lets in-flight responses finish within a grace
-  period, then closes connections with "going away" (1001) so clients reconnect elsewhere. This must happen while Envoy
-  still forwards traffic. When the sidecar runs as a native sidecar, it is stopped only after Envoy, so drain has to be
-  triggered by Envoy's shutdown (see [Open questions](#open-questions)). Rollouts disconnect active sessions, and
-  clients are expected to reconnect.
+  period (`drainGracePeriod`), then closes connections with a going-away status so clients reconnect elsewhere. This
+  must happen while Envoy still forwards traffic. When the sidecar runs as a native sidecar, it is stopped only after
+  Envoy, so drain has to be triggered by Envoy's shutdown (see [Open questions](#open-questions)). Rollouts disconnect
+  active sessions, and clients are expected to reconnect.
 - **Reconnects.** A reconnect is a new session and may land on another backend. For Responses WebSocket with
-  `store=false`, `previous_response_id` from the earlier connection then fails.
+  `store=false`, `previous_response_id` from the earlier connection then fails. To avoid reconnect storms after a
+  rollout, or when sessions that started together expire together, session lifetimes are jittered, retryable closes
+  (going away) are distinguishable from policy closes, handshake `503`s can carry `Retry-After`, and clients are
+  expected to back off with jitter.
 - **Timeouts.** Envoy's idle timeouts reset quiet upgraded connections without a close frame. The proxy's pings keep
-  them from firing on healthy sessions, and the proxy enforces `idleTimeout` itself, with a proper close.
-- **Resource usage.** Each session holds two WebSocket connections and a small amount of state in the sidecar;
-  `maxSessionsPerPod` bounds it, and scaling is horizontal, as for MCP. Enabling the first WebSocket route on a
-  Gateway changes the sidecar's configuration and rolls its pods, as MCP does.
+  them from firing on healthy sessions, and the proxy enforces `idleTimeout` itself, with a proper close. Route request
+  timeouts don't end upgraded connections (tested), so a rule's default request timeout doesn't limit sessions.
+- **Resource usage.** Each session holds two WebSocket connections and some state in the sidecar, which also serves HTTP
+  traffic. Every limit will have a finite default, and pod memory is bounded by the session limits times the per-session
+  limits, so operators size the sidecar accordingly. Sessions also share connection limits with HTTP traffic on the same
+  backends. Scaling is horizontal, as for MCP.
 - **Standalone mode.** `aigw run` runs the WebSocket Proxy. The built-in quota hook isn't available there, as
   `QuotaPolicy` isn't today; the external hook needs `aigw` support, as part of phase 2.
 
@@ -626,12 +668,12 @@ changes it is caught.
 | Phase       | Objective                                                                                                                                                                                                         | Outcome                                                                                                                                 |
 | ----------- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------- |
 | **Phase 0** | WebSocket upgrades on routes without WebSocket get an immediate `400` on paths the gateway serves                                                                                                                 | Fast failure instead of a hang; small and independent                                                                                   |
-| **Phase 1** | The WebSocket Proxy, inbound rules, loopback listener and upstream integration; the Realtime adapter; the session policy hook with the built-in `QuotaPolicy` implementation; metrics, tracing, drain, `aigw run` | Realtime WebSocket with per-response quota; delivered as a series of PRs                                                                |
+| **Phase 1** | The WebSocket Proxy, inbound rules, loopback listener and upstream integration; the Realtime adapter; the session policy hook with the built-in `QuotaPolicy` implementation; metrics, tracing, drain, `aigw run` | Realtime WebSocket with per-response quota (where `QuotaPolicy` applies); delivered as a series of PRs                                  |
 | **Phase 2** | The external session policy: gRPC API and configuration, reviewed as an API on its own                                                                                                                            | Deployments with their own billing or access control can enforce per response                                                           |
 | **Phase 3** | Responses WebSocket: deferred upstream connect, model affinity, default lane only, per-response model authorization through the hook ([#2810] acceptance criteria)                                                | Responses over WebSocket; refused on model-authorized routes until the built-in policy is agreed, unless an external hook is configured |
 
 The API that enables WebSocket routes is only exposed once quota enforcement is in, so the feature never ships in a
-state where quotas can be bypassed.
+state where quotas can be bypassed (where `QuotaPolicy` applies).
 
 ### Deferred
 
@@ -684,11 +726,10 @@ one, and we'd welcome coordinating on it in #2810.
   transcription model once transcription is supported. An external hook can authorize them, but the route's
   `SecurityPolicy` only runs at the handshake, and model access is often granted per caller, not per route. Options
   for the built-in path:
-  - **Replay through the route's `SecurityPolicy`** (preferred). The proxy sends an internal check request with the
-    caller's handshake credentials and the chosen model, through a generated rule that answers locally. Per-caller
-    model access then applies as on HTTP, including revocations since the handshake. Caveats:
-    - the proxy holds the caller's credentials for the session, and the internal rule must be reachable only by the
-      proxy;
+  - **Replay through the route's `SecurityPolicy`** (preferred). The proxy re-evaluates the route's policies for
+    the chosen model, using the caller's handshake credentials. Per-caller model access then applies as on HTTP,
+    including revocations since the handshake. Caveats:
+    - the proxy holds the caller's credentials for the session, and the check must be reachable only by the proxy;
     - an expired credential fails the check, which makes token expiry take effect mid-session for in-band choices;
     - authorization based on the connection itself (client address, mTLS client certificate) can't be replayed from
       loopback;
@@ -710,25 +751,27 @@ one, and we'd welcome coordinating on it in #2810.
 - Data-plane tests pinning the Envoy behavior the design relies on: upgrades with the AI ExtProc configured for
   WebSocket rules, the upstream ExtProc on upgrades, idle timeouts and pings, and retries on connect failure.
 - e2e tests with a WebSocket mock upstream:
-  - multiple sequential responses, server-started responses, and parallel Realtime responses;
-  - session configuration turning on transcription refused with a clear error;
-  - tool types outside `allowedToolTypes` refused, in session configuration, in `response.create` and in input
-    items, and the same when the external hook denies them;
-  - session model or type changes, `prompt` references, malformed model or tool fields and unknown client events
-    refused;
-  - `call_id` and `intent` handshakes rejected, and, in phase 3, `stream_id`, `response.steer` and a missing `model`;
-  - `maxResponsesInFlight` and `maxSessionsPerCaller` enforced, the latter with sessions held open by one caller while
-    others keep connecting;
-  - held events bounded: a client that floods events during a slow hook decision is closed with 1013;
-  - a `response.create` with no free metadata slot, or using the reserved key, refused;
-  - a client disconnect settles responses in flight before the upstream is closed;
-  - a `QuotaPolicy` with `fromMetadata` either applies the per-caller limit or is refused, never the static limit;
-  - disconnecting during a long Responses response still charges it;
-  - provider-side tool calls counted and charged;
-  - quota exhaustion mid-connection, for client-started and server-started responses;
-  - hook failures, and disconnects during a response (no double charge);
-  - long quiet sessions, graceful drain and `modelNameOverride`;
-  - client credentials never reaching the upstream.
+  - sessions: multiple sequential responses, server-started responses, parallel Realtime responses, long quiet
+    sessions, a session outliving its rule's request timeout, graceful drain, and `modelNameOverride`;
+  - refusals: transcription, session model or type changes, `prompt` references, malformed model or tool fields,
+    unknown client events, `call_id` and `intent` handshakes and, in phase 3, `stream_id`, `response.steer` and a
+    missing `model`;
+  - tool types outside `allowedToolTypes` refused wherever they are declared, and the same when the external hook
+    denies them;
+  - ordering and limits: held events bounded, an audio append never overtaking a held commit, clear or configuration
+    update, a correlation key that can't be added refused, `maxResponsesInFlight` and `maxSessionsPerCaller` enforced
+    (with one caller holding sessions while others keep connecting), and a route with more routing rules than
+    WebSocket allows rejected by validation;
+  - accounting: quota exhaustion mid-connection for client-started and server-started responses; a disconnect,
+    including during a long Responses response, settling responses in flight before the upstream is closed, with no
+    double charge; provider-side tool calls counted and charged; hook failures; and a `QuotaPolicy` with `fromMetadata`
+    either applying the per-caller limit or being refused, never the static limit;
+  - limits and status: the handshake quota pre-check, the `503` at the per-pod session limit, session duration and
+    idle timeouts (including with a response in flight), proxy-initiated closes settling responses, drain with a
+    response in flight, `WebSocketAccepted` transitions and per-endpoint refusal, identity-header forgery, conflicting
+    settings under `mergeGateways`, and connection duration limits not ending sessions;
+  - client credentials never reaching the upstream, and an upgrade never captured by another route's WebSocket rule
+    on the same Gateway.
 - Regression tests: HTTP and SSE on the same paths are unaffected, and upgrades on routes without WebSocket get a
   `400` on endpoint paths.
 
