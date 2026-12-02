@@ -237,6 +237,15 @@ test-controller: apigen ## Run the integration tests for the controller with env
 	echo "Run Controller tests on k8s"
 	@go test ./tests/controller/... $(GO_TEST_ARGS) $(GO_TEST_E2E_ARGS);
 
+# Prints the Envoy Gateway version that CI installs for e2e tests: the one in go.mod. A commit
+# pseudo-version (go.mod pinned to an unreleased EG commit) has no published Helm chart, so it
+# falls back to the main build, v0.0.0-latest.
+.PHONY: envoy-gateway-version
+envoy-gateway-version: ## Print the Envoy Gateway version from go.mod that CI installs for e2e tests.
+	@version=$$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway); \
+	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$'; then version=v0.0.0-latest; fi; \
+	echo "$$version"
+
 # This runs the end-to-end tests for the controller and extproc with a local kind cluster.
 .PHONY: test-e2e
 test-e2e: build-e2e ## Run the end-to-end tests with a local kind cluster.
