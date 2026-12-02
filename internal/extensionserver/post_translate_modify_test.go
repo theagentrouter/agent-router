@@ -7,7 +7,9 @@ package extensionserver
 
 import (
 	"bytes"
+	"io"
 	"log/slog"
+	"strings"
 	"testing"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
@@ -223,31 +225,151 @@ func TestInsertAIGatewayExtProcFilter(t *testing.T) {
 		},
 	}
 
+	defaultPositions := []aigv1b1.GatewayConfigExtProcFilterPosition{"", aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs}
 	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			mgr := &httpconnectionmanagerv3.HttpConnectionManager{
-				HttpFilters: make([]*httpconnectionmanagerv3.HttpFilter, len(tt.existingFilters)),
-			}
-			copy(mgr.HttpFilters, tt.existingFilters)
-
-			newFilter := &httpconnectionmanagerv3.HttpFilter{
-				Name:       aiGatewayExtProcName,
-				ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: &anypb.Any{}},
-			}
-
-			err := insertAIGatewayExtProcFilter(mgr, newFilter)
-			require.NoError(t, err)
-
-			require.Len(t, mgr.HttpFilters, tt.expectedFilterCount)
-			require.Equal(t, aiGatewayExtProcName, mgr.HttpFilters[tt.expectedPosition].Name)
-
-			for i, originalFilter := range tt.existingFilters {
-				if i < tt.expectedPosition {
-					require.Equal(t, originalFilter.Name, mgr.HttpFilters[i].Name, "filter at position %d should be preserved", i)
-				} else {
-					require.Equal(t, originalFilter.Name, mgr.HttpFilters[i+1].Name, "filter at position %d should be shifted by 1", i)
+		for _, position := range defaultPositions {
+			t.Run(tt.name+"/"+string(position), func(t *testing.T) {
+				mgr := &httpconnectionmanagerv3.HttpConnectionManager{
+					HttpFilters: make([]*httpconnectionmanagerv3.HttpFilter, len(tt.existingFilters)),
 				}
+				copy(mgr.HttpFilters, tt.existingFilters)
+
+				newFilter := &httpconnectionmanagerv3.HttpFilter{
+					Name:       aiGatewayExtProcName,
+					ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: &anypb.Any{}},
+				}
+
+				err := insertAIGatewayExtProcFilter(mgr, newFilter, position)
+				require.NoError(t, err)
+
+				require.Len(t, mgr.HttpFilters, tt.expectedFilterCount)
+				require.Equal(t, aiGatewayExtProcName, mgr.HttpFilters[tt.expectedPosition].Name)
+
+				for i, originalFilter := range tt.existingFilters {
+					if i < tt.expectedPosition {
+						require.Equal(t, originalFilter.Name, mgr.HttpFilters[i].Name, "filter at position %d should be preserved", i)
+					} else {
+						require.Equal(t, originalFilter.Name, mgr.HttpFilters[i+1].Name, "filter at position %d should be shifted by 1", i)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestInsertAIGatewayExtProcFilter_AfterUserExtProcs(t *testing.T) {
+	const (
+		userExtProcA = "envoy.filters.http.ext_proc/envoyextensionpolicy/ns/policy-a/extproc/0"
+		userExtProcB = "envoy.filters.http.ext_proc/envoyextensionpolicy/ns/policy-b/extproc/0"
+		userExtProcC = "envoy.filters.http.ext_proc/envoyextensionpolicy/ns/policy-c/extproc/0"
+		aigw         = aiGatewayExtProcName
+	)
+	for _, tc := range []struct {
+		name     string
+		existing []string
+		want     []string
+	}{
+		{
+			name:     "no user ext_proc behaves like the default",
+			existing: []string{"envoy.filters.http.fault", "envoy.filters.http.rbac", wellknown.Router},
+			want:     []string{"envoy.filters.http.fault", aigw, "envoy.filters.http.rbac", wellknown.Router},
+		},
+		{
+			name:     "only the router",
+			existing: []string{wellknown.Router},
+			want:     []string{aigw, wellknown.Router},
+		},
+		{
+			name:     "after one user ext_proc",
+			existing: []string{userExtProcA, wellknown.Router},
+			want:     []string{userExtProcA, aigw, wellknown.Router},
+		},
+		{
+			name:     "after the last of several user ext_procs",
+			existing: []string{"envoy.filters.http.jwt_authn", userExtProcA, userExtProcB, userExtProcC, wellknown.Router},
+			want:     []string{"envoy.filters.http.jwt_authn", userExtProcA, userExtProcB, userExtProcC, aigw, wellknown.Router},
+		},
+		{
+			name: "stays before the filters that follow the user ext_procs",
+			existing: []string{
+				userExtProcA, userExtProcB, "envoy.filters.http.wasm", "envoy.filters.http.lua", "envoy.filters.http.rbac",
+				"envoy.filters.http.local_ratelimit", "envoy.filters.http.ratelimit", "envoy.filters.http.compressor", wellknown.Router,
+			},
+			want: []string{
+				userExtProcA, userExtProcB, aigw, "envoy.filters.http.wasm", "envoy.filters.http.lua", "envoy.filters.http.rbac",
+				"envoy.filters.http.local_ratelimit", "envoy.filters.http.ratelimit", "envoy.filters.http.compressor", wellknown.Router,
+			},
+		},
+		{
+			// filterOrder can move a user ext_proc behind other filters; the AI Gateway filter follows it.
+			name:     "a user ext_proc reordered behind wasm",
+			existing: []string{userExtProcA, "envoy.filters.http.wasm", userExtProcB, "envoy.filters.http.rbac", wellknown.Router},
+			want:     []string{userExtProcA, "envoy.filters.http.wasm", userExtProcB, aigw, "envoy.filters.http.rbac", wellknown.Router},
+		},
+		{
+			name:     "a user ext_proc moved behind rbac is still followed by the AI Gateway filter",
+			existing: []string{"envoy.filters.http.rbac", userExtProcA, wellknown.Router},
+			want:     []string{"envoy.filters.http.rbac", userExtProcA, aigw, wellknown.Router},
+		},
+		{
+			// A buffer filter moved behind the ext_procs (EnvoyProxy filterOrder) still runs first.
+			name:     "buffer after the user ext_procs",
+			existing: []string{"envoy.filters.http.jwt_authn", userExtProcA, "envoy.filters.http.buffer", wellknown.Router},
+			want:     []string{"envoy.filters.http.jwt_authn", userExtProcA, "envoy.filters.http.buffer", aigw, wellknown.Router},
+		},
+		{
+			name:     "buffer before the user ext_procs",
+			existing: []string{"envoy.filters.http.buffer", userExtProcA, userExtProcB, "envoy.filters.http.rbac", wellknown.Router},
+			want:     []string{"envoy.filters.http.buffer", userExtProcA, userExtProcB, aigw, "envoy.filters.http.rbac", wellknown.Router},
+		},
+		{
+			// The endpoint picker must still run after the AI Gateway filter.
+			name:     "endpoint picker ext_procs are not user ext_procs",
+			existing: []string{userExtProcA, endpointPickerExtProcFilterNamePrefix + "pool_ns_ext_proc", wellknown.Router},
+			want:     []string{userExtProcA, aigw, endpointPickerExtProcFilterNamePrefix + "pool_ns_ext_proc", wellknown.Router},
+		},
+		{
+			name:     "only endpoint picker ext_procs",
+			existing: []string{"envoy.filters.http.fault", endpointPickerExtProcFilterNamePrefix + "pool_ns_ext_proc", wellknown.Router},
+			want:     []string{"envoy.filters.http.fault", aigw, endpointPickerExtProcFilterNamePrefix + "pool_ns_ext_proc", wellknown.Router},
+		},
+		{
+			name:     "buffer between the user ext_procs",
+			existing: []string{userExtProcA, "envoy.filters.http.buffer", userExtProcB, wellknown.Router},
+			want:     []string{userExtProcA, "envoy.filters.http.buffer", userExtProcB, aigw, wellknown.Router},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mgr := &httpconnectionmanagerv3.HttpConnectionManager{}
+			for _, name := range tc.existing {
+				mgr.HttpFilters = append(mgr.HttpFilters, &httpconnectionmanagerv3.HttpFilter{Name: name})
 			}
+			newFilter := &httpconnectionmanagerv3.HttpFilter{Name: aigw}
+
+			require.NoError(t, insertAIGatewayExtProcFilter(mgr, newFilter, aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs))
+
+			got := make([]string, 0, len(mgr.HttpFilters))
+			for _, f := range mgr.HttpFilters {
+				got = append(got, f.Name)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestInsertAIGatewayExtProcFilter_noInsertionPoint(t *testing.T) {
+	for _, position := range []aigv1b1.GatewayConfigExtProcFilterPosition{
+		"",
+		aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs,
+		aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs,
+	} {
+		t.Run(string(position), func(t *testing.T) {
+			mgr := &httpconnectionmanagerv3.HttpConnectionManager{
+				HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: "envoy.filters.http.fault"}},
+			}
+			err := insertAIGatewayExtProcFilter(mgr, &httpconnectionmanagerv3.HttpFilter{Name: aiGatewayExtProcName}, position)
+			require.EqualError(t, err, "failed to find insertion point for AI Gateway extproc filter")
+			require.Len(t, mgr.HttpFilters, 1)
 		})
 	}
 }
@@ -408,7 +530,7 @@ func TestServer_insertRouterLevelAIGatewayExtProc_setsSchemeHeaderTransformation
 		},
 	}
 	s := &Server{log: zap.New()}
-	require.NoError(t, s.insertRouterLevelAIGatewayExtProc(listener))
+	require.NoError(t, s.insertRouterLevelAIGatewayExtProc(listener, ""))
 
 	updatedHCM, _, err := findHCM(listener.DefaultFilterChain)
 	require.NoError(t, err)
@@ -731,4 +853,137 @@ func TestDisabledExtProcPerRoute(t *testing.T) {
 	got := disabledExtProcPerRoute()
 	require.True(t, proto.Equal(want, got))
 	require.NotSame(t, got, disabledExtProcPerRoute())
+}
+
+func newFilterPositionServer(t *testing.T, logOutput io.Writer) *Server {
+	t.Helper()
+	c := newFakeClient()
+	newGateway := func(name, configName string) *gwapiv1.Gateway {
+		gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"}}
+		if configName != "" {
+			gw.Annotations = map[string]string{gatewayConfigAnnotationKey: configName}
+		}
+		return gw
+	}
+	newGatewayConfig := func(name string, extProc *aigv1b1.GatewayConfigExtProc) *aigv1b1.GatewayConfig {
+		return &aigv1b1.GatewayConfig{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+			Spec:       aigv1b1.GatewayConfigSpec{ExtProc: extProc},
+		}
+	}
+	for _, obj := range []client.Object{
+		newGateway("after-gateway", "after-config"),
+		newGatewayConfig("after-config", &aigv1b1.GatewayConfigExtProc{FilterPosition: aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs}),
+		newGateway("before-gateway", "before-config"),
+		newGatewayConfig("before-config", &aigv1b1.GatewayConfigExtProc{FilterPosition: aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs}),
+		newGateway("unset-gateway", "unset-config"),
+		newGatewayConfig("unset-config", &aigv1b1.GatewayConfigExtProc{}),
+		newGateway("no-extproc-gateway", "no-extproc-config"),
+		newGatewayConfig("no-extproc-config", nil),
+		newGateway("missing-config-gateway", "does-not-exist"),
+		newGateway("plain-gateway", ""),
+	} {
+		require.NoError(t, c.Create(t.Context(), obj))
+	}
+	s, err := New(c, logr.FromSlogHandler(slog.NewTextHandler(logOutput, nil)), udsPath, false, nil, nil,
+		"envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+	return s
+}
+
+func Test_extProcFilterPositionForListener(t *testing.T) {
+	const (
+		before = aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs
+		after  = aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs
+	)
+	for _, tc := range []struct {
+		name     string
+		gateways []string
+		want     aigv1b1.GatewayConfigExtProcFilterPosition
+		wantLog  bool
+	}{
+		{name: "AfterUserExtProcs", gateways: []string{"after-gateway"}, want: after},
+		{name: "BeforeUserExtProcs", gateways: []string{"before-gateway"}, want: before},
+		{name: "field unset", gateways: []string{"unset-gateway"}, want: before},
+		{name: "no extProc section", gateways: []string{"no-extproc-gateway"}, want: before},
+		{name: "annotation names a missing GatewayConfig", gateways: []string{"missing-config-gateway"}, want: before},
+		{name: "Gateway without annotation", gateways: []string{"plain-gateway"}, want: before},
+		{name: "Gateway not found", gateways: []string{"unknown-gateway"}, want: before},
+		{name: "no Gateway in the route configs", want: before},
+		{name: "merged Gateways agree", gateways: []string{"after-gateway", "after-gateway"}, want: after},
+		{name: "merged Gateways disagree", gateways: []string{"after-gateway", "before-gateway"}, want: before, wantLog: true},
+		{name: "merged Gateway without a setting disagrees", gateways: []string{"after-gateway", "plain-gateway"}, want: before, wantLog: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			s := newFilterPositionServer(t, &buf)
+			routeConfigs := snapshotOf(tc.gateways...)
+			routeConfigsByName := map[string]*routev3.RouteConfiguration{routeConfigs[0].Name: routeConfigs[0]}
+
+			got, err := s.extProcFilterPositionForListener(t.Context(), "listener", []string{routeConfigs[0].Name, "missing-route-config"}, routeConfigsByName)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, tc.wantLog, strings.Contains(buf.String(), "set different AI Gateway extproc filter positions"))
+		})
+	}
+
+	t.Run("only the listener's own route configs count", func(t *testing.T) {
+		s := newFilterPositionServer(t, io.Discard)
+		own := snapshotOf("after-gateway")[0]
+		own.Name = "own"
+		other := snapshotOf("before-gateway")[0]
+		other.Name = "other"
+		got, err := s.extProcFilterPositionForListener(t.Context(), "listener", []string{"own"},
+			map[string]*routev3.RouteConfiguration{"own": own, "other": other})
+		require.NoError(t, err)
+		require.Equal(t, after, got)
+	})
+}
+
+func Test_maybeModifyListenerAndRoutes_extProcFilterPosition(t *testing.T) {
+	const userExtProc = "envoy.filters.http.ext_proc/envoyextensionpolicy/ns/budget/extproc/0"
+	aiRouteMetadata := func(t *testing.T) *corev3.Metadata {
+		eg, err := structpb.NewStruct(map[string]any{"resources": []any{map[string]any{
+			"kind": "HTTPRoute", "namespace": "ns", "name": "ai-route",
+			"annotations": map[string]any{internalapi.AIGatewayGeneratedHTTPRouteAnnotation: "true"},
+		}}})
+		require.NoError(t, err)
+		return &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"envoy-gateway": eg}}
+	}
+	for _, tc := range []struct {
+		gateway string
+		want    []string
+	}{
+		{gateway: "plain-gateway", want: []string{"envoy.filters.http.jwt_authn", aiGatewayExtProcName, userExtProc, wellknown.Router}},
+		{gateway: "after-gateway", want: []string{"envoy.filters.http.jwt_authn", userExtProc, aiGatewayExtProcName, wellknown.Router}},
+	} {
+		t.Run(tc.gateway, func(t *testing.T) {
+			s := newFilterPositionServer(t, io.Discard)
+			hcm := &httpconnectionmanagerv3.HttpConnectionManager{
+				RouteSpecifier: &httpconnectionmanagerv3.HttpConnectionManager_Rds{Rds: &httpconnectionmanagerv3.Rds{RouteConfigName: "route-config"}},
+				HttpFilters: []*httpconnectionmanagerv3.HttpFilter{
+					{Name: "envoy.filters.http.jwt_authn"}, {Name: userExtProc}, {Name: wellknown.Router},
+				},
+			}
+			listener := &listenerv3.Listener{
+				Name: "listener",
+				DefaultFilterChain: &listenerv3.FilterChain{Filters: []*listenerv3.Filter{{
+					Name:       wellknown.HTTPConnectionManager,
+					ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
+				}}},
+			}
+			routeConfigs := snapshotOf(tc.gateway)
+			routeConfigs[0].VirtualHosts[0].Routes = []*routev3.Route{{Name: "ai-route", Metadata: aiRouteMetadata(t)}}
+
+			require.NoError(t, s.maybeModifyListenerAndRoutes(t.Context(), []*listenerv3.Listener{listener}, routeConfigs))
+
+			updated, _, err := findHCM(listener.DefaultFilterChain)
+			require.NoError(t, err)
+			got := make([]string, 0, len(updated.HttpFilters))
+			for _, f := range updated.HttpFilters {
+				got = append(got, f.Name)
+			}
+			require.Equal(t, tc.want, got)
+		})
+	}
 }

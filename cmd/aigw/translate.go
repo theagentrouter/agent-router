@@ -206,7 +206,17 @@ func validateGatewayConfig(gatewayConfig *aigv1b1.GatewayConfig) error {
 	if p := gatewayConfig.Spec.ForwardProxy; p != nil && p.Address == "" {
 		return fmt.Errorf("GatewayConfig %s/%s: forwardProxy.address must be set", gatewayConfig.Namespace, gatewayConfig.Name)
 	}
-	return nil
+	if gatewayConfig.Spec.ExtProc == nil {
+		return nil
+	}
+	switch position := gatewayConfig.Spec.ExtProc.FilterPosition; position {
+	case "", aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs, aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs:
+		return nil
+	default:
+		return fmt.Errorf("GatewayConfig %s/%s: invalid extProc.filterPosition %q: must be %s or %s",
+			gatewayConfig.Namespace, gatewayConfig.Name, position,
+			aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs, aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs)
+	}
 }
 
 // translateCustomResourceObjects translates the AI Gateway custom resources to Envoy Gateway and Kubernetes objects.

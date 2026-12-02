@@ -310,3 +310,50 @@ spec:
 		})
 	}
 }
+
+func Test_collectObjects_GatewayConfigFilterPosition(t *testing.T) {
+	const gatewayConfig = `apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec:
+  extProc:
+    filterPosition: %s
+`
+	for _, tc := range []struct {
+		position string
+		wantErr  string
+	}{
+		{position: "BeforeUserExtProcs"},
+		{position: "AfterUserExtProcs"},
+		{position: `""`},
+		{
+			position: "AfterUserExtProc",
+			wantErr: `GatewayConfig default/gateway-config: invalid extProc.filterPosition "AfterUserExtProc": ` +
+				`must be BeforeUserExtProcs or AfterUserExtProcs`,
+		},
+	} {
+		t.Run(tc.position, func(t *testing.T) {
+			_, _, _, _, _, _, _, _, _, gatewayConfigs, err := collectObjects(fmt.Sprintf(gatewayConfig, tc.position), io.Discard, slog.New(slog.DiscardHandler))
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, gatewayConfigs, 1)
+		})
+	}
+
+	t.Run("without extProc", func(t *testing.T) {
+		_, _, _, _, _, _, _, _, _, gatewayConfigs, err := collectObjects(`apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec: {}
+`, io.Discard, slog.New(slog.DiscardHandler))
+		require.NoError(t, err)
+		require.Len(t, gatewayConfigs, 1)
+	})
+}
