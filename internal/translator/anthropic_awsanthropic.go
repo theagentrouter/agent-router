@@ -293,6 +293,11 @@ func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonE
 			a.buffered = a.buffered[lastRead:]
 			return
 		}
+		if messageType := msg.Headers.Get(":message-type"); messageType != nil && messageType.String() == "exception" {
+			appendBedrockStreamExceptionAsAnthropicSSE(out, msg)
+			lastRead = r.Size() - int64(r.Len())
+			continue
+		}
 		// This is undocumented struct used to wrap the actual Anthropicschema.MessagesStreamChunk in AWS eventstream.
 		var rawEvent struct {
 			Bytes []byte `json:"bytes"`
@@ -319,4 +324,39 @@ func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonE
 		*out = append(*out, '\n', '\n')
 		lastRead = r.Size() - int64(r.Len())
 	}
+}
+
+// bedrockStreamExceptionStatusCodes maps the exception types Bedrock sends inside an event stream to the HTTP status
+// it documents for each, so a mid-stream failure gets the same Anthropic error type as the equivalent HTTP error.
+// Unlisted types fall back to 500.
+var bedrockStreamExceptionStatusCodes = map[string]string{
+	"validationException":         "400",
+	"throttlingException":         "429",
+	"serviceUnavailableException": "503",
+}
+
+// appendBedrockStreamExceptionAsAnthropicSSE writes an Anthropic SSE error event for an event stream exception frame,
+// which Bedrock sends when the invocation fails after the response has started.
+func appendBedrockStreamExceptionAsAnthropicSSE(out *[]byte, msg eventstream.Message) {
+	exceptionType := ""
+	if value := msg.Headers.Get(":exception-type"); value != nil {
+		exceptionType = value.String()
+	}
+	var bedrockError awsbedrock.BedrockException
+	_ = json.Unmarshal(msg.Payload, &bedrockError)
+	event, err := json.Marshal(anthropicschema.ErrorResponse{
+		Type: "error",
+		Error: anthropicschema.ErrorResponseMessage{
+			Type:    httpStatusToAnthropicErrorType(cmp.Or(bedrockStreamExceptionStatusCodes[exceptionType], "500")),
+			Message: cmp.Or(bedrockError.Message, exceptionType),
+		},
+	})
+	if err != nil {
+		return
+	}
+	*out = append(*out, sseEventPrefixSpace...)
+	*out = append(*out, "error\n"...)
+	*out = append(*out, sseDataPrefixSpace...)
+	*out = append(*out, event...)
+	*out = append(*out, '\n', '\n')
 }

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 
@@ -595,6 +596,49 @@ func TestAnthropicToAWSAnthropicTranslator_ResponseBody_PingRealFrame(t *testing
 	_, body, _, _, err := translator.ResponseBody(nil, bytes.NewReader(frame), false, nil)
 	require.NoError(t, err)
 	require.Equal(t, "event: ping\ndata: {\"type\":\"ping\"}\n\n", string(body))
+}
+
+func TestAnthropicToAWSAnthropicTranslator_ResponseBody_StreamException(t *testing.T) {
+	for _, tc := range []struct {
+		exceptionType string
+		payload       string
+		expErrorType  string
+		expMessage    string
+	}{
+		{exceptionType: "throttlingException", payload: `{"message":"Too many tokens, please wait before trying again."}`, expErrorType: "rate_limit_error", expMessage: "Too many tokens, please wait before trying again."},
+		{exceptionType: "serviceUnavailableException", payload: `{"message":"Service unavailable"}`, expErrorType: "service_unavailable_error", expMessage: "Service unavailable"},
+		{exceptionType: "validationException", payload: `{"message":"Input is too long"}`, expErrorType: "invalid_request_error", expMessage: "Input is too long"},
+		{exceptionType: "modelStreamErrorException", payload: `{"message":"Model \"stopped\" mid-stream"}`, expErrorType: "internal_server_error", expMessage: `Model \"stopped\" mid-stream`},
+		{exceptionType: "internalServerException", payload: `{}`, expErrorType: "internal_server_error", expMessage: "internalServerException"},
+	} {
+		t.Run(tc.exceptionType, func(t *testing.T) {
+			buf := bytes.NewBuffer(nil)
+			encoder := eventstream.NewEncoder()
+			require.NoError(t, encoder.Encode(buf, eventstream.Message{
+				Headers: eventstream.Headers{
+					{Name: ":event-type", Value: eventstream.StringValue("chunk")},
+					{Name: ":message-type", Value: eventstream.StringValue("event")},
+				},
+				Payload: []byte(`{"bytes":"` + base64.StdEncoding.EncodeToString([]byte(`{"type":"ping"}`)) + `"}`),
+			}))
+			require.NoError(t, encoder.Encode(buf, eventstream.Message{
+				Headers: eventstream.Headers{
+					{Name: ":message-type", Value: eventstream.StringValue("exception")},
+					{Name: ":exception-type", Value: eventstream.StringValue(tc.exceptionType)},
+					{Name: ":content-type", Value: eventstream.StringValue("application/json")},
+				},
+				Payload: []byte(tc.payload),
+			}))
+
+			translator := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+			translator.(*anthropicToAWSAnthropicTranslator).stream = true
+			_, body, _, _, err := translator.ResponseBody(nil, buf, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, "event: ping\ndata: {\"type\":\"ping\"}\n\n"+
+				"event: error\ndata: {\"error\":{\"message\":\""+tc.expMessage+"\",\"type\":\""+tc.expErrorType+"\"},\"request_id\":\"\",\"type\":\"error\"}\n\n",
+				string(body))
+		})
+	}
 }
 
 func TestAnthropicToAWSAnthropicTranslator_ResponseBody(t *testing.T) {
