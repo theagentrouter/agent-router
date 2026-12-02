@@ -32,6 +32,8 @@ type fakeEnvoyAdmin struct {
 	statsRequests atomic.Int32
 	statsBody     string
 	statsDelay    time.Duration
+	// configDumpBody is served for the dynamic listeners config dump.
+	configDumpBody string
 }
 
 func newFakeEnvoyAdmin(t *testing.T) *fakeEnvoyAdmin {
@@ -42,6 +44,8 @@ func newFakeEnvoyAdmin(t *testing.T) *fakeEnvoyAdmin {
 		case r.URL.Path == "/drain_listeners" && r.Method == http.MethodPost && r.URL.Query().Has("graceful"):
 			f.drained.Store(true)
 			w.WriteHeader(f.drainStatus)
+		case r.URL.Path == "/config_dump" && r.URL.Query().Get("resource") == "dynamic_listeners":
+			_, _ = io.WriteString(w, f.configDumpBody)
 		case r.URL.Path == "/stats" && r.URL.Query().Get("format") == "json":
 			f.statsRequests.Add(1)
 			select {
