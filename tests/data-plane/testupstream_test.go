@@ -764,6 +764,63 @@ data: [DONE]
 `,
 		},
 		{
+			// Extended thinking must stream as reasoning_content and thinking_blocks,
+			// never as content (issue #3135).
+			name:              "gcp-anthropicai - /v1/chat/completions - streaming with extended thinking",
+			backend:           "gcp-anthropicai",
+			path:              "/v1/chat/completions",
+			method:            http.MethodPost,
+			responseType:      "sse",
+			requestBody:       `{"model":"claude-3-sonnet","max_completion_tokens":20000,"thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"What is 27 * 453? Reply with the number only."}],"stream":true}`,
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/anthropic/models/claude-3-sonnet:streamRawPredict",
+			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
+			responseStatus:    strconv.Itoa(http.StatusOK),
+			responseBody: `event: message_start
+data: {"type": "message_start", "message": {"id": "msg_123", "usage": {"input_tokens": 20, "output_tokens": 1}}}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "27 * 453 = 12231"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 0}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "12231"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 1}
+
+event: message_delta
+data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}}
+
+event: message_stop
+data: {"type": "message_stop"}
+`,
+			expStatus: http.StatusOK,
+			expResponseBody: `data: {"id":"msg_123","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"27 * 453 = 12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","signature":"c2ln"}]}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk","usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50,"completion_tokens_details":{},"prompt_tokens_details":{}}}
+
+data: [DONE]
+
+`,
+		},
+		{
 			name:            "openai - /v1/chat/completions - error response",
 			backend:         "openai",
 			path:            "/v1/chat/completions",

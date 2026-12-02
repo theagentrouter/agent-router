@@ -211,6 +211,12 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		s.log.Info("Added extproc-uds cluster to the list of clusters")
 	}
 
+	// Restrict the aigw run Gateway listeners to the local machine. Done before the MCP backend
+	// listener is added; that one is internal and already bound to loopback.
+	if err = s.hardenStandaloneListeners(req.Listeners); err != nil {
+		return nil, fmt.Errorf("failed to restrict the stand-alone listeners: %w", err)
+	}
+
 	// Generate the resources needed to support MCP Gateway functionality.
 	if err = s.maybeGenerateResourcesForMCPGateway(req); err != nil {
 		return nil, fmt.Errorf("failed to generate resources for MCP Gateway: %w", err)
