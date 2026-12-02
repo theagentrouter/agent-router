@@ -641,6 +641,37 @@ func TestAnthropicToAWSAnthropicTranslator_ResponseBody_StreamException(t *testi
 	}
 }
 
+func TestAnthropicToAWSAnthropicTranslator_ResponseBody_StreamError(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		errorCode    string
+		errorMessage string
+		expMessage   string
+	}{
+		{name: "with message", errorCode: "InternalFailure", errorMessage: "The request processing has failed.", expMessage: "The request processing has failed."},
+		{name: "without message", errorCode: "InternalFailure", expMessage: "InternalFailure"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := eventstream.Headers{
+				{Name: ":message-type", Value: eventstream.StringValue("error")},
+				{Name: ":error-code", Value: eventstream.StringValue(tc.errorCode)},
+			}
+			if tc.errorMessage != "" {
+				headers = append(headers, eventstream.Header{Name: ":error-message", Value: eventstream.StringValue(tc.errorMessage)})
+			}
+			buf := bytes.NewBuffer(nil)
+			require.NoError(t, eventstream.NewEncoder().Encode(buf, eventstream.Message{Headers: headers}))
+
+			translator := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+			translator.(*anthropicToAWSAnthropicTranslator).stream = true
+			_, body, _, _, err := translator.ResponseBody(nil, buf, true, nil)
+			require.NoError(t, err)
+			require.Equal(t, "event: error\ndata: {\"error\":{\"message\":\""+tc.expMessage+"\",\"type\":\"internal_server_error\"},\"request_id\":\"\",\"type\":\"error\"}\n\n",
+				string(body))
+		})
+	}
+}
+
 func TestAnthropicToAWSAnthropicTranslator_ResponseBody(t *testing.T) {
 	t.Run("non-streaming response", func(t *testing.T) {
 		// This is mostly for the coverage as it's the same as AnthropicToAnthropicTranslator.ResponseBody.
