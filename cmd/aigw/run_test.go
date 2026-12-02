@@ -22,8 +22,10 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/func-e/api"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 	"github.com/envoyproxy/ai-gateway/internal/version"
@@ -658,4 +660,44 @@ func TestListenerHost(t *testing.T) {
 	} {
 		require.Equal(t, expected, listenerHost(address), address)
 	}
+}
+
+func TestRunCmdContext_writeEnvoyResourcesAndRunExtProc_gatewayConfig(t *testing.T) {
+	internaltesting.ClearTestEnv(t)
+	t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+	t.Setenv("OPENAI_API_KEY", "unused")
+
+	out := &bytes.Buffer{}
+	runCtx := &runCmdContext{
+		envoyGatewayResourcesOut: out,
+		stderrLogger:             slog.New(slog.DiscardHandler),
+		stderr:                   io.Discard,
+		tmpdir:                   t.TempDir(),
+		extProcLauncher: func(ctx context.Context, _ []string, _ io.Writer) error {
+			<-ctx.Done()
+			return nil
+		},
+	}
+	config := readFileFromProjectRoot(t, "examples/aigw/ollama.yaml") + `
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: aigw-run
+  namespace: default
+spec:
+  globalLLMRequestCosts:
+    - metadataKey: global_test_cost
+      type: InputToken
+`
+	ctx, cancel := context.WithCancel(t.Context())
+	fakeClient, done, _, err := runCtx.writeEnvoyResourcesAndRunExtProc(ctx, config)
+	require.NoError(t, err)
+	cancel()
+	require.NoError(t, <-done)
+
+	// Envoy Gateway's file provider fails on kinds it does not know, so GatewayConfig must not reach it.
+	require.NotContains(t, out.String(), "kind: GatewayConfig")
+	var gatewayConfig aigv1b1.GatewayConfig
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "aigw-run"}, &gatewayConfig))
 }
