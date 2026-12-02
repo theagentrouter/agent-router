@@ -1,6 +1,6 @@
 ---
 slug: nvidia-nemo-switchyard
-date: 2026-12-01
+date: 2026-12-02
 title: "Smart routing in Agent Router, powered by NVIDIA NeMo Switchyard"
 authors: [nacx, missberg]
 tags: [announcements, features]
