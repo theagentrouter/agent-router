@@ -419,11 +419,7 @@ func (p *batchesProcessor) ProcessResponseBody(_ context.Context, body *extprocv
 			p.logger.Error("failed to decode batches error response body; passing it through", slog.String("error", err.Error()))
 			return passThroughResponseBody(), nil
 		}
-		resp, translateErr := p.translateResponseError(raw)
-		if translateErr != nil {
-			return nil, translateErr
-		}
-		return withDecodedBody(resp, isEncoded), nil
+		return withDecodedBody(p.translateResponseError(raw), isEncoded), nil
 	}
 	if err != nil {
 		p.logger.Error("failed to decode batches response body", slog.String("error", err.Error()))
@@ -475,16 +471,18 @@ func (p *batchesProcessor) translatedResponseBody(raw []byte) ([]byte, *extprocv
 }
 
 // translateResponseError runs translator.ResponseError on a non-2xx response body so provider
-// error envelopes reach the client in the OpenAI shape.
-func (p *batchesProcessor) translateResponseError(raw []byte) (*extprocv3.ProcessingResponse, error) {
+// error envelopes reach the client in the OpenAI shape. If translation fails, the upstream error
+// is passed through unchanged rather than replaced by a gateway error.
+func (p *batchesProcessor) translateResponseError(raw []byte) *extprocv3.ProcessingResponse {
 	if p.translator == nil {
-		return passThroughResponseBody(), nil
+		return passThroughResponseBody()
 	}
 	newHeaders, newBody, err := p.translator.ResponseError(p.responseHeaders, bytes.NewReader(raw))
 	if err != nil {
-		return nil, fmt.Errorf("failed to transform batches response error: %w", err)
+		p.logger.Error("failed to translate batches error response; passing it through", slog.String("error", err.Error()))
+		return passThroughResponseBody()
 	}
-	return translatedBodyResponse(newHeaders, newBody), nil
+	return translatedBodyResponse(newHeaders, newBody)
 }
 
 // encodeID encodes a backend-native id of the given kind into a gateway id for the current backend.

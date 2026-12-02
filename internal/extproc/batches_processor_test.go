@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"testing"
@@ -750,4 +751,22 @@ func TestBatches_ResponseBody_EmptyCancelBody(t *testing.T) {
 	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+}
+
+// failingErrorTranslator is a translator whose ResponseError always fails.
+type failingErrorTranslator struct{ translator.BatchesTranslator }
+
+func (failingErrorTranslator) ResponseError(map[string]string, io.Reader) ([]internalapi.Header, []byte, error) {
+	return nil, nil, errors.New("boom")
+}
+
+// A failing error translation must not abort the response: the provider's error still reaches the
+// client, unchanged.
+func TestBatches_ResponseBody_ErrorTranslationFailurePassesThrough(t *testing.T) {
+	p := newResponseBatchesProcessor(newTestCodec(), batchesOpRetrieve, "404")
+	p.translator = failingErrorTranslator{}
+	resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte(`{"error":{"message":"not found"}}`)})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	require.Nil(t, resp.GetResponseBody().GetResponse(), "the upstream error is passed through unchanged")
 }
