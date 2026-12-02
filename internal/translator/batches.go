@@ -42,6 +42,14 @@ type BatchesRequest struct {
 // SpanT is `any` because batches have no tracing span.
 type BatchesTranslator = Translator[BatchesRequest, any]
 
+// BodylessResponseTranslator is implemented by a BatchesTranslator whose ResponseBody builds the
+// batch without reading the upstream body, so an empty successful response body is valid for it.
+// The GCP Vertex AI cancel translator is one: Vertex AI answers a cancel without the job.
+type BodylessResponseTranslator interface {
+	// AcceptsEmptyResponseBody reports whether an empty successful response body is valid.
+	AcceptsEmptyResponseBody() bool
+}
+
 // NewBatchCreateTranslator selects the POST /v1/batches translator.
 //
 // The create translator owns endpoint support: its RequestBody receives the requested endpoint in

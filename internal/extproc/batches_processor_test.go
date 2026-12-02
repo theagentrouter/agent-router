@@ -751,6 +751,17 @@ func TestBatches_ResponseBody_EmptyCancelBody(t *testing.T) {
 	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
 	require.NoError(t, err)
 	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+
+	// An OpenAI cancel translator reads the body, so an empty cancel body is still rejected with
+	// the clear "empty body" error rather than failing later during re-encoding.
+	openAICancel, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.NoError(t, err)
+	p = newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+	p.translator = openAICancel
+	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+	require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "empty body in upstream batches response")
 }
 
 // failingErrorTranslator is a translator whose ResponseError always fails.

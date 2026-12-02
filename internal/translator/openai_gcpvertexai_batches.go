@@ -89,6 +89,8 @@ type openAIToGCPVertexAIBatchListTranslator struct {
 }
 
 var (
+	_ BodylessResponseTranslator = (*openAIToGCPVertexAIBatchCancelTranslator)(nil)
+
 	_ BatchesTranslator = (*openAIToGCPVertexAIBatchCreateTranslator)(nil)
 	_ BatchesTranslator = (*openAIToGCPVertexAIBatchRetrieveTranslator)(nil)
 	_ BatchesTranslator = (*openAIToGCPVertexAIBatchCancelTranslator)(nil)
@@ -231,6 +233,10 @@ func (t *openAIToGCPVertexAIBatchCancelTranslator) RequestBody(_ []byte, req *Ba
 	path := gcpBatchPredictionJobsPath + "/" + url.PathEscape(req.NativeID) + ":cancel"
 	return []internalapi.Header{{pathHeaderName, path}}, []byte("{}"), nil
 }
+
+// AcceptsEmptyResponseBody implements [BodylessResponseTranslator]: the cancel response body is
+// not read, so an empty one is valid.
+func (t *openAIToGCPVertexAIBatchCancelTranslator) AcceptsEmptyResponseBody() bool { return true }
 
 // ResponseBody implements [Translator.ResponseBody]. Vertex AI answers a successful cancel with
 // an empty object, so a minimal "cancelling" batch is returned; clients retrieve the batch for the
