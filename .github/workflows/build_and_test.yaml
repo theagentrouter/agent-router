@@ -274,8 +274,10 @@ jobs:
         include:
           - name: latest
             envoy_gateway_version: v0.0.0-latest
-          - name: v1.10.0
-            envoy_gateway_version: v1.10.0
+          # The version main builds on, read from go.mod.
+          - name: current
+            envoy_gateway_version: go.mod
+          # The previous minor, to cover upgrading Agent Router before Envoy Gateway.
           - name: v1.9.4
             envoy_gateway_version: v1.9.4
     steps:
@@ -293,8 +295,15 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      - name: Set the Envoy Gateway version
+        env:
+          VERSION: ${{ matrix.envoy_gateway_version }}
+        run: |
+          if [ "$VERSION" = go.mod ]; then
+            VERSION=$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway)
+          fi
+          echo "EG_VERSION=$VERSION" >> "$GITHUB_ENV"
       - env:
-          EG_VERSION: ${{ matrix.envoy_gateway_version }}
           TEST_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BEDROCK_USER_AWS_ACCESS_KEY_ID }}
           TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BEDROCK_USER_AWS_SECRET_ACCESS_KEY }}
           TEST_OPENAI_API_KEY: ${{ secrets.ENVOY_AI_GATEWAY_OPENAI_API_KEY }}
@@ -332,10 +341,11 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      # We only need to test the upgrade on the Envoy Gateway version main builds on.
+      - name: Use the Envoy Gateway version from go.mod
+        run: echo "EG_VERSION=$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway)" >> "$GITHUB_ENV"
       - run: make test-e2e-upgrade
         env:
-          # We only need to test the upgrade from the latest stable version of EG.
-          EG_VERSION: v1.10.0
           K8S_VERSION: ${{ matrix.k8s-version }}
 
   test_e2e_inference_extension:
@@ -354,8 +364,8 @@ jobs:
           # TODO: remove the latest entry once Envoy Gateway v1.11.0 is released.
           - name: latest
             envoy_gateway_version: v0.0.0-latest
-          - name: v1.10.0
-            envoy_gateway_version: v1.10.0
+          - name: current
+            envoy_gateway_version: go.mod
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
@@ -371,9 +381,15 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - run: make test-e2e-inference-extension
+      - name: Set the Envoy Gateway version
         env:
-          EG_VERSION: ${{ matrix.envoy_gateway_version }}
+          VERSION: ${{ matrix.envoy_gateway_version }}
+        run: |
+          if [ "$VERSION" = go.mod ]; then
+            VERSION=$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway)
+          fi
+          echo "EG_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - run: make test-e2e-inference-extension
       - name: Upload conformance test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -406,11 +422,10 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      # These tests don't depend on the Envoy Gateway version, so one run on the version main builds on is enough.
+      - name: Use the Envoy Gateway version from go.mod
+        run: echo "EG_VERSION=$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway)" >> "$GITHUB_ENV"
       - run: make test-e2e-namespaced
-        env:
-          # We only need to test with the latest stable version of EG, since these e2e tests
-          # do not depend on the EG version.
-          EG_VERSION: v1.10.0
 
   test_e2e_aigw:
     needs: changes
