@@ -45,6 +45,29 @@ func TestHelperFunctions(t *testing.T) {
 	})
 }
 
+func TestBuildAnthropicParams_MaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		completion, legacy *int64
+		want               int64
+	}{
+		{"default", nil, nil, defaultAnthropicMaxTokens},
+		{"completion", ptr.To(int64(123)), nil, 123},
+		{"legacy", nil, ptr.To(int64(456)), 456},
+		{"precedence", ptr.To(int64(123)), ptr.To(int64(456)), 123},
+		{"explicit zero", ptr.To(int64(0)), nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{MaxCompletionTokens: tc.completion, MaxTokens: tc.legacy}
+			params, err := buildAnthropicParams(req, filterapi.APISchemaAWSAnthropic, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, params.MaxTokens)
+			require.Equal(t, tc.completion, req.MaxCompletionTokens)
+			require.Equal(t, tc.legacy, req.MaxTokens)
+		})
+	}
+}
+
 func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 	anthropicTestTool := []anthropic.ToolUnionParam{
 		{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
@@ -549,6 +572,11 @@ func TestFinishReasonTranslation(t *testing.T) {
 			name:                 "pause turn stop reason",
 			input:                anthropic.StopReasonPauseTurn,
 			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonPauseTurn,
+		},
+		{
+			name:                 "context window stop reason",
+			input:                anthropic.StopReasonModelContextWindowExceeded,
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
 		},
 		{
 			name:                 "refusal stop reason",
@@ -1396,7 +1424,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			name:      "structured output skipped on unsupported model",
+			name:      "structured output rejected on unsupported model",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-3-sonnet",
@@ -1417,7 +1445,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectSchema: false,
+			expectErr: true,
 		},
 		{
 			name:      "no response format",
@@ -1522,7 +1550,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 		{
 			// Mirror of the case above: the same GCP-only model must NOT enable
 			// structured output on the AWS Bedrock (InvokeModel) path.
-			name:      "structured output skipped on AWS for GCP-only model",
+			name:      "structured output rejected on AWS for GCP-only model",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-opus-4-8",
@@ -1543,7 +1571,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectSchema: false,
+			expectErr: true,
 		},
 	}
 
@@ -2241,6 +2269,17 @@ data: {"type":"message_stop"}
 	}
 }
 
+func TestMessageToChatCompletion_RefusalKeepsStopDetails(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Partial answer"}],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, ptr.To("This request was declined."), resp.Choices[0].Message.Refusal)
+	require.Equal(t, ptr.To("cyber"), resp.Choices[0].Message.RefusalCategory)
+	require.Equal(t, ptr.To("Partial answer"), resp.Choices[0].Message.Content)
+}
+
 func TestMessageToChatCompletion_Refusal(t *testing.T) {
 	var msg anthropic.Message
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
@@ -2407,7 +2446,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
 		require.NotContains(t, string(body), "[DONE]")
 	})
 
-	t.Run("non-overload error is not serialized", func(t *testing.T) {
+	t.Run("non-overload error is serialized", func(t *testing.T) {
 		p := newAnthropicStreamParser("claude-sonnet-4-5")
 		const stream = `event: error
 data: {"type":"error","error":{"type":"api_error","message":"Upstream error"}}
@@ -2416,10 +2455,12 @@ data: {"type":"error","error":{"type":"api_error","message":"Upstream error"}}
 		_, body, _, _, err := p.Process(strings.NewReader(stream), false, nil)
 		var streamErr *StreamOverloadedError
 		require.NotErrorAs(t, err, &streamErr)
+		var responseErr *StreamResponseError
+		require.ErrorAs(t, err, &responseErr)
 		var anthropicErr *anthropicStreamError
 		require.ErrorAs(t, err, &anthropicErr)
 		require.Equal(t, "api_error", anthropicErr.Type)
-		require.Empty(t, body)
+		require.Equal(t, "data: {\"error\":{\"type\":\"api_error\",\"message\":\"Upstream error\"}}\n\n", string(body))
 	})
 }
 
