@@ -257,8 +257,8 @@ func testAIGatewayRouteMove(t *testing.T, c client.Client) {
 			})
 			require.NoError(check, err)
 			var backends, models []string
-			for _, backend := range cfg.Backends {
-				backends = append(backends, backend.AIServiceBackendName)
+			for i := range cfg.Backends {
+				backends = append(backends, cfg.Backends[i].AIServiceBackendName)
 			}
 			for _, model := range cfg.Models {
 				models = append(models, model.Name)
