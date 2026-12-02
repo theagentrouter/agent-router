@@ -4,15 +4,19 @@ inputs:
   version:
     description: An Envoy Gateway version, or "go.mod" for the version this commit builds on.
     default: go.mod
+  require-tag:
+    description: Fail if go.mod pins Envoy Gateway to an unreleased commit instead of a tag.
+    default: "false"
 runs:
   using: composite
   steps:
     - shell: bash
       env:
         VERSION: ${{ inputs.version }}
+        REQUIRE_TAG: ${{ inputs.require-tag }}
       run: |
         if [ "$VERSION" = go.mod ]; then
-          VERSION=$(make -s envoy-gateway-version)
+          VERSION=$(make -s envoy-gateway-version EG_REQUIRE_TAG="$REQUIRE_TAG")
         fi
         if [ -z "$VERSION" ]; then
           echo "::error::Could not determine the Envoy Gateway version"

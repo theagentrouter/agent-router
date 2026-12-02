@@ -274,7 +274,7 @@ jobs:
         include:
           - name: latest
             envoy_gateway_version: v0.0.0-latest
-          # The version main builds on, read from go.mod.
+          # The version in go.mod, or the newest EG release if go.mod pins an unreleased EG commit.
           - name: current
             envoy_gateway_version: go.mod
           # The previous minor, to cover upgrading Agent Router before Envoy Gateway.
@@ -336,7 +336,7 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      # We only need to test the upgrade on the Envoy Gateway version main builds on.
+      # We only need to test the upgrade on the Envoy Gateway version from go.mod.
       - uses: ./.github/actions/set-envoy-gateway-version
       - run: make test-e2e-upgrade
         env:
@@ -411,7 +411,7 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      # These tests don't depend on the Envoy Gateway version, so one run on the version main builds on is enough.
+      # These tests don't depend on the Envoy Gateway version, so one run on the version from go.mod is enough.
       - uses: ./.github/actions/set-envoy-gateway-version
       - run: make test-e2e-namespaced
 
