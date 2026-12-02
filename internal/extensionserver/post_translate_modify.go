@@ -425,6 +425,8 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 					stampUpstreamHostMetadata(endpoint)
 				}
 			}
+		case s.stampEndpointsByLocality(ctx, cluster, &aigwRoute, httpRouteRuleIndex):
+			// Every endpoint group was matched to its backendRef by the locality Envoy Gateway named it after.
 		default:
 			// Populate the metadata for each endpoint in the LoadAssignment.
 			var lbEndpointIndex int
@@ -986,6 +988,94 @@ func ensureRouteInternalMetadata(route *routev3.Route) *structpb.Struct {
 		m.Fields = make(map[string]*structpb.Value)
 	}
 	return m
+}
+
+// stampEndpointsByLocality sets the backend name on each endpoint from the backendRef index that Envoy
+// Gateway encodes in the locality region, "<cluster name>/backend/<index>". Envoy Gateway leaves
+// weight-0 backendRefs out of the LoadAssignment without renumbering the others, so the index stays
+// correct when the AIGatewayRoute read here and the HTTPRoute Envoy Gateway translated disagree on
+// which backendRefs have weight 0. The positional fallback in maybeModifyCluster gives every endpoint
+// group after such a backendRef the next backendRef's name, and so its credentials.
+//
+// The index is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation,
+// so a group is matched only when the Backend named in its Envoy Gateway metadata is the one the
+// AIServiceBackend at that index references. It returns false and stamps nothing when any group
+// can't be matched this way.
+func (s *Server) stampEndpointsByLocality(ctx context.Context, cluster *clusterv3.Cluster, aigwRoute *aigv1b1.AIGatewayRoute, ruleIndex int) bool {
+	endpointGroups := cluster.LoadAssignment.Endpoints
+	if len(endpointGroups) == 0 {
+		return false
+	}
+	backendRefs := aigwRoute.Spec.Rules[ruleIndex].BackendRefs
+	backendRefIndices := make([]int, len(endpointGroups))
+	for i, endpoints := range endpointGroups {
+		backendRefIndex, ok := backendRefIndexFromLocality(endpoints.GetLocality(), cluster.Name)
+		if !ok || backendRefIndex >= len(backendRefs) {
+			return false
+		}
+		if !s.endpointsBelongToBackendRef(ctx, endpoints, aigwRoute.Namespace, &backendRefs[backendRefIndex]) {
+			return false
+		}
+		backendRefIndices[i] = backendRefIndex
+	}
+
+	for i, endpoints := range endpointGroups {
+		backendRef := &backendRefs[backendRefIndices[i]]
+		s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
+		for _, endpoint := range endpoints.LbEndpoints {
+			setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, ruleIndex, backendRefIndices[i])
+			stampUpstreamHostMetadata(endpoint)
+		}
+	}
+	return true
+}
+
+// backendRefIndexFromLocality parses the backendRef index from a locality region that Envoy Gateway
+// sets to "<cluster name>/backend/<index>" for a route rule's cluster.
+func backendRefIndexFromLocality(locality *corev3.Locality, clusterName string) (int, bool) {
+	index, found := strings.CutPrefix(locality.GetRegion(), clusterName+"/backend/")
+	if !found {
+		return 0, false
+	}
+	parsed, err := strconv.Atoi(index)
+	if err != nil || parsed < 0 {
+		return 0, false
+	}
+	return parsed, true
+}
+
+// endpointsBelongToBackendRef reports whether the Envoy Gateway Backend named in the endpoint group's
+// metadata is the Backend referenced by the backendRef's AIServiceBackend.
+func (s *Server) endpointsBelongToBackendRef(ctx context.Context, endpoints *endpointv3.LocalityLbEndpoints, routeNamespace string, backendRef *aigv1b1.AIGatewayRouteRuleBackendRef) bool {
+	if backendRef.IsInferencePool() {
+		return false
+	}
+	kind, namespace, name, ok := envoyGatewayResourceOf(endpoints.GetMetadata())
+	if !ok || kind != egv1a1.KindBackend {
+		return false
+	}
+	var backend aigv1b1.AIServiceBackend
+	key := client.ObjectKey{Namespace: backendRef.GetNamespace(routeNamespace), Name: backendRef.Name}
+	if err := s.k8sClient.Get(ctx, key, &backend); err != nil {
+		s.log.Info("failed to get AIServiceBackend to match an endpoint locality, falling back to positional matching",
+			"namespace", key.Namespace, "name", key.Name, "error", err)
+		return false
+	}
+	backendNamespace := backend.Namespace
+	if backend.Spec.BackendRef.Namespace != nil {
+		backendNamespace = string(*backend.Spec.BackendRef.Namespace)
+	}
+	return string(backend.Spec.BackendRef.Name) == name && backendNamespace == namespace
+}
+
+// envoyGatewayResourceOf returns the first resource Envoy Gateway lists in its xDS metadata.
+func envoyGatewayResourceOf(metadata *corev3.Metadata) (kind, namespace, name string, ok bool) {
+	resources := metadata.GetFilterMetadata()[envoyGatewayMetadataNamespace].GetFields()[envoyGatewayMetadataResourcesKey].GetListValue().GetValues()
+	if len(resources) == 0 {
+		return "", "", "", false
+	}
+	fields := resources[0].GetStructValue().GetFields()
+	return fields["kind"].GetStringValue(), fields["namespace"].GetStringValue(), fields["name"].GetStringValue(), true
 }
 
 // setClusterMetadataBackendName sets the backend name on cluster-level metadata.
