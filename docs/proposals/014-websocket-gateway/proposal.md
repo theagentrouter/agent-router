@@ -230,8 +230,9 @@ flowchart TB
    Client events are forwarded only if the proxy recognizes their type; the set of client events is small and fixed,
    so a new event type can't introduce a model choice the proxy doesn't check. Unrecognized server events pass through
    unchanged.
-4. **Close.** When either side closes, the proxy closes the other, settles any response still in flight (see
-   [Interrupted responses](#interrupted-responses)), and ends the hook session.
+4. **Close.** When the client closes, the proxy first settles any response still in flight, keeping the upstream open
+   to collect its usage (see [Interrupted responses](#interrupted-responses)), and only then closes the upstream. When
+   the upstream closes, the proxy closes the client. Either way, it then ends the hook session.
 
 ### Per-response tracking
 
@@ -241,7 +242,10 @@ request with the response it produces. A response that appears without a matchin
 checked on its own.
 
 - **Realtime.** Responses can run in parallel, so correlation uses an identifier carried in the response's
-  `metadata`.
+  `metadata`. The proxy reserves one metadata key for it and removes it from events sent to the client. A
+  `response.create` that already uses the key, or that has no free slot (Realtime allows 16 metadata pairs), is refused
+  with an `error` event. There is no out-of-band alternative: Realtime echoes the client's `event_id` only in errors,
+  not on `response.created`.
 - **Responses WebSocket.** Initially only the default lane is supported, which upstream runs one response at a time,
   in order. Named lanes (`stream_id`) and `response.steer` are rejected with a clear error and left for later. So
   Responses should have no server-started responses; any unmatched response is still checked as one.
@@ -303,7 +307,9 @@ sequenceDiagram
 - **Client-started responses.** Each `response.create` is checked before it is forwarded, adding one hook round trip.
   On deny, it is not forwarded; the client gets an `error` event and the connection stays open, so a later request
   succeeds once the quota window resets. Client events sent while the decision is pending are held in order, except
-  audio appends, which are forwarded right away to avoid jitter.
+  audio appends, which are forwarded right away to avoid jitter. The wait is bounded by the hook's timeout, and the held
+  events by size (`maxHeldBytes`, on top of `maxMessageSize` per event): a connection that exceeds it is closed with
+  code 1013 (try again later).
 - **Server-started responses (Realtime).** These are already running, so their events are relayed while the decision
   is pending and voice turns get no added latency. On deny, the proxy cancels the response, waits a bounded time for
   its final usage and charges it, sends an `error` event, then closes the connection. Closing immediately would lose
@@ -358,11 +364,19 @@ that timeout. Three additions are needed:
     image generation by quality and size).
 - **Descriptors in the sidecar.** The sidecar needs the route's quota descriptor rules, which today exist only as
   Envoy configuration, so the proxy can charge the same buckets Envoy would.
+- **Limits from dynamic metadata.** A `QuotaPolicy` can take its limit per request from metadata that a preceding
+  filter produces during the handshake (`fromMetadata`). That metadata never reaches the proxy on its own, and falling
+  back to the static limit would ignore per-caller limits, including suspension (a limit of zero). Two ways to handle
+  it are acceptable, and the choice is left to the implementation:
+  - forward the metadata to the proxy with the handshake, and apply it for the whole session;
+  - refuse such routes (`WebSocketAccepted=False`) until it can be forwarded.
+
+  Silently using the static limit is not acceptable.
 
 **External (gRPC).** One bidirectional gRPC stream per WebSocket connection carries the five events, much as ExtProc
 uses one stream per HTTP request. This is what lets deployments with their own billing, budget or access-control
-service enforce per-response limits and authorize in-band model and tool choices. `ResponseEnd` includes the tool call
-counts, so external billing can price them too.
+service enforce per-response limits, authorize in-band model and tool choices, and bound concurrent sessions across
+all pods (in `SessionStart`). `ResponseEnd` includes the tool call counts, so external billing can price them too.
 
 - **Blocking events.** `SessionStart`, `ResponseStart` and `CapabilitySelection` wait for a decision. For a
   server-started response, events are relayed while the decision is pending. A missing or late decision is handled by
@@ -479,7 +493,10 @@ spec:
     idleTimeout: 5m
     maxMessageSize: 16Mi
     maxSessionsPerPod: 1000
+    maxSessionsPerCaller: 20 # per pod; needs callerIdentityHeader
+    callerIdentityHeader: x-caller-id # trusted header set by an authentication filter
     maxResponsesInFlight: 4 # per session
+    maxHeldBytes: 4Mi # per session, events held while a decision is pending
     drainGracePeriod: 30s
     sessionPolicy: # phase 2
       backendRefs:
@@ -504,8 +521,12 @@ spec:
   - `idleTimeout` is enforced by the proxy: a session with no application messages in either direction for that long
     is closed. Pings don't count.
   - Envoy's own idle timeouts on the WebSocket routes are set higher and kept from firing by the proxy's pings.
-  - When `maxSessionsPerPod` is reached, new handshakes get `503`; per-caller limits are left to handshake rate
-    limiting.
+  - When `maxSessionsPerPod` is reached, new handshakes get `503`.
+  - `maxSessionsPerCaller` bounds concurrent sessions per caller on a pod, so that one caller can't use up
+    `maxSessionsPerPod` and leave everyone else with `503`. A caller is identified by the value of
+    `callerIdentityHeader`, a header that an authentication filter sets; without it the limit isn't applied. Handshake
+    rate limiting can't do this, because sessions can be held open for up to `maxSessionDuration`. The count is per pod;
+    an external hook can enforce a limit across all pods.
 - **Status.** Today an `AIGatewayRoute` carries a single condition, of type `Accepted` or `NotAccepted`; that stays as
   it is. A second, independent condition type, `WebSocketAccepted`, is added:
   - `True` when every WebSocket endpoint is served;
@@ -532,7 +553,9 @@ documented requirement. None is served silently with different semantics.
 - upstream clusters that use HTTP/2;
 - a `BackendTrafficPolicy` with `requestBuffer`, for which Envoy Gateway disables WebSocket upgrades on the route;
 - in phase 3, Responses WebSocket on routes that authorize on the model, unless an external hook is configured (see
-  [Phasing](#phasing)).
+  [Phasing](#phasing));
+- `QuotaPolicy` limits taken from dynamic metadata (`fromMetadata`), unless the implementation forwards that metadata
+  to the proxy (see [Implementations](#implementations)).
 
 **Different on WebSocket** (documented):
 
@@ -619,6 +642,7 @@ Each of these is its own proposal or PR:
 - named lanes and `response.steer`;
 - quota-aware routing at connect time and HTTP/2 upstreams;
 - `llmRequestCosts` rate limiting;
+- forwarding `fromMetadata` quota limits to the proxy, if the first implementation refuses such routes;
 - browser clients;
 - a per-message inspection and mutation hook (guardrails, redaction);
 - protocol translation (for example Gemini Live);
@@ -693,7 +717,12 @@ one, and we'd welcome coordinating on it in #2810.
   - session model or type changes, `prompt` references, malformed model or tool fields and unknown client events
     refused;
   - `call_id` and `intent` handshakes rejected, and, in phase 3, `stream_id`, `response.steer` and a missing `model`;
-  - `maxResponsesInFlight` enforced with parallel out-of-band responses;
+  - `maxResponsesInFlight` and `maxSessionsPerCaller` enforced, the latter with sessions held open by one caller while
+    others keep connecting;
+  - held events bounded: a client that floods events during a slow hook decision is closed with 1013;
+  - a `response.create` with no free metadata slot, or using the reserved key, refused;
+  - a client disconnect settles responses in flight before the upstream is closed;
+  - a `QuotaPolicy` with `fromMetadata` either applies the per-caller limit or is refused, never the static limit;
   - disconnecting during a long Responses response still charges it;
   - provider-side tool calls counted and charged;
   - quota exhaustion mid-connection, for client-started and server-started responses;
