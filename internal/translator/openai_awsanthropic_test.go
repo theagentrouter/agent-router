@@ -285,7 +285,7 @@ func TestOpenAIToAWSAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.Contains(t, err.Error(), fmt.Sprintf(tempNotSupportedError, *invalidTempReq.Temperature))
 	})
 
-	t.Run("Missing MaxTokens Passes With Zero", func(t *testing.T) {
+	t.Run("Missing MaxTokens Uses Default", func(t *testing.T) {
 		missingTokensReq := &openai.ChatCompletionRequest{
 			Model:    "anthropic.claude-3-opus-20240229-v1:0",
 			Messages: []openai.ChatCompletionMessageParamUnion{},
@@ -293,7 +293,7 @@ func TestOpenAIToAWSAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		translator := NewChatCompletionOpenAIToAWSAnthropicTranslator("", "")
 		_, body, err := translator.RequestBody(nil, missingTokensReq, false)
 		require.NoError(t, err)
-		require.Equal(t, int64(0), gjson.GetBytes(body, "max_tokens").Int())
+		require.Equal(t, defaultAnthropicMaxTokens, gjson.GetBytes(body, "max_tokens").Int())
 	})
 }
 
