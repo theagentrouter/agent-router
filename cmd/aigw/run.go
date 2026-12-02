@@ -118,26 +118,27 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	}
 	defer aigwLogFile.Close()
 
-	// Tee debug logger to both stderr and log file
-	var logWriter io.Writer
-	if c.Debug {
-		logWriter = io.MultiWriter(stderr, aigwLogFile)
-		// keep stdout visible in debug mode
-	} else {
-		logWriter = aigwLogFile
-		stdout = io.Discard // until GW logs are reasonable
+	// Envoy Gateway's logger writes to the command's out. Outside debug mode, stdout is discarded until
+	// GW logs are reasonable, and Envoy Gateway logs at --controller-log-level to stderr instead.
+	// See https://github.com/envoyproxy/gateway/issues/6596.
+	envoyGatewayOut, envoyGatewayErr := stdout, stderr
+	if !c.Debug {
+		stdout = io.Discard
+		envoyGatewayOut, envoyGatewayErr = io.Discard, io.Discard
+		if c.ControllerLogLevel != "" {
+			envoyGatewayOut, envoyGatewayErr = stderr, stderr
+		}
 	}
+	controllerLogLevel := parseControllerLogLevel(c.ControllerLogLevel)
 
-	logHandler := slog.NewTextHandler(logWriter, &slog.HandlerOptions{})
+	logHandler := newControllerLogHandler(aigwLogFile, stderr, c.Debug, controllerLogLevel)
 	ctrl.SetLogger(logr.FromSlogHandler(logHandler))
 	debugLogger := slog.New(logHandler)
 
 	// Write the Envoy Gateway config which points to the resourcesDir to tell Envoy Gateway where to find the resources.
 	resourcesDir := filepath.Dir(o.egResourcesPath)
 	debugLogger.Info("Writing Envoy Gateway config", "path", o.egConfigPath)
-	err = os.WriteFile(o.egConfigPath, []byte(strings.ReplaceAll(
-		envoyGatewayConfigTemplate, "PLACEHOLDER_TMPDIR", resourcesDir),
-	), 0o600)
+	err = os.WriteFile(o.egConfigPath, []byte(renderEnvoyGatewayConfig(resourcesDir, c.ControllerLogLevel)), 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to write file %s: %w", o.egConfigPath, err)
 	}
@@ -259,14 +260,8 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	runnerErrorHandler := newRunnerErrorHandler(os.Stderr, serverCancel)
 	server := root.GetRootCommand(runnerErrorHandler)
 
-	// TODO: enable the log by default after the issue is resolved: https://github.com/envoyproxy/gateway/issues/6596
-	if c.Debug {
-		server.SetOut(stdout)
-		server.SetErr(stderr)
-	} else {
-		server.SetOut(io.Discard)
-		server.SetErr(io.Discard)
-	}
+	server.SetOut(envoyGatewayOut)
+	server.SetErr(envoyGatewayErr)
 	server.SetArgs([]string{"server", "--config-path", o.egConfigPath})
 
 	// Start the gateway server. This will block until the server is stopped.
@@ -275,6 +270,48 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 		return fmt.Errorf("failed to execute server: %w", err)
 	}
 	return extProcErr
+}
+
+// renderEnvoyGatewayConfig returns the Envoy Gateway configuration reading the resources from
+// resourcesDir and logging at logLevel, or at error when logLevel is empty.
+func renderEnvoyGatewayConfig(resourcesDir, logLevel string) string {
+	if logLevel == "" {
+		logLevel = "error"
+	}
+	return strings.NewReplacer(
+		"PLACEHOLDER_TMPDIR", resourcesDir,
+		"PLACEHOLDER_LOG_LEVEL", logLevel,
+	).Replace(envoyGatewayConfigTemplate)
+}
+
+// parseControllerLogLevel returns the slog level for a --controller-log-level value, which Kong
+// restricts to debug, info, warn and error. An empty value means nothing is written to stderr.
+func parseControllerLogLevel(level string) slog.Level {
+	switch level {
+	case "debug":
+		return slog.LevelDebug
+	case "info":
+		return slog.LevelInfo
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelError + 1
+	}
+}
+
+// newControllerLogHandler returns the handler for the AI Gateway controller logs. Records at info or
+// above go to the run's log file. Records at stderrLevel or above also go to stderr, and in debug mode
+// so do all records at info or above.
+func newControllerLogHandler(logFile, stderr io.Writer, debug bool, stderrLevel slog.Level) slog.Handler {
+	if debug {
+		stderrLevel = min(stderrLevel, slog.LevelInfo)
+	}
+	return slog.NewMultiHandler(
+		slog.NewTextHandler(logFile, &slog.HandlerOptions{}),
+		slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: stderrLevel}),
+	)
 }
 
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware

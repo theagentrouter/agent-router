@@ -166,6 +166,12 @@ Flags:
       --run-id=STRING         Run identifier for this invocation. Defaults to
                               timestamp-based ID or $AIGW_RUN_ID. Use '0' for
                               Docker/Kubernetes ($AIGW_RUN_ID).
+      --controller-log-level="warn"
+                              Lowest level of the Envoy Gateway and AI
+                              Gateway controller logs written to stderr,
+                              such as unresolved Secrets or rejected policies.
+                              Independent of the external processor's log level
+                              set by --debug ($AIGW_CONTROLLER_LOG_LEVEL).
       --mcp-session-encryption-iterations=100000
                               Number of iterations for MCP session encryption
                               key derivation.
