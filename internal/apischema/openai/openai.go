@@ -100,8 +100,6 @@ const (
 	ChatCompletionContentPartAudioTypeAudioURL        ChatCompletionContentPartAudioType      = "audio_url"
 	ChatCompletionContentPartVideoTypeVideoURL        ChatCompletionContentPartVideoType      = "video_url"
 	ChatCompletionContentPartFileTypeFile             ChatCompletionContentPartFileType       = "file"
-	// ChatCompletionContentPartPromptEmbedsTypePromptEmbeds is the vLLM-specific content part type used to pass
-	// precomputed prompt embeddings to a vLLM server started with `--enable-prompt-embeds`.
 	ChatCompletionContentPartPromptEmbedsTypePromptEmbeds ChatCompletionContentPartPromptEmbedsType = "prompt_embeds"
 )
 
@@ -219,7 +217,7 @@ type ChatCompletionContentPartFileParam struct {
 	*AnthropicContentFields `json:",inline,omitempty"`
 }
 
-// ChatCompletionContentPartPromptEmbedsParam is a vLLM-specific content part carrying precomputed prompt
+// ChatCompletionContentPartPromptEmbedsParam is a content part carrying precomputed prompt
 // embeddings (e.g. `{"type": "prompt_embeds", "prompt_embeds": "<base64 encoded tensor>"}`).
 // See [vLLM Prompt Embedding Inputs](https://docs.vllm.ai/en/latest/features/prompt_embeds/).
 //
@@ -251,7 +249,6 @@ type ChatCompletionContentPartUserUnionParam struct {
 	OfAudioURL   *ChatCompletionContentPartAudioParam      `json:",omitzero,inline"`
 	OfVideoURL   *ChatCompletionContentPartVideoParam      `json:",omitzero,inline"`
 	OfFile       *ChatCompletionContentPartFileParam       `json:",omitzero,inline"`
-	// OfPromptEmbeds is the vLLM-specific prompt embeddings content part.
 	OfPromptEmbeds *ChatCompletionContentPartPromptEmbedsParam `json:",omitzero,inline"`
 }
 
@@ -305,7 +302,6 @@ func (c *ChatCompletionContentPartUserUnionParam) UnmarshalJSON(data []byte) err
 		if !gjson.ValidBytes(data) {
 			return errors.New("invalid prompt_embeds content part")
 		}
-		// Copy the bytes: the decoder may reuse the input buffer after this call returns.
 		c.OfPromptEmbeds = &ChatCompletionContentPartPromptEmbedsParam{
 			Type: ChatCompletionContentPartPromptEmbedsTypePromptEmbeds,
 			Raw:  bytes.Clone(data),
