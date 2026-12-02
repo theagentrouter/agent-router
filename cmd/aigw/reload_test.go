@@ -73,9 +73,10 @@ func newReloadTest(t *testing.T) *reloadTest {
 			defer rt.clientsMu.Unlock()
 			rt.clients = append(rt.clients, c)
 		},
-		egResourcesPath: egResourcesPath,
-		statusPath:      filepath.Join(rt.runDir, reloadStatusFileName),
-		currentClient:   rt.initialClient,
+		egResourcesPath:      egResourcesPath,
+		statusPath:           filepath.Join(rt.runDir, reloadStatusFileName),
+		systemTrustStorePath: filepath.Join(rt.runDir, "missing-ca-certificates.crt"),
+		currentClient:        rt.initialClient,
 	}
 	return rt
 }
@@ -186,6 +187,25 @@ func TestReloader_reload_keepsRunningConfiguration(t *testing.T) {
 			name:    "the YAML is invalid",
 			config:  "kind: [",
 			wantErr: "failed to translate the configuration: error collecting: error decoding YAML",
+		},
+		{
+			name: "a backend needs the missing system trust store",
+			config: readFileFromProjectRoot(t, "examples/aigw/ollama.yaml") + `
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: telemetry
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: otel.example.com
+        port: 443
+  tls:
+    wellKnownCACertificates: System
+`,
+			wantErr: "Backend default/telemetry use the system trust store (wellKnownCACertificates: System)",
 		},
 		{
 			// The translation panics when a resource does not match its schema.

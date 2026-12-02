@@ -209,6 +209,9 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if err != nil {
 		return fmt.Errorf("failed to write envoy resources and run extproc: %w", err)
 	}
+	if err = checkSystemTrustStore(resourcesBuf.Bytes(), systemTrustStorePath()); err != nil {
+		return err
+	}
 	err = os.WriteFile(o.egResourcesPath, resourcesBuf.Bytes(), 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to write file %s: %w", o.egResourcesPath, err)
@@ -242,11 +245,12 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 			readConfig: func() (string, error) {
 				return readConfig(o.configPath, c.mcpConfig, c.Debug, nil)
 			},
-			setClient:       extSrv.SetK8sClient,
-			currentClient:   fakeClient,
-			egResourcesPath: o.egResourcesPath,
-			statusPath:      filepath.Join(runCtx.tmpdir, reloadStatusFileName),
-			settleTime:      extProcConfigSettleTime,
+			setClient:            extSrv.SetK8sClient,
+			currentClient:        fakeClient,
+			egResourcesPath:      o.egResourcesPath,
+			statusPath:           filepath.Join(runCtx.tmpdir, reloadStatusFileName),
+			settleTime:           extProcConfigSettleTime,
+			systemTrustStorePath: systemTrustStorePath(),
 		}
 		hangups := make(chan os.Signal, 1)
 		signal.Notify(hangups, syscall.SIGHUP)

@@ -60,6 +60,8 @@ type reloader struct {
 	statusPath string
 	// settleTime is how long to wait for the external processor to load its new configuration.
 	settleTime time.Duration
+	// systemTrustStorePath is where Envoy reads the system trust store; see checkSystemTrustStore.
+	systemTrustStorePath string
 	// mu serializes reloads.
 	mu sync.Mutex
 }
@@ -150,6 +152,9 @@ func (r *reloader) translate(ctx context.Context, original string) (next *runCmd
 	fakeClient, filterConfig, _, err = nextCtx.writeEnvoyResources(ctx, original)
 	if err != nil {
 		return nil, nil, nil, nil, fmt.Errorf("failed to translate the configuration: %w", err)
+	}
+	if err = checkSystemTrustStore(out.Bytes(), r.systemTrustStorePath); err != nil {
+		return nil, nil, nil, nil, err
 	}
 	return &nextCtx, out.Bytes(), fakeClient, filterConfig, nil
 }
