@@ -265,6 +265,8 @@ func userMsgToGeminiParts(msg openai.ChatCompletionUserMessageParam, requestMode
 					return nil, fmt.Errorf("%w: file data URI must specify a MIME type", internalapi.ErrInvalidRequestBody)
 				}
 				parts = append(parts, genai.NewPartFromBytes(fileBytes, mimeType))
+			case content.OfPromptEmbeds != nil:
+				return nil, fmt.Errorf("%w: prompt_embeds content is only supported by OpenAI-compatible backends", internalapi.ErrInvalidRequestBody)
 			}
 		}
 	default:

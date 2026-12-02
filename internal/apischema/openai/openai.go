@@ -89,6 +89,9 @@ type ChatCompletionContentPartVideoType string
 // ChatCompletionContentPartFileType The type of the content part.
 type ChatCompletionContentPartFileType string
 
+// ChatCompletionContentPartPromptEmbedsType The type of the content part. Always `prompt_embeds`.
+type ChatCompletionContentPartPromptEmbedsType string
+
 const (
 	ChatCompletionContentPartTextTypeText             ChatCompletionContentPartTextType       = "text"
 	ChatCompletionContentPartRefusalTypeRefusal       ChatCompletionContentPartRefusalType    = "refusal"
@@ -97,6 +100,9 @@ const (
 	ChatCompletionContentPartAudioTypeAudioURL        ChatCompletionContentPartAudioType      = "audio_url"
 	ChatCompletionContentPartVideoTypeVideoURL        ChatCompletionContentPartVideoType      = "video_url"
 	ChatCompletionContentPartFileTypeFile             ChatCompletionContentPartFileType       = "file"
+	// ChatCompletionContentPartPromptEmbedsTypePromptEmbeds is the vLLM-specific content part type used to pass
+	// precomputed prompt embeddings to a vLLM server started with `--enable-prompt-embeds`.
+	ChatCompletionContentPartPromptEmbedsTypePromptEmbeds ChatCompletionContentPartPromptEmbedsType = "prompt_embeds"
 )
 
 // ChatCompletionContentPartTextParam Learn about
@@ -213,6 +219,29 @@ type ChatCompletionContentPartFileParam struct {
 	*AnthropicContentFields `json:",inline,omitempty"`
 }
 
+// ChatCompletionContentPartPromptEmbedsParam is a vLLM-specific content part carrying precomputed prompt
+// embeddings (e.g. `{"type": "prompt_embeds", "prompt_embeds": "<base64 encoded tensor>"}`).
+// See [vLLM Prompt Embedding Inputs](https://docs.vllm.ai/en/latest/features/prompt_embeds/).
+//
+// The gateway does not interpret the payload. The part's original JSON is kept as is in Raw and written back
+// unchanged on marshal, so that any field the backend expects is forwarded without loss.
+type ChatCompletionContentPartPromptEmbedsParam struct {
+	// The type of the content part. Always `prompt_embeds`.
+	Type ChatCompletionContentPartPromptEmbedsType `json:"type"`
+	// Raw is the original JSON object of the content part.
+	Raw []byte `json:"-"`
+}
+
+// MarshalJSON implements json.Marshaler by returning the original JSON of the content part.
+func (p ChatCompletionContentPartPromptEmbedsParam) MarshalJSON() ([]byte, error) {
+	if len(p.Raw) == 0 {
+		return json.Marshal(struct {
+			Type ChatCompletionContentPartPromptEmbedsType `json:"type"`
+		}{Type: ChatCompletionContentPartPromptEmbedsTypePromptEmbeds})
+	}
+	return p.Raw, nil
+}
+
 // ChatCompletionContentPartUserUnionParam Learn about
 // [text inputs](https://platform.openai.com/docs/guides/text-generation).
 type ChatCompletionContentPartUserUnionParam struct {
@@ -222,6 +251,8 @@ type ChatCompletionContentPartUserUnionParam struct {
 	OfAudioURL   *ChatCompletionContentPartAudioParam      `json:",omitzero,inline"`
 	OfVideoURL   *ChatCompletionContentPartVideoParam      `json:",omitzero,inline"`
 	OfFile       *ChatCompletionContentPartFileParam       `json:",omitzero,inline"`
+	// OfPromptEmbeds is the vLLM-specific prompt embeddings content part.
+	OfPromptEmbeds *ChatCompletionContentPartPromptEmbedsParam `json:",omitzero,inline"`
 }
 
 func (c *ChatCompletionContentPartUserUnionParam) UnmarshalJSON(data []byte) error {
@@ -270,7 +301,15 @@ func (c *ChatCompletionContentPartUserUnionParam) UnmarshalJSON(data []byte) err
 			return err
 		}
 		c.OfFile = &fileContent
-
+	case string(ChatCompletionContentPartPromptEmbedsTypePromptEmbeds):
+		if !gjson.ValidBytes(data) {
+			return errors.New("invalid prompt_embeds content part")
+		}
+		// Copy the bytes: the decoder may reuse the input buffer after this call returns.
+		c.OfPromptEmbeds = &ChatCompletionContentPartPromptEmbedsParam{
+			Type: ChatCompletionContentPartPromptEmbedsTypePromptEmbeds,
+			Raw:  bytes.Clone(data),
+		}
 	default:
 		return fmt.Errorf("unknown ChatCompletionContentPartUnionParam type: %v", contentType)
 	}
@@ -292,6 +331,12 @@ func (c ChatCompletionContentPartUserUnionParam) MarshalJSON() ([]byte, error) {
 	}
 	if c.OfVideoURL != nil {
 		return json.Marshal(c.OfVideoURL)
+	}
+	if c.OfFile != nil {
+		return json.Marshal(c.OfFile)
+	}
+	if c.OfPromptEmbeds != nil {
+		return json.Marshal(c.OfPromptEmbeds)
 	}
 	return nil, errors.New("no content to marshal")
 }

@@ -29,6 +29,8 @@ const (
 	partTypeImage     = "image"
 	partTypeAudio     = "audio"
 	partTypeReasoning = "reasoning"
+	// partTypePromptEmbeds is the vLLM prompt embeddings content part.
+	partTypePromptEmbeds = "prompt_embeds"
 )
 
 // messagePart is one element of a message's parts array. The fields are a union
@@ -138,6 +140,8 @@ func userParts(content any) []messagePart {
 				parts = append(parts, messagePart{Type: partTypeImage})
 			case c[i].OfInputAudio != nil:
 				parts = append(parts, messagePart{Type: partTypeAudio})
+			case c[i].OfPromptEmbeds != nil:
+				parts = append(parts, messagePart{Type: partTypePromptEmbeds})
 			}
 		}
 		return parts

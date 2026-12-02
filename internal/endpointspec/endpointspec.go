@@ -1219,6 +1219,28 @@ func redactUserContentPart(part openai.ChatCompletionContentPartUserUnionParam) 
 		redacted.OfFile = &redactedFile
 	}
 
+	// Redact prompt embeddings (an opaque, typically base64-encoded tensor).
+	if part.OfPromptEmbeds != nil {
+		redacted.OfPromptEmbeds = &openai.ChatCompletionContentPartPromptEmbedsParam{
+			Type: openai.ChatCompletionContentPartPromptEmbedsTypePromptEmbeds,
+			Raw:  redactRawJSONObject(part.OfPromptEmbeds.Raw),
+		}
+	}
+
+	return redacted
+}
+
+// redactRawJSONObject redacts every string leaf of a raw JSON value, keeping "type" discriminators.
+// It returns nil when the value cannot be processed, so that nothing of the original leaks.
+func redactRawJSONObject(raw []byte) []byte {
+	var tree any
+	if err := json.Unmarshal(raw, &tree); err != nil {
+		return nil
+	}
+	redacted, err := json.Marshal(redaction.RedactJSONTree(tree))
+	if err != nil {
+		return nil
+	}
 	return redacted
 }
 
