@@ -137,6 +137,10 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	ctrl.SetLogger(logr.FromSlogHandler(logHandler))
 	debugLogger := slog.New(logHandler)
 
+	envoyAdmin := &envoyAdminRef{}
+	ctx, stopServing := untilDrained(ctx, c.DrainTimeout, envoyAdmin, stderr, debugLogger)
+	defer stopServing()
+
 	// Write the Envoy Gateway config which points to the resourcesDir to tell Envoy Gateway where to find the resources.
 	resourcesDir := filepath.Dir(o.egResourcesPath)
 	debugLogger.Info("Writing Envoy Gateway config", "path", o.egConfigPath)
@@ -218,7 +222,8 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	}
 
 	// Set up middleware with XDG directories and startup hook now that we know listenerPort
-	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr)
+	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr,
+		func(client admin.AdminClient) { envoyAdmin.set(client) })
 	ctx = middleware.WithRunMiddleware(ctx, redirectEnvoyStdio)
 
 	lis, err := net.Listen("tcp", "localhost:1061")
@@ -340,9 +345,12 @@ func newControllerLogHandler(logFile, stderr io.Writer, debug bool, stderrLevel 
 
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware
 // that configures Envoy I/O, XDG directories, and sets up a startup hook to print the ready message.
-func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
+func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer,
+	onAdminReady func(admin.AdminClient),
+) func(next api.RunFunc) api.RunFunc {
 	// Define startup hook that will be called when Envoy admin is ready
 	startupHook := func(_ context.Context, adminClient admin.AdminClient, _ string) error {
+		onAdminReady(adminClient)
 		// Print a status message without any timestamp formatting
 		startDuration := time.Since(start).Round(100 * time.Millisecond)
 		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://%s (admin http://localhost:%d) after %v\n",

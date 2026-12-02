@@ -171,6 +171,11 @@ Flags:
                               keeps the running one. The outcome of each reload
                               is written to reload-status.json in the run
                               directory ($AIGW_RELOAD_ON_SIGHUP).
+      --drain-timeout=0s      On SIGTERM or SIGINT, stop accepting new
+                              connections and wait up to this long for requests
+                              in flight, e.g. LLM streams, to finish before
+                              stopping. A second signal stops at once. 0 stops
+                              at once ($AIGW_DRAIN_TIMEOUT).
       --controller-log-level="warn"
                               Lowest level of the Envoy Gateway and AI
                               Gateway controller logs written to stderr,
