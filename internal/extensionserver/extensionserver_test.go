@@ -900,6 +900,23 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
 			},
 		},
+		{
+			// "created" was left out of the translated HTTPRoute while its AIServiceBackend was missing,
+			// and the AIServiceBackend has been created since, so the "enabled" group's locality index is
+			// 0. "created" has weight 0 and shares the Backend, so the endpoint groups are matched by
+			// position, which skips it.
+			name: "weight-0 backendRef sharing a Backend falls back to positional matching",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "created", Weight: ptr.To[int32](0)},
+				{Name: "enabled", Weight: ptr.To[int32](100)},
+			},
+			aiServiceBackends: []string{"created", "enabled"},
+			backendOf:         map[string]string{"created": "shared", "enabled": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "enabled", "myroute", 0, 1),
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newFakeClient()

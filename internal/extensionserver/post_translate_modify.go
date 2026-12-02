@@ -1012,8 +1012,10 @@ func (s *Server) endpointGroupBackendRefs(ctx context.Context, cluster *clusterv
 // ReferenceGrant and backendRefs whose AIServiceBackend doesn't exist, and leaving one out shifts only
 // the indices after it. So a group whose index is at or after the first backendRef of either kind must
 // also have a Backend that no other backendRef of the rule references, because an omitted backendRef
-// that shares a Backend with the next one would otherwise match that one's group. It returns false
-// when any group can't be matched this way.
+// that shares a Backend with the next one would otherwise match that one's group. The same applies
+// when the backendRef at the group's index has weight 0: it may have been left out of an older
+// HTTPRoute while its AIServiceBackend was missing and created since. It returns false when any group
+// can't be matched this way.
 func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) ([]int, bool) {
 	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
 	if len(endpointGroups) == 0 {
@@ -1052,7 +1054,9 @@ func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clust
 		if targets[backendRefIndices[i]] != target {
 			return nil, false
 		}
-		if backendRefIndices[i] >= firstMayBeLeftOut && backendRefsPerTarget[target] != 1 {
+		backendRef := &backendRefs[backendRefIndices[i]]
+		zeroWeight := backendRef.Weight != nil && *backendRef.Weight == 0
+		if (backendRefIndices[i] >= firstMayBeLeftOut || zeroWeight) && backendRefsPerTarget[target] != 1 {
 			return nil, false
 		}
 	}
