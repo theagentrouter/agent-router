@@ -348,21 +348,8 @@ func appendBedrockStreamExceptionAsAnthropicSSE(out *[]byte, msg eventstream.Mes
 	}
 	var bedrockError awsbedrock.BedrockException
 	_ = json.Unmarshal(msg.Payload, &bedrockError)
-	event, err := json.Marshal(anthropicschema.ErrorResponse{
-		Type: "error",
-		Error: anthropicschema.ErrorResponseMessage{
-			Type:    httpStatusToAnthropicErrorType(cmp.Or(bedrockStreamExceptionStatusCodes[exceptionType], "500")),
-			Message: cmp.Or(bedrockError.Message, headerMessage, exceptionType),
-		},
-	})
-	if err != nil {
-		return
-	}
-	*out = append(*out, sseEventPrefixSpace...)
-	*out = append(*out, "error\n"...)
-	*out = append(*out, sseDataPrefixSpace...)
-	*out = append(*out, event...)
-	*out = append(*out, '\n', '\n')
+	statusCode := cmp.Or(bedrockStreamExceptionStatusCodes[exceptionType], "500")
+	writeSSEEvent("error", newAnthropicError(statusCode, cmp.Or(bedrockError.Message, headerMessage, exceptionType)), out)
 }
 
 // eventStreamHeader returns the string value of an event stream message header, or "" when it is absent.
