@@ -47,10 +47,8 @@ func (o *ToGCPVertexAIV1Tokenize) tokenizeToGeminiCountToken(tokenizeChatReq *to
 		return nil, fmt.Errorf("messages must produce at least one content entry")
 	}
 
-	// Some models support only partialJSONSchema.
-	parametersJSONSchemaAvailable := responseJSONSchemaAvailable(requestModel)
 	// Convert OpenAI tools to Gemini tools.
-	tools, err := openAIToolsToGeminiTools(tokenizeChatReq.Tools, parametersJSONSchemaAvailable)
+	tools, err := openAIToolsToGeminiTools(tokenizeChatReq.Tools)
 	if err != nil {
 		return nil, fmt.Errorf("error converting tools: %w", err)
 	}
@@ -118,7 +116,10 @@ func (o *ToGCPVertexAIV1Tokenize) RequestBody(_ []byte, tokenizeReq *tokenize.Re
 	}
 
 	// Build the correct path for GCP Vertex AI Count Tokens API
-	path := buildGCPModelPathSuffix(gcpModelPublisherGoogle, o.requestModel, gcpMethodCountTokens)
+	path, err := buildGCPModelPathSuffix(gcpModelPublisherGoogle, o.requestModel, gcpMethodCountTokens)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	gcpReq, err := o.tokenizeToGeminiCountToken(tokenizeReq.ChatRequest, o.requestModel)
 	if err != nil {

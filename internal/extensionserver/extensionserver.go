@@ -46,9 +46,16 @@ type Server struct {
 	quotaRateLimitFailureModeDeny bool
 	// postTranslateModifyInvoked records whether Envoy Gateway has ever invoked [Server.PostTranslateModify].
 	postTranslateModifyInvoked atomic.Bool
+	// standaloneListenerAddress is the IP address the Gateway listeners bind to in stand-alone mode.
+	// Empty keeps the address Envoy Gateway sets (all interfaces). See SetStandaloneListenerAddress.
+	standaloneListenerAddress string
 }
 
 const serverName = "envoy-gateway-extension-server"
+
+// httpProtocolOptionsKey is the TypedExtensionProtocolOptions key of a cluster's
+// HttpProtocolOptions.
+const httpProtocolOptionsKey = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
 
 // New creates a new instance of the extension server that implements the EnvoyGatewayExtensionServer interface.
 func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAloneMode bool, requestHeaderAttributes, logRequestHeaderAttributes *string, quotaRateLimitServiceAddr string, quotaRateLimitTimeout int64, quotaRateLimitFailureModeDeny bool) (*Server, error) {

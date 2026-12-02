@@ -615,11 +615,9 @@ func TestServePOST_JSONRPCRequest(t *testing.T) {
 // protected route's per-tool JWT rules would be evaluated against a bearer token that was never
 // verified by Envoy (the other route has no securityPolicy.oauth), so a caller could forge claims.
 func TestServePOST_ToolsCallRequest_CrossRouteSessionReuse(t *testing.T) {
-	// Unsigned (alg=none) token carrying the elevated scope. Only Envoy's JWT filter on the
-	// protected route would reject it; the proxy itself never verifies signatures.
-	forged := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{"sub": "alice", "scope": "admin"})
-	forgedToken, err := forged.SignedString(jwt.UnsafeAllowNoneSignatureType)
-	require.NoError(t, err)
+	// Claims carrying the elevated scope, as the gateway would render them for a token verified on
+	// the protected route. The proxy only trusts the claims header on routes with VerifiedJWT.
+	claims := verifiedJWTClaims(jwt.MapClaims{"sub": "alice", "scope": "admin"})
 
 	compiledAuth, err := compileAuthorization(&filterapi.MCPRouteAuthorization{
 		DefaultAction: filterapi.AuthorizationActionDeny,
@@ -641,7 +639,7 @@ func TestServePOST_ToolsCallRequest_CrossRouteSessionReuse(t *testing.T) {
 		// The advisory's PoC: resume the protected session through the unprotected route.
 		{name: "through other route", route: "open-route", wantStatus: http.StatusBadRequest},
 		// Control: the same request through the protected route reaches the backend. In a real
-		// deployment Envoy would have rejected the forged token before reaching the proxy.
+		// deployment the claims header is only ever set by the gateway from a verified token.
 		{name: "through original route", route: "protected-route", wantStatus: http.StatusOK},
 	}
 
@@ -682,7 +680,7 @@ func TestServePOST_ToolsCallRequest_CrossRouteSessionReuse(t *testing.T) {
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set(internalapi.MCPRouteHeader, tt.route)
 			req.Header.Set(internalapi.MCPSubjectHeader, "alice")
-			req.Header.Set("Authorization", "Bearer "+forgedToken)
+			req.Header.Set(internalapi.MCPJWTClaimsHeader, claims)
 			req.Header.Set(sessionIDHeader, sessionID)
 			rr := httptest.NewRecorder()
 
@@ -883,6 +881,71 @@ func TestHandleToolCallRequest_NoSession(t *testing.T) {
 
 	require.Equal(t, http.StatusForbidden, rr.Code)
 	require.Contains(t, rr.Body.String(), "no MCP session found for backend backend2")
+}
+
+func TestHandleToolCallRequest_InsufficientScope(t *testing.T) {
+	makeToken := func(scopes ...string) string {
+		token := jwt.NewWithClaims(jwt.SigningMethodNone, jwt.MapClaims{"scope": scopes})
+		signed, err := token.SignedString(jwt.UnsafeAllowNoneSignatureType)
+		require.NoError(t, err)
+		return signed
+	}
+
+	auth, err := compileAuthorization(&filterapi.MCPRouteAuthorization{
+		DefaultAction: "Deny",
+		Rules: []filterapi.MCPRouteAuthorizationRule{{
+			Action: "Allow",
+			Source: &filterapi.MCPAuthorizationSource{
+				JWT: filterapi.JWTSource{Scopes: []string{"read", "write"}},
+			},
+			Target: &filterapi.MCPAuthorizationTarget{
+				Tools: []filterapi.ToolCall{{Backend: "backend1", Tool: "test-tool"}},
+			},
+		}},
+	})
+	require.NoError(t, err)
+
+	newDeniedCall := func(prm *filterapi.MCPRouteOAuthProtectedResourceMetadata) (*httptest.ResponseRecorder, error) {
+		proxy := newTestMCPProxy()
+		route := proxy.routes["test-route"]
+		route.authorization = auth
+		route.prm = prm
+		s := &session{
+			reqCtx: proxy,
+			perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
+				"backend1": {sessionID: "test-session"},
+			},
+			route: "test-route",
+		}
+		httpReq := httptest.NewRequest(http.MethodPost, "http://api.example.com:8443/mcp", nil)
+		httpReq.Host = "api.example.com:8443"
+		httpReq.Header.Set("x-forwarded-proto", "https")
+		httpReq.Header.Set("Authorization", "Bearer "+makeToken("read"))
+		rr := httptest.NewRecorder()
+		_, callErr := proxy.handleToolCallRequest(t.Context(), s, rr, &jsonrpc.Request{Method: "tools/call"},
+			&mcp.CallToolParams{Name: "backend1__test-tool"}, nil, httpReq)
+		return rr, callErr
+	}
+
+	t.Run("derived resource metadata is included when OAuth is configured", func(t *testing.T) {
+		rr, err := newDeniedCall(&filterapi.MCPRouteOAuthProtectedResourceMetadata{Issuer: "https://auth.example.com"})
+		require.ErrorContains(t, err, "authorization failed")
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		require.Equal(t,
+			`Bearer error="insufficient_scope", scope="read write", resource_metadata="https://api.example.com:8443/.well-known/oauth-protected-resource/mcp", error_description="The token is missing required scopes"`,
+			rr.Header().Get("WWW-Authenticate"),
+		)
+	})
+
+	t.Run("resource metadata is omitted when OAuth is not configured", func(t *testing.T) {
+		rr, err := newDeniedCall(nil)
+		require.ErrorContains(t, err, "authorization failed")
+		require.Equal(t, http.StatusForbidden, rr.Code)
+		require.Equal(t,
+			`Bearer error="insufficient_scope", scope="read write", error_description="The token is missing required scopes"`,
+			rr.Header().Get("WWW-Authenticate"),
+		)
+	})
 }
 
 func TestHandleToolCallRequest_BackendError(t *testing.T) {
@@ -1340,7 +1403,7 @@ func Test_maybeResponseModify(t *testing.T) {
 		})
 		require.NoError(t, err)
 		msg := &jsonrpc.Response{Result: raw}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
 		var got mcp.CallToolResult
 		require.NoError(t, json.Unmarshal(msg.Result, &got))
 		require.Equal(t, "ui://backend1/prefab/renderer.html", got.Meta["ui"].(map[string]any)["resourceUri"])
@@ -1352,7 +1415,7 @@ func Test_maybeResponseModify(t *testing.T) {
 		})
 		require.NoError(t, err)
 		msg := &jsonrpc.Response{Result: raw}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
 		var got mcp.CallToolResult
 		require.NoError(t, json.Unmarshal(msg.Result, &got))
 		require.Equal(t, "ui://backend1/prefab/link.html", got.Content[0].(*mcp.ResourceLink).URI)
@@ -1363,20 +1426,20 @@ func Test_maybeResponseModify(t *testing.T) {
 		require.NoError(t, err)
 		before := append([]byte(nil), raw...)
 		msg := &jsonrpc.Response{Result: raw}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
 		require.Equal(t, before, []byte(msg.Result))
 	})
 
 	t.Run("non-standard result shape passes through", func(t *testing.T) {
 		raw := []byte(`{"content":"not-an-array"}`)
 		msg := &jsonrpc.Response{Result: raw}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "tools/call"}, msg, backend))
 		require.Equal(t, raw, []byte(msg.Result))
 	})
 
 	t.Run("resources/read rewrites ui Contents URIs keeping the scheme", func(t *testing.T) {
 		msg := &jsonrpc.Response{Result: []byte(`{"contents":[{"uri":"ui://prefab/renderer.html"}]}`)}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
 		var got mcp.ReadResourceResult
 		require.NoError(t, json.Unmarshal(msg.Result, &got))
 		require.Equal(t, "ui://backend1/prefab/renderer.html", got.Contents[0].URI)
@@ -1384,7 +1447,7 @@ func Test_maybeResponseModify(t *testing.T) {
 
 	t.Run("resources/read defaults caching hints omitted by the backend", func(t *testing.T) {
 		msg := &jsonrpc.Response{Result: []byte(`{"contents":[{"uri":"file:///notes.txt","mimeType":"text/plain","text":"hello"}]}`)}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
 		require.NotContains(t, string(msg.Result), `"cacheScope":""`)
 		require.Contains(t, string(msg.Result), `"ttlMs":0`)
 		require.Contains(t, string(msg.Result), `"cacheScope":"private"`)
@@ -1393,15 +1456,24 @@ func Test_maybeResponseModify(t *testing.T) {
 
 	t.Run("resources/read replaces an empty cacheScope sent by the backend", func(t *testing.T) {
 		msg := &jsonrpc.Response{Result: []byte(`{"ttlMs":0,"cacheScope":"","contents":[{"uri":"file:///notes.txt","text":"hello"}]}`)}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
 		require.Contains(t, string(msg.Result), `"cacheScope":"private"`)
 	})
 
 	t.Run("resources/read preserves backend caching hints", func(t *testing.T) {
 		msg := &jsonrpc.Response{Result: []byte(`{"ttlMs":5000,"cacheScope":"public","contents":[{"uri":"file:///notes.txt","text":"hello"}]}`)}
-		require.NoError(t, m.maybeResponseModify(ctx, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "resources/read"}, msg, backend))
 		require.Contains(t, string(msg.Result), `"ttlMs":5000`)
 		require.Contains(t, string(msg.Result), `"cacheScope":"public"`)
+	})
+
+	t.Run("prompts/get rewrites resource link and embedded resource URIs", func(t *testing.T) {
+		msg := &jsonrpc.Response{Result: []byte(`{"messages":[{"role":"user","content":{"type":"resource_link","uri":"file:///data"}},{"role":"assistant","content":{"type":"resource","resource":{"uri":"ui://prefab/embed.html"}}}],"_meta":{"ui":{"resourceUri":"ui://app/view"}}}`)}
+		require.NoError(t, m.maybeResponseModify(ctx, nil, &jsonrpc.Request{Method: "prompts/get"}, msg, backend))
+		body := string(msg.Result)
+		require.Contains(t, body, `"uri":"backend1+file:///data"`)
+		require.Contains(t, body, `"uri":"ui://backend1/prefab/embed.html"`)
+		require.Contains(t, body, `"resourceUri":"ui://backend1/app/view"`)
 	})
 }
 
@@ -2273,6 +2345,9 @@ func Test_parseParamsAndMaybeStartSpan(t *testing.T) {
 	require.NotNil(t, s)
 	// Make sure that traceparent is not empty, that's span started.
 	require.NotEmpty(t, p.GetMeta()["traceparent"])
+	// Injected _meta must be written back onto req.Params so modern handlers
+	// that re-marshal from the request forward the gateway's trace context.
+	require.Contains(t, string(req.Params), "traceparent")
 }
 
 func Test_parseParamsAndMaybeStartSpan_NilParam(t *testing.T) {
@@ -2345,6 +2420,11 @@ func Test_errorType(t *testing.T) {
 		{
 			name:     "invalid prompt name error",
 			err:      errInvalidPromptName,
+			expected: metrics.MCPErrorInvalidParam,
+		},
+		{
+			name:     "invalid resource URI error",
+			err:      errInvalidResourceURI,
 			expected: metrics.MCPErrorInvalidParam,
 		},
 		{
@@ -2737,7 +2817,9 @@ func TestHandlePromptGetRequest_PromptSelector(t *testing.T) {
 			_, err := proxy.handlePromptGetRequest(t.Context(), s, rr, &jsonrpc.Request{}, &mcp.GetPromptParams{Name: name})
 			require.ErrorIs(t, err, errInvalidPromptName)
 			require.Equal(t, http.StatusBadRequest, rr.Code)
+			require.Equal(t, "text/plain; charset=utf-8", rr.Header().Get("Content-Type"))
 			require.Contains(t, rr.Body.String(), "invalid prompt name")
+			require.NotContains(t, rr.Body.String(), "jsonrpc")
 		})
 	}
 	require.Zero(t, hits.Load(), "excluded prompts must not be forwarded to the backend")
@@ -2783,6 +2865,9 @@ func TestMCPProxy_handleCompletionComplete_PromptSelector(t *testing.T) {
 	}, nil)
 	require.ErrorIs(t, err, errInvalidPromptName)
 	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Equal(t, "text/plain; charset=utf-8", rr.Header().Get("Content-Type"))
+	require.Contains(t, rr.Body.String(), "invalid prompt name")
+	require.NotContains(t, rr.Body.String(), "jsonrpc")
 	require.Zero(t, hits.Load(), "excluded prompts must not be forwarded to the backend")
 
 	rr = httptest.NewRecorder()
