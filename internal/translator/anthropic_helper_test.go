@@ -2094,33 +2094,18 @@ data:{"type":"message_stop"}
 	require.Equal(t, uint32(16), output)
 }
 
-// TestAnthropicStreamParser_ThinkingDelta asserts that extended thinking
-// content reaches the OpenAI stream. text_delta and thinking_delta are
-// separate variants of RawContentBlockDeltaUnion and carry their payload
-// in different fields, so reading .Text for both streams every thinking
-// token as an empty string.
-func TestAnthropicStreamParser_ThinkingDelta(t *testing.T) {
-	p := newAnthropicStreamParser("claude-sonnet-4-5")
-
-	const stream = `event: message_start
+// TestAnthropicStreamParser_Thinking asserts that extended thinking is kept out of
+// the answer: thinking_delta text reaches delta.reasoning_content, the signature from
+// signature_delta and the data of a redacted_thinking block reach delta.thinking_blocks,
+// and only text_delta reaches delta.content. The first chunk carries the assistant role
+// even though it is a reasoning chunk. See issue #3135.
+func TestAnthropicStreamParser_Thinking(t *testing.T) {
+	const (
+		messageStart = `event: message_start
 data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
 
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0}
-
-event: content_block_start
+`
+		answer = `event: content_block_start
 data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
 
 event: content_block_delta
@@ -2136,16 +2121,64 @@ event: message_stop
 data: {"type":"message_stop"}
 
 `
+	)
+	tests := []struct {
+		name               string
+		thinking           string
+		wantReasoning      []string
+		wantThinkingBlocks []openai.ThinkingBlock
+	}{
+		{
+			name: "thinking with signature",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
 
-	_, body, _, _, err := p.Process(strings.NewReader(stream), true, nil)
-	require.NoError(t, err)
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
 
-	contents := streamedContent(t, body)
-	require.Equal(t, []string{
-		"Let me work through it. ",
-		"Two plus two is four.",
-		"4",
-	}, contents, "thinking content is dropped: every thinking_delta arrives as an empty string")
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantReasoning:      []string{"Let me work through it. ", "Two plus two is four."},
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "c2ln"}},
+		},
+		{
+			name: "redacted thinking",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ZW5jcnlwdGVk"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAnthropicStreamParser("claude-sonnet-4-5")
+			_, body, _, _, err := p.Process(strings.NewReader(messageStart+tc.thinking+answer), true, nil)
+			require.NoError(t, err)
+
+			require.Equal(t, []string{"4"}, streamedContent(t, body), "thinking must not leak into content")
+			require.Equal(t, tc.wantReasoning, streamedReasoning(t, body))
+			require.Equal(t, tc.wantThinkingBlocks, streamedThinkingBlocks(t, body))
+
+			deltas := streamedDeltas(t, body)
+			require.NotEmpty(t, deltas)
+			require.Equal(t, openai.ChatMessageRoleAssistant, deltas[0].Role, "first chunk carries the role")
+			for _, d := range deltas[1:] {
+				require.Empty(t, d.Role, "only the first chunk carries the role")
+			}
+		})
+	}
 }
 
 // TestAnthropicStreamParser_Refusal asserts that an Anthropic refusal maps to finish_reason content_filter and that the stop_details explanation and category reach the final OpenAI chunk only when present, so callers can tell refusal types apart without parsing the free-text explanation.
@@ -2233,11 +2266,11 @@ func TestMessageToChatCompletion_RefusalWithoutCategory(t *testing.T) {
 	require.Nil(t, resp.Choices[0].Message.RefusalCategory)
 }
 
-// streamedContent collects the non-empty delta.content values from an
-// OpenAI SSE stream, in order.
-func streamedContent(t *testing.T, body []byte) []string {
+// streamedDeltas returns the deltas of every choice in an OpenAI SSE stream that
+// carry assistant output, in order. Keep-alive chunks with empty deltas are skipped.
+func streamedDeltas(t *testing.T, body []byte) []*openai.ChatCompletionResponseChunkChoiceDelta {
 	t.Helper()
-	var out []string
+	var out []*openai.ChatCompletionResponseChunkChoiceDelta
 	for line := range strings.SplitSeq(string(body), "\n") {
 		payload, ok := strings.CutPrefix(line, "data: ")
 		if !ok || payload == "[DONE]" {
@@ -2246,10 +2279,47 @@ func streamedContent(t *testing.T, body []byte) []string {
 		var chunk openai.ChatCompletionResponseChunk
 		require.NoError(t, json.Unmarshal([]byte(payload), &chunk), "payload: %s", payload)
 		for _, c := range chunk.Choices {
-			if c.Delta != nil && c.Delta.Content != nil && *c.Delta.Content != "" {
-				out = append(out, *c.Delta.Content)
+			if c.Delta != nil && hasMessagePayload(c.Delta) {
+				out = append(out, c.Delta)
 			}
 		}
+	}
+	return out
+}
+
+// streamedContent collects the non-empty delta.content values from an
+// OpenAI SSE stream, in order.
+func streamedContent(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.Content != nil && *d.Content != "" {
+			out = append(out, *d.Content)
+		}
+	}
+	return out
+}
+
+// streamedReasoning collects the non-empty delta.reasoning_content values from an
+// OpenAI SSE stream, in order.
+func streamedReasoning(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.ReasoningContent != nil && d.ReasoningContent.Text != "" {
+			out = append(out, d.ReasoningContent.Text)
+		}
+	}
+	return out
+}
+
+// streamedThinkingBlocks collects the delta.thinking_blocks from an OpenAI SSE
+// stream, in order.
+func streamedThinkingBlocks(t *testing.T, body []byte) []openai.ThinkingBlock {
+	t.Helper()
+	var out []openai.ThinkingBlock
+	for _, d := range streamedDeltas(t, body) {
+		out = append(out, d.ThinkingBlocks...)
 	}
 	return out
 }
