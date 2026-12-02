@@ -405,6 +405,7 @@ func (runCtx *runCmdContext) writeEnvoyResources(ctx context.Context, original s
 	if len(gateways) > 1 {
 		return nil, nil, 0, fmt.Errorf("multiple gateways are not supported: %s", gateways[0].Name)
 	}
+	runCtx.warnIgnoredResources(original, secrets)
 	for _, bsp := range backendSecurityPolicies {
 		spec := bsp.Spec
 		if spec.AWSCredentials != nil && spec.AWSCredentials.OIDCExchangeToken != nil {
