@@ -93,13 +93,13 @@ type ChatCompletionContentPartFileType string
 type ChatCompletionContentPartPromptEmbedsType string
 
 const (
-	ChatCompletionContentPartTextTypeText             ChatCompletionContentPartTextType       = "text"
-	ChatCompletionContentPartRefusalTypeRefusal       ChatCompletionContentPartRefusalType    = "refusal"
-	ChatCompletionContentPartInputAudioTypeInputAudio ChatCompletionContentPartInputAudioType = "input_audio"
-	ChatCompletionContentPartImageTypeImageURL        ChatCompletionContentPartImageType      = "image_url"
-	ChatCompletionContentPartAudioTypeAudioURL        ChatCompletionContentPartAudioType      = "audio_url"
-	ChatCompletionContentPartVideoTypeVideoURL        ChatCompletionContentPartVideoType      = "video_url"
-	ChatCompletionContentPartFileTypeFile             ChatCompletionContentPartFileType       = "file"
+	ChatCompletionContentPartTextTypeText                 ChatCompletionContentPartTextType         = "text"
+	ChatCompletionContentPartRefusalTypeRefusal           ChatCompletionContentPartRefusalType      = "refusal"
+	ChatCompletionContentPartInputAudioTypeInputAudio     ChatCompletionContentPartInputAudioType   = "input_audio"
+	ChatCompletionContentPartImageTypeImageURL            ChatCompletionContentPartImageType        = "image_url"
+	ChatCompletionContentPartAudioTypeAudioURL            ChatCompletionContentPartAudioType        = "audio_url"
+	ChatCompletionContentPartVideoTypeVideoURL            ChatCompletionContentPartVideoType        = "video_url"
+	ChatCompletionContentPartFileTypeFile                 ChatCompletionContentPartFileType         = "file"
 	ChatCompletionContentPartPromptEmbedsTypePromptEmbeds ChatCompletionContentPartPromptEmbedsType = "prompt_embeds"
 )
 
@@ -243,12 +243,12 @@ func (p ChatCompletionContentPartPromptEmbedsParam) MarshalJSON() ([]byte, error
 // ChatCompletionContentPartUserUnionParam Learn about
 // [text inputs](https://platform.openai.com/docs/guides/text-generation).
 type ChatCompletionContentPartUserUnionParam struct {
-	OfText       *ChatCompletionContentPartTextParam       `json:",omitzero,inline"`
-	OfInputAudio *ChatCompletionContentPartInputAudioParam `json:",omitzero,inline"`
-	OfImageURL   *ChatCompletionContentPartImageParam      `json:",omitzero,inline"`
-	OfAudioURL   *ChatCompletionContentPartAudioParam      `json:",omitzero,inline"`
-	OfVideoURL   *ChatCompletionContentPartVideoParam      `json:",omitzero,inline"`
-	OfFile       *ChatCompletionContentPartFileParam       `json:",omitzero,inline"`
+	OfText         *ChatCompletionContentPartTextParam         `json:",omitzero,inline"`
+	OfInputAudio   *ChatCompletionContentPartInputAudioParam   `json:",omitzero,inline"`
+	OfImageURL     *ChatCompletionContentPartImageParam        `json:",omitzero,inline"`
+	OfAudioURL     *ChatCompletionContentPartAudioParam        `json:",omitzero,inline"`
+	OfVideoURL     *ChatCompletionContentPartVideoParam        `json:",omitzero,inline"`
+	OfFile         *ChatCompletionContentPartFileParam         `json:",omitzero,inline"`
 	OfPromptEmbeds *ChatCompletionContentPartPromptEmbedsParam `json:",omitzero,inline"`
 }
 

@@ -26,9 +26,9 @@ const (
 	// Non-text modalities and reasoning blocks are recorded by type with no
 	// content, so the shape of the conversation stays visible without embedding
 	// binary payloads or reasoning traces in a span attribute.
-	partTypeImage     = "image"
-	partTypeAudio     = "audio"
-	partTypeReasoning = "reasoning"
+	partTypeImage        = "image"
+	partTypeAudio        = "audio"
+	partTypeReasoning    = "reasoning"
 	partTypePromptEmbeds = "prompt_embeds"
 )
 
