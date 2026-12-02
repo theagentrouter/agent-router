@@ -589,15 +589,13 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					{
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										ReasoningText: &awsbedrock.ReasoningTextBlock{
-											Text:      "Let me think about this...",
-											Signature: "signature_123",
-										},
-									},
+							Role:             "assistant",
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "Let me think about this..."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type:      "thinking",
+									Thinking:  "Let me think about this...",
+									Signature: "signature_123",
 								},
 							},
 						},
@@ -636,11 +634,10 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
 							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										RedactedContent: []byte("redacted_data_content"),
-									},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type: "redacted_thinking",
+									Data: "redacted_data_content",
 								},
 							},
 						},
