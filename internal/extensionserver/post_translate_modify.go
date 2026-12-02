@@ -668,6 +668,7 @@ func (s *Server) metadataForwardingNamespacesForSnapshot(ctx context.Context, ro
 
 // gatewaysInSnapshot returns the Gateways owning a snapshot, without duplicates. Envoy Gateway
 // records the owning Gateway on virtual hosts only; Listener and RouteConfiguration carry none.
+// Its file provider, which aigw run uses, records the Gateway there without its kind.
 func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey {
 	var gateways []client.ObjectKey
 	for _, r := range routes {
@@ -682,7 +683,7 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 			}
 			for _, resource := range resources.GetListValue().GetValues() {
 				fields := resource.GetStructValue().GetFields()
-				if fields["kind"].GetStringValue() != "Gateway" {
+				if kind := fields["kind"].GetStringValue(); kind != "Gateway" && kind != "" {
 					continue
 				}
 				key := client.ObjectKey{
