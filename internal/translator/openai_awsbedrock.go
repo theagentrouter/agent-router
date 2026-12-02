@@ -12,7 +12,6 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -122,7 +121,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 	}
 
 	// URL encode the model name for the path to handle ARNs with special characters
-	encodedModelName := url.PathEscape(o.requestModel)
+	encodedModelName, err := modelPathSegment(o.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var bedrockReq awsbedrock.ConverseInput
 	// Convert InferenceConfiguration.
@@ -651,14 +653,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 				}
 			}
 			if sig := event.Delta.ReasoningContent.Signature; sig != "" {
-				delta.ThinkingBlocks = append(delta.ThinkingBlocks, openai.ThinkingBlock{
-					Type: "thinking", Signature: sig,
-				})
+				delta.ThinkingBlocks = append(delta.ThinkingBlocks, thinkingSignatureBlock(sig))
 			}
 			if rc := event.Delta.ReasoningContent.RedactedContent; rc != nil {
-				delta.ThinkingBlocks = append(delta.ThinkingBlocks, openai.ThinkingBlock{
-					Type: "redacted_thinking", Data: base64.StdEncoding.EncodeToString(rc),
-				})
+				delta.ThinkingBlocks = append(delta.ThinkingBlocks, redactedThinkingBlock(base64.StdEncoding.EncodeToString(rc)))
 			}
 
 			chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{

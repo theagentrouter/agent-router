@@ -13,6 +13,8 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +33,12 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
+
+	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+	gcpEndpointResourcePrefix = "endpoints/"
+	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
+	// resource, since an endpoint ID does not say which model it serves.
+	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -596,16 +604,36 @@ func openAIToolChoiceToGeminiToolConfig(toolChoice *openai.ChatCompletionToolCho
 // Check and Update these functions when new Gemini model versions are released
 // and their feature support changes.
 
+// geminiVersionPattern captures the major version that follows "gemini-" in a model name,
+// e.g. 3 in "gemini-3.1-pro-preview" and 4 in "publishers/google/models/gemini-4-neon".
+var geminiVersionPattern = regexp.MustCompile(`gemini-(\d+)`)
+
+// geminiMajorVersion returns the major version of a Gemini model name, or 0 when the name has no
+// "gemini-<number>" part (e.g. "gemini-pro", "gemini-embedding-001").
+func geminiMajorVersion(requestModel internalapi.RequestModel) int {
+	m := geminiVersionPattern.FindStringSubmatch(strings.ToLower(requestModel))
+	if m == nil {
+		return 0
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	return v
+}
+
 // mediaResolutionAvailable checks if the model supports media resolution settings.
-// Only Gemini 3.0+ models support this feature for controlling image/video quality.
+// Gemini 3 and later models support this feature for controlling image/video quality.
+// https://ai.google.dev/gemini-api/docs/media-resolution
 func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // reasoningEffortAvailable checks if the model supports reasoning effort.
-// Only Gemini 3.0+ models support this feature for controlling reasoning depth.
+// Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth.
+// https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
 func reasoningEffortAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // isGeminiFlashModel checks if the model is a Gemini Flash model.
@@ -1065,11 +1093,60 @@ func geminiLogprobsToOpenAILogprobs(logprobsResult genai.LogprobsResult) openai.
 }
 
 // buildGCPModelPathSuffix constructs a path Suffix with an optional queryParams where each string is in the form of "%s=%s".
-func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) string {
-	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisher, model, gcpMethod)
+func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) (string, error) {
+	publisherSegment, err := gcpPathSegment(publisher)
+	if err != nil {
+		return "", err
+	}
+	modelSegment, err := gcpPathSegment(model)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod), queryParams), nil
+}
 
+// buildGCPGeminiPathSuffix constructs the path suffix for a Gemini request model: the publisher path for a model name,
+// or the endpoint path for an endpoint resource ("endpoints/<id>"). queryParams have the same format as buildGCPModelPathSuffix.
+func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, queryParams ...string) (string, error) {
+	if !isGCPEndpointResource(model) {
+		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
+	}
+	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	if endpointID == "" {
+		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
+	}
+	// The endpoint ID is escaped as one path segment, like the publisher and the model of a publisher path.
+	endpointSegment, err := gcpPathSegment(endpointID)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+}
+
+func withGCPQueryParams(pathSuffix string, queryParams []string) string {
 	if len(queryParams) > 0 {
 		pathSuffix += "?" + strings.Join(queryParams, "&")
 	}
 	return pathSuffix
+}
+
+// gcpPathSegment escapes s as one path segment, with ':' escaped too so only the gateway's method follows a ':'.
+func gcpPathSegment(s string) (string, error) {
+	segment, err := modelPathSegment(s)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(segment, ":", "%3A"), nil
+}
+
+func isGCPEndpointResource(model internalapi.RequestModel) bool {
+	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
+}
+
+// gcpFeatureModel returns the model name that decides which request features are enabled.
+func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
+	if isGCPEndpointResource(model) {
+		return gcpEndpointFeatureModel
+	}
+	return model
 }
