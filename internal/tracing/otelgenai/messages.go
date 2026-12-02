@@ -29,7 +29,6 @@ const (
 	partTypeImage     = "image"
 	partTypeAudio     = "audio"
 	partTypeReasoning = "reasoning"
-	// partTypePromptEmbeds is the vLLM prompt embeddings content part.
 	partTypePromptEmbeds = "prompt_embeds"
 )
 
