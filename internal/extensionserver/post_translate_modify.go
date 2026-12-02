@@ -425,44 +425,22 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 					stampUpstreamHostMetadata(endpoint)
 				}
 			}
-		case s.stampEndpointsByLocality(ctx, cluster, &aigwRoute, httpRouteRuleIndex):
-			// Every endpoint group was matched to its backendRef by the locality Envoy Gateway named it after.
 		default:
-			// Populate the metadata for each endpoint in the LoadAssignment.
-			var lbEndpointIndex int
-			for i, backendRef := range httpRouteRule.BackendRefs {
-				// The weight of 0 means this backend is disabled and is not included in the LoadAssignment by EG,
-				// so we skip it here.
-				if backendRef.Weight != nil && *backendRef.Weight == 0 {
+			groupBackendRefs, unmatchedBackendRef := s.endpointGroupBackendRefs(ctx, cluster, aigwRoute.Namespace, httpRouteRule.BackendRefs)
+			if unmatchedBackendRef >= 0 {
+				s.log.Info("cluster LoadAssignment has fewer endpoint groups than non-zero-weight backendRefs",
+					"cluster_name", cluster.Name, "backend_index", unmatchedBackendRef,
+					"load_assignment_endpoints", len(cluster.LoadAssignment.Endpoints))
+			}
+			for i, endpoints := range cluster.LoadAssignment.Endpoints {
+				backendRefIndex := groupBackendRefs[i]
+				if backendRefIndex < 0 {
 					continue
 				}
-				// httpRouteRule.BackendRefs comes from a fresh
-				// s.k8sClient.Get(&aigwRoute); cluster.LoadAssignment is
-				// whatever Envoy Gateway translated for this cluster. The two
-				// can be a revision apart, so the rule can carry more
-				// non-zero-weight BackendRefs than the cluster has endpoint
-				// groups (e.g. an AIGatewayRoute gained a BackendRef whose
-				// AIServiceBackend does not resolve yet, so the generated
-				// HTTPRoute - and the cluster - stay a revision behind).
-				// lbEndpointIndex only increases, so once it is out of range
-				// every remaining backendRef is too; stop rather than index out
-				// of bounds. The rule and backendRef indices are already
-				// guarded the same way earlier in this function. The unmatched
-				// backend(s) get their endpoint metadata stamped on a later
-				// reconcile once the counts agree.
-				if lbEndpointIndex >= len(cluster.LoadAssignment.Endpoints) {
-					s.log.Info("cluster LoadAssignment has fewer endpoint groups than non-zero-weight backendRefs",
-						"cluster_name", cluster.Name, "backend_index", i,
-						"load_assignment_endpoints", len(cluster.LoadAssignment.Endpoints))
-					break
-				}
-				endpoints := cluster.LoadAssignment.Endpoints[lbEndpointIndex]
-				lbEndpointIndex++
-				name := backendRef.Name
-				namespace := aigwRoute.Namespace
-				s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, name)
+				backendRef := &httpRouteRule.BackendRefs[backendRefIndex]
+				s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
 				for _, endpoint := range endpoints.LbEndpoints {
-					setEndpointMetadataBackendName(endpoint, namespace, name, aigwRoute.Name, httpRouteRuleIndex, i)
+					setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
 					stampUpstreamHostMetadata(endpoint)
 				}
 			}
@@ -990,30 +968,40 @@ func ensureRouteInternalMetadata(route *routev3.Route) *structpb.Struct {
 	return m
 }
 
-// stampEndpointsByLocality sets the backend name on each endpoint from the backendRef index that Envoy
-// Gateway encodes in the locality region, "<cluster name>/backend/<index>". Envoy Gateway leaves
-// weight-0 backendRefs out of the LoadAssignment without renumbering the others, so the index stays
-// correct when the AIGatewayRoute read here and the HTTPRoute Envoy Gateway translated disagree on
-// which backendRefs have weight 0. The positional fallback in maybeModifyCluster gives every endpoint
-// group after such a backendRef the next backendRef's name, and so its credentials.
+// endpointGroupBackendRefs maps each endpoint group of a route rule's cluster to the index of the backendRef it
+// belongs to, or -1 when no backendRef is left for it. It uses the backendRef index Envoy Gateway encodes in each
+// group's locality region when every group can be matched that way (backendRefIndicesByLocality). Envoy Gateway leaves
+// weight-0 backendRefs out of the LoadAssignment without renumbering the others, so that index stays correct when the
+// AIGatewayRoute read here and the HTTPRoute Envoy Gateway translated disagree on which backendRefs have weight 0.
 //
-// It returns false and stamps nothing when backendRefIndicesByLocality can't match every group.
-func (s *Server) stampEndpointsByLocality(ctx context.Context, cluster *clusterv3.Cluster, aigwRoute *aigv1b1.AIGatewayRoute, ruleIndex int) bool {
-	backendRefs := aigwRoute.Spec.Rules[ruleIndex].BackendRefs
-	backendRefIndices, ok := s.backendRefIndicesByLocality(ctx, cluster, aigwRoute.Namespace, backendRefs)
-	if !ok {
-		return false
+// Otherwise it pairs endpoint groups with the non-zero-weight backendRefs in order. backendRefs comes from a fresh
+// read of the AIGatewayRoute and the LoadAssignment is whatever Envoy Gateway translated, so the rule can carry more
+// non-zero-weight backendRefs than the cluster has endpoint groups (e.g. an AIGatewayRoute gained a backendRef whose
+// AIServiceBackend does not resolve yet, so the generated HTTPRoute, and the cluster, stay a revision behind).
+// unmatchedBackendRef is then the index of the first backendRef without an endpoint group, and -1 otherwise; the
+// unmatched backendRefs get their endpoints on a later reconcile once the counts agree.
+func (s *Server) endpointGroupBackendRefs(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) (groupBackendRefs []int, unmatchedBackendRef int) {
+	if backendRefIndices, ok := s.backendRefIndicesByLocality(ctx, cluster, routeNamespace, backendRefs); ok {
+		return backendRefIndices, -1
 	}
 
-	for i, endpoints := range cluster.LoadAssignment.Endpoints {
-		backendRef := &backendRefs[backendRefIndices[i]]
-		s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
-		for _, endpoint := range endpoints.LbEndpoints {
-			setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, ruleIndex, backendRefIndices[i])
-			stampUpstreamHostMetadata(endpoint)
-		}
+	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
+	groupBackendRefs = make([]int, len(endpointGroups))
+	for i := range groupBackendRefs {
+		groupBackendRefs[i] = -1
 	}
-	return true
+	group := 0
+	for i := range backendRefs {
+		if weight := backendRefs[i].Weight; weight != nil && *weight == 0 {
+			continue
+		}
+		if group >= len(endpointGroups) {
+			return groupBackendRefs, i
+		}
+		groupBackendRefs[group] = i
+		group++
+	}
+	return groupBackendRefs, -1
 }
 
 // backendRefIndicesByLocality returns, for each endpoint group of a route rule's cluster, the index of
