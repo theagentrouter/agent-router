@@ -223,7 +223,11 @@ func (t *openAIToGCPVertexAIBatchCancelTranslator) RequestBody(_ []byte, req *Ba
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
 	t.nativeID = req.NativeID
+	// Report the upstream model, as create, retrieve and list do.
 	t.model = req.Model
+	if req.ModelNameOverride != "" {
+		t.model = req.ModelNameOverride
+	}
 	path := gcpBatchPredictionJobsPath + "/" + url.PathEscape(req.NativeID) + ":cancel"
 	return []internalapi.Header{{pathHeaderName, path}}, []byte("{}"), nil
 }

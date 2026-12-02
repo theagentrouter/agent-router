@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/gcp"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -144,6 +145,17 @@ func TestGCPVertexAIBatchCancel_ResponseBody(t *testing.T) {
 	require.Equal(t, "application/json", headerValue(hdrs, "content-type"))
 	require.JSONEq(t, `{"id":"123","object":"batch","endpoint":"/v1/embeddings","model":"text-embedding-005",
 		"input_file_id":"","completion_window":"24h","status":"cancelling","created_at":0,"cancelling_at":1700000000}`, string(body))
+}
+
+func TestGCPVertexAIBatchCancel_ModelNameOverride(t *testing.T) {
+	cancel := &openAIToGCPVertexAIBatchCancelTranslator{}
+	_, _, err := cancel.RequestBody(nil, &BatchesRequest{NativeID: "123", Model: "embed", ModelNameOverride: "text-embedding-005"}, false)
+	require.NoError(t, err)
+	_, body, _, model, err := cancel.ResponseBody(nil, strings.NewReader(`{}`), true, nil)
+	require.NoError(t, err)
+	require.Equal(t, internalapi.ResponseModel("text-embedding-005"), model)
+	require.Equal(t, "text-embedding-005", gjson.GetBytes(body, "model").String())
+	require.Equal(t, "/v1/embeddings", gjson.GetBytes(body, "endpoint").String())
 }
 
 func TestGCPVertexAIBatch_ResponseBody(t *testing.T) {
