@@ -7,10 +7,13 @@ package dataplane
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +22,7 @@ import (
 
 	openaigo "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
 
@@ -26,6 +30,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/version"
+	"github.com/envoyproxy/ai-gateway/tests/internal/dataplaneenv"
 	"github.com/envoyproxy/ai-gateway/tests/internal/testupstreamlib"
 )
 
@@ -759,6 +764,63 @@ data: [DONE]
 `,
 		},
 		{
+			// Extended thinking must stream as reasoning_content and thinking_blocks,
+			// never as content (issue #3135).
+			name:              "gcp-anthropicai - /v1/chat/completions - streaming with extended thinking",
+			backend:           "gcp-anthropicai",
+			path:              "/v1/chat/completions",
+			method:            http.MethodPost,
+			responseType:      "sse",
+			requestBody:       `{"model":"claude-3-sonnet","max_completion_tokens":20000,"thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"What is 27 * 453? Reply with the number only."}],"stream":true}`,
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/anthropic/models/claude-3-sonnet:streamRawPredict",
+			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
+			responseStatus:    strconv.Itoa(http.StatusOK),
+			responseBody: `event: message_start
+data: {"type": "message_start", "message": {"id": "msg_123", "usage": {"input_tokens": 20, "output_tokens": 1}}}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "27 * 453 = 12231"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 0}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "12231"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 1}
+
+event: message_delta
+data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}}
+
+event: message_stop
+data: {"type": "message_stop"}
+`,
+			expStatus: http.StatusOK,
+			expResponseBody: `data: {"id":"msg_123","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"27 * 453 = 12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","signature":"c2ln"}]}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk","usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50,"completion_tokens_details":{},"prompt_tokens_details":{}}}
+
+data: [DONE]
+
+`,
+		},
+		{
 			name:            "openai - /v1/chat/completions - error response",
 			backend:         "openai",
 			path:            "/v1/chat/completions",
@@ -1247,6 +1309,32 @@ data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCoun
 			responseBody:    `{"type":"error","error":{"type":"validation_error","message":"Invalid request format"}}`,
 			expStatus:       http.StatusBadRequest,
 			expResponseBody: `{"type":"error","error":{"type":"validation_error","message":"Invalid request format"}}`,
+		},
+		{
+			name:            "aws-anthropic - /anthropic/v1/messages - bedrock error response",
+			backend:         "aws-anthropic",
+			path:            "/anthropic/v1/messages",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","max_tokens":100,"temperature":5,"messages":[{"role":"user","content":[{"type":"text","text":"Test error"}]}]}`,
+			expPath:         "/model/anthropic.claude-3-sonnet-20240229-v1:0/invoke",
+			responseStatus:  strconv.Itoa(http.StatusBadRequest),
+			responseHeaders: "x-amzn-errortype:ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/",
+			responseBody:    `{"message":"temperature: range: 0..1"}`,
+			expStatus:       http.StatusBadRequest,
+			expResponseBody: `{"error":{"type":"invalid_request_error","message":"temperature: range: 0..1"},"request_id":"","type":"error"}`,
+		},
+		{
+			name:            "aws-anthropic - /anthropic/v1/messages/count_tokens - bedrock error response",
+			backend:         "aws-anthropic",
+			path:            "/anthropic/v1/messages/count_tokens",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","messages":[{"role":"user","content":[{"type":"text","text":"Test error"}]}]}`,
+			expPath:         "/model/anthropic.claude-3-sonnet-20240229-v1:0/count-tokens",
+			responseStatus:  strconv.Itoa(http.StatusBadRequest),
+			responseHeaders: "x-amzn-errortype:ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/",
+			responseBody:    `{"message":"The provided model doesn't support counting tokens"}`,
+			expStatus:       http.StatusBadRequest,
+			expResponseBody: `{"error":{"type":"invalid_request_error","message":"The provided model doesn't support counting tokens"},"request_id":"","type":"error"}`,
 		},
 		{
 			name:            "aws-bedrock - /anthropic/v1/messages",
@@ -2113,19 +2201,119 @@ func TestMalformedUpstreamResponseDoesNotTerminateExtProc(t *testing.T) {
 	}
 }
 
+// TestRequestsBeforeTheFirstConfigLoad starts the external processor on an incomplete config bundle, as when a pod
+// mounts the bundle while it is being rewritten. The config watcher tolerates a part that does not match the index
+// checksum, or a listed part that is missing, on the initial load and retries on every tick, so requests can arrive
+// before any config is loaded.
+func TestRequestsBeforeTheFirstConfigLoad(t *testing.T) {
+	configBytes, err := yaml.Marshal(&filterapi.Config{Version: version.Parse(), Backends: []filterapi.Backend{testUpstreamOpenAIBackend}})
+	require.NoError(t, err)
+	part := filterapi.ConfigBundlePart{Name: "config", Path: filterapi.ConfigBundlePartPath(0), SizeBytes: len(configBytes)}
+	writeIndex := func(t *testing.T, bundlePath string, checksumOf []byte) {
+		indexRaw, err := filterapi.MarshalConfigBundleIndex(&filterapi.ConfigBundleIndex{
+			Checksum: filterapi.ConfigBundleChecksum(checksumOf),
+			Parts:    []filterapi.ConfigBundlePart{part},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(bundlePath, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(bundlePath, filterapi.ConfigBundleIndexFileName), indexRaw, 0o600))
+	}
+	writePart := func(t *testing.T, bundlePath string, content []byte) {
+		partPath := filepath.Join(bundlePath, filepath.FromSlash(part.Path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(partPath), 0o700))
+		require.NoError(t, os.WriteFile(partPath, content, 0o600))
+	}
+	const (
+		chatRequest  = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`
+		chatResponse = `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	)
+
+	for _, tc := range []struct {
+		name          string
+		start, repair func(t *testing.T, bundlePath string)
+	}{
+		{
+			name: "index checksum does not match the part",
+			start: func(t *testing.T, bundlePath string) {
+				writePart(t, bundlePath, configBytes)
+				writeIndex(t, bundlePath, []byte("something else"))
+			},
+			repair: func(t *testing.T, bundlePath string) { writeIndex(t, bundlePath, configBytes) },
+		},
+		{
+			name: "part does not match the index checksum",
+			start: func(t *testing.T, bundlePath string) {
+				writePart(t, bundlePath, []byte("version: stale\n"))
+				writeIndex(t, bundlePath, configBytes)
+			},
+			repair: func(t *testing.T, bundlePath string) { writePart(t, bundlePath, configBytes) },
+		},
+		{
+			name:   "listed part missing",
+			start:  func(t *testing.T, bundlePath string) { writeIndex(t, bundlePath, configBytes) },
+			repair: func(t *testing.T, bundlePath string) { writePart(t, bundlePath, configBytes) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundlePath := filepath.Join(t.TempDir(), "extproc-config-bundle")
+			tc.start(t, bundlePath)
+
+			// The last -configBundlePath wins, so the external processor reads this bundle instead of the harness's own.
+			env := dataplaneenv.StartTestEnvironment(t, requireUpstream, map[string]int{"upstream": 8080}, string(configBytes), nil,
+				envoyConfig, true, false, 120*time.Second, "-configBundlePath", bundlePath)
+			listenerAddress := fmt.Sprintf("http://localhost:%d", env.EnvoyListenerPort())
+			health := func() int {
+				resp, err := http.Get(fmt.Sprintf("http://localhost:%d/health", env.ExtProcAdminPort()))
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				return resp.StatusCode
+			}
+
+			// Until a config is loaded, every AI request gets a retryable 503 and the readiness endpoint reports not ready.
+			for range 3 {
+				status, body := postToTestUpstream(t, listenerAddress, "openai", "/v1/chat/completions", chatRequest, chatResponse, "/v1/chat/completions")
+				require.Equal(t, http.StatusServiceUnavailable, status, "body: %s", body)
+				require.Contains(t, body, "the filter config is not loaded yet, retry the request")
+			}
+			require.Equal(t, http.StatusInternalServerError, health())
+
+			// Once the bundle is consistent, the next watcher tick loads it and the same request succeeds.
+			tc.repair(t, bundlePath)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				status, body, err := tryPostToTestUpstream(t.Context(), listenerAddress, "openai", "/v1/chat/completions",
+					chatRequest, chatResponse, "/v1/chat/completions")
+				assert.NoError(c, err)
+				assert.Equal(c, http.StatusOK, status, "body: %s", body)
+			}, 30*time.Second, 200*time.Millisecond)
+			require.Equal(t, http.StatusOK, health())
+		})
+	}
+}
+
 // postToTestUpstream sends a request through Envoy to the test upstream, telling it which response body to
 // return and which path to expect, and returns the status code and body the client received.
 func postToTestUpstream(t *testing.T, listenerAddress, backend, path, requestBody, responseBody, expPath string) (int, string) {
 	t.Helper()
-	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, listenerAddress+path, strings.NewReader(requestBody))
+	status, body, err := tryPostToTestUpstream(t.Context(), listenerAddress, backend, path, requestBody, responseBody, expPath)
 	require.NoError(t, err)
+	return status, body
+}
+
+// tryPostToTestUpstream is postToTestUpstream returning the error, for callers that must not stop the test, such as
+// the condition of require.EventuallyWithT, which runs on another goroutine.
+func tryPostToTestUpstream(ctx context.Context, listenerAddress, backend, path, requestBody, responseBody, expPath string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, listenerAddress+path, strings.NewReader(requestBody))
+	if err != nil {
+		return 0, "", err
+	}
 	req.Header.Set("x-test-backend", backend)
 	req.Header.Set(testupstreamlib.ResponseBodyHeaderKey, base64.StdEncoding.EncodeToString([]byte(responseBody)))
 	req.Header.Set(testupstreamlib.ExpectedPathHeaderKey, base64.StdEncoding.EncodeToString([]byte(expPath)))
 	resp, err := http.DefaultClient.Do(req)
-	require.NoError(t, err)
+	if err != nil {
+		return 0, "", err
+	}
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	return resp.StatusCode, string(body)
+	return resp.StatusCode, string(body), err
 }
