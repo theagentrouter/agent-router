@@ -476,8 +476,10 @@ func (s *Server) clusterHasQuotaBackend(ctx context.Context, clusterName string,
 // enableQuotaRateLimitOnRoute, so the host metadata stays in lockstep with the descriptors - and thus
 // with the passedBackends list the rate limit service advertises.
 //
-// Endpoint groups are mapped to BackendRefs positionally, matching maybeModifyCluster: zero-weight
-// BackendRefs are omitted from the LoadAssignment by Envoy Gateway, so they are skipped here too.
+// Endpoint groups are mapped to BackendRefs the same way maybeModifyCluster maps them: by the locality
+// Envoy Gateway names each group after when every group can be matched that way, otherwise
+// positionally, skipping zero-weight BackendRefs because Envoy Gateway omits them from the
+// LoadAssignment.
 //
 // The cluster is wrapped only when at least one quota endpoint was actually stamped. A quota backend
 // whose endpoint group is not present (nil LoadAssignment for EDS clusters, or a stale revision with
@@ -495,26 +497,27 @@ func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *
 	}
 
 	stamped := false
-	var lbEndpointIndex int
-	for _, backendRef := range info.rule.BackendRefs {
-		if backendRef.Weight != nil && *backendRef.Weight == 0 {
-			continue
+	if backendRefIndices, ok := s.backendRefIndicesByLocality(ctx, cluster, info.namespace, info.rule.BackendRefs); ok {
+		for i, group := range cluster.LoadAssignment.Endpoints {
+			if stampQuotaRouting(group, &info.rule.BackendRefs[backendRefIndices[i]], info.namespace, quotaBackendPolicies) {
+				stamped = true
+			}
 		}
-		var group *endpointv3.LocalityLbEndpoints
-		if la := cluster.GetLoadAssignment(); la != nil && lbEndpointIndex < len(la.Endpoints) {
-			group = la.Endpoints[lbEndpointIndex]
-		}
-		lbEndpointIndex++
-		if group == nil {
-			continue
-		}
-		if !backendRefHasQuotaForModel(&backendRef, info.namespace, quotaBackendPolicies) {
-			continue
-		}
-		namespace := backendRef.GetNamespace(info.namespace)
-		for _, endpoint := range group.GetLbEndpoints() {
-			setEndpointMetadataQuotaRouting(endpoint, namespace, backendRef.Name, backendRef.ModelNameOverride)
-			stamped = true
+	} else {
+		var lbEndpointIndex int
+		for i := range info.rule.BackendRefs {
+			backendRef := &info.rule.BackendRefs[i]
+			if backendRef.Weight != nil && *backendRef.Weight == 0 {
+				continue
+			}
+			var group *endpointv3.LocalityLbEndpoints
+			if la := cluster.GetLoadAssignment(); la != nil && lbEndpointIndex < len(la.Endpoints) {
+				group = la.Endpoints[lbEndpointIndex]
+			}
+			lbEndpointIndex++
+			if group != nil && stampQuotaRouting(group, backendRef, info.namespace, quotaBackendPolicies) {
+				stamped = true
+			}
 		}
 	}
 
@@ -523,6 +526,21 @@ func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *
 			s.log.Error(err, "failed to wrap cluster LB in host_allowlist policy", "cluster", cluster.Name)
 		}
 	}
+}
+
+// stampQuotaRouting stamps host_allowlist routing metadata onto every endpoint of the group when the
+// backendRef has an enforceable quota for its model, and reports whether it stamped any endpoint.
+func stampQuotaRouting(group *endpointv3.LocalityLbEndpoints, backendRef *aigv1b1.AIGatewayRouteRuleBackendRef, routeNamespace string, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) bool {
+	if !backendRefHasQuotaForModel(backendRef, routeNamespace, quotaBackendPolicies) {
+		return false
+	}
+	namespace := backendRef.GetNamespace(routeNamespace)
+	stamped := false
+	for _, endpoint := range group.GetLbEndpoints() {
+		setEndpointMetadataQuotaRouting(endpoint, namespace, backendRef.Name, backendRef.ModelNameOverride)
+		stamped = true
+	}
+	return stamped
 }
 
 // backendRefHasQuotaForModel reports whether an authorized QuotaPolicy enforces a quota for the

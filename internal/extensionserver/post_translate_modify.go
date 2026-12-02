@@ -997,29 +997,15 @@ func ensureRouteInternalMetadata(route *routev3.Route) *structpb.Struct {
 // which backendRefs have weight 0. The positional fallback in maybeModifyCluster gives every endpoint
 // group after such a backendRef the next backendRef's name, and so its credentials.
 //
-// The index is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation,
-// so a group is matched only when the Backend named in its Envoy Gateway metadata is the one the
-// AIServiceBackend at that index references. It returns false and stamps nothing when any group
-// can't be matched this way.
+// It returns false and stamps nothing when backendRefIndicesByLocality can't match every group.
 func (s *Server) stampEndpointsByLocality(ctx context.Context, cluster *clusterv3.Cluster, aigwRoute *aigv1b1.AIGatewayRoute, ruleIndex int) bool {
-	endpointGroups := cluster.LoadAssignment.Endpoints
-	if len(endpointGroups) == 0 {
+	backendRefs := aigwRoute.Spec.Rules[ruleIndex].BackendRefs
+	backendRefIndices, ok := s.backendRefIndicesByLocality(ctx, cluster, aigwRoute.Namespace, backendRefs)
+	if !ok {
 		return false
 	}
-	backendRefs := aigwRoute.Spec.Rules[ruleIndex].BackendRefs
-	backendRefIndices := make([]int, len(endpointGroups))
-	for i, endpoints := range endpointGroups {
-		backendRefIndex, ok := backendRefIndexFromLocality(endpoints.GetLocality(), cluster.Name)
-		if !ok || backendRefIndex >= len(backendRefs) {
-			return false
-		}
-		if !s.endpointsBelongToBackendRef(ctx, endpoints, aigwRoute.Namespace, &backendRefs[backendRefIndex]) {
-			return false
-		}
-		backendRefIndices[i] = backendRefIndex
-	}
 
-	for i, endpoints := range endpointGroups {
+	for i, endpoints := range cluster.LoadAssignment.Endpoints {
 		backendRef := &backendRefs[backendRefIndices[i]]
 		s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
 		for _, endpoint := range endpoints.LbEndpoints {
@@ -1028,6 +1014,30 @@ func (s *Server) stampEndpointsByLocality(ctx context.Context, cluster *clusterv
 		}
 	}
 	return true
+}
+
+// backendRefIndicesByLocality returns, for each endpoint group of a route rule's cluster, the index of
+// the backendRef it belongs to, read from the locality region Envoy Gateway names it after. The index
+// is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation, so a group
+// is matched only when the Backend named in its Envoy Gateway metadata is the one the AIServiceBackend
+// at that index references. It returns false when any group can't be matched this way.
+func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) ([]int, bool) {
+	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
+	if len(endpointGroups) == 0 {
+		return nil, false
+	}
+	backendRefIndices := make([]int, len(endpointGroups))
+	for i, endpoints := range endpointGroups {
+		backendRefIndex, ok := backendRefIndexFromLocality(endpoints.GetLocality(), cluster.Name)
+		if !ok || backendRefIndex >= len(backendRefs) {
+			return nil, false
+		}
+		if !s.endpointsBelongToBackendRef(ctx, endpoints, routeNamespace, &backendRefs[backendRefIndex]) {
+			return nil, false
+		}
+		backendRefIndices[i] = backendRefIndex
+	}
+	return backendRefIndices, true
 }
 
 // backendRefIndexFromLocality parses the backendRef index from a locality region that Envoy Gateway
