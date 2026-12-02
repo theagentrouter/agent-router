@@ -49,6 +49,10 @@ func translate(ctx context.Context, paths []string, output, stderr io.Writer) er
 	if err != nil {
 		return fmt.Errorf("error translating: %w", err)
 	}
+	// The translation targets Kubernetes, where the AI Gateway controller reads GatewayConfig.
+	for _, gatewayConfig := range gatewayConfigs {
+		mustWriteObj(nil, gatewayConfig.DeepCopy(), output)
+	}
 
 	_, _, httpRoutes, extensionPolicies, httpRouteFilter, backends, secrets, backendTrafficPolicies, securityPolicies, err := translateCustomResourceObjects(ctx, aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSConfigs, referenceGrants, originalGateways, gatewayConfigs, originalSecrets, stderrLogger)
 	if err != nil {
@@ -182,13 +186,12 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			mustExtractAndAppend(obj, &referenceGrants)
 			mustWriteObj(nil, obj, out)
 		case "GatewayConfig":
-			// The Gateway controller and the extension server resolve GatewayConfig through the client,
-			// so it goes in the fake client as well as back to the output as-is.
+			// The Gateway controller and the extension server resolve GatewayConfig through the client.
+			// It is not written back: Envoy Gateway does not know the kind, and aigw run passes the output to it.
 			mustExtractAndAppend(obj, &gatewayConfigs)
 			if err = validateGatewayConfig(gatewayConfigs[len(gatewayConfigs)-1]); err != nil {
 				return
 			}
-			mustWriteObj(nil, obj, out)
 		default:
 			// Now you can inspect or manipulate the CRD.
 			logger.Info("Writing back non-target object into the output as-is", "kind", obj.GetKind(), "name", obj.GetName())
