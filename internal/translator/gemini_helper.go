@@ -33,6 +33,12 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
+
+	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+	gcpEndpointResourcePrefix = "endpoints/"
+	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
+	// resource, since an endpoint ID does not say which model it serves.
+	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -1096,12 +1102,32 @@ func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...
 	if err != nil {
 		return "", err
 	}
-	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod)
+	return withGCPQueryParams(fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod), queryParams), nil
+}
 
+// buildGCPGeminiPathSuffix constructs the path suffix for a Gemini request model: the publisher path for a model name,
+// or the endpoint path for an endpoint resource ("endpoints/<id>"). queryParams have the same format as buildGCPModelPathSuffix.
+func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, queryParams ...string) (string, error) {
+	if !isGCPEndpointResource(model) {
+		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
+	}
+	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	if endpointID == "" {
+		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
+	}
+	// The endpoint ID is escaped as one path segment, like the publisher and the model of a publisher path.
+	endpointSegment, err := gcpPathSegment(endpointID)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+}
+
+func withGCPQueryParams(pathSuffix string, queryParams []string) string {
 	if len(queryParams) > 0 {
 		pathSuffix += "?" + strings.Join(queryParams, "&")
 	}
-	return pathSuffix, nil
+	return pathSuffix
 }
 
 // gcpPathSegment escapes s as one path segment, with ':' escaped too so only the gateway's method follows a ':'.
@@ -1111,4 +1137,16 @@ func gcpPathSegment(s string) (string, error) {
 		return "", err
 	}
 	return strings.ReplaceAll(segment, ":", "%3A"), nil
+}
+
+func isGCPEndpointResource(model internalapi.RequestModel) bool {
+	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
+}
+
+// gcpFeatureModel returns the model name that decides which request features are enabled.
+func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
+	if isGCPEndpointResource(model) {
+		return gcpEndpointFeatureModel
+	}
+	return model
 }
