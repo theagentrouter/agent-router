@@ -302,6 +302,158 @@ func TestResponsesBridge_RequestControls(t *testing.T) {
 	}
 }
 
+func TestResponsesBridge_FunctionStrictDefaults(t *testing.T) {
+	const parameters = `{"type":"object","properties":{"location":{"type":"string"},"units":{"type":["string","null"]}},"required":["location"]}`
+	const normalized = `{"type":"object","properties":{"location":{"type":"string"},"units":{"type":["string","null"]}},"required":["location","units"],"additionalProperties":false}`
+	for _, tc := range []struct {
+		name       string
+		strict     *bool
+		parameters string
+		expected   string
+		wantStrict bool
+	}{
+		{"default", nil, parameters, normalized, true},
+		{"explicit non-strict", ptr.To(false), parameters, parameters, false},
+		{"explicit strict", ptr.To(true), normalized, normalized, true},
+		{"incompatible schema", nil, `{"type":"object","allOf":[{"type":"object"}]}`, `{"type":"object","allOf":[{"type":"object"}]}`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tool := &openai.FunctionToolParam{Strict: tc.strict}
+			require.NoError(t, json.Unmarshal([]byte(tc.parameters), &tool.Parameters))
+			parameters, strict, err := responsesFunctionParameters(tool)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStrict, strict)
+			body, err := json.Marshal(parameters)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.expected, string(body))
+			original, err := json.Marshal(tool.Parameters)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.parameters, string(original))
+		})
+	}
+}
+
+func TestResponsesBridge_ReasoningHistory(t *testing.T) {
+	for _, tc := range []struct{ name, reasoning, expected string }{
+		{"empty", `{"type":"reasoning","id":"rs_1","summary":[]}`, "answer"},
+		{"summary", `{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"summary"}]}`, "summary\n\nanswer"},
+		{"content", `{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"plan"}]}`, "plan\n\nanswer"},
+		{"legacy text", `{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"text","text":"plan"}]}`, "plan\n\nanswer"},
+		{"summary and content", `{"type":"reasoning","id":"rs_1","summary":[{"type":"summary_text","text":"summary"}],"content":[{"type":"reasoning_text","text":"first"},{"type":"reasoning_text","text":"second"}]}`, "summary\n\nfirst\n\nsecond\n\nanswer"},
+		{"consecutive reasoning", `{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"reasoning_text","text":"first"}]},{"type":"reasoning","id":"rs_2","summary":[],"content":[{"type":"reasoning_text","text":"second"}]}`, "first\n\nsecond\n\nanswer"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var request openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"model","input":[
+				{"role":"user","content":"question"},`+tc.reasoning+`,
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
+				{"type":"function_call","call_id":"call_1","name":"weather","arguments":"{}"},
+				{"type":"function_call_output","call_id":"call_1","output":"sunny"},
+				{"role":"user","content":"continue"}
+			]}`), &request))
+			original, err := json.Marshal(request)
+			require.NoError(t, err)
+			chat, err := responsesRequestToChatCompletionRequest(&request, "model")
+			require.NoError(t, err)
+			require.Len(t, chat.Messages, 4)
+			require.Equal(t, "question", chat.Messages[0].OfUser.Content.Value)
+			require.Equal(t, tc.expected, chat.Messages[1].OfAssistant.Content.Value)
+			require.Len(t, chat.Messages[1].OfAssistant.ToolCalls, 1)
+			require.Equal(t, "call_1", *chat.Messages[1].OfAssistant.ToolCalls[0].ID)
+			require.Equal(t, "sunny", chat.Messages[2].OfTool.Content.Value)
+			require.Equal(t, "continue", chat.Messages[3].OfUser.Content.Value)
+			unchanged, err := json.Marshal(request)
+			require.NoError(t, err)
+			require.JSONEq(t, string(original), string(unchanged))
+		})
+	}
+}
+
+func TestResponsesBridge_ProtectedHistory(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted"}`,
+		`{"type":"reasoning","id":"rs_1","summary":[{"type":"unknown","text":"context"}]}`,
+		`{"type":"reasoning","id":"rs_1","summary":[],"content":[{"type":"unknown","text":"context"}]}`,
+		`{"type":"item_reference","id":"msg_1"}`,
+		`{"type":"compaction","encrypted_content":"encrypted history"}`,
+		`{"type":"compaction_trigger"}`,
+		`{"type":"agent_reasoning","encrypted_content":"encrypted"}`,
+		`{"type":"agent_reasoning","encrypted_content":123}`,
+	} {
+		t.Run(item, func(t *testing.T) {
+			var request openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"input":[{"role":"user","content":"question"},`+item+`]}`), &request))
+			_, err := responsesRequestToChatCompletionRequest(&request, "model")
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+		})
+	}
+}
+
+func TestResponsesBridge_SkipsUnsupportedHistory(t *testing.T) {
+	for _, item := range []string{
+		`{"type":"file_search_call","id":"fs_1","queries":["test"],"status":"completed"}`,
+		`{"type":"web_search_call","id":"ws_1","status":"completed"}`,
+		`{"type":"agent_message","author":"agent","recipient":"parent","content":[{"type":"encrypted_content","encrypted_content":"encrypted"}]}`,
+		`{"type":"agent_message","role":"agent","content":[{"type":"text","text":"context"}]}`,
+		`{"type":"agent_reasoning","summary":"context"}`,
+	} {
+		t.Run(item, func(t *testing.T) {
+			var request openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"input":[
+				{"role":"user","content":"question"},
+				{"type":"function_call","call_id":"call_1","name":"weather","arguments":"{}"},`+item+`,
+				{"type":"message","role":"assistant","content":[{"type":"output_text","text":"answer"}]},
+				{"type":"function_call_output","call_id":"call_1","output":"sunny"},
+				{"role":"user","content":"continue"}
+			]}`), &request))
+			original, err := json.Marshal(request)
+			require.NoError(t, err)
+			chat, err := responsesRequestToChatCompletionRequest(&request, "model")
+			require.NoError(t, err)
+			require.Len(t, chat.Messages, 4)
+			require.Equal(t, "question", chat.Messages[0].OfUser.Content.Value)
+			require.Equal(t, "answer", chat.Messages[1].OfAssistant.Content.Value)
+			require.Len(t, chat.Messages[1].OfAssistant.ToolCalls, 1)
+			require.Equal(t, "call_1", *chat.Messages[1].OfAssistant.ToolCalls[0].ID)
+			require.Equal(t, "sunny", chat.Messages[2].OfTool.Content.Value)
+			require.Equal(t, "continue", chat.Messages[3].OfUser.Content.Value)
+			unchanged, err := json.Marshal(request)
+			require.NoError(t, err)
+			require.JSONEq(t, string(original), string(unchanged))
+		})
+	}
+}
+
+func TestResponsesBridge_ReplayReasoningOutput(t *testing.T) {
+	response := chatCompletionToResponse(&openai.ChatCompletionResponse{ID: "chat_1", Choices: []openai.ChatCompletionResponseChoice{{
+		FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+		Message: openai.ChatCompletionResponseChoiceMessage{
+			ReasoningContent: &openai.ReasoningContentUnion{Value: "plan"},
+			Content:          ptr.To("answer"),
+		},
+	}}}, "model")
+	output, err := json.Marshal(response.Output)
+	require.NoError(t, err)
+	var request openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"model","input":[{"role":"user","content":"question"},`+string(output[1:len(output)-1])+`,{"role":"user","content":"continue"}]}`), &request))
+	translator := NewResponsesViaChatCompletionTranslator(NewChatCompletionOpenAIToAWSBedrockTranslator(""))
+	_, body, err := translator.RequestBody(nil, &request, false)
+	require.NoError(t, err)
+	var converted struct {
+		Messages []struct {
+			Role    string `json:"role"`
+			Content []struct {
+				Text string `json:"text"`
+			} `json:"content"`
+		} `json:"messages"`
+	}
+	require.NoError(t, json.Unmarshal(body, &converted))
+	require.Len(t, converted.Messages, 3)
+	require.Equal(t, "assistant", converted.Messages[1].Role)
+	require.Len(t, converted.Messages[1].Content, 1)
+	require.Equal(t, "plan\n\nanswer", converted.Messages[1].Content[0].Text)
+}
+
 func TestResponsesBridge_ReasoningAndRefusal(t *testing.T) {
 	stream := strings.Join([]string{
 		`data: {"id":"chat_1","choices":[{"index":0,"delta":{"reasoning_content":"plan"}}]}`,

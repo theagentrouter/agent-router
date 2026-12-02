@@ -86,7 +86,6 @@ func TestResponsesViaChatCompletion_UnsupportedRequests(t *testing.T) {
 		{"encrypted reasoning include", `{"include":["reasoning.encrypted_content"]}`},
 		{"reasoning item", `{"input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted"}]}`},
 		{"item reference", `{"input":[{"type":"item_reference","id":"msg_1"}]}`},
-		{"hosted tool call", `{"input":[{"type":"file_search_call","id":"fs_1","queries":["test"],"status":"completed"}]}`},
 		{"web search", `{"tools":[{"type":"web_search"}]}`},
 		{"file search", `{"tools":[{"type":"file_search","vector_store_ids":["vs_1"]}]}`},
 		{"mixed tools", `{"tools":[{"type":"function","name":"weather"},{"type":"web_search"}]}`},

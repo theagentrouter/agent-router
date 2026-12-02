@@ -799,6 +799,10 @@ func copyResponsesSchema(value any, depth int) (any, error) {
 	}
 }
 
+// responsesFunctionParameters mirrors the Responses default by normalizing compatible
+// schemas into strict mode on a copy. Every property becomes required; optional values
+// must allow null, or callers can set strict:false to keep their schema unchanged.
+// See https://developers.openai.com/api/docs/guides/function-calling#strict-mode.
 func responsesFunctionParameters(tool *openai.FunctionToolParam) (map[string]any, bool, error) {
 	if tool.Strict != nil {
 		return tool.Parameters, *tool.Strict, nil
@@ -884,16 +888,15 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 			messages = append(messages, convertEasyInputMessage(msg))
 
 		case item.OfOutputMessage != nil:
-			message := convertOutputMessage(item.OfOutputMessage)
-			if n := len(messages); n > 0 && messages[n-1].OfAssistant != nil && len(messages[n-1].OfAssistant.ToolCalls) > 0 {
-				previous := messages[n-1].OfAssistant
-				text := message.OfAssistant.Content.Value.(string)
-				if before, ok := previous.Content.Value.(string); ok && before != "" {
-					text = before + "\n\n" + text
-				}
-				previous.Content = openai.StringOrAssistantRoleContentUnion{Value: text}
-			} else {
-				messages = append(messages, message)
+			messages = appendAssistantText(messages, extractOutputMessageText(item.OfOutputMessage))
+
+		case item.OfReasoning != nil:
+			text, err := responsesReasoningHistoryText(item.OfReasoning)
+			if err != nil {
+				return nil, err
+			}
+			if text != "" {
+				messages = appendAssistantText(messages, text)
 			}
 
 		case item.OfFunctionCall != nil:
@@ -929,12 +932,71 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 					ToolCallID: fco.CallID,
 				},
 			})
+		case item.OfAgentReasoning != nil:
+			var reasoning struct {
+				EncryptedContent string `json:"encrypted_content"`
+			}
+			if err := json.Unmarshal(*item.OfAgentReasoning, &reasoning); err != nil {
+				return nil, fmt.Errorf("%w: invalid agent reasoning: %w", internalapi.ErrInvalidRequestBody, err)
+			}
+			if reasoning.EncryptedContent != "" {
+				return nil, fmt.Errorf("%w: encrypted reasoning history is not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+			}
+		case item.OfCompaction != nil || item.OfCompactionTrigger != nil || item.OfItemReference != nil:
+			return nil, fmt.Errorf("%w: compaction and item references are not supported by Chat Completion backends at input index %d; provide the full conversation in input", internalapi.ErrInvalidRequestBody, i)
 		default:
-			return nil, fmt.Errorf("%w: unsupported Responses input item at index %d", internalapi.ErrInvalidRequestBody, i)
+			// Skip input item kinds without a Chat Completion equivalent.
+			continue
 		}
 	}
 
 	return messages, nil
+}
+
+// responsesReasoningHistoryText preserves readable reasoning as assistant history.
+// Opaque state requires a native Responses backend and must not be silently dropped.
+func responsesReasoningHistoryText(item *openai.ResponseReasoningItem) (string, error) {
+	if item.EncryptedContent != "" {
+		return "", fmt.Errorf("%w: encrypted reasoning history is not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+	}
+	var parts []string
+	for _, summary := range item.Summary {
+		if summary.Type != "summary_text" {
+			return "", fmt.Errorf("%w: unsupported reasoning summary type %q", internalapi.ErrInvalidRequestBody, summary.Type)
+		}
+		if summary.Text != "" {
+			parts = append(parts, summary.Text)
+		}
+	}
+	for _, content := range item.Content {
+		if content.Type != "reasoning_text" && content.Type != "text" {
+			return "", fmt.Errorf("%w: unsupported reasoning content type %q", internalapi.ErrInvalidRequestBody, content.Type)
+		}
+		if content.Text != "" {
+			parts = append(parts, content.Text)
+		}
+	}
+	return strings.Join(parts, "\n\n"), nil
+}
+
+func appendAssistantText(messages []openai.ChatCompletionMessageParamUnion, text string) []openai.ChatCompletionMessageParamUnion {
+	if n := len(messages); n > 0 && messages[n-1].OfAssistant != nil {
+		previous := messages[n-1].OfAssistant
+		if before, ok := previous.Content.Value.(string); ok && before != "" {
+			if text == "" {
+				return messages
+			}
+			text = before + "\n\n" + text
+		}
+		previous.Content = openai.StringOrAssistantRoleContentUnion{Value: text}
+		return messages
+	}
+	return append(messages, openai.ChatCompletionMessageParamUnion{
+		OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+			Role:    openai.ChatMessageRoleAssistant,
+			Content: openai.StringOrAssistantRoleContentUnion{Value: text},
+		},
+	})
 }
 
 func appendToolCallAsAssistantMessage(messages []openai.ChatCompletionMessageParamUnion, toolCall openai.ChatCompletionMessageToolCallParam) []openai.ChatCompletionMessageParamUnion {
@@ -1207,7 +1269,7 @@ func withContentLengthHeader(headers []internalapi.Header, bodyLen int) []intern
 	return append(headers, internalapi.Header{contentLengthHeaderName, strconv.Itoa(bodyLen)})
 }
 
-func convertOutputMessage(msg *openai.ResponseOutputMessage) openai.ChatCompletionMessageParamUnion {
+func extractOutputMessageText(msg *openai.ResponseOutputMessage) string {
 	var textParts []string
 	if msg.Content.OfString != nil {
 		textParts = append(textParts, *msg.Content.OfString)
@@ -1221,10 +1283,5 @@ func convertOutputMessage(msg *openai.ResponseOutputMessage) openai.ChatCompleti
 			}
 		}
 	}
-	return openai.ChatCompletionMessageParamUnion{
-		OfAssistant: &openai.ChatCompletionAssistantMessageParam{
-			Role:    openai.ChatMessageRoleAssistant,
-			Content: openai.StringOrAssistantRoleContentUnion{Value: strings.Join(textParts, "\n\n")},
-		},
-	}
+	return strings.Join(textParts, "\n\n")
 }
