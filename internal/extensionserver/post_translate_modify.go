@@ -1008,7 +1008,9 @@ func (s *Server) endpointGroupBackendRefs(ctx context.Context, cluster *clusterv
 // the backendRef it belongs to, read from the locality region Envoy Gateway names it after. The index
 // is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation, so a group
 // is matched only when the Backend named in its Envoy Gateway metadata is the one the AIServiceBackend
-// at that index references, and no other backendRef of the rule references that Backend: an omitted
+// at that index references. The controller leaves out only cross-namespace backendRefs without a
+// ReferenceGrant and backendRefs whose AIServiceBackend doesn't exist; when the rule has either kind,
+// the group's Backend must also be referenced by no other backendRef of the rule, because an omitted
 // backendRef that shares a Backend with the next one would otherwise match that one's group. It
 // returns false when any group can't be matched this way.
 func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) ([]int, bool) {
@@ -1033,16 +1035,24 @@ func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clust
 
 	targets := make([]string, len(backendRefs))
 	backendRefsPerTarget := make(map[string]int, len(backendRefs))
+	mayBeLeftOut := false
 	for i := range backendRefs {
+		if backendRefs[i].IsCrossNamespace(routeNamespace) {
+			mayBeLeftOut = true
+		}
 		target, ok := s.backendRefTarget(ctx, routeNamespace, &backendRefs[i])
 		if !ok {
+			mayBeLeftOut = true
 			continue
 		}
 		targets[i] = target
 		backendRefsPerTarget[target]++
 	}
 	for i, target := range groupTargets {
-		if targets[backendRefIndices[i]] != target || backendRefsPerTarget[target] != 1 {
+		if targets[backendRefIndices[i]] != target {
+			return nil, false
+		}
+		if mayBeLeftOut && backendRefsPerTarget[target] != 1 {
 			return nil, false
 		}
 	}

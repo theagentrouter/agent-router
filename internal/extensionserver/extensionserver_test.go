@@ -787,9 +787,11 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 		name string
 		// backendRefs are the AIGatewayRoute rule's backendRefs as the extension server reads them.
 		backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef
-		// aiServiceBackends exist in the cluster, each referencing the Backend of the same name unless
-		// backendOf names another one.
+		// aiServiceBackends exist in the cluster, each in the route's namespace unless namespaceOf names
+		// another, and referencing the Backend of the same name in the route's namespace unless backendOf
+		// names another one.
 		aiServiceBackends []string
+		namespaceOf       map[string]string
 		backendOf         map[string]string
 		endpointGroups    []*endpointv3.LocalityLbEndpoints
 		expected          []string
@@ -853,14 +855,31 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 			// groups are matched by position.
 			name: "omitted backendRef sharing a Backend with the next one falls back to positional matching",
 			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-				{Name: "cross", Weight: ptr.To[int32](0)},
+				{Name: "cross", Namespace: ptr.To[gwapiv1.Namespace]("other"), Weight: ptr.To[int32](0)},
 				{Name: "eu", Weight: ptr.To[int32](100)},
 			},
 			aiServiceBackends: []string{"cross", "eu"},
+			namespaceOf:       map[string]string{"cross": "other"},
 			backendOf:         map[string]string{"cross": "eu"},
 			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu")},
 			expected: []string{
 				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 1),
+			},
+		},
+		{
+			// Both backendRefs reference the "shared" Backend and none can have been left out of the
+			// HTTPRoute, so the locality index is exact. The translated HTTPRoute still has "first" at
+			// weight 0; matching by position would give the "second" endpoints the "first" name.
+			name: "backendRefs sharing a Backend are matched by locality when none can be left out",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "first", Weight: ptr.To[int32](50)},
+				{Name: "second", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"first", "second"},
+			backendOf:         map[string]string{"first": "shared", "second": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(1, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
 			},
 		},
 	} {
@@ -872,11 +891,12 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 			}))
 			for _, name := range tc.aiServiceBackends {
 				require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
-					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cmp.Or(tc.namespaceOf[name], "ns")},
 					Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
-						Group: ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
-						Kind:  ptr.To[gwapiv1.Kind]("Backend"),
-						Name:  gwapiv1.ObjectName(cmp.Or(tc.backendOf[name], name)),
+						Group:     ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
+						Kind:      ptr.To[gwapiv1.Kind]("Backend"),
+						Name:      gwapiv1.ObjectName(cmp.Or(tc.backendOf[name], name)),
+						Namespace: ptr.To[gwapiv1.Namespace]("ns"),
 					}},
 				}))
 			}
