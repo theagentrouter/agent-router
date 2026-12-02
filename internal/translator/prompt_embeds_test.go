@@ -35,7 +35,6 @@ func TestPromptEmbeds_OpenAIToOpenAIForwardsBody(t *testing.T) {
 		o := NewChatCompletionOpenAIToOpenAITranslator("v1", "").(*openAIToOpenAITranslatorV1ChatCompletion)
 		_, body, err := o.RequestBody(original, req, true)
 		require.NoError(t, err)
-		// Byte-for-byte: the vLLM backend must receive the part exactly as sent.
 		require.Equal(t, original, body)
 	})
 
