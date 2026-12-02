@@ -1020,22 +1020,43 @@ func (s *Server) stampEndpointsByLocality(ctx context.Context, cluster *clusterv
 // the backendRef it belongs to, read from the locality region Envoy Gateway names it after. The index
 // is into the generated HTTPRoute rule, which leaves out backendRefs that fail validation, so a group
 // is matched only when the Backend named in its Envoy Gateway metadata is the one the AIServiceBackend
-// at that index references. It returns false when any group can't be matched this way.
+// at that index references, and no other backendRef of the rule references that Backend: an omitted
+// backendRef that shares a Backend with the next one would otherwise match that one's group. It
+// returns false when any group can't be matched this way.
 func (s *Server) backendRefIndicesByLocality(ctx context.Context, cluster *clusterv3.Cluster, routeNamespace string, backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef) ([]int, bool) {
 	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
 	if len(endpointGroups) == 0 {
 		return nil, false
 	}
 	backendRefIndices := make([]int, len(endpointGroups))
+	groupTargets := make([]string, len(endpointGroups))
 	for i, endpoints := range endpointGroups {
 		backendRefIndex, ok := backendRefIndexFromLocality(endpoints.GetLocality(), cluster.Name)
 		if !ok || backendRefIndex >= len(backendRefs) {
 			return nil, false
 		}
-		if !s.endpointsBelongToBackendRef(ctx, endpoints, routeNamespace, &backendRefs[backendRefIndex]) {
+		kind, namespace, name, ok := envoyGatewayResourceOf(endpoints.GetMetadata())
+		if !ok || kind != egv1a1.KindBackend {
 			return nil, false
 		}
 		backendRefIndices[i] = backendRefIndex
+		groupTargets[i] = namespace + "/" + name
+	}
+
+	targets := make([]string, len(backendRefs))
+	backendRefsPerTarget := make(map[string]int, len(backendRefs))
+	for i := range backendRefs {
+		target, ok := s.backendRefTarget(ctx, routeNamespace, &backendRefs[i])
+		if !ok {
+			continue
+		}
+		targets[i] = target
+		backendRefsPerTarget[target]++
+	}
+	for i, target := range groupTargets {
+		if targets[backendRefIndices[i]] != target || backendRefsPerTarget[target] != 1 {
+			return nil, false
+		}
 	}
 	return backendRefIndices, true
 }
@@ -1054,28 +1075,24 @@ func backendRefIndexFromLocality(locality *corev3.Locality, clusterName string) 
 	return parsed, true
 }
 
-// endpointsBelongToBackendRef reports whether the Envoy Gateway Backend named in the endpoint group's
-// metadata is the Backend referenced by the backendRef's AIServiceBackend.
-func (s *Server) endpointsBelongToBackendRef(ctx context.Context, endpoints *endpointv3.LocalityLbEndpoints, routeNamespace string, backendRef *aigv1b1.AIGatewayRouteRuleBackendRef) bool {
+// backendRefTarget returns the "<namespace>/<name>" of the Envoy Gateway Backend that the backendRef's
+// AIServiceBackend references.
+func (s *Server) backendRefTarget(ctx context.Context, routeNamespace string, backendRef *aigv1b1.AIGatewayRouteRuleBackendRef) (string, bool) {
 	if backendRef.IsInferencePool() {
-		return false
-	}
-	kind, namespace, name, ok := envoyGatewayResourceOf(endpoints.GetMetadata())
-	if !ok || kind != egv1a1.KindBackend {
-		return false
+		return "", false
 	}
 	var backend aigv1b1.AIServiceBackend
 	key := client.ObjectKey{Namespace: backendRef.GetNamespace(routeNamespace), Name: backendRef.Name}
 	if err := s.k8sClient.Get(ctx, key, &backend); err != nil {
-		s.log.Info("failed to get AIServiceBackend to match an endpoint locality, falling back to positional matching",
+		s.log.Info("failed to get AIServiceBackend to match endpoint localities, falling back to positional matching",
 			"namespace", key.Namespace, "name", key.Name, "error", err)
-		return false
+		return "", false
 	}
 	backendNamespace := backend.Namespace
 	if backend.Spec.BackendRef.Namespace != nil {
 		backendNamespace = string(*backend.Spec.BackendRef.Namespace)
 	}
-	return string(backend.Spec.BackendRef.Name) == name && backendNamespace == namespace
+	return backendNamespace + "/" + string(backend.Spec.BackendRef.Name), true
 }
 
 // envoyGatewayResourceOf returns the first resource Envoy Gateway lists in its xDS metadata.

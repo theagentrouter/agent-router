@@ -7,6 +7,7 @@ package extensionserver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -786,8 +787,10 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 		name string
 		// backendRefs are the AIGatewayRoute rule's backendRefs as the extension server reads them.
 		backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef
-		// aiServiceBackends exist in the cluster, each referencing the Backend of the same name.
+		// aiServiceBackends exist in the cluster, each referencing the Backend of the same name unless
+		// backendOf names another one.
 		aiServiceBackends []string
+		backendOf         map[string]string
 		endpointGroups    []*endpointv3.LocalityLbEndpoints
 		expected          []string
 	}{
@@ -843,6 +846,23 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 				internalapi.PerRouteRuleRefBackendName("ns", "vertex", "myroute", 0, 2),
 			},
 		},
+		{
+			// "cross" has weight 0 and no ReferenceGrant, so the controller leaves it out of the HTTPRoute,
+			// and it references the same Backend as "eu". The "eu" group's locality index is 0, which is
+			// "cross" in the AIGatewayRoute; the shared Backend can't tell them apart, so the endpoint
+			// groups are matched by position.
+			name: "omitted backendRef sharing a Backend with the next one falls back to positional matching",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "cross", Weight: ptr.To[int32](0)},
+				{Name: "eu", Weight: ptr.To[int32](100)},
+			},
+			aiServiceBackends: []string{"cross", "eu"},
+			backendOf:         map[string]string{"cross": "eu"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 1),
+			},
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := newFakeClient()
@@ -856,7 +876,7 @@ func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
 					Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
 						Group: ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
 						Kind:  ptr.To[gwapiv1.Kind]("Backend"),
-						Name:  gwapiv1.ObjectName(name),
+						Name:  gwapiv1.ObjectName(cmp.Or(tc.backendOf[name], name)),
 					}},
 				}))
 			}
