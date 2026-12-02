@@ -242,7 +242,8 @@ test-controller: apigen ## Run the integration tests for the controller with env
 # falls back to the main build, v0.0.0-latest.
 .PHONY: envoy-gateway-version
 envoy-gateway-version: ## Print the Envoy Gateway version from go.mod that CI installs for e2e tests.
-	@version=$$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway); \
+	@version=$$(go list -m -f '{{.Version}}' github.com/envoyproxy/gateway) && [ -n "$$version" ] || \
+		{ echo "failed to read the Envoy Gateway version from go.mod" >&2; exit 1; }; \
 	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$'; then version=v0.0.0-latest; fi; \
 	echo "$$version"
 

@@ -295,14 +295,9 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - name: Set the Envoy Gateway version
-        env:
-          VERSION: ${{ matrix.envoy_gateway_version }}
-        run: |
-          if [ "$VERSION" = go.mod ]; then
-            VERSION=$(make -s envoy-gateway-version)
-          fi
-          echo "EG_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/set-envoy-gateway-version
+        with:
+          version: ${{ matrix.envoy_gateway_version }}
       - env:
           TEST_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BEDROCK_USER_AWS_ACCESS_KEY_ID }}
           TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BEDROCK_USER_AWS_SECRET_ACCESS_KEY }}
@@ -342,8 +337,7 @@ jobs:
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       # We only need to test the upgrade on the Envoy Gateway version main builds on.
-      - name: Use the Envoy Gateway version from go.mod
-        run: echo "EG_VERSION=$(make -s envoy-gateway-version)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/set-envoy-gateway-version
       - run: make test-e2e-upgrade
         env:
           K8S_VERSION: ${{ matrix.k8s-version }}
@@ -381,14 +375,9 @@ jobs:
             ~/go/bin
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
-      - name: Set the Envoy Gateway version
-        env:
-          VERSION: ${{ matrix.envoy_gateway_version }}
-        run: |
-          if [ "$VERSION" = go.mod ]; then
-            VERSION=$(make -s envoy-gateway-version)
-          fi
-          echo "EG_VERSION=$VERSION" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/set-envoy-gateway-version
+        with:
+          version: ${{ matrix.envoy_gateway_version }}
       - run: make test-e2e-inference-extension
       - name: Upload conformance test report
         if: always()
@@ -423,8 +412,7 @@ jobs:
           key: e2e-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       # These tests don't depend on the Envoy Gateway version, so one run on the version main builds on is enough.
-      - name: Use the Envoy Gateway version from go.mod
-        run: echo "EG_VERSION=$(make -s envoy-gateway-version)" >> "$GITHUB_ENV"
+      - uses: ./.github/actions/set-envoy-gateway-version
       - run: make test-e2e-namespaced
 
   test_e2e_aigw:
