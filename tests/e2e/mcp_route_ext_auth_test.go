@@ -37,6 +37,7 @@ func (t *extAuthzTransport) RoundTrip(req *http.Request) (*http.Response, error)
 }
 
 func TestMCPRouteExtAuthz(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	const manifest = "testdata/mcp_route_ext_auth.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {
