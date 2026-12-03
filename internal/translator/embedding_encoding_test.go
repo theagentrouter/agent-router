@@ -114,3 +114,26 @@ func TestGCPEmbeddingTranslationBase64Batch(t *testing.T) {
 	require.Equal(t, 5, response.Usage.PromptTokens)
 	require.Equal(t, 5, response.Usage.TotalTokens)
 }
+
+func TestGCPBatchEmbedContentsEncodingFormat(t *testing.T) {
+	const model = "gemini-embedding-2"
+	translator := NewEmbeddingOpenAIToGCPVertexAITranslator(model, "")
+	request := []byte(`{"model":"gemini-embedding-2","input":["first","second"],"encoding_format":"base64"}`)
+	var req openai.EmbeddingRequest
+	require.NoError(t, json.Unmarshal(request, &req))
+	headers, _, err := translator.RequestBody(request, &req, false)
+	require.NoError(t, err)
+	require.Equal(t, "publishers/google/models/gemini-embedding-2:batchEmbedContents", headers[0].Value())
+
+	upstreamResponse := `{"embeddings":[{"values":[1,-2.5,0.125]},{"values":[0.25,0.5,0.75]}],"usageMetadata":{"promptTokenCount":5}}`
+	_, body, _, _, err := translator.ResponseBody(nil, bytes.NewBufferString(upstreamResponse), true, nil)
+	require.NoError(t, err)
+	var response openai.EmbeddingResponse
+	require.NoError(t, json.Unmarshal(body, &response))
+	require.Len(t, response.Data, 2)
+	require.Equal(t, "AACAPwAAIMAAAAA+", response.Data[0].Embedding.Value)
+	require.Equal(t, "AACAPgAAAD8AAEA/", response.Data[1].Embedding.Value)
+	require.Equal(t, 0, response.Data[0].Index)
+	require.Equal(t, 1, response.Data[1].Index)
+	require.Equal(t, 5, response.Usage.PromptTokens)
+}

@@ -1252,6 +1252,37 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) 
 			},
 		},
 		{
+			name: "test thinking between_tools config",
+			input: openai.ChatCompletionRequest{
+				Model: "bedrock.unit-test-model",
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{
+						OfUser: &openai.ChatCompletionUserMessageParam{
+							Role:    openai.ChatMessageRoleUser,
+							Content: openai.StringOrUserRoleContentUnion{Value: "Hello"},
+						},
+					},
+				},
+				Thinking: &openai.ThinkingUnion{
+					OfBetweenTools: &openai.ThinkingBetweenTools{
+						Type: "between_tools",
+					},
+				},
+			},
+			output: awsbedrock.ConverseInput{
+				AdditionalModelRequestFields: map[string]interface{}{
+					"thinking": map[string]interface{}{"type": "between_tools"},
+				},
+				InferenceConfig: &awsbedrock.InferenceConfiguration{},
+				Messages: []*awsbedrock.Message{
+					{
+						Role:    openai.ChatMessageRoleUser,
+						Content: []*awsbedrock.ContentBlock{{Text: ptr.To("Hello")}},
+					},
+				},
+			},
+		},
+		{
 			name: "test assistant message with mixed text and thinking content",
 			input: openai.ChatCompletionRequest{
 				Model: "unit-test-model",
@@ -1427,6 +1458,95 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) 
 		require.Equal(t, pathHeaderName, hm[0].Key())
 		require.Equal(t, "/model/"+url.PathEscape(modelNameOverride)+"/converse", hm[0].Value())
 	})
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinkingHistory(t *testing.T) {
+	const textRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"messages": [{"role": "user", "content": "Say hello."}, %s, {"role": "user", "content": "Continue."}]
+	}`
+	const toolRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}, "required": ["timezone"]}}}],
+		"messages": [{"role": "user", "content": "What time is it in UTC?"}, %s, {"role": "tool", "tool_call_id": "call_clock_01", "content": "12:00:00Z"}]
+	}`
+	const toolHistoryFields = `"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}],
+		"tool_calls": [{"type": "function", "id": "call_clock_01", "function": {"name": "get_time", "arguments": "{\"timezone\":\"UTC\"}"}}]`
+	const wantText = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"text": "Hello!"}
+		]
+	}`
+	const wantTool = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"toolUse": {"toolUseId": "call_clock_01", "name": "get_time", "input": {"timezone": "UTC"}}}
+		]
+	}`
+	for _, tc := range []struct {
+		name, request, assistant, want string
+	}{
+		{
+			name:    "content parts",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			]}`,
+		},
+		{
+			name:    "top-level thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": "Hello!", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]
+			}`,
+		},
+		{
+			name:    "same thinking block in content and thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			], "thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]}`,
+		},
+		{
+			name:      "tool call with empty content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", "content": "", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:      "tool call with omitted content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:    "streamed tool call with separate reasoning text and signature",
+			request: toolRequest,
+			want:    wantTool,
+			assistant: `{"role": "assistant", "content": "", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "signature": "sig_local_roundtrip_01"}],
+				"tool_calls": [{"id": "call_clock_01", "function": {"arguments": "{\"timezone\":\"UTC\"}", "name": "get_time"}, "type": "function", "index": 0}]
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(tc.request, tc.assistant))
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			translator := NewChatCompletionOpenAIToAWSBedrockTranslator("")
+			_, body, err := translator.RequestBody(raw, &req, false)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages.1").Raw)
+		})
+	}
 }
 
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {
@@ -2914,4 +3034,45 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_ResponseBody_Mar
 	require.Error(t, err)
 	require.ErrorContains(t, err, "failed to marshal streaming event")
 	require.ErrorContains(t, err, "injected marshal error")
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_NullContentBlock(t *testing.T) {
+	// A null element in the Converse content list must be skipped, not dereferenced.
+	respBody := []byte(`{"output":{"message":{"role":"assistant","content":[null,{"text":"Hello!"}]}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`)
+	o := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	var body []byte
+	var tokenUsage metrics.TokenUsage
+	var err error
+	require.NotPanics(t, func() {
+		_, body, tokenUsage, _, err = o.ResponseBody(nil, bytes.NewBuffer(respBody), false, nil)
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(body), "Hello!")
+	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func TestBedrockStopReasonToOpenAIStopReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		want       openai.ChatCompletionChoicesFinishReason
+	}{
+		{"missing stop reason", nil, openai.ChatCompletionChoicesFinishReasonStop},
+		{"end turn", ptr.To(awsbedrock.StopReasonEndTurn), openai.ChatCompletionChoicesFinishReasonStop},
+		{"stop sequence", ptr.To(awsbedrock.StopReasonStopSequence), openai.ChatCompletionChoicesFinishReasonStop},
+		{"max tokens", ptr.To(awsbedrock.StopReasonMaxTokens), openai.ChatCompletionChoicesFinishReasonLength},
+		{"tool use", ptr.To(awsbedrock.StopReasonToolUse), openai.ChatCompletionChoicesFinishReasonToolCalls},
+		{"content filtered", ptr.To(awsbedrock.StopReasonContentFiltered), openai.ChatCompletionChoicesFinishReasonContentFilter},
+		{"guardrail intervened", ptr.To(awsbedrock.StopReasonGuardrailIntervened), openai.ChatCompletionChoicesFinishReasonContentFilter},
+		{"model context window exceeded", ptr.To(awsbedrock.StopReasonModelContextWindowExceeded), openai.ChatCompletionChoicesFinishReasonContextWindowExceeded},
+		{"malformed tool use", ptr.To(awsbedrock.StopReasonMalformedToolUse), openai.ChatCompletionChoicesFinishReasonMalformedFunctionCall},
+		{"malformed model output", ptr.To(awsbedrock.StopReasonMalformedModelOutput), openai.ChatCompletionChoicesFinishReasonError},
+		{"unknown stop reason", ptr.To("something_new"), openai.ChatCompletionChoicesFinishReasonError},
+	}
+	translator := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, translator.bedrockStopReasonToOpenAIStopReason(tt.stopReason))
+		})
+	}
 }

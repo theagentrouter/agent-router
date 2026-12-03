@@ -13,6 +13,8 @@ import (
 	"mime"
 	"net/url"
 	"path"
+	"regexp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -31,6 +33,12 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
+
+	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+	gcpEndpointResourcePrefix = "endpoints/"
+	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
+	// resource, since an endpoint ID does not say which model it serves.
+	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -223,11 +231,40 @@ func userMsgToGeminiParts(msg openai.ChatCompletionUserMessageParam, requestMode
 				}
 				parts = append(parts, p)
 			case content.OfInputAudio != nil:
-				// Audio content is currently not supported in this implementation.
-				return nil, fmt.Errorf("%w: audio content not supported yet", internalapi.ErrInvalidRequestBody)
+				audio := content.OfInputAudio.InputAudio
+				if audio.Data == "" {
+					return nil, fmt.Errorf("%w: audio content must provide data", internalapi.ErrInvalidRequestBody)
+				}
+				var mimeType string
+				switch audio.Format {
+				case openai.ChatCompletionContentPartInputAudioInputAudioFormatWAV:
+					mimeType = mimeTypeAudioWAV
+				case openai.ChatCompletionContentPartInputAudioInputAudioFormatMP3:
+					mimeType = mimeTypeAudioMP3
+				default:
+					return nil, fmt.Errorf("%w: unsupported audio format: %q", internalapi.ErrInvalidRequestBody, audio.Format)
+				}
+				audioBytes, err := base64.StdEncoding.DecodeString(audio.Data)
+				if err != nil {
+					return nil, fmt.Errorf("%w: invalid audio data encoding: %w", internalapi.ErrInvalidRequestBody, err)
+				}
+				parts = append(parts, genai.NewPartFromBytes(audioBytes, mimeType))
 			case content.OfFile != nil:
-				// File content is currently not supported in this implementation.
-				return nil, fmt.Errorf("%w: file content not supported yet", internalapi.ErrInvalidRequestBody)
+				file := content.OfFile.File
+				if file.FileID != "" {
+					return nil, fmt.Errorf("%w: file_id is not supported yet", internalapi.ErrInvalidRequestBody)
+				}
+				if file.FileData == "" {
+					return nil, fmt.Errorf("%w: file content must provide file_data", internalapi.ErrInvalidRequestBody)
+				}
+				mimeType, fileBytes, err := parseDataURI(file.FileData)
+				if err != nil {
+					return nil, fmt.Errorf("%w: invalid file data URI: %w", internalapi.ErrInvalidRequestBody, err)
+				}
+				if mimeType == "" {
+					return nil, fmt.Errorf("%w: file data URI must specify a MIME type", internalapi.ErrInvalidRequestBody)
+				}
+				parts = append(parts, genai.NewPartFromBytes(fileBytes, mimeType))
 			}
 		}
 	default:
@@ -429,7 +466,7 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 //	}
 //
 // ].
-func openAIToolsToGeminiTools(openaiTools []openai.Tool, parametersJSONSchemaAvailable bool) ([]genai.Tool, error) {
+func openAIToolsToGeminiTools(openaiTools []openai.Tool) ([]genai.Tool, error) {
 	if len(openaiTools) == 0 {
 		return nil, nil
 	}
@@ -448,21 +485,7 @@ func openAIToolsToGeminiTools(openaiTools []openai.Tool, parametersJSONSchemaAva
 					Description: tool.Function.Description,
 				}
 
-				if parametersJSONSchemaAvailable {
-					functionDecl.ParametersJsonSchema = tool.Function.Parameters
-				} else if tool.Function.Parameters != nil {
-					paramsMap, ok := tool.Function.Parameters.(map[string]any)
-					if !ok {
-						return nil, fmt.Errorf("%w: tool %s parameters must be a JSON object", internalapi.ErrInvalidRequestBody, tool.Function.Name)
-					}
-
-					if len(paramsMap) > 0 {
-						var err error
-						if functionDecl.Parameters, err = jsonSchemaToGemini(paramsMap); err != nil {
-							return nil, fmt.Errorf("%w: invalid JSON schema for parameters in tool %s: %w", internalapi.ErrInvalidRequestBody, tool.Function.Name, err)
-						}
-					}
-				}
+				functionDecl.ParametersJsonSchema = tool.Function.Parameters
 				functionDecls = append(functionDecls, functionDecl)
 			}
 		case openai.ToolTypeImageGeneration:
@@ -581,21 +604,36 @@ func openAIToolChoiceToGeminiToolConfig(toolChoice *openai.ChatCompletionToolCho
 // Check and Update these functions when new Gemini model versions are released
 // and their feature support changes.
 
-// it only works with models after gemini2.5 according to https://ai.google.dev/gemini-api/docs/structured-output#json-schema, separate it as a small function to make it easier to maintain
-func responseJSONSchemaAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && (strings.Contains(requestModel, "2.5") || strings.Contains(requestModel, "3"))
+// geminiVersionPattern captures the major version that follows "gemini-" in a model name,
+// e.g. 3 in "gemini-3.1-pro-preview" and 4 in "publishers/google/models/gemini-4-neon".
+var geminiVersionPattern = regexp.MustCompile(`gemini-(\d+)`)
+
+// geminiMajorVersion returns the major version of a Gemini model name, or 0 when the name has no
+// "gemini-<number>" part (e.g. "gemini-pro", "gemini-embedding-001").
+func geminiMajorVersion(requestModel internalapi.RequestModel) int {
+	m := geminiVersionPattern.FindStringSubmatch(strings.ToLower(requestModel))
+	if m == nil {
+		return 0
+	}
+	v, err := strconv.Atoi(m[1])
+	if err != nil {
+		return 0
+	}
+	return v
 }
 
 // mediaResolutionAvailable checks if the model supports media resolution settings.
-// Only Gemini 3.0+ models support this feature for controlling image/video quality.
+// Gemini 3 and later models support this feature for controlling image/video quality.
+// https://ai.google.dev/gemini-api/docs/media-resolution
 func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // reasoningEffortAvailable checks if the model supports reasoning effort.
-// Only Gemini 3.0+ models support this feature for controlling reasoning depth.
+// Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth.
+// https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
 func reasoningEffortAvailable(requestModel internalapi.RequestModel) bool {
-	return strings.Contains(requestModel, "gemini") && strings.Contains(requestModel, "3")
+	return geminiMajorVersion(requestModel) >= 3
 }
 
 // isGeminiFlashModel checks if the model is a Gemini Flash model.
@@ -614,7 +652,7 @@ func supportsMediumThinkingLevel(model internalapi.RequestModel) bool {
 
 // mapReasoningEffortToThinkingLevel converts OpenAI reasoning effort levels to Gemini thinking levels.
 // The mapping depends on the model type:
-// - "none" → ThinkingLevelMinimal (Gemini Flash only)
+// - "none" or "minimal" → ThinkingLevelMinimal (Gemini Flash only)
 // - "low" → ThinkingLevelLow
 // - "medium" → ThinkingLevelMedium, except ThinkingLevelHigh for Gemini 3 Pro and 3.1 Flash-Lite Image, which have no medium level
 // - "high" → ThinkingLevelHigh (every Gemini 3 model; it is the Pro default)
@@ -623,9 +661,9 @@ func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, mode
 	isFlash := isGeminiFlashModel(model)
 
 	switch reasonEffort {
-	case openai.ReasoningEffortNone:
+	case openai.ReasoningEffortNone, openai.ReasoningEffortMinimal:
 		if !isFlash {
-			return "", fmt.Errorf("%w: reasoning effort 'none' is only supported for Gemini Flash models", internalapi.ErrInvalidRequestBody)
+			return "", fmt.Errorf("%w: reasoning effort '%s' is only supported for Gemini Flash models", internalapi.ErrInvalidRequestBody, reasonEffort)
 		}
 		return genai.ThinkingLevelMinimal, nil
 	case openai.ReasoningEffortLow:
@@ -638,7 +676,7 @@ func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, mode
 	case openai.ReasoningEffortHigh:
 		return genai.ThinkingLevelHigh, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, low, medium, high)", internalapi.ErrInvalidRequestBody, reasonEffort)
+		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, minimal, low, medium, high)", internalapi.ErrInvalidRequestBody, reasonEffort)
 	}
 }
 
@@ -689,16 +727,7 @@ func openAIReqToGeminiGenerationConfig(openAIReq *openai.ChatCompletionRequest, 
 
 			responseMode = responseModeJSON
 
-			if responseJSONSchemaAvailable(requestModel) {
-				gc.ResponseJsonSchema = schemaMap
-			} else {
-				convertedSchema, err := jsonSchemaToGemini(schemaMap)
-				if err != nil {
-					return nil, responseMode, fmt.Errorf("%w: invalid JSON schema: %w", internalapi.ErrInvalidRequestBody, err)
-				}
-				gc.ResponseSchema = convertedSchema
-
-			}
+			gc.ResponseJsonSchema = schemaMap
 		}
 	}
 
@@ -1064,11 +1093,60 @@ func geminiLogprobsToOpenAILogprobs(logprobsResult genai.LogprobsResult) openai.
 }
 
 // buildGCPModelPathSuffix constructs a path Suffix with an optional queryParams where each string is in the form of "%s=%s".
-func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) string {
-	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisher, model, gcpMethod)
+func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...string) (string, error) {
+	publisherSegment, err := gcpPathSegment(publisher)
+	if err != nil {
+		return "", err
+	}
+	modelSegment, err := gcpPathSegment(model)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod), queryParams), nil
+}
 
+// buildGCPGeminiPathSuffix constructs the path suffix for a Gemini request model: the publisher path for a model name,
+// or the endpoint path for an endpoint resource ("endpoints/<id>"). queryParams have the same format as buildGCPModelPathSuffix.
+func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, queryParams ...string) (string, error) {
+	if !isGCPEndpointResource(model) {
+		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
+	}
+	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	if endpointID == "" {
+		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
+	}
+	// The endpoint ID is escaped as one path segment, like the publisher and the model of a publisher path.
+	endpointSegment, err := gcpPathSegment(endpointID)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+}
+
+func withGCPQueryParams(pathSuffix string, queryParams []string) string {
 	if len(queryParams) > 0 {
 		pathSuffix += "?" + strings.Join(queryParams, "&")
 	}
 	return pathSuffix
+}
+
+// gcpPathSegment escapes s as one path segment, with ':' escaped too so only the gateway's method follows a ':'.
+func gcpPathSegment(s string) (string, error) {
+	segment, err := modelPathSegment(s)
+	if err != nil {
+		return "", err
+	}
+	return strings.ReplaceAll(segment, ":", "%3A"), nil
+}
+
+func isGCPEndpointResource(model internalapi.RequestModel) bool {
+	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
+}
+
+// gcpFeatureModel returns the model name that decides which request features are enabled.
+func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
+	if isGCPEndpointResource(model) {
+		return gcpEndpointFeatureModel
+	}
+	return model
 }
