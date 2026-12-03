@@ -4,10 +4,12 @@ title: Installation
 sidebar_position: 3
 ---
 
-import Tabs from '@theme/Tabs';
-import TabItem from '@theme/TabItem';
+import Link from '@docusaurus/Link';
+import Admonition from '@theme/Admonition';
 import CodeBlock from '@theme/CodeBlock';
 import vars from '../\_vars.json';
+
+export const sourceImageTag = vars.aigwGitRef === 'main' ? 'latest' : `v${vars.aigwVersion}`;
 
 This guide will walk you through installing Agent Router and its required components.
 
@@ -36,30 +38,47 @@ After the CRDs are installed, install the AI Gateway Helm chart:
 {`helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm \\
     --version v${vars.aigwVersion} \\
     --namespace envoy-ai-gateway-system \\
-    --create-namespace
-
-kubectl wait --timeout=2m -n envoy-ai-gateway-system deployment/ai-gateway-controller --for=condition=Available`}
+    --create-namespace`}
 </CodeBlock>
 
-:::tip
-Note that you are browsing the documentation for the main branch version of Agent Router, which is not a stable release.
-We highly recommend you replace `v0.0.0-latest` with `v0.0.0-${commit hash of https://github.com/theagentrouter/agent-router}` to pin to a specific version.
-Otherwise, the controller will be installed with the latest version at the time of installation, which can be unstable over time due to ongoing development (the latest container tags are overwritten).
-:::
+{vars.aigwGitRef === 'main' && (
+<Admonition type="tip" title="Pin a development build">
+The <code>v0.0.0-latest</code> charts track the main branch. To install a fixed development build, use
+the same <code>v0.0.0-&lt;full-commit-sha&gt;</code> version for both charts.
+</Admonition>
+)}
 
-> If you are experiencing network issues with `docker.io`, you can install the helm charts from the code repo [ai-gateway-crds-helm](https://github.com/theagentrouter/agent-router/tree/{vars.aigwGitRef}/manifests/charts/ai-gateway-crds-helm) and [ai-gateway-helm](https://github.com/theagentrouter/agent-router/tree/{vars.aigwGitRef}/manifests/charts/ai-gateway-helm) instead.
+### Install from a Git checkout
 
-:::tip Verify Installation
+If Helm cannot fetch the OCI charts from Docker Hub, install the
 
-Check the status of the pods. All pods should be in the `Running` state with `Ready` status.
+<Link href={`https://github.com/theagentrouter/agent-router/tree/${vars.aigwGitRef}/manifests/charts/ai-gateway-crds-helm`}>CRD chart</Link>
+and
+<Link href={`https://github.com/theagentrouter/agent-router/tree/${vars.aigwGitRef}/manifests/charts/ai-gateway-helm`}>controller chart</Link>
+from a Git checkout. The controller and ext-proc images still need to be available to the cluster.
 
-Check AI Gateway pods:
+<CodeBlock language="shell">
+{`git clone --depth 1 --branch ${vars.aigwGitRef} https://github.com/theagentrouter/agent-router.git
+cd agent-router
+
+helm upgrade -i aieg-crd ./manifests/charts/ai-gateway-crds-helm \\
+--namespace envoy-ai-gateway-system \\
+--create-namespace
+
+helm upgrade -i aieg ./manifests/charts/ai-gateway-helm \\
+--namespace envoy-ai-gateway-system \\
+--set-string controller.image.tag=${sourceImageTag} \\
+    --set-string extProc.image.tag=${sourceImageTag}`}
+</CodeBlock>
+
+### Verify installation
+
+Wait for the controller Deployment to become available and check the Pods in the installation namespace.
 
 ```shell
+kubectl wait --timeout=2m -n envoy-ai-gateway-system deployment/ai-gateway-controller --for=condition=Available
 kubectl get pods -n envoy-ai-gateway-system
 ```
-
-:::
 
 :::note Upgrading from Previous Versions
 
