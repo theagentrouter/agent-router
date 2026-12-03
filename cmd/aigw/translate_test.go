@@ -293,6 +293,26 @@ spec:
 			wantErr: "GatewayConfig default/gateway-config: forwardProxy.address must be set",
 		},
 		{
+			name: "global costs",
+			spec: "  globalLLMRequestCosts:\n    - metadataKey: input\n      type: InputToken\n" +
+				"    - metadataKey: weighted\n      type: CEL\n      cel: input_tokens * 2\n",
+		},
+		{
+			name:    "global cost with an unknown type",
+			spec:    "  globalLLMRequestCosts:\n    - metadataKey: input\n      type: InputTokn\n",
+			wantErr: `GatewayConfig default/gateway-config: globalLLMRequestCosts[0].type "InputTokn" is not one of OutputToken, InputToken, CachedInputToken, CacheCreationInputToken, TotalToken, ReasoningToken, CEL`,
+		},
+		{
+			name:    "global cost without a type",
+			spec:    "  globalLLMRequestCosts:\n    - metadataKey: input\n",
+			wantErr: `GatewayConfig default/gateway-config: globalLLMRequestCosts[0].type "" is not one of OutputToken, InputToken, CachedInputToken, CacheCreationInputToken, TotalToken, ReasoningToken, CEL`,
+		},
+		{
+			name:    "global CEL cost without an expression",
+			spec:    "  globalLLMRequestCosts:\n    - metadataKey: input\n      type: InputToken\n    - metadataKey: weighted\n      type: CEL\n",
+			wantErr: "GatewayConfig default/gateway-config: globalLLMRequestCosts[1].cel must be set for type CEL",
+		},
+		{
 			// A wrong field name leaves the address empty.
 			name:    "forward proxy with a wrong field name",
 			spec:    "  forwardProxy:\n    addr: proxy.internal:3128\n",

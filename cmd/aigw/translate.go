@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -206,7 +207,32 @@ func validateGatewayConfig(gatewayConfig *aigv1b1.GatewayConfig) error {
 	if p := gatewayConfig.Spec.ForwardProxy; p != nil && p.Address == "" {
 		return fmt.Errorf("GatewayConfig %s/%s: forwardProxy.address must be set", gatewayConfig.Namespace, gatewayConfig.Name)
 	}
+	for i, cost := range gatewayConfig.Spec.GlobalLLMRequestCosts {
+		if !slices.Contains(llmRequestCostTypes, cost.Type) {
+			types := make([]string, len(llmRequestCostTypes))
+			for j, t := range llmRequestCostTypes {
+				types[j] = string(t)
+			}
+			return fmt.Errorf("GatewayConfig %s/%s: globalLLMRequestCosts[%d].type %q is not one of %s",
+				gatewayConfig.Namespace, gatewayConfig.Name, i, cost.Type, strings.Join(types, ", "))
+		}
+		if cost.Type == aigv1b1.LLMRequestCostTypeCEL && (cost.CEL == nil || *cost.CEL == "") {
+			return fmt.Errorf("GatewayConfig %s/%s: globalLLMRequestCosts[%d].cel must be set for type CEL",
+				gatewayConfig.Namespace, gatewayConfig.Name, i)
+		}
+	}
 	return nil
+}
+
+// llmRequestCostTypes are the LLMRequestCost types the CRD accepts.
+var llmRequestCostTypes = []aigv1b1.LLMRequestCostType{
+	aigv1b1.LLMRequestCostTypeOutputToken,
+	aigv1b1.LLMRequestCostTypeInputToken,
+	aigv1b1.LLMRequestCostTypeCachedInputToken,
+	aigv1b1.LLMRequestCostTypeCacheCreationInputToken,
+	aigv1b1.LLMRequestCostTypeTotalToken,
+	aigv1b1.LLMRequestCostTypeReasoningToken,
+	aigv1b1.LLMRequestCostTypeCEL,
 }
 
 // translateCustomResourceObjects translates the AI Gateway custom resources to Envoy Gateway and Kubernetes objects.
