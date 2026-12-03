@@ -76,6 +76,7 @@ func TestCrossNamespace(t *testing.T) {
 // This test validates that:
 //  1. A Gateway in one namespace (mcp-gw) can be referenced by an MCPRoute in another namespace (mcp-tenant)
 func TestCrossNamespaceMCPRoute(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	const manifest = "testdata/cross_namespace_mcproute.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {

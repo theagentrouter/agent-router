@@ -23,6 +23,7 @@ import (
 )
 
 func TestLargeConfigIsSharded(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	const (
 		namespace         = "default"
 		gatewayClassName  = "mcp-large-config-class"
