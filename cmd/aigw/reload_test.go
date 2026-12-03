@@ -431,3 +431,88 @@ func TestReloader_reload_restoresRunningConfigurationOnLateFailure(t *testing.T)
 		})
 	}
 }
+
+// Envoy can reject the xDS of a configuration that translated fine, e.g. a listener with an invalid
+// JWKS URI, and keep serving its previous version. A reload then reports the rejection.
+func TestReloader_reload_reportsListenersEnvoyRejects(t *testing.T) {
+	t.Run("rejected", func(t *testing.T) {
+		rt := newReloadTest(t)
+		var resourcesWhenWatched, resourcesWhenChecked string
+		rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+			resourcesWhenWatched = rt.egResources(t)
+			return func(context.Context) error {
+				resourcesWhenChecked = rt.egResources(t)
+				return errors.New("envoy rejected listeners: default/aigw-run/http: invalid jwks uri")
+			}
+		}
+
+		err := rt.r.reload(t.Context())
+
+		require.EqualError(t, err, "the configuration was applied to the AI Gateway, but Envoy did not take all of it "+
+			"and keeps serving the previous version of the rest: envoy rejected listeners: default/aigw-run/http: invalid jwks uri")
+		require.Equal(t, string(rt.previousEGFile), resourcesWhenWatched, "Envoy was watched after the resources were replaced")
+		require.Contains(t, resourcesWhenChecked, "kind: HTTPRoute", "Envoy was checked before the resources were replaced")
+		// The resources stay replaced: Envoy Gateway keeps them and Envoy accepts the parts it can.
+		require.Contains(t, rt.egResources(t), "kind: HTTPRoute")
+		require.Len(t, rt.clients, 1)
+		require.Equal(t, rt.clients[0], rt.r.currentClient)
+		status := rt.status(t)
+		require.False(t, status.Success)
+		require.Equal(t, err.Error(), status.Error)
+	})
+
+	t.Run("accepted", func(t *testing.T) {
+		rt := newReloadTest(t)
+		checked := false
+		rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+			return func(context.Context) error {
+				checked = true
+				return nil
+			}
+		}
+		require.NoError(t, rt.r.reload(t.Context()))
+		require.True(t, checked)
+		require.True(t, rt.status(t).Success)
+	})
+
+	t.Run("a check cut short by a shutdown is not reported", func(t *testing.T) {
+		rt := newReloadTest(t)
+		ctx, cancel := context.WithCancel(t.Context())
+		rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+			return func(ctx context.Context) error {
+				cancel()
+				<-ctx.Done()
+				return ctx.Err()
+			}
+		}
+
+		require.NoError(t, rt.r.reload(ctx))
+		require.Contains(t, rt.egResources(t), "kind: HTTPRoute")
+		require.True(t, rt.status(t).Success)
+	})
+}
+
+func TestReloader_reloadOnSignal_reportsEnvoyRejection(t *testing.T) {
+	rt := newReloadTest(t)
+	rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+		return func(context.Context) error { return errors.New("envoy rejected listeners: l: bad") }
+	}
+	signals := make(chan os.Signal, 1)
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan struct{})
+	go func() {
+		rt.r.reloadOnSignal(ctx, signals)
+		close(done)
+	}()
+
+	signals <- syscall.SIGHUP
+	require.Eventually(t, func() bool {
+		_, err := os.Stat(rt.r.statusPath)
+		return err == nil
+	}, 10*time.Second, 10*time.Millisecond)
+	cancel()
+	<-done
+
+	require.Contains(t, rt.stderr.String(), "configuration reload incomplete: the configuration was applied to the AI Gateway, but Envoy did not take all of it")
+	require.NotContains(t, rt.stderr.String(), "keeping the running configuration")
+}

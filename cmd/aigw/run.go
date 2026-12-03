@@ -256,6 +256,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 			statusPath:           filepath.Join(runCtx.tmpdir, reloadStatusFileName),
 			settleTime:           extProcConfigSettleTime,
 			systemTrustStorePath: systemTrustStorePath(),
+			watchEnvoy:           newEnvoyWatch(envoyGatewayMetricsURL, envoyAdmin, defaultEnvoyWatchTiming, debugLogger),
 		}
 		hangups := make(chan os.Signal, 1)
 		signal.Notify(hangups, syscall.SIGHUP)

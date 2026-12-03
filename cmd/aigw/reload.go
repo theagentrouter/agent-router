@@ -8,7 +8,9 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"log/slog"
 	"os"
 	"path/filepath"
 	"sync"
@@ -44,8 +46,10 @@ type reloadStatus struct {
 // external processor to load it, points the extension server at the new resources, and finally replaces the Envoy
 // Gateway resources file. Envoy Gateway watches that file and updates Envoy through xDS. A configuration that fails
 // to read or translate leaves the running one in place, and so does a reload that fails later: it puts back the
-// external processor configuration and the extension server's resources. Changes to the Gateway listeners or the EnvoyProxy may still
-// make Envoy Gateway restart Envoy.
+// external processor configuration and the extension server's resources. Envoy Gateway or Envoy can still reject
+// a configuration that translated fine, e.g. a JWKS URI with an invalid port; a reload checks for that once they had
+// time to apply it, and reports it. Changes to the Gateway listeners or the EnvoyProxy may still make Envoy
+// Gateway restart Envoy.
 type reloader struct {
 	runCtx *runCmdContext
 	// readConfig returns the AI Gateway configuration to apply.
@@ -62,6 +66,10 @@ type reloader struct {
 	settleTime time.Duration
 	// systemTrustStorePath is where Envoy reads the system trust store; see checkSystemTrustStore.
 	systemTrustStorePath string
+	// watchEnvoy, if set, is called right before the Envoy Gateway resources are replaced. The function it returns is
+	// called right after, waits for Envoy Gateway and Envoy to apply them, and returns an error when they did not take
+	// the new configuration.
+	watchEnvoy func(context.Context) func(context.Context) error
 	// mu serializes reloads.
 	mu sync.Mutex
 }
@@ -129,11 +137,140 @@ func (r *reloader) apply(ctx context.Context) error {
 	}
 	r.setClient(fakeClient)
 	clientSwapped = true
+	var checkEnvoy func(context.Context) error
+	if r.watchEnvoy != nil {
+		checkEnvoy = r.watchEnvoy(ctx)
+	}
 	if err = os.Rename(staged, r.egResourcesPath); err != nil {
 		return restore(fmt.Errorf("failed to write the Envoy Gateway resources: %w", err))
 	}
 	r.currentClient = fakeClient
+	if checkEnvoy == nil {
+		return nil
+	}
+	// A check cut short by a shutdown says nothing about the configuration.
+	if err = checkEnvoy(ctx); err != nil && ctx.Err() == nil {
+		return fmt.Errorf("%w: %w", errEnvoyRejected, err)
+	}
 	return nil
+}
+
+// errEnvoyRejected is returned by a reload that Envoy did not fully take. Unlike other reload errors, the new
+// configuration is in place for the AI Gateway: the extension server and the external processor use it, and Envoy
+// Gateway keeps the resources, while Envoy keeps serving the parts it did not take in their previous version.
+var errEnvoyRejected = errors.New("the configuration was applied to the AI Gateway, but Envoy did not take all of it " +
+	"and keeps serving the previous version of the rest")
+
+// envoyWatchTiming bounds how long a reload waits for Envoy Gateway and Envoy to apply new resources.
+type envoyWatchTiming struct {
+	// envoyGatewayTimeout is how long to wait for Envoy Gateway to process the replaced resources. Envoy Gateway sends
+	// nothing to Envoy when the xDS does not change, e.g. when only the external processor configuration did.
+	envoyGatewayTimeout time.Duration
+	// envoyApplyTime is how long Envoy takes to apply an update Envoy Gateway sent.
+	envoyApplyTime time.Duration
+	// pollInterval is how often the Envoy Gateway metrics are read while waiting.
+	pollInterval time.Duration
+}
+
+// defaultEnvoyWatchTiming leaves room for Envoy Gateway to notice the replaced file and batch the change.
+var defaultEnvoyWatchTiming = envoyWatchTiming{envoyGatewayTimeout: 20 * time.Second, envoyApplyTime: 2 * time.Second, pollInterval: 250 * time.Millisecond}
+
+// newEnvoyWatch returns a watchEnvoy for a reloader. Its check waits until Envoy Gateway processed the replaced
+// resources, read from the Envoy Gateway metrics at metricsURL, and reports an update Envoy Gateway failed to process,
+// e.g. an xDS snapshot that failed validation and was never sent to Envoy. Once Envoy Gateway sent the update, it
+// gives Envoy timing.envoyApplyTime and reports the listeners Envoy rejected, read from Envoy's admin API. If the
+// metrics cannot be read before or after the update, the update is reported as unverified and the listeners are
+// checked as well.
+func newEnvoyWatch(metricsURL string, envoyAdmin *envoyAdminRef, timing envoyWatchTiming, logger *slog.Logger) func(context.Context) func(context.Context) error {
+	return func(ctx context.Context) func(context.Context) error {
+		before, beforeErr := readEnvoyGatewayUpdatesWithRetries(ctx, metricsURL, timing)
+		if beforeErr != nil {
+			logger.Warn("Cannot check whether Envoy Gateway applies the reload", "error", beforeErr)
+		}
+		return func(ctx context.Context) error {
+			sentToEnvoy := false
+			var envoyGatewayErr error
+			if beforeErr != nil {
+				// Without the counts from before, a failed update cannot be told apart from one that was applied.
+				envoyGatewayErr = fmt.Errorf("%w: %w", errEnvoyGatewayUnverified, beforeErr)
+			} else {
+				sentToEnvoy, envoyGatewayErr = waitForEnvoyGateway(ctx, metricsURL, before, timing)
+				// Unless Envoy Gateway's outcome is unknown, there is nothing more to learn from Envoy.
+				if envoyGatewayErr != nil && !errors.Is(envoyGatewayErr, errEnvoyGatewayUnverified) {
+					return envoyGatewayErr
+				}
+			}
+			if !sentToEnvoy && envoyGatewayErr == nil {
+				return nil
+			}
+			select {
+			case <-time.After(timing.envoyApplyTime):
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			var listenersErr error
+			if admin := envoyAdmin.get(); admin != nil {
+				listenersErr = checkListeners(ctx, admin)
+			}
+			return errors.Join(envoyGatewayErr, listenersErr)
+		}
+	}
+}
+
+// readEnvoyGatewayUpdatesWithRetries retries readEnvoyGatewayUpdates before giving up, since a reload has a single
+// chance to read the counts from before the update.
+func readEnvoyGatewayUpdatesWithRetries(ctx context.Context, metricsURL string, timing envoyWatchTiming) (envoyGatewayUpdates, error) {
+	const attempts = 3
+	for attempt := 1; ; attempt++ {
+		updates, err := readEnvoyGatewayUpdates(ctx, metricsURL)
+		if err == nil || attempt == attempts {
+			return updates, err
+		}
+		select {
+		case <-time.After(timing.pollInterval):
+		case <-ctx.Done():
+			return envoyGatewayUpdates{}, ctx.Err()
+		}
+	}
+}
+
+// errEnvoyGatewayUnverified is returned when the Envoy Gateway metrics could not be read after the update, so whether
+// Envoy Gateway applied it is unknown.
+var errEnvoyGatewayUnverified = errors.New("could not verify that Envoy Gateway applied the update")
+
+// waitForEnvoyGateway waits until Envoy Gateway processed an update since before. It returns whether Envoy Gateway
+// sent an xDS update to Envoy, and an error if Envoy Gateway failed to process the update or the metrics could not be
+// read at all while waiting.
+func waitForEnvoyGateway(ctx context.Context, metricsURL string, before envoyGatewayUpdates, timing envoyWatchTiming) (bool, error) {
+	ticker := time.NewTicker(timing.pollInterval)
+	defer ticker.Stop()
+	timeout := time.After(timing.envoyGatewayTimeout)
+	var lastErr error
+	read := false
+	for {
+		select {
+		case <-ctx.Done():
+			return false, ctx.Err()
+		case <-timeout:
+			if !read && lastErr != nil {
+				return false, fmt.Errorf("%w: %w", errEnvoyGatewayUnverified, lastErr)
+			}
+			return false, nil
+		case <-ticker.C:
+		}
+		now, err := readEnvoyGatewayUpdates(ctx, metricsURL)
+		if err != nil {
+			lastErr = err
+			continue
+		}
+		read = true
+		switch {
+		case now.failed > before.failed:
+			return false, errors.New("envoy gateway failed to process the update and did not send it to Envoy; its log on stderr says why")
+		case now.xds > before.xds:
+			return true, nil
+		}
+	}
 }
 
 // translate translates the configuration. It returns the run context to write the result with, the Envoy Gateway
@@ -167,7 +304,10 @@ func (r *reloader) reloadOnSignal(ctx context.Context, signals <-chan os.Signal)
 			return
 		case <-signals:
 			r.runCtx.stderrLogger.Info("Reloading the configuration")
-			if err := r.reload(ctx); err != nil {
+			if err := r.reload(ctx); errors.Is(err, errEnvoyRejected) {
+				_, _ = fmt.Fprintf(r.runCtx.stderr, "configuration reload incomplete: %v\n", err)
+				continue
+			} else if err != nil {
 				_, _ = fmt.Fprintf(r.runCtx.stderr, "configuration reload failed, keeping the running configuration: %v\n", err)
 				continue
 			}
