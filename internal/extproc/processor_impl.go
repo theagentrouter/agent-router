@@ -21,6 +21,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/cel-go/cel"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -284,6 +285,13 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 	// The decoded model aliases the request body; clone it so the header map, metrics, and
 	// other consumers that outlive the request don't retain the body.
 	originalModel = strings.Clone(originalModel)
+	// Control characters are not valid in the header value. httpguts applies the same rule as
+	// Envoy's codec, so SP and HTAB stay valid and only controls and DEL are refused.
+	if !httpguts.ValidHeaderFieldValue(originalModel) {
+		r.logger.Error("rejecting model name due to invalid characters")
+		return createUserFacingErrorResponse(400, "BadRequest",
+			"malformed request: model name contains invalid characters"), nil
+	}
 
 	// Use the request-scoped logger from context if available, otherwise fall back to processor logger
 	logger := loggerFromContext(ctx)
@@ -681,9 +689,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	newHeaders, newBody, tokenUsage, responseModel, err := u.translator.ResponseBody(u.responseHeaders, decodingResult.reader, body.EndOfStream, u.parent.span)
 	if err != nil {
 		var streamErr *translator.StreamOverloadedError
-		if u.parent.stream && errors.As(err, &streamErr) && len(newBody) > 0 {
+		var responseErr *translator.StreamResponseError
+		if u.parent.stream && (errors.As(err, &streamErr) || errors.As(err, &responseErr)) && len(newBody) > 0 {
 			if u.logger != nil {
-				u.logger.Warn("upstream returned an overload error in the response stream")
+				u.logger.Warn("upstream returned an error in the response stream")
 			}
 			u.responseStreamTerminated = true
 			recordRequestCompletionErr = true
