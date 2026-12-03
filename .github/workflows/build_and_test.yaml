@@ -366,8 +366,6 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
-          - name: v1.10.0
-            envoy_gateway_version: v1.10.0
           # Envoy Gateway's XDSNameSchemeV2 runtime flag renames the xDS listeners and routes the
           # extension server patches; the InferencePool listener patching must work under it too.
           - name: latest-xds-name-scheme-v2
