@@ -18,8 +18,10 @@ import (
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/envoyproxy/ai-gateway/internal/extproc"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/mcpproxy"
 )
 
 // extProcConfigSettleTime is how long a reload waits after writing the external processor's configuration before
@@ -45,7 +47,8 @@ type reloadStatus struct {
 // A reload translates the configuration again, writes the new external processor configuration, waits for the
 // external processor to load it, points the extension server at the new resources, and finally replaces the Envoy
 // Gateway resources file. Envoy Gateway watches that file and updates Envoy through xDS. A configuration that fails
-// to read or translate leaves the running one in place, and so does a reload that fails later: it puts back the
+// to read, translate or load in the external processor leaves the running one in place, and so does a reload that
+// fails later: it puts back the
 // external processor configuration and the extension server's resources. Envoy Gateway or Envoy can still reject
 // a configuration that translated fine, e.g. a JWKS URI with an invalid port; a reload checks for that once they had
 // time to apply it, and reports it. Changes to the Gateway listeners or the EnvoyProxy may still make Envoy
@@ -66,6 +69,9 @@ type reloader struct {
 	settleTime time.Duration
 	// systemTrustStorePath is where Envoy reads the system trust store; see checkSystemTrustStore.
 	systemTrustStorePath string
+	// validateExtProcConfig, if set, returns the error the external processor would return loading the
+	// configuration. The external processor only logs such an error and keeps its previous configuration.
+	validateExtProcConfig func(context.Context, *filterapi.Config) error
 	// watchEnvoy, if set, is called right before the Envoy Gateway resources are replaced. The function it returns is
 	// called right after, waits for Envoy Gateway and Envoy to apply them, and returns an error when they did not take
 	// the new configuration.
@@ -97,6 +103,13 @@ func (r *reloader) apply(ctx context.Context) error {
 	next, resources, fakeClient, filterConfig, err := r.translate(ctx, original)
 	if err != nil {
 		return err
+	}
+	if r.validateExtProcConfig != nil {
+		// The seeds are part of what the external processor loads, so they are set before validating.
+		next.setEncryptionSeeds(filterConfig)
+		if err = r.validateExtProcConfig(ctx, filterConfig); err != nil {
+			return fmt.Errorf("the external processor would not load the configuration: %w", err)
+		}
 	}
 	// Staged first: past this point the only step that can fail before Envoy's resources are replaced is the
 	// rename, and a failure from here on puts back the external processor configuration and the client.
@@ -153,6 +166,19 @@ func (r *reloader) apply(ctx context.Context) error {
 		return fmt.Errorf("%w: %w", errEnvoyRejected, err)
 	}
 	return nil
+}
+
+// validateExtProcConfig loads the configuration the way the external processor and its MCP proxy do, without
+// keeping it, and returns the error they would return.
+func validateExtProcConfig(ctx context.Context, config *filterapi.Config) error {
+	server, err := extproc.NewServer(slog.New(slog.DiscardHandler), false)
+	if err != nil {
+		return err
+	}
+	if err = server.LoadConfig(ctx, config); err != nil {
+		return err
+	}
+	return mcpproxy.ValidateConfig(config)
 }
 
 // errEnvoyRejected is returned by a reload that Envoy did not fully take. Unlike other reload errors, the new

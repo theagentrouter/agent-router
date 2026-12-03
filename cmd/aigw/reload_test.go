@@ -25,6 +25,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 )
@@ -515,4 +516,53 @@ func TestReloader_reloadOnSignal_reportsEnvoyRejection(t *testing.T) {
 
 	require.Contains(t, rt.stderr.String(), "configuration reload incomplete: the configuration was applied to the AI Gateway, but Envoy did not take all of it")
 	require.NotContains(t, rt.stderr.String(), "keeping the running configuration")
+}
+
+// A configuration that translates but that the external processor would not load leaves the running one in place:
+// the external processor only logs such a configuration and keeps its previous one.
+func TestReloader_reload_rejectsConfigTheExtProcWouldNotLoad(t *testing.T) {
+	rt := newReloadTest(t)
+	var validated *filterapi.Config
+	rt.r.validateExtProcConfig = func(_ context.Context, cfg *filterapi.Config) error {
+		validated = cfg
+		return errors.New("failed to compile include regex")
+	}
+
+	err := rt.r.reload(t.Context())
+
+	require.EqualError(t, err, "the external processor would not load the configuration: failed to compile include regex")
+	require.NotNil(t, validated)
+	require.NotEmpty(t, validated.Backends)
+	rt.requireUnchanged(t)
+	require.False(t, rt.status(t).Success)
+}
+
+func Test_validateExtProcConfig(t *testing.T) {
+	newConfig := func() *filterapi.Config {
+		return &filterapi.Config{Backends: []filterapi.Backend{{
+			Name:   "default/openai/route/aigw-run/rule/0/ref/0",
+			Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1"},
+			Auth:   &filterapi.BackendAuth{APIKey: &filterapi.APIKeyAuth{Key: "unused"}},
+		}}}
+	}
+	require.NoError(t, validateExtProcConfig(t.Context(), newConfig()))
+
+	t.Run("rejected by the MCP proxy", func(t *testing.T) {
+		cfg := newConfig()
+		cfg.MCPConfig = &filterapi.MCPConfig{
+			BackendListenerAddr: "http://127.0.0.1:10088",
+			Routes: []filterapi.MCPRoute{{Name: "route1", Backends: []filterapi.MCPBackend{{
+				Name: "backend1", ToolSelector: &filterapi.MCPToolSelector{IncludeRegex: []string{"[invalid"}},
+			}}}},
+		}
+		require.ErrorContains(t, validateExtProcConfig(t.Context(), cfg), "failed to compile include regex")
+	})
+
+	t.Run("rejected by the external processor", func(t *testing.T) {
+		cfg := newConfig()
+		cfg.LLMRequestCosts = []filterapi.LLMRequestCost{{
+			MetadataKey: "cost", RouteName: "default/aigw-run", Type: filterapi.LLMRequestCostTypeCEL, CEL: "input_tokens +",
+		}}
+		require.ErrorContains(t, validateExtProcConfig(t.Context(), cfg), "cannot create runtime filter config")
+	})
 }
