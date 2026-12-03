@@ -138,6 +138,12 @@ func (r *reloader) apply(ctx context.Context) error {
 		if restoreErr != nil {
 			return fmt.Errorf("%w; restoring the running external processor configuration also failed: %w", cause, restoreErr)
 		}
+		// The external processor may have loaded the new configuration already; it loads the running one again
+		// only on its next watch tick.
+		select {
+		case <-time.After(r.settleTime):
+		case <-ctx.Done():
+		}
 		return cause
 	}
 	if _, err = next.writeExtProcConfig(filterConfig); err != nil {

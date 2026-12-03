@@ -566,3 +566,24 @@ func Test_validateExtProcConfig(t *testing.T) {
 		require.ErrorContains(t, validateExtProcConfig(t.Context(), cfg), "cannot create runtime filter config")
 	})
 }
+
+// The external processor reloads its configuration only on its next watch tick, so a reload that puts the running
+// configuration back waits for that before Envoy and the extension server go on with the running configuration.
+func TestReloader_reload_waitsForTheExtProcAfterRestoring(t *testing.T) {
+	rt := newReloadTest(t)
+	require.NoError(t, rt.r.reload(t.Context()))
+	changed := strings.Replace(*rt.config.Load(), "metadataKey: llm_reasoning_token", "metadataKey: llm_reload_marker", 1)
+	rt.config.Store(&changed)
+	rt.r.settleTime = 200 * time.Millisecond
+	require.NoError(t, os.Remove(rt.r.egResourcesPath))
+	require.NoError(t, os.MkdirAll(filepath.Join(rt.r.egResourcesPath, "blocker"), 0o750))
+
+	var restoredAt time.Time
+	rt.r.setClient = func(client.Client) { restoredAt = time.Now() }
+	err := rt.r.reload(t.Context())
+	returnedAt := time.Now()
+
+	require.ErrorContains(t, err, "failed to write the Envoy Gateway resources: ")
+	require.NotContains(t, rt.extProcConfig(t), "llm_reload_marker")
+	require.GreaterOrEqual(t, returnedAt.Sub(restoredAt), rt.r.settleTime, "returned before the external processor could reload")
+}
