@@ -1870,6 +1870,88 @@ func TestOpenAIReqToGeminiGenerationConfig(t *testing.T) {
 			requestModel:         "gemini-3-pro",
 		},
 		{
+			name: "low reasoning effort on gemini-4-hydrogen maps to ThinkingLevelLow",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortLow,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelLow,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-hydrogen",
+		},
+		{
+			name: "medium reasoning effort on gemini-4-carbon maps to ThinkingLevelMedium",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortMedium,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelMedium,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-carbon",
+		},
+		{
+			name: "medium reasoning effort on gemini-4-neon maps to ThinkingLevelMedium",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortMedium,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelMedium,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-neon",
+		},
+		{
+			name: "high reasoning effort on gemini-4-hydrogen maps to ThinkingLevelHigh",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortHigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelHigh,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-hydrogen",
+		},
+		{
+			name: "reasoning effort on publisher-prefixed Gemini 4 model is forwarded",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortLow,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelLow,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "publishers/google/models/gemini-4-argon",
+		},
+		{
+			name: "none reasoning effort on Gemini 4 returns error because Gemini 4 has no minimal level",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortNone,
+			},
+			expectedErrMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+			requestModel:   "gemini-4-neon",
+		},
+		{
+			name: "reasoning effort is not forwarded to a Gemini 2.5 model whose name contains a 3",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortHigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{},
+			expectedResponseMode:     responseModeNone,
+			requestModel:             "gemini-2.5-flash-preview-03-25",
+		},
+		{
 			name: "reasoning effort unsupported value",
 			input: &openai.ChatCompletionRequest{
 				ReasoningEffort: "invalid_value",
@@ -3211,6 +3293,36 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
 		},
 		{
+			name:             "none effort on Gemini 4 returns error",
+			reasoningEffort:  "none",
+			model:            "gemini-4-hydrogen",
+			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+		},
+		{
+			name:             "medium effort on Gemini 4 maps to ThinkingLevelMedium",
+			reasoningEffort:  openai.ReasoningEffortMedium,
+			model:            "gemini-4-carbon",
+			expectedThinking: genai.ThinkingLevelMedium,
+		},
+		{
+			name:             "minimal effort on Flash maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-flash",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Flash-Lite Image maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3.1-flash-lite-image",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Pro returns error",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-pro",
+			expectedErrorMsg: "reasoning effort 'minimal' is only supported for Gemini Flash models",
+		},
+		{
 			name:             "low effort maps to ThinkingLevelLow",
 			reasoningEffort:  openai.ReasoningEffortLow,
 			model:            "gemini-3-flash",
@@ -3286,4 +3398,115 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGeminiVersionGates(t *testing.T) {
+	tests := []struct {
+		model     internalapi.RequestModel
+		available bool
+	}{
+		{model: "gemini-4-carbon", available: true},
+		{model: "gemini-4-argon", available: true},
+		{model: "gemini-4-neon", available: true},
+		{model: "gemini-4-hydrogen", available: true},
+		{model: "publishers/google/models/gemini-4-neon", available: true},
+		{model: "Gemini-4-Neon", available: true},
+		{model: "gemini-10-pro", available: true},
+		{model: "gemini-3-pro", available: true},
+		{model: "gemini-3-pro-preview", available: true},
+		{model: "gemini-3.1-pro-preview", available: true},
+		{model: "gemini-3.5-flash", available: true},
+		{model: "gemini-3.1-flash-lite-image", available: true},
+		{model: "gemini-2.5-flash", available: false},
+		{model: "gemini-2.5-flash-preview-03-25", available: false},
+		{model: "gemini-2.0-flash-001", available: false},
+		{model: "gemini-1.5-pro-003", available: false},
+		{model: "gemini-embedding-exp-03-07", available: false},
+		{model: "gemini-pro", available: false},
+		{model: "gemini-flash", available: false},
+		{model: "gemini-robotics-er-2-preview", available: false},
+		{model: "claude-3-opus", available: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			assert.Equal(t, tc.available, reasoningEffortAvailable(tc.model), "reasoningEffortAvailable")
+			assert.Equal(t, tc.available, mediaResolutionAvailable(tc.model), "mediaResolutionAvailable")
+		})
+	}
+}
+
+func TestUserMsgToGeminiPartsMediaResolutionByModelVersion(t *testing.T) {
+	msg := openai.ChatCompletionUserMessageParam{
+		Role: openai.ChatMessageRoleUser,
+		Content: openai.StringOrUserRoleContentUnion{
+			Value: []openai.ChatCompletionContentPartUserUnionParam{
+				{
+					OfImageURL: &openai.ChatCompletionContentPartImageParam{
+						Type: openai.ChatCompletionContentPartImageTypeImageURL,
+						ImageURL: openai.ChatCompletionContentPartImageImageURLParam{
+							URL:    "https://example.com/image.jpg",
+							Detail: openai.ChatCompletionContentPartImageImageURLDetailHigh,
+						},
+					},
+				},
+			},
+		},
+	}
+	tests := []struct {
+		model    internalapi.RequestModel
+		expected *genai.PartMediaResolution
+	}{
+		{model: "gemini-4-neon", expected: &genai.PartMediaResolution{Level: genai.PartMediaResolutionLevelMediaResolutionHigh}},
+		{model: "gemini-2.5-flash-preview-03-25", expected: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			parts, err := userMsgToGeminiParts(msg, tc.model)
+			require.NoError(t, err)
+			require.Len(t, parts, 1)
+			assert.Equal(t, tc.expected, parts[0].MediaResolution)
+		})
+	}
+}
+
+func TestBuildGCPGeminiPathSuffix(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		queryParams []string
+		want        string
+		wantErr     bool
+	}{
+		{name: "publisher model", model: "gemini-3.5-flash", want: "publishers/google/models/gemini-3.5-flash:generateContent"},
+		{name: "publisher model with query params", model: "gemini-3.5-flash", queryParams: []string{"alt=sse"}, want: "publishers/google/models/gemini-3.5-flash:generateContent?alt=sse"},
+		{name: "endpoint resource", model: "endpoints/1234567890", want: "endpoints/1234567890:generateContent"},
+		{name: "endpoint resource with query params", model: "endpoints/1234567890", queryParams: []string{"alt=sse"}, want: "endpoints/1234567890:generateContent?alt=sse"},
+		{name: "missing endpoint ID", model: "endpoints/", wantErr: true},
+		{name: "endpoint ID is escaped as one path segment", model: "endpoints/1234/../../publishers/google/models/x:predict?a=b#", want: "endpoints/1234%2F..%2F..%2Fpublishers%2Fgoogle%2Fmodels%2Fx%3Apredict%3Fa=b%23:generateContent"},
+		{name: "dot endpoint ID", model: "endpoints/.", wantErr: true},
+		{name: "dot-dot endpoint ID", model: "endpoints/..", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildGCPGeminiPathSuffix(tc.model, gcpMethodGenerateContent, tc.queryParams...)
+			if tc.wantErr {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestGCPEndpointFeatureModel pins the request features enabled for an endpoint resource, so that tightening a
+// model-name check does not silently drop them again.
+func TestGCPEndpointFeatureModel(t *testing.T) {
+	require.Equal(t, "gemini-3.5-flash", gcpFeatureModel("gemini-3.5-flash"))
+	model := gcpFeatureModel("endpoints/1234567890")
+	require.Equal(t, gcpEndpointFeatureModel, model)
+	require.True(t, reasoningEffortAvailable(model))
+	require.True(t, mediaResolutionAvailable(model))
+	require.True(t, isGeminiFlashModel(model))
+	require.True(t, supportsMediumThinkingLevel(model))
 }

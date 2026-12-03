@@ -7,6 +7,8 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"slices"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -21,6 +23,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -920,12 +923,26 @@ func TestMCPRouteController_ensureMCPBackendRefHTTPFilter(t *testing.T) {
 	ctrlr := NewMCPRouteController(c, kubeClient, logr.Discard(), eventCh.Ch)
 
 	mcpRoute := &aigv1b1.MCPRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default", UID: "test-route-uid"},
 	}
 	err := c.Create(t.Context(), mcpRoute)
 	require.NoError(t, err)
 
 	filterName := mcpBackendRefFilterName(mcpRoute, "some-name")
+
+	// ownedSecret returns a Secret controlled by the given MCPRoute.
+	ownedSecret := func(name string, owner *aigv1b1.MCPRoute) *corev1.Secret {
+		return &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{
+				Name: name, Namespace: "default",
+				OwnerReferences: []metav1.OwnerReference{{
+					APIVersion: aigv1b1.SchemeGroupVersion.String(), Kind: "MCPRoute",
+					Name: owner.Name, UID: owner.UID, Controller: ptr.To(true),
+				}},
+			},
+			Data: map[string][]byte{egv1a1.InjectedCredentialKey: []byte("managed")},
+		}
+	}
 
 	t.Run("without credential injection", func(t *testing.T) {
 		err = ctrlr.ensureMCPBackendRefHTTPFilter(t.Context(), filterName, mcpRoute, "", nil, true)
@@ -983,10 +1000,7 @@ func TestMCPRouteController_ensureMCPBackendRefHTTPFilter(t *testing.T) {
 
 	t.Run("deletes stale secret when transitioning away from credential injection", func(t *testing.T) {
 		staleRefName := "stale-managed-ref"
-		_, createErr := kubeClient.CoreV1().Secrets("default").Create(t.Context(), &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: staleRefName, Namespace: "default"},
-			Data:       map[string][]byte{egv1a1.InjectedCredentialKey: []byte("stale")},
-		}, metav1.CreateOptions{})
+		_, createErr := kubeClient.CoreV1().Secrets("default").Create(t.Context(), ownedSecret(staleRefName, mcpRoute), metav1.CreateOptions{})
 		require.NoError(t, createErr)
 
 		authorizationHeader := "Authorization"
@@ -1003,10 +1017,7 @@ func TestMCPRouteController_ensureMCPBackendRefHTTPFilter(t *testing.T) {
 	t.Run("deletes old secret when rotating credential injection secret", func(t *testing.T) {
 		oldRefName := "old-managed-ref"
 		newRefName := "new-managed-ref"
-		_, createErr := kubeClient.CoreV1().Secrets("default").Create(t.Context(), &corev1.Secret{
-			ObjectMeta: metav1.ObjectMeta{Name: oldRefName, Namespace: "default"},
-			Data:       map[string][]byte{egv1a1.InjectedCredentialKey: []byte("old")},
-		}, metav1.CreateOptions{})
+		_, createErr := kubeClient.CoreV1().Secrets("default").Create(t.Context(), ownedSecret(oldRefName, mcpRoute), metav1.CreateOptions{})
 		require.NoError(t, createErr)
 
 		customHeader := "X-Custom-Key"
@@ -1019,6 +1030,112 @@ func TestMCPRouteController_ensureMCPBackendRefHTTPFilter(t *testing.T) {
 		_, getErr := kubeClient.CoreV1().Secrets("default").Get(t.Context(), oldRefName, metav1.GetOptions{})
 		require.True(t, apierrors.IsNotFound(getErr), "expected old credential secret to be deleted")
 	})
+
+	// The secret name in the existing filter is user-editable, so the controller must
+	// never delete a Secret it does not control.
+	t.Run("does not delete secrets not controlled by the MCPRoute", func(t *testing.T) {
+		otherRoute := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "other-route", Namespace: "default", UID: "other-route-uid"}}
+		for _, tc := range []struct {
+			name   string
+			secret *corev1.Secret
+		}{
+			{
+				name: "unowned secret",
+				secret: &corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{Name: "victim-unowned", Namespace: "default"},
+					Data:       map[string][]byte{"tls.key": []byte("do-not-delete")},
+				},
+			},
+			{name: "secret controlled by another MCPRoute", secret: ownedSecret("victim-other-route", otherRoute)},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				_, createErr := kubeClient.CoreV1().Secrets("default").Create(t.Context(), tc.secret, metav1.CreateOptions{})
+				require.NoError(t, createErr)
+
+				for _, desired := range []string{"", "managed-ref-desired"} {
+					// Simulate a user editing the controller-owned filter to point at the victim Secret.
+					var httpFilter egv1a1.HTTPRouteFilter
+					require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: filterName}, &httpFilter))
+					httpFilter.Spec.CredentialInjection = &egv1a1.HTTPCredentialInjectionFilter{
+						Credential: egv1a1.InjectedCredential{
+							ValueRef: gwapiv1.SecretObjectReference{Name: gwapiv1.ObjectName(tc.secret.Name)},
+						},
+					}
+					require.NoError(t, c.Update(t.Context(), &httpFilter))
+
+					header := "Authorization"
+					require.NoError(t, ctrlr.ensureMCPBackendRefHTTPFilter(t.Context(), filterName, mcpRoute, desired, &header, true))
+
+					_, getErr := kubeClient.CoreV1().Secrets("default").Get(t.Context(), tc.secret.Name, metav1.GetOptions{})
+					require.NoError(t, getErr, "secret not controlled by the MCPRoute must not be deleted")
+
+					// The filter is still reconciled back to the desired state.
+					require.NoError(t, c.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: filterName}, &httpFilter))
+					if desired == "" {
+						require.Nil(t, httpFilter.Spec.CredentialInjection)
+					} else {
+						require.Equal(t, gwapiv1.ObjectName(desired), httpFilter.Spec.CredentialInjection.Credential.ValueRef.Name)
+					}
+				}
+			})
+		}
+	})
+}
+
+func TestMCPRouteController_deleteOwnedCredentialSecret(t *testing.T) {
+	mcpRoute := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: "default", UID: "route-uid"}}
+	ownerRef := func(uid types.UID) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{
+			APIVersion: aigv1b1.SchemeGroupVersion.String(), Kind: "MCPRoute",
+			Name: "route", UID: uid, Controller: ptr.To(true),
+		}}
+	}
+	tests := []struct {
+		name        string
+		secret      *corev1.Secret
+		wantDeleted bool
+	}{
+		{name: "missing secret", secret: nil},
+		{
+			name:        "controlled by the MCPRoute",
+			secret:      &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "default", OwnerReferences: ownerRef("route-uid")}},
+			wantDeleted: true,
+		},
+		{
+			name:   "no owner",
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "default"}},
+		},
+		{
+			name:   "same name different UID",
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "default", OwnerReferences: ownerRef("stale-uid")}},
+		},
+		{
+			name: "non-controller owner reference",
+			secret: &corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "s", Namespace: "default", OwnerReferences: []metav1.OwnerReference{{
+				APIVersion: aigv1b1.SchemeGroupVersion.String(), Kind: "MCPRoute", Name: "route", UID: "route-uid",
+			}}}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			kubeClient := fakekube.NewClientset()
+			if tc.secret != nil {
+				_, err := kubeClient.CoreV1().Secrets("default").Create(t.Context(), tc.secret, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			ctrlr := NewMCPRouteController(requireNewFakeClientWithIndexesForMCP(t), kubeClient, logr.Discard(),
+				internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+			require.NoError(t, ctrlr.deleteOwnedCredentialSecret(t.Context(), mcpRoute, "s"))
+
+			_, err := kubeClient.CoreV1().Secrets("default").Get(t.Context(), "s", metav1.GetOptions{})
+			switch {
+			case tc.secret == nil, tc.wantDeleted:
+				require.True(t, apierrors.IsNotFound(err), "expected secret to be absent, got: %v", err)
+			default:
+				require.NoError(t, err, "expected secret to be preserved")
+			}
+		})
+	}
 }
 
 func TestMCPRouteController_credentialHelpers(t *testing.T) {
@@ -1443,4 +1560,479 @@ func TestValidatePerBackendPrefixMode(t *testing.T) {
 			}
 		})
 	}
+}
+
+// TestMCPRouteController_Reconcile_SecurityPolicyBeforeHTTPRoute pins the order in which the controller
+// writes the objects of an MCPRoute with client authentication: the SecurityPolicy that enforces it,
+// and the OAuth metadata filters the main HTTPRoute references, before the main HTTPRoute. The data
+// plane trusts bearer tokens on the strength of that policy, so a route must never be reachable
+// without it: not when a later step of the reconcile fails, and not at all when the policy itself
+// cannot be written.
+func TestMCPRouteController_Reconcile_SecurityPolicyBeforeHTTPRoute(t *testing.T) {
+	server := setupOAuthTestServer()
+	defer server.Close()
+	oauth := func(issuer string, jwks *aigv1b1.JWKS) *aigv1b1.MCPRouteSecurityPolicy {
+		return &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{
+			Issuer:    issuer,
+			Audiences: []string{"test-audience"},
+			JWKS:      jwks,
+			ProtectedResourceMetadata: aigv1b1.ProtectedResourceMetadata{
+				Resource:        "https://api.example.com/mcp",
+				ScopesSupported: []string{"admin"},
+			},
+		}}
+	}
+	remoteJWKS := &aigv1b1.JWKS{RemoteJWKS: &egv1a1.RemoteJWKS{URI: server.URL + "/.well-known/jwks.json"}}
+	backend := func(name string, secretName string) aigv1b1.MCPRouteBackendRef {
+		ref := aigv1b1.MCPRouteBackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{Name: gwapiv1.ObjectName(name), Namespace: ptr.To(gwapiv1.Namespace("default"))}}
+		if secretName != "" {
+			ref.SecurityPolicy = &aigv1b1.MCPBackendSecurityPolicy{APIKey: &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: gwapiv1.ObjectName(secretName)}}}
+		}
+		return ref
+	}
+	newRoute := func(policy *aigv1b1.MCPRouteSecurityPolicy, backends ...aigv1b1.MCPRouteBackendRef) *aigv1b1.MCPRoute {
+		return &aigv1b1.MCPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: "default"},
+			Spec:       aigv1b1.MCPRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: "gw"}}, BackendRefs: backends, SecurityPolicy: policy},
+		}
+	}
+	const (
+		securityPolicyName = internalapi.MCPGeneratedResourceCommonPrefix + "route-a"
+		mainHTTPRouteName  = internalapi.MCPMainHTTPRoutePrefix + "route-a"
+	)
+	// reconcileOnce reconciles route once and returns the number of Gateway sync events sent and the error.
+	reconcileOnce := func(t *testing.T, c client.Client, route *aigv1b1.MCPRoute) (int, error) {
+		t.Helper()
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		require.NoError(t, c.Create(t.Context(), route))
+		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), eventCh.Ch)
+		_, err := ctrlr.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+		return len(eventCh.Ch), err
+	}
+	requireExists := func(t *testing.T, c client.Client, obj client.Object, name string, exists bool) {
+		t.Helper()
+		err := c.Get(t.Context(), client.ObjectKey{Name: name, Namespace: "default"}, obj)
+		if exists {
+			require.NoErrorf(t, err, "%T %s must exist", obj, name)
+		} else {
+			require.Truef(t, apierrors.IsNotFound(err), "%T %s must not exist: %v", obj, name, err)
+		}
+	}
+
+	t.Run("policy and OAuth filters are created before the main HTTPRoute", func(t *testing.T) {
+		var created []string
+		builder := fake.NewClientBuilder().WithScheme(Scheme).
+			WithStatusSubresource(&aigv1b1.MCPRoute{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					switch obj.(type) {
+					case *egv1a1.SecurityPolicy:
+						created = append(created, "SecurityPolicy/"+obj.GetName())
+					case *egv1a1.HTTPRouteFilter:
+						created = append(created, "HTTPRouteFilter/"+obj.GetName())
+					case *egv1a1.BackendTrafficPolicy:
+						created = append(created, "BackendTrafficPolicy/"+obj.GetName())
+					case *gwapiv1.HTTPRoute:
+						created = append(created, "HTTPRoute/"+obj.GetName())
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+		require.NoError(t, ApplyIndexing(t.Context(), func(_ context.Context, obj client.Object, field string, extractValue client.IndexerFunc) error {
+			builder = builder.WithIndex(obj, field, extractValue)
+			return nil
+		}))
+		c := builder.Build()
+		gatewaySyncs, err := reconcileOnce(t, c, newRoute(oauth(server.URL, remoteJWKS), backend("svc-ok", "")))
+		require.NoError(t, err)
+		require.Equal(t, 1, gatewaySyncs)
+
+		mainRoute := slices.Index(created, "HTTPRoute/"+mainHTTPRouteName)
+		require.GreaterOrEqual(t, mainRoute, 0, "created: %v", created)
+		for _, before := range []string{
+			"SecurityPolicy/" + securityPolicyName,
+			"BackendTrafficPolicy/" + oauthProtectedResourceMetadataName("route-a"),
+			"HTTPRouteFilter/" + oauthAuthServerMetadataFilterName("route-a"),
+		} {
+			i := slices.Index(created, before)
+			require.GreaterOrEqual(t, i, 0, "%s was not created; created: %v", before, created)
+			require.Less(t, i, mainRoute, "%s must be created before the main HTTPRoute; created: %v", before, created)
+		}
+	})
+
+	t.Run("apiKeyAuth and extAuth policies are created before the main HTTPRoute", func(t *testing.T) {
+		// The SecurityPolicy carries every kind of client authentication the route declares, not only OAuth, so
+		// the order must hold for apiKeyAuth and extAuth as well, and a failing backend must leave those routes
+		// protected too.
+		for name, policy := range map[string]*aigv1b1.MCPRouteSecurityPolicy{
+			"apiKeyAuth": {APIKeyAuth: &egv1a1.APIKeyAuth{
+				CredentialRefs: []gwapiv1.SecretObjectReference{{Name: "client-keys"}},
+				ExtractFrom:    []*egv1a1.ExtractFrom{{Headers: []string{"x-api-key"}}},
+			}},
+			"extAuth": {ExtAuth: &egv1a1.ExtAuth{GRPC: &egv1a1.GRPCExtAuthService{BackendCluster: egv1a1.BackendCluster{
+				BackendRefs: []egv1a1.BackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "authz", Port: ptr.To(gwapiv1.PortNumber(1073))}}},
+			}}}},
+		} {
+			t.Run(name, func(t *testing.T) {
+				var created []string
+				builder := fake.NewClientBuilder().WithScheme(Scheme).
+					WithStatusSubresource(&aigv1b1.MCPRoute{}).
+					WithInterceptorFuncs(interceptor.Funcs{
+						Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+							switch obj.(type) {
+							case *egv1a1.SecurityPolicy:
+								created = append(created, "SecurityPolicy/"+obj.GetName())
+							case *gwapiv1.HTTPRoute:
+								created = append(created, "HTTPRoute/"+obj.GetName())
+							}
+							return c.Create(ctx, obj, opts...)
+						},
+					})
+				require.NoError(t, ApplyIndexing(t.Context(), func(_ context.Context, obj client.Object, field string, extractValue client.IndexerFunc) error {
+					builder = builder.WithIndex(obj, field, extractValue)
+					return nil
+				}))
+				c := builder.Build()
+				// The second backend's Secret is missing, so the reconcile fails in the per-backend step.
+				_, err := reconcileOnce(t, c, newRoute(policy, backend("svc-ok", ""), backend("svc-broken", "missing")))
+				require.ErrorContains(t, err, `secrets "missing" not found`)
+				requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+				policyIdx := slices.Index(created, "SecurityPolicy/"+securityPolicyName)
+				mainRoute := slices.Index(created, "HTTPRoute/"+mainHTTPRouteName)
+				require.GreaterOrEqual(t, policyIdx, 0, "created: %v", created)
+				require.GreaterOrEqual(t, mainRoute, 0, "created: %v", created)
+				require.Less(t, policyIdx, mainRoute, "the SecurityPolicy must be created before the main HTTPRoute; created: %v", created)
+			})
+		}
+	})
+
+	t.Run("removed policy is published even when a later step fails", func(t *testing.T) {
+		// An edit drops the route's authentication and, in the same edit, adds a backend that fails: the
+		// SecurityPolicy is deleted first, so the Gateways must be synced although the per-backend step
+		// fails, or the proxy would keep the old VerifiedJWT=true view of the route.
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		route := newRoute(oauth(server.URL, remoteJWKS), backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		require.NoError(t, c.Create(t.Context(), route))
+		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), eventCh.Ch)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := ctrlr.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		var policy egv1a1.SecurityPolicy
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: securityPolicyName, Namespace: "default"}, &policy))
+		for len(eventCh.Ch) > 0 {
+			<-eventCh.Ch
+		}
+
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, route))
+		route.Spec.SecurityPolicy = nil
+		route.Spec.BackendRefs = append(route.Spec.BackendRefs, backend("svc-broken", "missing-secret"))
+		require.NoError(t, c.Update(t.Context(), route))
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, `secrets "missing-secret" not found`)
+		require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: securityPolicyName, Namespace: "default"}, &policy)), "the policy is gone")
+		require.Len(t, eventCh.Ch, 1, "the Gateways must be synced so the proxy stops trusting JWT claims")
+	})
+
+	t.Run("failing backend leaves the route protected", func(t *testing.T) {
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		gatewaySyncs, err := reconcileOnce(t, c, newRoute(oauth(server.URL, remoteJWKS), backend("svc-ok", ""), backend("svc-broken", "missing-secret")))
+		require.ErrorContains(t, err, `secrets "missing-secret" not found`)
+		// The policy reflects the spec, so what the proxy is told about the route must follow it too.
+		require.Equal(t, 1, gatewaySyncs, "the Gateways must be synced although a later step failed")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mcpPerBackendRefHTTPRouteName("route-a", "svc-ok"), true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mcpPerBackendRefHTTPRouteName("route-a", "svc-broken"), false)
+	})
+
+	t.Run("failing JWKS discovery leaves the route unreachable", func(t *testing.T) {
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		// No jwks: the controller discovers it from the issuer's metadata, which nothing serves here.
+		gatewaySyncs, err := reconcileOnce(t, c, newRoute(oauth("http://127.0.0.1:1", nil), backend("svc-ok", "")))
+		require.ErrorContains(t, err, "failed to auto-discover JWKS URI")
+		require.Zero(t, gatewaySyncs, "nothing changed for the proxy: the policy was not written")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, false)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+		var current aigv1b1.MCPRoute
+		require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: "route-a", Namespace: "default"}, &current))
+		require.Len(t, current.Status.Conditions, 1)
+		require.Equal(t, aigv1b1.ConditionTypeNotAccepted, current.Status.Conditions[0].Type)
+	})
+
+	t.Run("an open route that gains authentication with a failing policy write loses its HTTPRoute", func(t *testing.T) {
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		route := newRoute(nil, backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), eventCh.Ch)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := ctrlr.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+		require.Len(t, eventCh.Ch, 1)
+
+		// The edit adds oauth without jwks; discovery from the unreachable issuer fails before the policy is written.
+		var current aigv1b1.MCPRoute
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, &current))
+		current.Spec.SecurityPolicy = oauth("http://127.0.0.1:1", nil)
+		require.NoError(t, c.Update(t.Context(), &current))
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, "failed to auto-discover JWKS URI")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, false)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+		require.Len(t, eventCh.Ch, 1, "nothing changed for the proxy: the policy was not written")
+	})
+
+	t.Run("a route whose unchanged policy cannot be rewritten keeps it and its HTTPRoute", func(t *testing.T) {
+		// JWKS discovery fails transiently while the spec is unchanged: the existing policy still enforces exactly
+		// what the spec declares, so the route keeps serving instead of going down with the authorization server.
+		discovery := setupOAuthTestServer()
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		route := newRoute(oauth(discovery.URL, nil), backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := ctrlr.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+
+		discovery.Close()
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, "failed to auto-discover JWKS URI")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+
+		// An edit the failing rewrite cannot apply leaves the policy enforcing the previous spec. Here a header newly
+		// mapped from a verified claim would be taken from the client as is, so the route must not keep serving.
+		var current aigv1b1.MCPRoute
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, &current))
+		current.Spec.SecurityPolicy.OAuth.ClaimToHeaders = []egv1a1.ClaimToHeader{{Claim: "tenant", Header: "x-tenant"}}
+		require.NoError(t, c.Update(t.Context(), &current))
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, "failed to auto-discover JWKS URI")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+	})
+
+	t.Run("an open route that gains oauth in an edit failing validation loses its HTTPRoute", func(t *testing.T) {
+		// Validation runs before the policy step, so no policy is written; the Gateway would still publish the
+		// edited spec (VerifiedJWT and the new rules) to the MCP proxy, which would then trust a forged token.
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		route := newRoute(nil, backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := ctrlr.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+
+		var current aigv1b1.MCPRoute
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, &current))
+		current.Spec.SecurityPolicy = oauth(server.URL, remoteJWKS)
+		current.Spec.SecurityPolicy.Authorization = &aigv1b1.MCPRouteAuthorization{DefaultAction: ptr.To(egv1a1.AuthorizationActionDeny)}
+		// prefixMode Never without toolSelector.include fails validatePerBackendPrefixMode.
+		current.Spec.BackendRefs[0].PrefixMode = ptr.To(aigv1b1.MCPRoutePrefixModeNever)
+		require.NoError(t, c.Update(t.Context(), &current))
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, "prefixMode Never")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, false)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+	})
+
+	// denyingClient fails the creation of the objects deny selects, the way an admission policy would.
+	denyingClient := func(t *testing.T, deny func(obj client.Object) bool, msg string) client.Client {
+		t.Helper()
+		builder := fake.NewClientBuilder().WithScheme(Scheme).
+			WithStatusSubresource(&aigv1b1.MCPRoute{}).
+			WithInterceptorFuncs(interceptor.Funcs{
+				Create: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+					if deny(obj) {
+						return errors.New(msg)
+					}
+					return c.Create(ctx, obj, opts...)
+				},
+			})
+		require.NoError(t, ApplyIndexing(t.Context(), func(_ context.Context, obj client.Object, field string, extractValue client.IndexerFunc) error {
+			builder = builder.WithIndex(obj, field, extractValue)
+			return nil
+		}))
+		return builder.Build()
+	}
+
+	t.Run("failing OAuth metadata step after the policy write still syncs the Gateways", func(t *testing.T) {
+		// The SecurityPolicy is written before the OAuth metadata resources of the same step. When one of
+		// those fails, Envoy already enforces the new policy, so the proxy's view of the route must follow.
+		c := denyingClient(t, func(obj client.Object) bool {
+			_, isFilter := obj.(*egv1a1.HTTPRouteFilter)
+			return isFilter && obj.GetName() == oauthAuthServerMetadataFilterName("route-a")
+		}, "admission denied the metadata filter")
+		gatewaySyncs, err := reconcileOnce(t, c, newRoute(oauth(server.URL, remoteJWKS), backend("svc-ok", "")))
+		require.ErrorContains(t, err, "admission denied the metadata filter")
+		require.Equal(t, 1, gatewaySyncs, "the policy was written, so the Gateways must be synced")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+	})
+
+	t.Run("failing policy write syncs nothing", func(t *testing.T) {
+		c := denyingClient(t, func(obj client.Object) bool {
+			_, isPolicy := obj.(*egv1a1.SecurityPolicy)
+			return isPolicy
+		}, "admission denied the policy")
+		gatewaySyncs, err := reconcileOnce(t, c, newRoute(oauth(server.URL, remoteJWKS), backend("svc-ok", "")))
+		require.ErrorContains(t, err, "admission denied the policy")
+		require.Zero(t, gatewaySyncs, "Envoy's authentication for the route did not change")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, false)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+	})
+	t.Run("a route that gains oauth over an apiKeyAuth-only policy that cannot be rewritten loses its HTTPRoute", func(t *testing.T) {
+		// The existing policy enforces the API key but has no JWT provider, so it does not enforce what the spec now
+		// declares. The proxy is told VerifiedJWT=true from the spec by any Gateway reconcile, so serving the route
+		// with the old policy would let an API key holder forge the JWT claims the authorization rules check.
+		apiKeyAuth := &egv1a1.APIKeyAuth{
+			CredentialRefs: []gwapiv1.SecretObjectReference{{Name: "client-keys"}},
+			ExtractFrom:    []*egv1a1.ExtractFrom{{Headers: []string{"x-api-key"}}},
+		}
+		c := requireNewFakeClientWithIndexesForMCP(t)
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+		route := newRoute(&aigv1b1.MCPRouteSecurityPolicy{APIKeyAuth: apiKeyAuth}, backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		ctrlr := NewMCPRouteController(c, fakekube.NewClientset(), logr.Discard(), internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := ctrlr.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, true)
+
+		var current aigv1b1.MCPRoute
+		require.NoError(t, c.Get(t.Context(), req.NamespacedName, &current))
+		current.Spec.SecurityPolicy = oauth("http://127.0.0.1:1", nil)
+		current.Spec.SecurityPolicy.APIKeyAuth = apiKeyAuth
+		current.Spec.SecurityPolicy.Authorization = &aigv1b1.MCPRouteAuthorization{DefaultAction: ptr.To(egv1a1.AuthorizationActionDeny)}
+		require.NoError(t, c.Update(t.Context(), &current))
+		_, err = ctrlr.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, "failed to auto-discover JWKS URI")
+		requireExists(t, c, &egv1a1.SecurityPolicy{}, securityPolicyName, true)
+		requireExists(t, c, &gwapiv1.HTTPRoute{}, mainHTTPRouteName, false)
+	})
+}
+
+func TestMCPRouteController_removeUnprotectedMainHTTPRoute(t *testing.T) {
+	const (
+		routeName         = "route-a"
+		mainHTTPRouteName = internalapi.MCPMainHTTPRoutePrefix + routeName
+		policyName        = internalapi.MCPGeneratedResourceCommonPrefix + routeName
+	)
+	apiKeyAuth := &egv1a1.APIKeyAuth{ExtractFrom: []*egv1a1.ExtractFrom{{Headers: []string{"x-api-key"}}}}
+	route := &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: routeName, Namespace: "default"},
+		Spec:       aigv1b1.MCPRouteSpec{SecurityPolicy: &aigv1b1.MCPRouteSecurityPolicy{APIKeyAuth: apiKeyAuth}},
+	}
+	policy := &egv1a1.SecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: policyName, Namespace: "default"},
+		Spec: egv1a1.SecurityPolicySpec{
+			PolicyTargetReferences: egv1a1.PolicyTargetReferences{TargetRefs: []gwapiv1.LocalPolicyTargetReferenceWithSectionName{{
+				LocalPolicyTargetReference: gwapiv1.LocalPolicyTargetReference{Group: "gateway.networking.k8s.io", Kind: "HTTPRoute", Name: mainHTTPRouteName},
+			}}},
+			APIKeyAuth: apiKeyAuth,
+		},
+	}
+	mainRouteExists := func(t *testing.T, c client.Client) bool {
+		err := c.Get(t.Context(), client.ObjectKey{Name: mainHTTPRouteName, Namespace: "default"}, &gwapiv1.HTTPRoute{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+
+	for _, tc := range []struct {
+		name      string
+		declared  *aigv1b1.MCPRouteSecurityPolicy
+		policy    *egv1a1.SecurityPolicy
+		getErr    error
+		wantRoute bool
+	}{
+		{name: "no client authentication declared", declared: nil, wantRoute: true},
+		{name: "no policy", declared: route.Spec.SecurityPolicy, wantRoute: false},
+		{name: "policy enforcing the spec", declared: route.Spec.SecurityPolicy, policy: policy, wantRoute: true},
+		{
+			name:     "policy missing a newly declared method",
+			declared: &aigv1b1.MCPRouteSecurityPolicy{APIKeyAuth: apiKeyAuth, OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://idp.example.com"}},
+			policy:   policy, wantRoute: false,
+		},
+		{name: "policy cannot be read", declared: route.Spec.SecurityPolicy, policy: policy, getErr: errors.New("simulated get failure"), wantRoute: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			objs := []client.Object{&gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: mainHTTPRouteName, Namespace: "default"}}}
+			if tc.policy != nil {
+				objs = append(objs, tc.policy.DeepCopy())
+			}
+			c := fake.NewClientBuilder().WithScheme(Scheme).WithObjects(objs...).WithInterceptorFuncs(interceptor.Funcs{
+				Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+					if _, ok := obj.(*egv1a1.SecurityPolicy); ok && tc.getErr != nil {
+						return tc.getErr
+					}
+					return cl.Get(ctx, key, obj, opts...)
+				},
+			}).Build()
+			ctrlr := NewMCPRouteController(c, nil, logr.Discard(), nil)
+			r := route.DeepCopy()
+			r.Spec.SecurityPolicy = tc.declared
+			require.NoError(t, ctrlr.removeUnprotectedMainHTTPRoute(t.Context(), r, mainHTTPRouteName))
+			require.Equal(t, tc.wantRoute, mainRouteExists(t, c))
+			// Running it again once the route is gone is not an error.
+			require.NoError(t, ctrlr.removeUnprotectedMainHTTPRoute(t.Context(), r, mainHTTPRouteName))
+		})
+	}
+}
+
+func TestSecurityPolicyEnforces(t *testing.T) {
+	const hr = "httproute"
+	full := &egv1a1.SecurityPolicy{Spec: egv1a1.SecurityPolicySpec{
+		PolicyTargetReferences: egv1a1.PolicyTargetReferences{TargetRefs: []gwapiv1.LocalPolicyTargetReferenceWithSectionName{{
+			LocalPolicyTargetReference: gwapiv1.LocalPolicyTargetReference{Kind: "HTTPRoute", Name: hr},
+		}}},
+		JWT:        &egv1a1.JWT{Providers: []egv1a1.JWTProvider{{Name: "p"}}},
+		APIKeyAuth: &egv1a1.APIKeyAuth{},
+		ExtAuth:    &egv1a1.ExtAuth{},
+	}}
+	all := &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{}, APIKeyAuth: &egv1a1.APIKeyAuth{}, ExtAuth: &egv1a1.ExtAuth{}}
+	require.True(t, securityPolicyEnforces(full, all, hr))
+	require.False(t, securityPolicyEnforces(full, all, "other-route"))
+
+	noJWT := full.DeepCopy()
+	noJWT.Spec.JWT = nil
+	require.False(t, securityPolicyEnforces(noJWT, all, hr))
+	require.True(t, securityPolicyEnforces(noJWT, &aigv1b1.MCPRouteSecurityPolicy{APIKeyAuth: &egv1a1.APIKeyAuth{}}, hr))
+	emptyJWT := full.DeepCopy()
+	emptyJWT.Spec.JWT = &egv1a1.JWT{}
+	require.False(t, securityPolicyEnforces(emptyJWT, all, hr))
+
+	noAPIKey := full.DeepCopy()
+	noAPIKey.Spec.APIKeyAuth = nil
+	require.False(t, securityPolicyEnforces(noAPIKey, all, hr))
+
+	noExtAuth := full.DeepCopy()
+	noExtAuth.Spec.ExtAuth = nil
+	require.False(t, securityPolicyEnforces(noExtAuth, all, hr))
+
+	deleting := full.DeepCopy()
+	deleting.DeletionTimestamp = ptr.To(metav1.Now())
+	require.False(t, securityPolicyEnforces(deleting, all, hr))
+
+	// A policy stamped with the hash of the spec it was generated from enforces only that spec.
+	stamped := full.DeepCopy()
+	stamped.Annotations = map[string]string{mcpRouteSecurityPolicyHashAnnotationKey: mcpRouteSecurityPolicyHash(all)}
+	require.True(t, securityPolicyEnforces(stamped, all, hr))
+	withAuthz := all.DeepCopy()
+	withAuthz.Authorization = &aigv1b1.MCPRouteAuthorization{DefaultAction: ptr.To(egv1a1.AuthorizationActionDeny)}
+	require.True(t, securityPolicyEnforces(stamped, withAuthz, hr), "authorization is enforced by the proxy, not the policy")
+	edited := all.DeepCopy()
+	edited.OAuth.ClaimToHeaders = []egv1a1.ClaimToHeader{{Claim: "tenant", Header: "x-tenant"}}
+	require.False(t, securityPolicyEnforces(stamped, edited, hr))
 }

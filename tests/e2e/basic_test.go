@@ -193,7 +193,7 @@ func Test_Examples_Basic(t *testing.T) {
 				)
 
 				stream := client.Messages.NewStreaming(ctx, anthropic.MessageNewParams{
-					Model:     anthropic.ModelClaudeSonnet4_5,
+					Model:     anthropic.ModelClaudeSonnet5_5,
 					MaxTokens: 1024,
 					Messages: []anthropic.MessageParam{
 						anthropic.NewUserMessage(anthropic.NewTextBlock("say hi.")),

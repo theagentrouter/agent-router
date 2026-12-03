@@ -7,7 +7,9 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -93,7 +95,25 @@ func (c *MCPRouteController) Reconcile(ctx context.Context, req reconcile.Reques
 
 // syncMCPRoute is the main logic for reconciling the MCPRoute resource.
 // This is decoupled from the Reconcile method to centralize the error handling and status updates.
-func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
+func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) (err error) {
+	mainHTTPRouteName := internalapi.MCPMainHTTPRoutePrefix + mcpRoute.Name
+
+	// policyApplied becomes true once the SecurityPolicy reflects the spec (see below). On any failing exit before
+	// that, including the validation and setup steps that precede the policy step, a route that declares client
+	// authentication must not keep a live HTTPRoute without a policy enforcing it: the Gateway's other reconcilers
+	// publish the spec-derived view of the route to the MCP proxy regardless of this failure (VerifiedJWT and the
+	// authorization rules in particular), so the route would be served trusting claims nothing verified. A route
+	// whose existing policy already enforces the current spec keeps it and its HTTPRoute.
+	var policyApplied bool
+	defer func() {
+		if err == nil || policyApplied || !mcpRoute.DeletionTimestamp.IsZero() {
+			return
+		}
+		if removeErr := c.removeUnprotectedMainHTTPRoute(ctx, mcpRoute, mainHTTPRouteName); removeErr != nil {
+			err = errors.Join(err, removeErr)
+		}
+	}()
+
 	// On deletion, propagate to the referenced Gateways and clean up the shared Backend if this
 	// is the last MCPRoute in the namespace.
 	onDelete, err := handleFinalizer(ctx, c.client, c.logger, mcpRoute, c.onMCPRouteDeleted)
@@ -122,9 +142,38 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 
 	c.logger.Info("Syncing MCPRoute", "namespace", mcpRoute.Namespace, "name", mcpRoute.Name)
 
-	// First, we create or update the main HTTPRoute that routes to the MCP proxy.
+	// The client authentication the route declares (securityPolicy.oauth, apiKeyAuth or extAuth) is
+	// enforced by an Envoy Gateway SecurityPolicy that targets the main HTTPRoute by name, so it can be
+	// written before that HTTPRoute exists. Writing it first keeps a route from being reachable without
+	// its authentication filter: not while a later step of this reconcile fails, not between the two
+	// writes, and not on an edit that adds authentication. The data plane trusts the bearer token's
+	// claims on the strength of this policy (see MCPRouteAuthorization.VerifiedJWT), so an HTTPRoute
+	// that is live without it is an authentication bypass, not a degraded route.
+	// The policy is written (or deleted) before the OAuth metadata resources that follow it inside this
+	// step, so policyApplied is true as soon as Envoy's authentication for the route reflects the spec,
+	// even when that later part of the step fails.
+	policyApplied, err = c.syncMCPRouteSecurityPolicy(ctx, mcpRoute, mainHTTPRouteName)
+	if policyApplied {
+		// From here on the SecurityPolicy reflects the spec, and what the MCP proxy is told about the route
+		// is derived from the spec as well (see mcpConfig, VerifiedJWT in particular). The two must not
+		// drift apart when a later step fails: after an edit that changes the policy, the proxy would
+		// otherwise keep the previous spec's view of the route (its VerifiedJWT flag and authorization
+		// rules) while Envoy already enforces the new one. So the Gateways are synced on every exit from
+		// this point, not only on success.
+		defer func() {
+			if gwErr := c.syncGateways(ctx, mcpRoute); gwErr != nil {
+				err = errors.Join(err, fmt.Errorf("failed to sync gw pods: %w", gwErr))
+			}
+		}()
+	}
+	if err != nil {
+		// When the policy was not written, the deferred removeUnprotectedMainHTTPRoute above takes the route down
+		// unless its existing policy already enforces the current spec.
+		return fmt.Errorf("failed to sync MCP route security policy: %w", err)
+	}
+
+	// Create or update the main HTTPRoute that routes to the MCP proxy.
 	// The main HTTPRoutes will not be "moved" into the MCP Backend listener in the extension server.
-	mainHTTPRouteName := internalapi.MCPMainHTTPRoutePrefix + mcpRoute.Name
 	mainHTTPRoute, existing, err := c.getOrNewHTTPRouteRoute(ctx, mcpRoute, mainHTTPRouteName)
 	if err != nil {
 		return fmt.Errorf("failed to get or create HTTPRoute: %w", err)
@@ -169,16 +218,6 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 
 	if err = c.deleteOrphanedPerBackendResources(ctx, mcpRoute, existingPerBackendRoutes); err != nil {
 		return fmt.Errorf("failed to delete orphaned per-backend resources: %w", err)
-	}
-
-	// Reconciles MCPRouteSecurityPolicy and creates/updates its associated envoy gateway resources.
-	if err = c.syncMCPRouteSecurityPolicy(ctx, mcpRoute, mainHTTPRouteName); err != nil {
-		return fmt.Errorf("failed to sync MCP route security policy: %w", err)
-	}
-
-	err = c.syncGateways(ctx, mcpRoute)
-	if err != nil {
-		return fmt.Errorf("failed to sync gw pods: %w", err)
 	}
 	return nil
 }
@@ -278,18 +317,81 @@ func (c *MCPRouteController) deleteOrphanedPerBackendResources(ctx context.Conte
 			return fmt.Errorf("failed to delete orphaned HTTPRouteFilter %s: %w", filterName, err)
 		}
 
-		// Credential secrets are only created for backends with secretRef-based API keys, but we
-		// unconditionally attempt the delete to avoid an extra GET call.
+		// Credential secrets are only created for backends with secretRef-based API keys. Only
+		// delete the Secret if it is controlled by this MCPRoute.
 		credSecretName := internalapi.MCPPerBackendCredentialSecretPrefix + strings.TrimPrefix(name, internalapi.MCPPerBackendRefHTTPRoutePrefix)
-		if err := c.kube.CoreV1().Secrets(mcpRoute.Namespace).Delete(ctx, credSecretName, metav1.DeleteOptions{}); err != nil {
-			if !apierrors.IsNotFound(err) {
-				return fmt.Errorf("failed to delete orphaned credential secret %s: %w", credSecretName, err)
-			}
-		} else {
-			c.logger.Info("Deleted orphaned credential secret", "namespace", mcpRoute.Namespace, "name", credSecretName)
+		if err := c.deleteOwnedCredentialSecret(ctx, mcpRoute, credSecretName); err != nil {
+			return fmt.Errorf("failed to delete orphaned credential secret %s: %w", credSecretName, err)
 		}
 	}
 	return nil
+}
+
+// removeUnprotectedMainHTTPRoute deletes the main HTTPRoute of an MCPRoute that declares client authentication when
+// no SecurityPolicy enforcing that authentication exists for it, so that a failed policy write never leaves the route
+// reachable without the authentication it declares. It does nothing for a route without client authentication, for a
+// route whose existing SecurityPolicy already enforces every authentication method the spec declares (the previous
+// authentication still holds until the policy can be rewritten), and when the HTTPRoute is already gone.
+//
+// An existing policy that does not cover the spec is not enough: the MCP proxy's view of the route is derived from the
+// spec (see MCPRouteAuthorization.VerifiedJWT), so a route that gains oauth in an edit whose policy write fails would
+// otherwise be served with an apiKeyAuth- or extAuth-only policy while the proxy trusts unverified bearer token claims.
+// When the policy cannot be read, the route is not served either, since it cannot be shown to be protected.
+func (c *MCPRouteController) removeUnprotectedMainHTTPRoute(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, mainHTTPRouteName string) error {
+	sp := mcpRoute.Spec.SecurityPolicy
+	if sp == nil || (sp.OAuth == nil && sp.APIKeyAuth == nil && sp.ExtAuth == nil) {
+		return nil
+	}
+	var policy egv1a1.SecurityPolicy
+	err := c.client.Get(ctx, client.ObjectKey{Name: internalapi.MCPGeneratedResourceCommonPrefix + mcpRoute.Name, Namespace: mcpRoute.Namespace}, &policy)
+	if err == nil && securityPolicyEnforces(&policy, sp, mainHTTPRouteName) {
+		return nil
+	}
+	if err != nil && !apierrors.IsNotFound(err) {
+		c.logger.Error(err, "failed to get SecurityPolicy, not serving the MCPRoute until it can be verified",
+			"namespace", mcpRoute.Namespace, "name", mcpRoute.Name)
+	}
+	route := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: mainHTTPRouteName, Namespace: mcpRoute.Namespace}}
+	if err := c.client.Delete(ctx, route); err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return fmt.Errorf("failed to delete the main HTTPRoute %s: %w", mainHTTPRouteName, err)
+	}
+	c.logger.Info("Deleted the main HTTPRoute of an MCPRoute whose SecurityPolicy could not be written", "namespace", mcpRoute.Namespace, "name", mainHTTPRouteName)
+	return nil
+}
+
+// securityPolicyEnforces reports whether the generated SecurityPolicy targets the main HTTPRoute, is not being deleted,
+// and configures every client authentication method the MCPRoute spec declares.
+func securityPolicyEnforces(policy *egv1a1.SecurityPolicy, declared *aigv1b1.MCPRouteSecurityPolicy, mainHTTPRouteName string) bool {
+	if !policy.DeletionTimestamp.IsZero() {
+		return false
+	}
+	if !slices.ContainsFunc(policy.Spec.TargetRefs, func(ref gwapiv1.LocalPolicyTargetReferenceWithSectionName) bool {
+		return ref.Kind == "HTTPRoute" && string(ref.Name) == mainHTTPRouteName
+	}) {
+		return false
+	}
+	if declared.OAuth != nil && (policy.Spec.JWT == nil || len(policy.Spec.JWT.Providers) == 0) {
+		return false
+	}
+	if declared.APIKeyAuth != nil && policy.Spec.APIKeyAuth == nil {
+		return false
+	}
+	if declared.ExtAuth != nil && policy.Spec.ExtAuth == nil {
+		return false
+	}
+	// Each method being present is not enough: an edit that changes how one is enforced (oauth.claimToHeaders,
+	// issuer, audiences, API key credentials, the ext auth service...) and whose policy write failed leaves a policy
+	// enforcing the previous spec while the MCP proxy follows the new one. For example, a header newly mapped from
+	// a verified claim and forwarded to a backend would be taken from the client as is. The policy carries a hash of
+	// the spec it was generated from; when it differs, the policy does not enforce the current spec. Policies
+	// written by a controller version that did not stamp the hash fall back to the checks above until rewritten.
+	if hash, ok := policy.Annotations[mcpRouteSecurityPolicyHashAnnotationKey]; ok && hash != mcpRouteSecurityPolicyHash(declared) {
+		return false
+	}
+	return true
 }
 
 // newMainHTTPRoute updates the main HTTPRoute with the MCPRoute.
@@ -879,9 +981,11 @@ func (c *MCPRouteController) ensureMCPBackendRefHTTPFilter(ctx context.Context, 
 		}
 		// Delete only on credential-injection transitions to avoid per-reconcile Delete calls.
 		if previousCredentialSecretName != "" && previousCredentialSecretName != credentialSecretName {
-			deleteErr := c.kube.CoreV1().Secrets(mcpRoute.Namespace).Delete(ctx, previousCredentialSecretName, metav1.DeleteOptions{})
-			if deleteErr != nil && !apierrors.IsNotFound(deleteErr) {
-				return fmt.Errorf("failed to delete stale credential secret %s: %w", previousCredentialSecretName, deleteErr)
+			// The name comes from the existing filter's spec, which is user-editable. Only delete the
+			// Secret if it is controlled by this MCPRoute, so that the controller cannot be used to delete
+			// arbitrary Secrets in the namespace.
+			if err = c.deleteOwnedCredentialSecret(ctx, mcpRoute, previousCredentialSecretName); err != nil {
+				return fmt.Errorf("failed to delete stale credential secret %s: %w", previousCredentialSecretName, err)
 			}
 		}
 
@@ -891,6 +995,35 @@ func (c *MCPRouteController) ensureMCPBackendRefHTTPFilter(ctx context.Context, 
 		if err = c.client.Update(ctx, &existingFilter); err != nil {
 			return fmt.Errorf("failed to update HTTPRouteFilter: %w", err)
 		}
+	}
+	return nil
+}
+
+// deleteOwnedCredentialSecret deletes the named Secret in the MCPRoute's namespace only if it is
+// controlled by the given MCPRoute. Secrets that do not exist or that are not controlled by the
+// MCPRoute are left untouched. The delete uses a UID precondition so that a Secret that is replaced
+// between the read and the delete is never removed.
+func (c *MCPRouteController) deleteOwnedCredentialSecret(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, name string) error {
+	secret, err := c.kube.CoreV1().Secrets(mcpRoute.Namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return nil
+		}
+		return err
+	}
+	if !metav1.IsControlledBy(secret, mcpRoute) {
+		c.logger.Info("Skipping deletion of credential secret not controlled by the MCPRoute",
+			"namespace", mcpRoute.Namespace, "name", name, "mcpRoute", mcpRoute.Name)
+		return nil
+	}
+	err = c.kube.CoreV1().Secrets(mcpRoute.Namespace).Delete(ctx, name, metav1.DeleteOptions{
+		Preconditions: &metav1.Preconditions{UID: &secret.UID},
+	})
+	if err != nil && !apierrors.IsNotFound(err) && !apierrors.IsConflict(err) {
+		return err
+	}
+	if err == nil {
+		c.logger.Info("Deleted credential secret", "namespace", mcpRoute.Namespace, "name", name)
 	}
 	return nil
 }
