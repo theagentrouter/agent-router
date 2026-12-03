@@ -23,6 +23,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/yaml"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -586,4 +587,123 @@ func TestReloader_reload_waitsForTheExtProcAfterRestoring(t *testing.T) {
 	require.ErrorContains(t, err, "failed to write the Envoy Gateway resources: ")
 	require.NotContains(t, rt.extProcConfig(t), "llm_reload_marker")
 	require.GreaterOrEqual(t, returnedAt.Sub(restoredAt), rt.r.settleTime, "returned before the external processor could reload")
+}
+
+// renameAIServiceBackend renames the example's AIServiceBackend, which renames the external processor's backend.
+func renameAIServiceBackend(t *testing.T, config string) string {
+	t.Helper()
+	for _, r := range []struct{ old, new string }{
+		{"        - name: openai\n          namespace: default", "        - name: openai-renamed\n          namespace: default"},
+		{"kind: AIServiceBackend\nmetadata:\n  name: openai\n", "kind: AIServiceBackend\nmetadata:\n  name: openai-renamed\n"},
+		{"      kind: AIServiceBackend\n      name: openai\n", "      kind: AIServiceBackend\n      name: openai-renamed\n"},
+	} {
+		require.Equal(t, 1, strings.Count(config, r.old), "example changed: %q", r.old)
+		config = strings.Replace(config, r.old, r.new, 1)
+	}
+	return config
+}
+
+// Envoy keeps routing with its previous configuration until it receives the new one, so the external processor
+// keeps the backends a reload removes or renames until Envoy switched, and drops them only then.
+func TestReloader_reload_keepsRetiredBackendsUntilEnvoySwitched(t *testing.T) {
+	const (
+		oldBackend = "default/openai/route/aigw-run/rule/0/ref/0"
+		newBackend = "default/openai-renamed/route/aigw-run/rule/0/ref/0"
+	)
+	// reloadedRenamed returns a reloadTest that applied the example once and is about to apply it with the
+	// AIServiceBackend renamed.
+	reloadedRenamed := func(t *testing.T) *reloadTest {
+		rt := newReloadTest(t)
+		require.NoError(t, rt.r.reload(t.Context()))
+		require.Contains(t, rt.extProcConfig(t), oldBackend)
+		renamed := renameAIServiceBackend(t, *rt.config.Load())
+		rt.config.Store(&renamed)
+		return rt
+	}
+
+	t.Run("Envoy switched", func(t *testing.T) {
+		rt := reloadedRenamed(t)
+		var whenSwitching, whenChecking string
+		rt.r.setClient = func(client.Client) { whenSwitching = rt.extProcConfig(t) }
+		rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+			return func(context.Context) error {
+				whenChecking = rt.extProcConfig(t)
+				return nil
+			}
+		}
+
+		require.NoError(t, rt.r.reload(t.Context()))
+
+		for name, cfg := range map[string]string{"when switching": whenSwitching, "when checking Envoy": whenChecking} {
+			require.Contains(t, cfg, oldBackend, name)
+			require.Contains(t, cfg, newBackend, name)
+		}
+		require.Contains(t, rt.extProcConfig(t), newBackend)
+		require.NotContains(t, rt.extProcConfig(t), oldBackend, "the retired backend was not dropped")
+	})
+
+	t.Run("Envoy did not take the configuration", func(t *testing.T) {
+		rt := reloadedRenamed(t)
+		rt.r.watchEnvoy = func(context.Context) func(context.Context) error {
+			return func(context.Context) error { return errors.New("envoy gateway failed to process the update") }
+		}
+
+		require.ErrorIs(t, rt.r.reload(t.Context()), errEnvoyRejected)
+
+		// Envoy may still route to the retired backend, so the external processor keeps it.
+		require.Contains(t, rt.extProcConfig(t), oldBackend)
+		require.Contains(t, rt.extProcConfig(t), newBackend)
+	})
+
+	t.Run("without an Envoy check", func(t *testing.T) {
+		rt := reloadedRenamed(t)
+		var whenSwitching string
+		rt.r.setClient = func(client.Client) { whenSwitching = rt.extProcConfig(t) }
+
+		require.NoError(t, rt.r.reload(t.Context()))
+
+		require.Contains(t, whenSwitching, oldBackend)
+		require.NotContains(t, rt.extProcConfig(t), oldBackend)
+		require.Contains(t, rt.extProcConfig(t), newBackend)
+	})
+}
+
+func Test_withRetiredBackends(t *testing.T) {
+	backend := func(name string) filterapi.Backend { return filterapi.Backend{Name: name} }
+	runningOf := func(t *testing.T, names ...string) []byte {
+		cfg := &filterapi.Config{}
+		for _, n := range names {
+			cfg.Backends = append(cfg.Backends, backend(n))
+		}
+		raw, err := yaml.Marshal(cfg)
+		require.NoError(t, err)
+		return raw
+	}
+	names := func(cfg *filterapi.Config) []string {
+		var out []string
+		for _, b := range cfg.Backends {
+			out = append(out, b.Name)
+		}
+		return out
+	}
+
+	t.Run("nothing retired", func(t *testing.T) {
+		config := &filterapi.Config{Backends: []filterapi.Backend{backend("a"), backend("b")}}
+		got, err := withRetiredBackends(config, runningOf(t, "a"))
+		require.NoError(t, err)
+		require.Same(t, config, got)
+	})
+
+	t.Run("retired backends are added after the new ones", func(t *testing.T) {
+		config := &filterapi.Config{Backends: []filterapi.Backend{backend("b"), backend("c")}}
+		got, err := withRetiredBackends(config, runningOf(t, "a", "b", "d"))
+		require.NoError(t, err)
+		require.Equal(t, []string{"b", "c", "a", "d"}, names(got))
+		require.Equal(t, []string{"b", "c"}, names(config), "the new configuration must not change")
+	})
+
+	t.Run("unreadable running configuration", func(t *testing.T) {
+		_, err := withRetiredBackends(&filterapi.Config{}, []byte("backends: ["))
+		require.Error(t, err)
+	})
 }

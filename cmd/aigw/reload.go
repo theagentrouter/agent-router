@@ -13,10 +13,12 @@ import (
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/yaml"
 
 	"github.com/envoyproxy/ai-gateway/internal/extproc"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -146,7 +148,15 @@ func (r *reloader) apply(ctx context.Context) error {
 		}
 		return cause
 	}
-	if _, err = next.writeExtProcConfig(filterConfig); err != nil {
+	// Until Envoy switches to the new resources, it routes to the backends of the running configuration, so the
+	// external processor keeps those that the new one removes or renames until then.
+	transitionConfig := filterConfig
+	if runningExtProcConfig != nil {
+		if transitionConfig, err = withRetiredBackends(filterConfig, runningExtProcConfig); err != nil {
+			return fmt.Errorf("failed to read the running external processor configuration: %w", err)
+		}
+	}
+	if _, err = next.writeExtProcConfig(transitionConfig); err != nil {
 		return restore(err)
 	}
 	select {
@@ -164,14 +174,52 @@ func (r *reloader) apply(ctx context.Context) error {
 		return restore(fmt.Errorf("failed to write the Envoy Gateway resources: %w", err))
 	}
 	r.currentClient = fakeClient
-	if checkEnvoy == nil {
+	dropRetiredBackends := func() error {
+		if transitionConfig == filterConfig {
+			return nil
+		}
+		if _, writeErr := next.writeExtProcConfig(filterConfig); writeErr != nil {
+			return fmt.Errorf("failed to drop the retired backends from the external processor configuration: %w", writeErr)
+		}
 		return nil
 	}
-	// A check cut short by a shutdown says nothing about the configuration.
-	if err = checkEnvoy(ctx); err != nil && ctx.Err() == nil {
-		return fmt.Errorf("%w: %w", errEnvoyRejected, err)
+	if checkEnvoy == nil {
+		return dropRetiredBackends()
 	}
-	return nil
+	err = checkEnvoy(ctx)
+	switch {
+	case ctx.Err() != nil:
+		// A check cut short by a shutdown says nothing about the configuration.
+		return nil
+	case err != nil:
+		// Envoy may still route to the retired backends, so the external processor keeps them.
+		return fmt.Errorf("%w: %w", errEnvoyRejected, err)
+	default:
+		return dropRetiredBackends()
+	}
+}
+
+// withRetiredBackends returns config with the backends of the running external processor configuration that config
+// no longer has, for the time Envoy still routes to them. running is the configuration as writeExtProcConfigBundle
+// wrote it. It returns config itself when nothing is retired.
+func withRetiredBackends(config *filterapi.Config, running []byte) (*filterapi.Config, error) {
+	var runningConfig filterapi.Config
+	if err := yaml.Unmarshal(running, &runningConfig); err != nil {
+		return nil, err
+	}
+	var retired []filterapi.Backend
+	for i := range runningConfig.Backends {
+		name := runningConfig.Backends[i].Name
+		if !slices.ContainsFunc(config.Backends, func(n filterapi.Backend) bool { return n.Name == name }) {
+			retired = append(retired, runningConfig.Backends[i])
+		}
+	}
+	if len(retired) == 0 {
+		return config, nil
+	}
+	transition := *config
+	transition.Backends = append(slices.Clip(config.Backends), retired...)
+	return &transition, nil
 }
 
 // validateExtProcConfig loads the configuration the way the external processor and its MCP proxy do, without
