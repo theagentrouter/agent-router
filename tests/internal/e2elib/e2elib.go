@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -450,6 +451,64 @@ func EnvoyGatewaySupportsMultipleInferencePoolsPerRule() bool {
 		semver.Compare(v, envoyGatewayMultipleInferencePoolsPerRuleVersion) >= 0
 }
 
+// EnvoyGatewayMergeBackends reports whether the e2e suite enables Envoy Gateway MergeBackends
+// (EG_MERGE_BACKENDS=true). It is enabled in the Envoy Gateway default EnvoyProxy spec, so it
+// applies to every Gateway in the suite.
+func EnvoyGatewayMergeBackends() bool {
+	return os.Getenv("EG_MERGE_BACKENDS") == "true"
+}
+
+// SkipIfMergeBackends skips the test when MergeBackends is enabled, for a feature that does not
+// support it yet.
+func SkipIfMergeBackends(t *testing.T) {
+	t.Helper()
+	if EnvoyGatewayMergeBackends() {
+		t.Skip("not supported with Envoy Gateway MergeBackends yet")
+	}
+}
+
+// EnvoyClusterNames returns the names of the clusters in the Envoy of the first Gateway pod that
+// matches selector. It reads them from the cluster stats on the pod's Prometheus port through the
+// API server, so it needs no port-forward.
+func EnvoyClusterNames(ctx context.Context, selector string) ([]string, error) {
+	cmd := Kubectl(ctx, "get", "pods", "-n", EnvoyGatewayNamespace, "--selector="+selector,
+		"-o", "jsonpath={.items[0].metadata.name}")
+	cmd.Stdout = nil
+	pod, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the Gateway pod for selector %q: %w", selector, err)
+	}
+	if len(pod) == 0 {
+		return nil, fmt.Errorf("no Gateway pod for selector %q", selector)
+	}
+
+	cmd = Kubectl(ctx, "get", "--raw",
+		fmt.Sprintf("/api/v1/namespaces/%s/pods/%s:19001/proxy/stats/prometheus", EnvoyGatewayNamespace, pod))
+	cmd.Stdout = nil
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the stats of pod %s: %w", pod, err)
+	}
+
+	const label = `envoy_cluster_name="`
+	names := map[string]struct{}{}
+	for _, line := range strings.Split(string(out), "\n") {
+		_, rest, ok := strings.Cut(line, label)
+		if !ok {
+			continue
+		}
+		if name, _, ok := strings.Cut(rest, `"`); ok {
+			names[name] = struct{}{}
+		}
+	}
+	ret := make([]string, 0, len(names))
+	for name := range names {
+		ret = append(ret, name)
+	}
+	sort.Strings(ret)
+	return ret, nil
+}
+
 // initEnvoyGateway initializes the Envoy Gateway in the kind cluster following the quickstart guide:
 // https://gateway.envoyproxy.io/latest/tasks/quickstart/
 func initEnvoyGateway(ctx context.Context, namespace string, inferenceExtension bool) (err error) {
@@ -472,6 +531,10 @@ func initEnvoyGateway(ctx context.Context, namespace string, inferenceExtension 
 	}
 	if inferenceExtension {
 		helmArgs = append(helmArgs, "-f", "../../examples/inference-pool/envoy-gateway-values-addon.yaml")
+	}
+	if EnvoyGatewayMergeBackends() {
+		initLog("\tEnabling MergeBackends in the default EnvoyProxy spec")
+		helmArgs = append(helmArgs, "--set-json", `config.envoyGateway.envoyProxy={"mergeBackends":{}}`)
 	}
 	helm := testsinternal.GoToolCmdContext(ctx, "helm", helmArgs...)
 	helm.Stdout = os.Stdout
