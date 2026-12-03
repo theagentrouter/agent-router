@@ -6,8 +6,10 @@
 package extensionserver
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -65,6 +68,8 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(req *egextension.PostTransl
 
 	// Modify routes with mcp-gateway-generated annotation to use mcpproxy-cluster.
 	s.modifyMCPGatewayGeneratedCluster(req.Clusters)
+	// Walks every route, including those moved to the backend listener above.
+	s.rejectForeignRoutesOnMergedMCPProxyClusters(req.Clusters, req.Routes)
 	return nil
 }
 
@@ -227,8 +232,9 @@ func (s *Server) maybeUpdateMCPRoutes(routes []*routev3.RouteConfiguration) {
 //
 // Under Envoy Gateway MergeBackends, the main HTTPRoutes of a namespace share one cluster merged
 // from the MCP proxy Backend, named after the Backend instead of a route. It is matched on the
-// Backend name. Sharing it is safe, since every main HTTPRoute on the Gateway goes to the same
-// in-process proxy.
+// Backend name. Any other route referencing that Backend would be merged into the same cluster
+// and reach the proxy without the main route's authentication and trusted headers, so such routes
+// are rejected; see rejectForeignRoutesOnMergedMCPProxyClusters.
 func clusterTargetsMCPProxyBackend(c *clusterv3.Cluster) bool {
 	if _, name, _, ok := parseMergedBackendClusterName(c.GetName()); ok {
 		return name == internalapi.MCPProxyBackendName
@@ -236,6 +242,48 @@ func clusterTargetsMCPProxyBackend(c *clusterv3.Cluster) bool {
 	// <routeType>/<namespace>/<name>/rule/<N>, per Envoy Gateway's irRoutePrefix.
 	parts := strings.Split(c.GetName(), "/")
 	return len(parts) >= 3 && strings.HasPrefix(parts[2], internalapi.MCPMainHTTPRoutePrefix)
+}
+
+// rejectForeignRoutesOnMergedMCPProxyClusters makes every route that sends to a merged MCP proxy
+// cluster, other than a route of a main MCP HTTPRoute, answer every request with a 500.
+//
+// Under MergeBackends, the cluster merged from the MCP proxy Backend is shared by every route that
+// references that Backend, not only by the main MCP HTTPRoutes, and it is pointed at the in-process
+// proxy. The proxy relies on what only the main routes provide: the client authentication
+// SecurityPolicy, the MCP route header, and the overwrite of the trusted metadata headers (see
+// maybeUpdateMCPRoutes and mcpProxyDynamicMetadataHeaders). Any other route would reach the proxy
+// without them, so it fails closed instead. Without MergeBackends such a route gets its own
+// per-rule cluster, which is not rewritten, so this only applies to merged clusters.
+func (s *Server) rejectForeignRoutesOnMergedMCPProxyClusters(clusters []*clusterv3.Cluster, routeConfigs []*routev3.RouteConfiguration) {
+	proxyClusters := sets.New[string]()
+	for _, c := range clusters {
+		if _, name, _, ok := parseMergedBackendClusterName(c.GetName()); ok && name == internalapi.MCPProxyBackendName {
+			proxyClusters.Insert(c.GetName())
+		}
+	}
+	if len(proxyClusters) == 0 {
+		return
+	}
+	for _, rc := range routeConfigs {
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, route := range vh.GetRoutes() {
+				if key, _, ok := parseHTTPRouteRuleFromRouteName(route.GetName()); ok &&
+					strings.HasPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix) {
+					continue
+				}
+				for _, c := range routeActionClusters(route.GetRoute()) {
+					if !proxyClusters.Has(c) {
+						continue
+					}
+					s.log.Error(errors.New("route sends to the merged MCP proxy cluster"),
+						"only main MCP HTTPRoutes may reference the MCP proxy Backend; rejecting the route",
+						"route", route.GetName(), "cluster", c)
+					route.Action = &routev3.Route_DirectResponse{DirectResponse: &routev3.DirectResponseAction{Status: http.StatusInternalServerError}}
+					break
+				}
+			}
+		}
+	}
 }
 
 // mcpProxyDynamicMetadataHeaders returns the request header mutations applied on the
