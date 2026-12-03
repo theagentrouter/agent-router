@@ -268,6 +268,9 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 	)
 	if err = TypedControllerBuilderForCRD(mgr, &aigv1b1.MCPRoute{}).
 		Owns(&gwapiv1.HTTPRoute{}).
+		// The SecurityPolicy enforces the route's client authentication; if it disappears, the route must
+		// not stay reachable without it until an unrelated event reconciles the route.
+		Owns(&egv1a1.SecurityPolicy{}).
 		WatchesRawSource(source.Channel(
 			mcpRouteEventChan,
 			&handler.EnqueueRequestForObject{},
