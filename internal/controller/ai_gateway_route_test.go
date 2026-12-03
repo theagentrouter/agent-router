@@ -1965,6 +1965,137 @@ func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackend(t *testing.
 	require.Equal(t, ptr.To[int32](0), f.Spec.BackendPriority)
 }
 
+// TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackendFallbackChange covers a Backend that
+// becomes a fallback after a rule repeating a Backend got the priority 0 filter: the filter would override
+// the fallback's lower priority, so the reconcile the Backend watch triggers takes it off, and puts it back
+// when the Backend stops being a fallback.
+func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackendFallbackChange(t *testing.T) {
+	const ns = "ns1"
+	s, fakeClient := newBackendPriorityTestController(t)
+	egBackendRef := func(name string) gwapiv1.BackendObjectReference {
+		return gwapiv1.BackendObjectReference{
+			Name:  gwapiv1.ObjectName(name),
+			Group: ptr.To(gwapiv1.Group(egv1a1.GroupVersion.Group)),
+			Kind:  ptr.To(gwapiv1.Kind(egv1a1.KindBackend)),
+		}
+	}
+	for name, backend := range map[string]string{"key-a": "openai", "key-b": "openai", "standby": "standby"} {
+		require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: egBackendRef(backend)},
+		}))
+	}
+	// The standby Backend does not exist yet when the route is first reconciled.
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "key-a"}, {Name: "key-b"}, {Name: "standby"}},
+		}}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+
+	requireFilters := func(t *testing.T, want []gwapiv1.HTTPRouteFilter) {
+		t.Helper()
+		var hr gwapiv1.HTTPRoute
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+		for _, br := range hr.Spec.Rules[0].BackendRefs {
+			require.Equal(t, want, br.Filters, br.Name)
+		}
+	}
+	reconcileOnBackendEvent := func(t *testing.T, backend *egv1a1.Backend) {
+		t.Helper()
+		reqs := s.backendToAIGatewayRoutes(t.Context(), backend)
+		require.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ns, Name: "route"}}}, reqs)
+		require.NoError(t, fakeClient.Get(t.Context(), reqs[0].NamespacedName, route))
+		require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	}
+
+	require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
+
+	standby := &egv1a1.Backend{
+		ObjectMeta: metav1.ObjectMeta{Name: "standby", Namespace: ns},
+		Spec:       egv1a1.BackendSpec{Fallback: ptr.To(true)},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, nil)
+
+	standby.Spec.Fallback = nil
+	require.NoError(t, fakeClient.Update(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
+}
+
+func TestAIGatewayRouteController_backendToAIGatewayRoutes(t *testing.T) {
+	s, fakeClient := newBackendPriorityTestController(t)
+	egBackendRef := func(name string, ns *string) gwapiv1.BackendObjectReference {
+		ref := gwapiv1.BackendObjectReference{
+			Name:  gwapiv1.ObjectName(name),
+			Group: ptr.To(gwapiv1.Group(egv1a1.GroupVersion.Group)),
+			Kind:  ptr.To(gwapiv1.Kind(egv1a1.KindBackend)),
+		}
+		if ns != nil {
+			ref.Namespace = ptr.To(gwapiv1.Namespace(*ns))
+		}
+		return ref
+	}
+	for _, asb := range []*aigv1b1.AIServiceBackend{
+		{ObjectMeta: metav1.ObjectMeta{Name: "openai", Namespace: "ns1"}, Spec: aigv1b1.AIServiceBackendSpec{BackendRef: egBackendRef("openai", nil)}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "openai-other-key", Namespace: "ns2"}, Spec: aigv1b1.AIServiceBackendSpec{BackendRef: egBackendRef("openai", ptr.To("ns1"))}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "anthropic", Namespace: "ns1"}, Spec: aigv1b1.AIServiceBackendSpec{BackendRef: egBackendRef("anthropic", nil)}},
+	} {
+		require.NoError(t, fakeClient.Create(t.Context(), asb))
+	}
+	for _, r := range []*aigv1b1.AIGatewayRoute{
+		// References the Backend twice in one rule.
+		{ObjectMeta: metav1.ObjectMeta{Name: "several", Namespace: "ns1"}, Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "openai"}, {Name: "openai-other-key", Namespace: ptr.To(gwapiv1.Namespace("ns2"))}},
+		}}}},
+		// References the Backend through two AIServiceBackends, listed once.
+		{ObjectMeta: metav1.ObjectMeta{Name: "several-in-ns2", Namespace: "ns2"}, Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "openai-other-key"}, {Name: "anthropic", Namespace: ptr.To(gwapiv1.Namespace("ns1"))}},
+		}}}},
+		// One backendRef per rule: the Backend cannot repeat, so it is not reconciled.
+		{ObjectMeta: metav1.ObjectMeta{Name: "single", Namespace: "ns1"}, Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "openai"}}},
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "anthropic"}}},
+		}}},
+		// Does not reference the Backend.
+		{ObjectMeta: metav1.ObjectMeta{Name: "unrelated", Namespace: "ns1"}, Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "anthropic"}, {Name: "anthropic"}},
+		}}}},
+	} {
+		require.NoError(t, fakeClient.Create(t.Context(), r))
+	}
+
+	reqs := s.backendToAIGatewayRoutes(t.Context(), &egv1a1.Backend{ObjectMeta: metav1.ObjectMeta{Name: "openai", Namespace: "ns1"}})
+	require.ElementsMatch(t, []reconcile.Request{
+		{NamespacedName: client.ObjectKey{Namespace: "ns1", Name: "several"}},
+		{NamespacedName: client.ObjectKey{Namespace: "ns2", Name: "several-in-ns2"}},
+	}, reqs)
+	require.Empty(t, s.backendToAIGatewayRoutes(t.Context(), &egv1a1.Backend{ObjectMeta: metav1.ObjectMeta{Name: "openai", Namespace: "ns2"}}))
+}
+
+func Test_backendFallbackChangedPredicate(t *testing.T) {
+	p := backendFallbackChangedPredicate()
+	primary := &egv1a1.Backend{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns"}}
+	fallback := primary.DeepCopy()
+	fallback.Spec.Fallback = ptr.To(true)
+	notFallback := primary.DeepCopy()
+	notFallback.Spec.Fallback = ptr.To(false)
+	otherChange := primary.DeepCopy()
+	otherChange.Spec.Endpoints = []egv1a1.BackendEndpoint{{FQDN: &egv1a1.FQDNEndpoint{Hostname: "example.com", Port: 443}}}
+
+	require.True(t, p.Create(event.CreateEvent{Object: primary}))
+	require.True(t, p.Delete(event.DeleteEvent{Object: primary}))
+	require.True(t, p.Update(event.UpdateEvent{ObjectOld: primary, ObjectNew: fallback}))
+	require.True(t, p.Update(event.UpdateEvent{ObjectOld: fallback, ObjectNew: notFallback}))
+	require.False(t, p.Update(event.UpdateEvent{ObjectOld: primary, ObjectNew: notFallback}), "unset and false are the same")
+	require.False(t, p.Update(event.UpdateEvent{ObjectOld: primary, ObjectNew: otherChange}))
+	require.False(t, p.Generic(event.GenericEvent{Object: primary}))
+}
+
 func TestAIGatewayRouteController_backendPriorityFilterToAIGatewayRoutes(t *testing.T) {
 	const ns = "ns1"
 	s, fakeClient := newBackendPriorityTestController(t)

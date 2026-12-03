@@ -184,6 +184,12 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 			handler.EnqueueRequestsFromMapFunc(routeC.backendPriorityFilterToAIGatewayRoutes),
 			builder.WithPredicates(backendPriorityFilterChangedPredicate()),
 		).
+		// Whether a rule that repeats a Backend gets the priority 0 filter depends on the Backends'
+		// spec.fallback (see keepRuleOutOfMergeBackendsIfBackendRepeats), so redo it when that changes.
+		Watches(&egv1a1.Backend{},
+			handler.EnqueueRequestsFromMapFunc(routeC.backendToAIGatewayRoutes),
+			builder.WithPredicates(backendFallbackChangedPredicate()),
+		).
 		WatchesRawSource(source.Channel(
 			aiGatewayRouteEventChan,
 			&handler.EnqueueRequestForObject{},
@@ -262,6 +268,9 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 	)
 	if err = TypedControllerBuilderForCRD(mgr, &aigv1b1.MCPRoute{}).
 		Owns(&gwapiv1.HTTPRoute{}).
+		// The SecurityPolicy enforces the route's client authentication; if it disappears, the route must
+		// not stay reachable without it until an unrelated event reconciles the route.
+		Owns(&egv1a1.SecurityPolicy{}).
 		WatchesRawSource(source.Channel(
 			mcpRouteEventChan,
 			&handler.EnqueueRequestForObject{},
@@ -373,6 +382,9 @@ const (
 	// value to the AIGatewayRoutes whose rules have a backendRef with that priority. It is used to decide
 	// whether a shared backendPriority HTTPRouteFilter is still in use in a namespace.
 	k8sClientIndexAIGatewayRouteToBackendPriority = "AIGatewayRouteToBackendPriority"
+	// k8sClientIndexEnvoyGatewayBackendToReferencingAIServiceBackend is the index name that maps from an
+	// Envoy Gateway Backend to the AIServiceBackends that reference it.
+	k8sClientIndexEnvoyGatewayBackendToReferencingAIServiceBackend = "EnvoyGatewayBackendToReferencingAIServiceBackend"
 )
 
 // ApplyIndexing applies indexing to the given indexer. This is exported for testing purposes.
@@ -391,6 +403,11 @@ func ApplyIndexing(ctx context.Context, indexer func(ctx context.Context, obj cl
 		k8sClientIndexAIGatewayRouteToBackendPriority, aiGatewayRouteToBackendPriorityIndexFunc)
 	if err != nil {
 		return fmt.Errorf("failed to create index from backend priority to AIGatewayRoute: %w", err)
+	}
+	err = indexer(ctx, &aigv1b1.AIServiceBackend{},
+		k8sClientIndexEnvoyGatewayBackendToReferencingAIServiceBackend, aiServiceBackendToEnvoyGatewayBackendIndexFunc)
+	if err != nil {
+		return fmt.Errorf("failed to create index from Envoy Gateway Backend to AIServiceBackend: %w", err)
 	}
 	err = indexer(ctx, &aigv1b1.BackendSecurityPolicy{},
 		k8sClientIndexSecretToReferencingBackendSecurityPolicy, backendSecurityPolicyIndexFunc)
@@ -565,6 +582,18 @@ func aiGatewayRouteToBackendPriorityIndexFunc(o client.Object) []string {
 		}
 	}
 	return sets.List(priorities)
+}
+
+// aiServiceBackendToEnvoyGatewayBackendIndexFunc returns the Envoy Gateway Backend the AIServiceBackend
+// references.
+func aiServiceBackendToEnvoyGatewayBackendIndexFunc(o client.Object) []string {
+	aiServiceBackend := o.(*aigv1b1.AIServiceBackend)
+	ref := &aiServiceBackend.Spec.BackendRef
+	if !isEnvoyGatewayBackendRef(ref) {
+		return nil
+	}
+	namespace := string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(aiServiceBackend.Namespace)))
+	return []string{namespacedNameIndexKey(string(ref.Name), namespace)}
 }
 
 func backendSecurityPolicyIndexFunc(o client.Object) []string {

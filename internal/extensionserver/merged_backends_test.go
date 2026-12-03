@@ -6,6 +6,9 @@
 package extensionserver
 
 import (
+	"bytes"
+	"log/slog"
+	"strings"
 	"testing"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
@@ -318,4 +321,39 @@ func upstreamExtProcRequestAttributes(t *testing.T, cluster *clusterv3.Cluster) 
 	}
 	t.Fatalf("cluster %s has no upstream external processor", cluster.Name)
 	return nil
+}
+
+func TestResolveMergedBackendClusters_logsForwardProxyNotApplied(t *testing.T) {
+	const merged = "backend/default/backend-a/0"
+	for _, tc := range []struct {
+		name, proxyAddr string
+		clusters        []string
+		wantLog         bool
+	}{
+		{name: "forward proxy on a merged cluster", proxyAddr: "proxy.example.com:3128", clusters: []string{merged}, wantLog: true},
+		{name: "no forward proxy", clusters: []string{merged}},
+		{name: "forward proxy on a per-rule cluster only", proxyAddr: "proxy.example.com:3128", clusters: []string{"httproute/default/myroute/rule/0"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newServerWithForwardProxy(t, tc.proxyAddr)
+			var buf bytes.Buffer
+			s.log = logr.FromSlogHandler(slog.NewTextHandler(&buf, nil))
+			// Two Envoy routes of the same AIGatewayRoute, logged once.
+			routes := routeConfigOf(
+				aiRoute("httproute/default/myroute/rule/0/match/0/*", tc.clusters...),
+				aiRoute("httproute/default/myroute/rule/0/match/1/*", tc.clusters...),
+			)
+			_, err := s.resolveMergedBackendClusters(t.Context(),
+				[]*clusterv3.Cluster{testCluster(merged), testCluster("httproute/default/myroute/rule/0")}, routes)
+			require.NoError(t, err)
+			if !tc.wantLog {
+				require.NotContains(t, buf.String(), "forward proxy not supported")
+				return
+			}
+			require.Equal(t, 1, strings.Count(buf.String(), "forward proxy not supported"), buf.String())
+			require.Contains(t, buf.String(), "route=default/myroute")
+			require.Contains(t, buf.String(), "forward_proxy=proxy.example.com:3128")
+			require.Contains(t, buf.String(), merged)
+		})
+	}
 }

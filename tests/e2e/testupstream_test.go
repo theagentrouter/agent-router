@@ -166,16 +166,17 @@ func TestWithTestUpstream(t *testing.T) {
 		}
 	})
 
-	t.Run("non-llm-route", func(t *testing.T) {
-		// We should be able to make requests to /non-llm routes as well.
-		//
-		// If this route is intercepted by the AI Gateway ExtProc, which is unexpected, it would result in 404
-		// since "/non-llm-route" is not a valid route at least for the OpenAI API.
+	// We should be able to make requests to /non-llm routes as well.
+	//
+	// If this route is intercepted by the AI Gateway ExtProc, which is unexpected, it would result in 404
+	// since "/non-llm-route" is not a valid route at least for the OpenAI API.
+	requireNonLLMRouteResponse := func(t *testing.T, path string) {
+		t.Helper()
 		require.Eventually(t, func() bool {
 			fwd := e2elib.RequireNewHTTPPortForwarder(t, e2elib.EnvoyGatewayNamespace, egSelector, e2elib.EnvoyGatewayDefaultServicePort)
 			defer fwd.Kill()
 
-			req, err := http.NewRequest(http.MethodGet, fwd.Address()+"/non-llm-route", strings.NewReader("somebody"))
+			req, err := http.NewRequest(http.MethodGet, fwd.Address()+path, strings.NewReader("somebody"))
 			require.NoError(t, err)
 
 			resp, err := http.DefaultClient.Do(req)
@@ -199,6 +200,17 @@ func TestWithTestUpstream(t *testing.T) {
 			}
 			return true
 		}, 10*time.Second, 1*time.Second)
+	}
+	t.Run("non-llm-route", func(t *testing.T) {
+		// Routed to the testupstream Service, which no AI route uses, so it gets a cluster of its own.
+		requireNonLLMRouteResponse(t, "/non-llm-route")
+	})
+	t.Run("non-llm-route on a Backend shared with AI routes", func(t *testing.T) {
+		// Routed to the testupstream Backend by non-llm-route-on-backend, the only route for this path, so
+		// the request fails until that route is programmed. With MergeBackends, it goes through the merged
+		// cluster the AI routes use, and the upstream external processor must pass it through unchanged
+		// rather than fail it for having no AI Gateway backend.
+		requireNonLLMRouteResponse(t, "/non-llm-route-on-backend")
 	})
 
 	// This is a regression test that ensures that stream=true requests are processed in a streaming manner.

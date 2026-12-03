@@ -343,6 +343,78 @@ func (c *AIGatewayRouteController) deleteUnusedBackendPriorityHTTPRouteFilters(c
 	return nil
 }
 
+// backendFallbackChangedPredicate passes the Envoy Gateway Backend events that can change whether
+// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a filter: a Backend created or deleted, or its
+// spec.fallback changed.
+func backendFallbackChangedPredicate() predicate.Predicate {
+	return predicate.Funcs{
+		CreateFunc: func(event.CreateEvent) bool { return true },
+		UpdateFunc: func(e event.UpdateEvent) bool {
+			return isFallbackBackendObject(e.ObjectOld) != isFallbackBackendObject(e.ObjectNew)
+		},
+		GenericFunc: func(event.GenericEvent) bool { return false },
+		DeleteFunc:  func(event.DeleteEvent) bool { return true },
+	}
+}
+
+func isFallbackBackendObject(obj client.Object) bool {
+	backend, ok := obj.(*egv1a1.Backend)
+	return ok && ptr.Deref(backend.Spec.Fallback, false)
+}
+
+// backendToAIGatewayRoutes maps an Envoy Gateway Backend to the AIGatewayRoutes that reference it through
+// an AIServiceBackend and have a rule with more than one backendRef, the only ones in which it can repeat.
+func (c *AIGatewayRouteController) backendToAIGatewayRoutes(ctx context.Context, obj client.Object) []reconcile.Request {
+	var aiServiceBackends aigv1b1.AIServiceBackendList
+	if err := c.client.List(ctx, &aiServiceBackends, client.MatchingFields{
+		k8sClientIndexEnvoyGatewayBackendToReferencingAIServiceBackend: namespacedNameIndexKey(obj.GetName(), obj.GetNamespace()),
+	}); err != nil {
+		c.logger.Error(err, "failed to list AIServiceBackends referencing Backend",
+			"namespace", obj.GetNamespace(), "name", obj.GetName())
+		return nil
+	}
+	seen := make(map[client.ObjectKey]struct{})
+	var reqs []reconcile.Request
+	for i := range aiServiceBackends.Items {
+		asb := &aiServiceBackends.Items[i]
+		var routes aigv1b1.AIGatewayRouteList
+		if err := c.client.List(ctx, &routes, client.MatchingFields{
+			k8sClientIndexBackendToReferencingAIGatewayRoute: namespacedNameIndexKey(asb.Name, asb.Namespace),
+		}); err != nil {
+			c.logger.Error(err, "failed to list AIGatewayRoutes referencing AIServiceBackend",
+				"namespace", asb.Namespace, "name", asb.Name)
+			continue
+		}
+		for j := range routes.Items {
+			route := &routes.Items[j]
+			key := client.ObjectKeyFromObject(route)
+			if _, ok := seen[key]; ok || !hasRuleWithSeveralBackendRefs(route) {
+				continue
+			}
+			seen[key] = struct{}{}
+			reqs = append(reqs, reconcile.Request{NamespacedName: key})
+		}
+	}
+	return reqs
+}
+
+// hasRuleWithSeveralBackendRefs reports whether a rule of the AIGatewayRoute has more than one backendRef
+// other than InferencePools.
+func hasRuleWithSeveralBackendRefs(route *aigv1b1.AIGatewayRoute) bool {
+	for _, rule := range route.Spec.Rules {
+		var n int
+		for i := range rule.BackendRefs {
+			if !rule.BackendRefs[i].IsInferencePool() {
+				n++
+			}
+		}
+		if n > 1 {
+			return true
+		}
+	}
+	return false
+}
+
 // keepRuleOutOfMergeBackendsIfBackendRepeats attaches a backendPriority filter to every Envoy Gateway
 // Backend backendRef of a rule in which two backendRefs reference the same Backend and port, unless one is
 // already attached. Envoy Gateway keeps such a rule out of MergeBackends.
@@ -363,7 +435,8 @@ func (c *AIGatewayRouteController) deleteUnusedBackendPriorityHTTPRouteFilters(c
 // priority that Envoy Gateway gives a Backend with spec.fallback. So no filter is attached to a rule that
 // references a fallback Backend: Envoy Gateway already keeps the whole rule out of merging, and the
 // filter would make the fallback Backend take traffic alongside the others. With that, the filter does not
-// change how traffic is routed when MergeBackends is off.
+// change how traffic is routed when MergeBackends is off. The controller watches Backends, so this is
+// redone when a Backend is created or deleted or its spec.fallback changes (see backendToAIGatewayRoutes).
 func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ctx context.Context, backendRefs []gwapiv1.HTTPBackendRef, routeNamespace string) error {
 	type backendKey struct {
 		kind, namespace, name string
