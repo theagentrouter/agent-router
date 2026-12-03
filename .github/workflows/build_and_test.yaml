@@ -276,6 +276,9 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
+          - name: v1.10.0 with MergeBackends
+            envoy_gateway_version: v1.10.0
+            merge_backends: "true"
           - name: v1.9.4
             envoy_gateway_version: v1.9.4
     steps:
@@ -295,6 +298,7 @@ jobs:
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - env:
           EG_VERSION: ${{ matrix.envoy_gateway_version }}
+          EG_MERGE_BACKENDS: ${{ matrix.merge_backends }}
           TEST_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BEDROCK_USER_AWS_ACCESS_KEY_ID }}
           TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BEDROCK_USER_AWS_SECRET_ACCESS_KEY }}
           TEST_OPENAI_API_KEY: ${{ secrets.ENVOY_AI_GATEWAY_OPENAI_API_KEY }}

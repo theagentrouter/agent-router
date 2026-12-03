@@ -110,6 +110,15 @@ func TestModelIsOneUpstreamPathSegment(t *testing.T) {
 		_, _, err = tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "..", Messages: user}, false)
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
+	t.Run("vertex gemini endpoint resource", func(t *testing.T) {
+		tr := NewChatCompletionOpenAIToGCPVertexAITranslator("")
+		hs, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "endpoints/1234/../5678:predict?x=1#", Messages: user}, false)
+		require.NoError(t, err)
+		require.Equal(t, "endpoints/1234%2F..%2F5678%3Apredict%3Fx=1%23:generateContent", requestPath(t, hs))
+
+		_, _, err = tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "endpoints/..", Messages: user}, false)
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+	})
 	t.Run("vertex anthropic messages", func(t *testing.T) {
 		tr := NewAnthropicToGCPAnthropicTranslator("vertex-2023-10-16", "")
 		model := "x/../../../endpoints/1234:predict?"
