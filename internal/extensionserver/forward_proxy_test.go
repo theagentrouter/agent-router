@@ -28,6 +28,7 @@ import (
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
 
 const tlsTransportSocketName = "envoy.transport_sockets.tls"
@@ -495,6 +496,8 @@ func TestPostTranslateModify_mergedClusterForwardProxy(t *testing.T) {
 				Routes:   gatewaySnapshotOf(tc.gateway, merged.Name, tc.aiGatewayRoutes...),
 			})
 			require.NoError(t, err)
+			// The upstream filters of the merged cluster are inserted whether or not it is wrapped.
+			require.Contains(t, upstreamExtProcRequestAttributes(t, merged), internalapi.XDSRouteMetadataMergedBackendNamesPath)
 			if tc.wantHost == "" {
 				requireNotWrappedInForwardProxy(t, merged)
 				return
