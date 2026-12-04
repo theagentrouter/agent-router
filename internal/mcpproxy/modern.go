@@ -330,9 +330,10 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 	}
 
 	var (
-		mu      sync.Mutex
-		results []*mcp.DiscoverResult
-		wg      sync.WaitGroup
+		mu           sync.Mutex
+		results      []*mcp.DiscoverResult
+		instructions []backendInstructions
+		wg           sync.WaitGroup
 	)
 	attempted, legacy := 0, 0
 	for _, backend := range selectedBackends {
@@ -364,6 +365,7 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 				span.RecordRouteToBackend(backend.Name, "", true)
 			}
 			results = append(results, result)
+			instructions = append(instructions, backendInstructions{backendName: backend.Name, instructions: result.Instructions})
 			mu.Unlock()
 		})
 	}
@@ -382,7 +384,7 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		return handlerResult{}, errors.New("failed to discover any backend")
 	}
 	merged := mergeDiscoverResults(m.l, results)
-	merged.Instructions = fmt.Sprintf("Agent Router — MCP proxy aggregating %d backends", len(selectedBackends))
+	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(selectedBackends)), instructions)
 	writeJSONRPCResult(w, req.ID, merged)
 	return handlerResult{}, nil
 }
