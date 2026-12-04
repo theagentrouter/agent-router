@@ -253,6 +253,9 @@ func (p *batchesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingResp
 		p.logger.Error("list batches request is missing the required model query parameter", slog.String("path", path))
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'model' query parameter is required"), nil
 	}
+	if resp := rejectInvalidModel(p.logger, path, model); resp != nil {
+		return resp, nil
+	}
 	p.routeByModel(headerMutation, model)
 	setOverwriteHeader(headerMutation, ":path", upstreamPath)
 	p.batchesRequestMetadata.Path = upstreamPath
