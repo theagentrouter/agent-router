@@ -258,6 +258,31 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 		require.NotEqual(t, gcBaseHash, base.extProcContainerHash(extProcContainerInput{gatewayConfig: gc}))
 	})
 
+	// filterPosition only changes the xDS filter order, which reaches Envoy through translation,
+	// so it must not roll the pods.
+	for _, position := range []aigv1b1.GatewayConfigExtProcFilterPosition{
+		aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs,
+		aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs,
+	} {
+		gc := testGatewayConfig.DeepCopy()
+		gc.Spec.ExtProc.FilterPosition = position
+		require.Equal(t, gcBaseHash, base.extProcContainerHash(extProcContainerInput{gatewayConfig: gc}),
+			"filterPosition %q must not alter the config hash", position)
+		require.Empty(t, testGatewayConfig.Spec.ExtProc.FilterPosition, "the hash must not mutate its input")
+	}
+
+	// An extProc section that only sets filterPosition shapes the container like no section at all.
+	noExtProc := testGatewayConfig.DeepCopy()
+	noExtProc.Spec.ExtProc = nil
+	onlyFilterPosition := testGatewayConfig.DeepCopy()
+	onlyFilterPosition.Spec.ExtProc = &aigv1b1.GatewayConfigExtProc{
+		FilterPosition: aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs,
+	}
+	require.Equal(t,
+		base.extProcContainerHash(extProcContainerInput{gatewayConfig: noExtProc}),
+		base.extProcContainerHash(extProcContainerInput{gatewayConfig: onlyFilterPosition}),
+		"adding an extProc section that only sets filterPosition must not alter the config hash")
+
 	// needMCP toggling the MCP args must move the hash.
 	require.NotEqual(t, baseHash, base.extProcContainerHash(extProcContainerInput{needMCP: true}),
 		"needMCP must alter the config hash")

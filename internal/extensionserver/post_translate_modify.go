@@ -156,7 +156,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	req.Clusters = append(req.Clusters, cs...)
 
 	// Modify listeners and routes to support InferencePool backends.
-	if err = s.maybeModifyListenerAndRoutes(req.Listeners, req.Routes); err != nil {
+	if err = s.maybeModifyListenerAndRoutes(ctx, req.Listeners, req.Routes); err != nil {
 		return nil, fmt.Errorf("failed to modify listeners and routes for InferencePool support: %w", err)
 	}
 
@@ -666,8 +666,48 @@ func (s *Server) metadataForwardingNamespacesForSnapshot(ctx context.Context, ro
 	return slices.Compact(namespaces), nil
 }
 
+// extProcFilterPositionForListener returns the AI Gateway extproc filter position the GatewayConfigs of
+// the listener's Gateways ask for. It returns the default position when no Gateway or no GatewayConfig
+// sets one, or when the Gateways sharing the listener under mergeGateways disagree.
+func (s *Server) extProcFilterPositionForListener(ctx context.Context, listenerName string, routeConfigNames []string,
+	routeConfigsByName map[string]*routev3.RouteConfiguration,
+) (aigv1b1.GatewayConfigExtProcFilterPosition, error) {
+	routeConfigs := make([]*routev3.RouteConfiguration, 0, len(routeConfigNames))
+	for _, name := range routeConfigNames {
+		if routeConfig := routeConfigsByName[name]; routeConfig != nil {
+			routeConfigs = append(routeConfigs, routeConfig)
+		}
+	}
+	var positions []aigv1b1.GatewayConfigExtProcFilterPosition
+	for _, key := range gatewaysInSnapshot(routeConfigs) {
+		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
+		if err != nil {
+			return "", err
+		}
+		position := aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs
+		if gatewayConfig != nil && gatewayConfig.Spec.ExtProc != nil && gatewayConfig.Spec.ExtProc.FilterPosition != "" {
+			position = gatewayConfig.Spec.ExtProc.FilterPosition
+		}
+		positions = append(positions, position)
+	}
+	slices.Sort(positions)
+	positions = slices.Compact(positions)
+	switch len(positions) {
+	case 0:
+		return aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs, nil
+	case 1:
+		return positions[0], nil
+	default:
+		s.log.Info("Gateways sharing a listener set different AI Gateway extproc filter positions; using the default",
+			"listener", listenerName, "positions", positions,
+			"using", aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs)
+		return aigv1b1.GatewayConfigExtProcFilterPositionBeforeUserExtProcs, nil
+	}
+}
+
 // gatewaysInSnapshot returns the Gateways owning a snapshot, without duplicates. Envoy Gateway
 // records the owning Gateway on virtual hosts only; Listener and RouteConfiguration carry none.
+// Its file provider, which aigw run uses, records the Gateway there without its kind.
 func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey {
 	var gateways []client.ObjectKey
 	for _, r := range routes {
@@ -682,7 +722,7 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 			}
 			for _, resource := range resources.GetListValue().GetValues() {
 				fields := resource.GetStructValue().GetFields()
-				if fields["kind"].GetStringValue() != "Gateway" {
+				if kind := fields["kind"].GetStringValue(); kind != "Gateway" && kind != "" {
 					continue
 				}
 				key := client.ObjectKey{
@@ -777,7 +817,7 @@ func (s *Server) enableRouterLevelAIGatewayExtProcOnRoute(routeConfig *routev3.R
 }
 
 // insertRouterLevelAIGatewayExtProcExtProc inserts the AI Gateway external processor filter into the listener's filter chains.
-func (s *Server) insertRouterLevelAIGatewayExtProc(listener *listenerv3.Listener) error {
+func (s *Server) insertRouterLevelAIGatewayExtProc(listener *listenerv3.Listener, position aigv1b1.GatewayConfigExtProcFilterPosition) error {
 	// First, get the filter chains from the listener.
 	filterChains := listener.GetFilterChains()
 	defaultFC := listener.DefaultFilterChain
@@ -831,8 +871,7 @@ func (s *Server) insertRouterLevelAIGatewayExtProc(listener *listenerv3.Listener
 			ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: epAny},
 		}
 
-		// Insert the AI Gateway extproc filter as the first extproc filter.
-		if err = insertAIGatewayExtProcFilter(httpConManager, extProcFilter); err != nil {
+		if err = insertAIGatewayExtProcFilter(httpConManager, extProcFilter, position); err != nil {
 			return fmt.Errorf("failed to insert AI Gateway extproc filter: %w", err)
 		}
 		// Match the :scheme pseudo-header to the upstream transport protocol.
@@ -1095,7 +1134,14 @@ func shouldAIGatewayExtProcBeInserted(filters []*httpconnectionmanagerv3.HttpFil
 // immediately after the last buffer filter instead. The AI Gateway extproc is then the first ext_proc filter to
 // run after the buffer filter (not necessarily the first ext_proc filter overall), so a user-supplied ext_proc
 // placed ahead of the buffer filter, e.g. api-key auth, still runs before it.
-func insertAIGatewayExtProcFilter(mgr *httpconnectionmanagerv3.HttpConnectionManager, filter *httpconnectionmanagerv3.HttpFilter) error {
+//
+// With position AfterUserExtProcs, the AI Gateway extproc moves behind the last user ext_proc filter instead, so
+// user ext_procs see the translated response and the token usage metadata on the response path. It stays ahead
+// of every other filter in afterExtProcFilterPrefixes that follows that ext_proc, and the buffer-filter exception
+// still applies.
+func insertAIGatewayExtProcFilter(mgr *httpconnectionmanagerv3.HttpConnectionManager, filter *httpconnectionmanagerv3.HttpFilter,
+	position aigv1b1.GatewayConfigExtProcFilterPosition,
+) error {
 	insertIndex := -1
 outer:
 	for i, existingFilter := range mgr.HttpFilters { // TODO: Maybe searching backwards is faster, but not sure if it's worth the complexity.
@@ -1108,6 +1154,12 @@ outer:
 	}
 	if insertIndex == -1 {
 		return errors.New("failed to find insertion point for AI Gateway extproc filter")
+	}
+
+	if position == aigv1b1.GatewayConfigExtProcFilterPositionAfterUserExtProcs {
+		if lastUserExtProc := lastUserExtProcFilterIndex(mgr.HttpFilters); lastUserExtProc >= insertIndex {
+			insertIndex = lastUserExtProc + 1
+		}
 	}
 
 	// Find the last buffer filter so we can insert the AI Gateway extproc after it (see the buffer-filter
@@ -1128,6 +1180,29 @@ outer:
 	copy(mgr.HttpFilters[insertIndex+1:], mgr.HttpFilters[insertIndex:])
 	mgr.HttpFilters[insertIndex] = filter
 	return nil
+}
+
+// aiGatewayOwnedExtProcFilterNamePrefixes are the ext_proc filters the extension server adds itself.
+// Every other ext_proc filter is a user's, e.g. from an EnvoyExtensionPolicy.
+var aiGatewayOwnedExtProcFilterNamePrefixes = []string{
+	aiGatewayExtProcName,
+	endpointPickerExtProcFilterNamePrefix,
+}
+
+// lastUserExtProcFilterIndex returns the index of the last user ext_proc filter, or -1 if there is none.
+func lastUserExtProcFilterIndex(filters []*httpconnectionmanagerv3.HttpFilter) int {
+	isAIGatewayOwned := func(name string) bool {
+		return slices.ContainsFunc(aiGatewayOwnedExtProcFilterNamePrefixes, func(prefix string) bool {
+			return strings.HasPrefix(name, prefix)
+		})
+	}
+	last := -1
+	for i, f := range filters {
+		if strings.HasPrefix(f.Name, egv1a1.EnvoyFilterExtProc.String()) && !isAIGatewayOwned(f.Name) {
+			last = i
+		}
+	}
+	return last
 }
 
 var afterExtProcFilterPrefixes = []string{

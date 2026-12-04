@@ -109,7 +109,44 @@ type GatewayConfigExtProc struct {
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:XValidation:rule="self.all(n, n.matches('^[A-Za-z0-9._/-]+$'))",message="metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'"
 	MetadataForwardingNamespaces []string `json:"metadataForwardingNamespaces,omitempty"`
+
+	// FilterPosition places the AI Gateway external processor filter relative to the ext_proc
+	// filters of EnvoyExtensionPolicies on the same listener.
+	//
+	// BeforeUserExtProcs (default) runs the AI Gateway filter first on the request path, so user
+	// ext_procs see the request after it, e.g. with the x-ai-eg-model header set. On the response
+	// path they see the raw upstream response, before translation and token usage accounting.
+	//
+	// AfterUserExtProcs runs the AI Gateway filter after the user ext_procs on the request path, and
+	// so before them on the response path. User ext_procs then see the translated response and the
+	// token usage dynamic metadata, but no longer see headers the AI Gateway filter sets on the
+	// request, such as x-ai-eg-model. Filters other than ext_proc keep their order.
+	//
+	// With either position, a buffer filter (envoy.filters.http.buffer) placed after a user ext_proc,
+	// e.g. with EnvoyProxy filterOrder, pulls the AI Gateway filter behind it, so that the buffer's
+	// request size limit applies to the AI Gateway filter. User ext_procs ahead of the buffer filter
+	// then run before the AI Gateway filter on the request path, even with BeforeUserExtProcs.
+	//
+	// Defaults to BeforeUserExtProcs.
+	//
+	// +optional
+	FilterPosition GatewayConfigExtProcFilterPosition `json:"filterPosition,omitempty"`
 }
+
+// GatewayConfigExtProcFilterPosition is the position of the AI Gateway external processor filter
+// relative to user ext_proc filters.
+//
+// +kubebuilder:validation:Enum=BeforeUserExtProcs;AfterUserExtProcs
+type GatewayConfigExtProcFilterPosition string
+
+const (
+	// GatewayConfigExtProcFilterPositionBeforeUserExtProcs places the AI Gateway filter before
+	// the user ext_proc filters.
+	GatewayConfigExtProcFilterPositionBeforeUserExtProcs GatewayConfigExtProcFilterPosition = "BeforeUserExtProcs"
+	// GatewayConfigExtProcFilterPositionAfterUserExtProcs places the AI Gateway filter after the
+	// user ext_proc filters.
+	GatewayConfigExtProcFilterPositionAfterUserExtProcs GatewayConfigExtProcFilterPosition = "AfterUserExtProcs"
+)
 
 // GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream egress.
 type GatewayConfigForwardProxy struct {
