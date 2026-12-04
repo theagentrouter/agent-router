@@ -211,22 +211,14 @@ func TestGetInferencePoolsByMetadata_Malformed(t *testing.T) {
 	assert.Empty(t, getInferencePoolsByMetadata(md))
 }
 
-// TestBuildHTTPFilterForInferencePool_Defaults verifies default behavior separate from annotation parsing.
-func TestBuildHTTPFilterForInferencePool_Defaults(t *testing.T) {
-	pool := &gwaiev1.InferencePool{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "defaults-pool",
-			Namespace: "default",
-		},
-		Spec: gwaiev1.InferencePoolSpec{
-			EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "default-picker"},
-		},
-	}
-
-	filter := buildHTTPFilterForInferencePool(pool)
-	assert.NotNil(t, filter)
-	// Expect duplex by default
-	assert.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.RequestBodyMode)
-	assert.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.ResponseBodyMode)
-	assert.False(t, filter.AllowModeOverride)
+// TestBuildStaticInferencePoolHTTPFilter_Defaults verifies the static disabled filter defaults.
+func TestBuildStaticInferencePoolHTTPFilter_Defaults(t *testing.T) {
+	f, err := buildStaticInferencePoolHTTPFilter(inferencePoolExtProcFilterName, false)
+	require.NoError(t, err)
+	assert.True(t, f.Disabled)
+	ep := &extprocv3.ExternalProcessor{}
+	require.NoError(t, f.GetTypedConfig().UnmarshalTo(ep))
+	assert.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, ep.ProcessingMode.RequestBodyMode)
+	assert.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, ep.ProcessingMode.ResponseBodyMode)
+	assert.False(t, ep.AllowModeOverride)
 }

@@ -11,7 +11,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"slices"
 	"testing"
 	"time"
 
@@ -1209,36 +1208,38 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 		// Should identify and process InferencePool routes.
 	})
 
-	t.Run("EPP filters follow route order on every translation", func(t *testing.T) {
-		var wantFilters []string
-		for range 10 {
+	t.Run("listener filter chain is invariant across 0, 1, and 5 InferencePools", func(t *testing.T) {
+		translate := func(numPools int) *listenerv3.Listener {
 			listener := createListener("test-listener", "test-route-config")
 			var vhRoutes []*routev3.Route
-			wantFilters = wantFilters[:0]
-			for i := range 5 {
+			for i := range numPools {
 				pool := newTestInferencePool("default", fmt.Sprintf("pool-%d", i), "epp")
 				route := &routev3.Route{Name: fmt.Sprintf("route-%d", i)}
 				buildEPPMetadataForRoute(route, []*gwaiev1.InferencePool{pool})
 				vhRoutes = append(vhRoutes, route)
-				wantFilters = append(wantFilters, httpFilterNameForInferencePool(pool))
 			}
 			routes := []*routev3.RouteConfiguration{{
 				Name:         "test-route-config",
 				VirtualHosts: []*routev3.VirtualHost{{Name: "vh", Routes: vhRoutes}},
 			}}
-
 			require.NoError(t, s.maybeModifyListenerAndRoutes([]*listenerv3.Listener{listener}, routes))
-
-			hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
-			require.NoError(t, listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm))
-			var gotFilters []string
-			for _, f := range hcm.HttpFilters {
-				if slices.Contains(wantFilters, f.Name) {
-					gotFilters = append(gotFilters, f.Name)
-				}
-			}
-			require.Equal(t, wantFilters, gotFilters)
+			return listener
 		}
+
+		ln0 := translate(0)
+		ln1 := translate(1)
+		ln5 := translate(5)
+		require.True(t, proto.Equal(ln0, ln1), "adding the first InferencePool must not mutate the listener")
+		require.True(t, proto.Equal(ln1, ln5), "adding more InferencePools must not mutate the listener")
+
+		hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
+		require.NoError(t, ln5.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm))
+		require.Len(t, hcm.HttpFilters, 3)
+		require.Equal(t, inferencePoolExtProcFilterName, hcm.HttpFilters[0].Name)
+		require.True(t, hcm.HttpFilters[0].Disabled)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, hcm.HttpFilters[1].Name)
+		require.True(t, hcm.HttpFilters[1].Disabled)
+		require.Equal(t, wellknown.Router, hcm.HttpFilters[2].Name)
 	})
 
 	t.Run("multiple listeners with different route configs", func(_ *testing.T) {
@@ -1308,28 +1309,10 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
-	// Helper function to create an InferencePool.
-	createInferencePool := func(name, namespace string) *gwaiev1.InferencePool {
-		return &gwaiev1.InferencePool{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: namespace,
-			},
-			Spec: gwaiev1.InferencePoolSpec{
-				TargetPorts: []gwaiev1.Port{{Number: 8080}},
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{
-					Name: "test-epp",
-				},
-			},
-		}
-	}
-
-	// Helper function to create a listener with HCM.
 	createListenerWithHCM := func(name string, httpFilters []*httpconnectionmanagerv3.HttpFilter) *listenerv3.Listener {
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{
 			HttpFilters: httpFilters,
 		}
-
 		return &listenerv3.Listener{
 			Name: name,
 			DefaultFilterChain: &listenerv3.FilterChain{
@@ -1344,16 +1327,11 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 	}
 
 	t.Run("listener with no filter chains", func(_ *testing.T) {
-		listener := &listenerv3.Listener{
-			Name: "test-listener",
-		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-		// Should handle gracefully when no filter chains exist.
+		listener := &listenerv3.Listener{Name: "test-listener"}
+		s.patchListenerWithInferencePoolFilters(listener)
 	})
 
-	t.Run("listener with filter chains but no HCM", func(t *testing.T) {
+	t.Run("listener with filter chains but no HCM is skipped silently", func(t *testing.T) {
 		var buf bytes.Buffer
 		server, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
@@ -1361,168 +1339,71 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 		listener := &listenerv3.Listener{
 			Name: "test-listener",
 			DefaultFilterChain: &listenerv3.FilterChain{
-				Filters: []*listenerv3.Filter{
-					{
-						Name: "some-other-filter",
-					},
-				},
+				Filters: []*listenerv3.Filter{{Name: "some-other-filter"}},
 			},
 		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		server.patchListenerWithInferencePoolFilters(listener, pools)
-		require.Contains(t, buf.String(), "failed to find an HCM in the current chain")
+		server.patchListenerWithInferencePoolFilters(listener)
+		require.Empty(t, buf.String())
 	})
 
-	t.Run("listener with existing inference pool filter", func(t *testing.T) {
+	t.Run("idempotent when static filters already exist", func(t *testing.T) {
 		existingFilters := []*httpconnectionmanagerv3.HttpFilter{
-			{Name: httpFilterNameForInferencePool(createInferencePool("test-pool", "test-ns"))},
+			{Name: inferencePoolExtProcFilterName, Disabled: true},
+			{Name: inferencePoolExtProcModeOverrideFilterName, Disabled: true},
 			{Name: "envoy.filters.http.router"},
 		}
-
 		listener := createListenerWithHCM("test-listener", existingFilters)
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
+		s.patchListenerWithInferencePoolFilters(listener)
 
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-
-		// Verify no additional filters were added since the filter already exists.
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err := listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm)
-		require.NoError(t, err)
-		require.Len(t, hcm.HttpFilters, 2) // Should still have the same number of filters.
+		require.NoError(t, listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm))
+		require.Len(t, hcm.HttpFilters, 3)
 	})
 
-	t.Run("listener with new inference pool filter", func(t *testing.T) {
-		existingFilters := []*httpconnectionmanagerv3.HttpFilter{
+	t.Run("adds both static disabled filters before router", func(t *testing.T) {
+		listener := createListenerWithHCM("test-listener", []*httpconnectionmanagerv3.HttpFilter{
 			{Name: "envoy.filters.http.router"},
-		}
+		})
+		s.patchListenerWithInferencePoolFilters(listener)
 
-		listener := createListenerWithHCM("test-listener", existingFilters)
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-
-		// Verify the new filter was added.
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err := listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm)
-		require.NoError(t, err)
-		require.Len(t, hcm.HttpFilters, 2) // Should have inference pool filter + router.
-		require.Equal(t, httpFilterNameForInferencePool(pools[0]), hcm.HttpFilters[0].Name)
-		require.Equal(t, "envoy.filters.http.router", hcm.HttpFilters[1].Name)
-	})
-
-	t.Run("listener with multiple inference pools", func(t *testing.T) {
-		existingFilters := []*httpconnectionmanagerv3.HttpFilter{
-			{Name: "envoy.filters.http.router"},
-		}
-
-		listener := createListenerWithHCM("test-listener", existingFilters)
-		pools := []*gwaiev1.InferencePool{
-			createInferencePool("pool1", "test-ns"),
-			createInferencePool("pool2", "test-ns"),
-		}
-
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-
-		// Verify both filters were added.
-		hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err := listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm)
-		require.NoError(t, err)
-		require.Len(t, hcm.HttpFilters, 3) // Should have 2 inference pool filters + router.
-		require.Equal(t, httpFilterNameForInferencePool(pools[0]), hcm.HttpFilters[0].Name)
-		require.Equal(t, httpFilterNameForInferencePool(pools[1]), hcm.HttpFilters[1].Name)
+		require.NoError(t, listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm))
+		require.Len(t, hcm.HttpFilters, 3)
+		require.Equal(t, inferencePoolExtProcFilterName, hcm.HttpFilters[0].Name)
+		require.True(t, hcm.HttpFilters[0].Disabled)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, hcm.HttpFilters[1].Name)
+		require.True(t, hcm.HttpFilters[1].Disabled)
 		require.Equal(t, "envoy.filters.http.router", hcm.HttpFilters[2].Name)
-	})
-
-	t.Run("repeated inference pool is added once", func(t *testing.T) {
-		existingFilters := []*httpconnectionmanagerv3.HttpFilter{
-			{Name: "envoy.filters.http.router"},
-		}
-
-		listener := createListenerWithHCM("test-listener", existingFilters)
-		// The caller keys inference pools per route match, so a pool reached by several
-		// matches on one listener is passed in several times.
-		pools := []*gwaiev1.InferencePool{
-			createInferencePool("pool1", "test-ns"),
-			createInferencePool("pool1", "test-ns"),
-			createInferencePool("pool1", "test-ns"),
-			createInferencePool("pool1", "test-ns"),
-		}
-
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-
-		// Verify the pool contributed exactly one filter.
-		hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err := listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm)
-		require.NoError(t, err)
-		require.Len(t, hcm.HttpFilters, 2) // Should have 1 inference pool filter + router.
-		require.Equal(t, httpFilterNameForInferencePool(pools[0]), hcm.HttpFilters[0].Name)
-		require.Equal(t, "envoy.filters.http.router", hcm.HttpFilters[1].Name)
 	})
 
 	t.Run("listener with both filter chains and default filter chain", func(t *testing.T) {
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{
-			HttpFilters: []*httpconnectionmanagerv3.HttpFilter{
-				{Name: "envoy.filters.http.router"},
-			},
+			HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: "envoy.filters.http.router"}},
 		}
-
 		listener := &listenerv3.Listener{
 			Name: "test-listener",
-			FilterChains: []*listenerv3.FilterChain{
-				{
-					Filters: []*listenerv3.Filter{
-						{
-							Name:       wellknown.HTTPConnectionManager,
-							ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
-						},
-					},
-				},
-			},
+			FilterChains: []*listenerv3.FilterChain{{
+				Filters: []*listenerv3.Filter{{
+					Name:       wellknown.HTTPConnectionManager,
+					ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
+				}},
+			}},
 			DefaultFilterChain: &listenerv3.FilterChain{
-				Filters: []*listenerv3.Filter{
-					{
-						Name:       wellknown.HTTPConnectionManager,
-						ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
-					},
-				},
+				Filters: []*listenerv3.Filter{{
+					Name:       wellknown.HTTPConnectionManager,
+					ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
+				}},
 			},
 		}
+		s.patchListenerWithInferencePoolFilters(listener)
 
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchListenerWithInferencePoolFilters(listener, pools)
-
-		// Verify both filter chains were processed.
-		// Check the first filter chain.
 		hcm1 := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err := listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(hcm1)
-		require.NoError(t, err)
-		require.Len(t, hcm1.HttpFilters, 2)
+		require.NoError(t, listener.FilterChains[0].Filters[0].GetTypedConfig().UnmarshalTo(hcm1))
+		require.Len(t, hcm1.HttpFilters, 3)
 
-		// Check the default filter chain.
 		hcm2 := &httpconnectionmanagerv3.HttpConnectionManager{}
-		err = listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm2)
-		require.NoError(t, err)
-		require.Len(t, hcm2.HttpFilters, 2)
-	})
-
-	t.Run("error marshaling updated HCM", func(_ *testing.T) {
-		var buf bytes.Buffer
-		server, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
-		require.NoError(t, err)
-
-		// Create a listener with an HCM that will cause marshaling issues.
-		// This is a bit tricky to test, but we can create a scenario where the HCM is modified
-		// in a way that might cause issues.
-		listener := createListenerWithHCM("test-listener", []*httpconnectionmanagerv3.HttpFilter{
-			{Name: "envoy.filters.http.router"},
-		})
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		server.patchListenerWithInferencePoolFilters(listener, pools)
-		// This test mainly ensures the error handling path is covered.
-		// In normal cases, marshaling should succeed.
+		require.NoError(t, listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm2))
+		require.Len(t, hcm2.HttpFilters, 3)
 	})
 }
 
@@ -1531,175 +1412,69 @@ func TestPatchVirtualHostWithInferencePool(t *testing.T) {
 	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
-	// Helper function to create an InferencePool.
-	createInferencePool := func(name, namespace string) *gwaiev1.InferencePool {
+	createInferencePool := func(name, namespace string, bodyMode string, allowOverride bool) *gwaiev1.InferencePool {
+		annotations := map[string]string{}
+		if bodyMode != "" {
+			annotations[processingBodyModeAnnotation] = bodyMode
+		}
+		if allowOverride {
+			annotations[allowModeOverrideAnnotation] = "true"
+		}
 		return &gwaiev1.InferencePool{
 			ObjectMeta: metav1.ObjectMeta{
-				Name:      name,
-				Namespace: namespace,
+				Name:        name,
+				Namespace:   namespace,
+				Annotations: annotations,
 			},
 			Spec: gwaiev1.InferencePoolSpec{
-				TargetPorts: []gwaiev1.Port{{Number: 8080}},
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{
-					Name: "test-epp",
-				},
+				TargetPorts:       []gwaiev1.Port{{Number: 8080}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
 			},
 		}
 	}
 
-	// Helper function to create a route with InferencePool metadata.
 	createRouteWithInferencePool := func(routeName string, pool *gwaiev1.InferencePool) *routev3.Route {
-		metadata := &corev3.Metadata{
-			FilterMetadata: map[string]*structpb.Struct{
-				internalapi.InternalEndpointMetadataNamespace: {
-					Fields: map[string]*structpb.Value{
-						"per_route_rule_inference_pool": structpb.NewListValue(&structpb.ListValue{
-							Values: []*structpb.Value{structpb.NewStringValue(
-								fmt.Sprintf("%s/%s/test-epp/9002/duplex/false/", pool.Namespace, pool.Name),
-							)},
-						}),
-					},
-				},
-			},
-		}
+		r := &routev3.Route{Name: routeName}
+		buildEPPMetadataForRoute(r, []*gwaiev1.InferencePool{pool})
+		return r
+	}
 
-		return &routev3.Route{
-			Name:     routeName,
-			Metadata: metadata,
-		}
+	requireExtProcDisabled := func(t *testing.T, cfg map[string]*anypb.Any, filterName string) {
+		t.Helper()
+		anyCfg, ok := cfg[filterName]
+		require.True(t, ok, "missing %s", filterName)
+		pr := &extprocv3.ExtProcPerRoute{}
+		require.NoError(t, anyCfg.UnmarshalTo(pr))
+		require.True(t, pr.GetDisabled())
 	}
 
 	t.Run("virtual host with no routes", func(_ *testing.T) {
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{},
-		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-		// Should handle gracefully when no routes exist.
+		vh := &routev3.VirtualHost{Name: "test-vh", Routes: []*routev3.Route{}}
+		s.patchVirtualHostWithInferencePool(vh, nil)
 	})
 
-	t.Run("route without InferencePool metadata", func(t *testing.T) {
-		normalRoute := &routev3.Route{
-			Name: "normal-route",
-		}
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{normalRoute},
-		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify the route was configured to disable all inference pool filters.
-		require.NotNil(t, normalRoute.TypedPerFilterConfig)
-		filterName := httpFilterNameForInferencePool(pools[0])
-		require.Contains(t, normalRoute.TypedPerFilterConfig, filterName)
+	t.Run("route without InferencePool metadata gets no static override and disables legacy pools", func(t *testing.T) {
+		pool := createInferencePool("test-pool", "test-ns", "duplex", false)
+		normalRoute := &routev3.Route{Name: "normal-route"}
+		vh := &routev3.VirtualHost{Name: "test-vh", Routes: []*routev3.Route{normalRoute}}
+		s.patchVirtualHostWithInferencePool(vh, []*gwaiev1.InferencePool{pool})
+		require.Len(t, normalRoute.TypedPerFilterConfig, 1)
+		requireExtProcDisabled(t, normalRoute.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool))
 	})
 
-	t.Run("route with matching InferencePool metadata", func(t *testing.T) {
-		pool := createInferencePool("test-pool", "test-ns")
+	t.Run("single-pool route enables static ext_proc with pool gRPC service", func(t *testing.T) {
+		pool := createInferencePool("test-pool", "test-ns", "duplex", false)
 		inferenceRoute := createRouteWithInferencePool("inference-route", pool)
+		vh := &routev3.VirtualHost{Name: "test-vh", Routes: []*routev3.Route{inferenceRoute}}
+		s.patchVirtualHostWithInferencePool(vh, []*gwaiev1.InferencePool{pool})
 
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{inferenceRoute},
-		}
-		pools := []*gwaiev1.InferencePool{pool}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify the route was not configured to disable its own filter.
-		// It should not have any TypedPerFilterConfig for its own filter.
-		if inferenceRoute.TypedPerFilterConfig != nil {
-			filterName := httpFilterNameForInferencePool(pool)
-			require.NotContains(t, inferenceRoute.TypedPerFilterConfig, filterName)
-		}
-	})
-
-	t.Run("route with different InferencePool metadata", func(t *testing.T) {
-		pool1 := createInferencePool("pool1", "test-ns")
-		pool2 := createInferencePool("pool2", "test-ns")
-
-		// Route uses pool1, but we have both pool1 and pool2 in the system.
-		inferenceRoute := createRouteWithInferencePool("inference-route", pool1)
-
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{inferenceRoute},
-		}
-		pools := []*gwaiev1.InferencePool{pool1, pool2}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify the route disables pool2's filter but not pool1's filter.
-		require.NotNil(t, inferenceRoute.TypedPerFilterConfig)
-
-		pool1FilterName := httpFilterNameForInferencePool(pool1)
-		pool2FilterName := httpFilterNameForInferencePool(pool2)
-
-		require.NotContains(t, inferenceRoute.TypedPerFilterConfig, pool1FilterName)
-		require.Contains(t, inferenceRoute.TypedPerFilterConfig, pool2FilterName)
-	})
-
-	t.Run("route with direct response containing 'No matching route found'", func(t *testing.T) {
-		directResponseRoute := &routev3.Route{
-			Name: "direct-response-route",
-			Action: &routev3.Route_DirectResponse{
-				DirectResponse: &routev3.DirectResponseAction{
-					Body: &corev3.DataSource{
-						Specifier: &corev3.DataSource_InlineString{
-							InlineString: "No matching route found",
-						},
-					},
-				},
-			},
-		}
-
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{directResponseRoute},
-		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify the direct response route was not skipped (And TypedPerFilterConfig added).
-		require.NotNil(t, directResponseRoute.TypedPerFilterConfig)
-	})
-
-	t.Run("route with direct response not containing 'No matching route found'", func(t *testing.T) {
-		directResponseRoute := &routev3.Route{
-			Name: "direct-response-route",
-			Action: &routev3.Route_DirectResponse{
-				DirectResponse: &routev3.DirectResponseAction{
-					Body: &corev3.DataSource{
-						Specifier: &corev3.DataSource_InlineString{
-							InlineString: "Some other response",
-						},
-					},
-				},
-			},
-		}
-
-		vh := &routev3.VirtualHost{
-			Name:   "test-vh",
-			Routes: []*routev3.Route{directResponseRoute},
-		}
-		pools := []*gwaiev1.InferencePool{createInferencePool("test-pool", "test-ns")}
-
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify the direct response route was processed (TypedPerFilterConfig added).
-		require.NotNil(t, directResponseRoute.TypedPerFilterConfig)
-		filterName := httpFilterNameForInferencePool(pools[0])
-		require.Contains(t, directResponseRoute.TypedPerFilterConfig, filterName)
+		requireExtProcPoolOverride(t, inferenceRoute.TypedPerFilterConfig, pool, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		require.Len(t, inferenceRoute.TypedPerFilterConfig, 1)
 	})
 
 	t.Run("multiple routes with mixed scenarios", func(t *testing.T) {
-		pool1 := createInferencePool("pool1", "test-ns")
-		pool2 := createInferencePool("pool2", "test-ns")
+		pool1 := createInferencePool("pool1", "test-ns", "duplex", false)
+		pool2 := createInferencePool("pool2", "test-ns", "buffered", true)
 
 		normalRoute := &routev3.Route{Name: "normal-route"}
 		inferenceRoute1 := createRouteWithInferencePool("inference-route1", pool1)
@@ -1709,23 +1484,83 @@ func TestPatchVirtualHostWithInferencePool(t *testing.T) {
 			Name:   "test-vh",
 			Routes: []*routev3.Route{normalRoute, inferenceRoute1, inferenceRoute2},
 		}
-		pools := []*gwaiev1.InferencePool{pool1, pool2}
+		s.patchVirtualHostWithInferencePool(vh, []*gwaiev1.InferencePool{pool1, pool2})
 
-		s.patchVirtualHostWithInferencePool(vh, pools)
-
-		// Verify normal route disables both filters.
-		require.NotNil(t, normalRoute.TypedPerFilterConfig)
 		require.Len(t, normalRoute.TypedPerFilterConfig, 2)
+		requireExtProcDisabled(t, normalRoute.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool1))
+		requireExtProcDisabled(t, normalRoute.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool2))
 
-		// Verify inference route 1 disables only pool2's filter.
-		require.NotNil(t, inferenceRoute1.TypedPerFilterConfig)
-		require.Len(t, inferenceRoute1.TypedPerFilterConfig, 1)
-		require.Contains(t, inferenceRoute1.TypedPerFilterConfig, httpFilterNameForInferencePool(pool2))
+		require.Len(t, inferenceRoute1.TypedPerFilterConfig, 2)
+		requireExtProcPoolOverride(t, inferenceRoute1.TypedPerFilterConfig, pool1, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		requireExtProcDisabled(t, inferenceRoute1.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool2))
 
-		// Verify inference route 2 disables only pool1's filter.
-		require.NotNil(t, inferenceRoute2.TypedPerFilterConfig)
-		require.Len(t, inferenceRoute2.TypedPerFilterConfig, 1)
-		require.Contains(t, inferenceRoute2.TypedPerFilterConfig, httpFilterNameForInferencePool(pool1))
+		require.Len(t, inferenceRoute2.TypedPerFilterConfig, 2)
+		requireExtProcPoolOverride(t, inferenceRoute2.TypedPerFilterConfig, pool2, extprocv3.ProcessingMode_BUFFERED)
+		requireExtProcDisabled(t, inferenceRoute2.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool1))
+	})
+
+	t.Run("AIGatewayRoute routes keep static filters in chain via ExtProcPerRoute disabled", func(t *testing.T) {
+		pool := createInferencePool("pool1", "test-ns", "duplex", false)
+		aiMeta := func() *corev3.Metadata {
+			return &corev3.Metadata{
+				FilterMetadata: map[string]*structpb.Struct{
+					"envoy-gateway": {
+						Fields: map[string]*structpb.Value{
+							"resources": structpb.NewListValue(&structpb.ListValue{
+								Values: []*structpb.Value{
+									structpb.NewStructValue(&structpb.Struct{
+										Fields: map[string]*structpb.Value{
+											"annotations": structpb.NewStructValue(&structpb.Struct{
+												Fields: map[string]*structpb.Value{
+													internalapi.AIGatewayGeneratedHTTPRouteAnnotation: structpb.NewStringValue("true"),
+												},
+											}),
+										},
+									}),
+								},
+							}),
+						},
+					},
+				},
+			}
+		}
+
+		nonPoolAIRoute := &routev3.Route{Name: "ai-catchall", Metadata: aiMeta()}
+		poolAIRoute := &routev3.Route{Name: "ai-pool", Metadata: aiMeta()}
+		buildEPPMetadataForRoute(poolAIRoute, []*gwaiev1.InferencePool{pool})
+		weightedAIRoute := &routev3.Route{
+			Name:     "ai-weighted",
+			Metadata: aiMeta(),
+			Action: &routev3.Route_Route{
+				Route: &routev3.RouteAction{
+					ClusterSpecifier: &routev3.RouteAction_WeightedClusters{
+						WeightedClusters: &routev3.WeightedCluster{
+							Clusters: []*routev3.WeightedCluster_ClusterWeight{{Name: "c1", Weight: wrapperspb.UInt32(100)}},
+						},
+					},
+				},
+			},
+		}
+
+		vh := &routev3.VirtualHost{
+			Name:   "test-vh",
+			Routes: []*routev3.Route{nonPoolAIRoute, poolAIRoute, weightedAIRoute},
+		}
+		s.patchVirtualHostWithInferencePool(vh, []*gwaiev1.InferencePool{pool})
+
+		require.Len(t, nonPoolAIRoute.TypedPerFilterConfig, 3)
+		requireExtProcDisabled(t, nonPoolAIRoute.TypedPerFilterConfig, inferencePoolExtProcFilterName)
+		requireExtProcDisabled(t, nonPoolAIRoute.TypedPerFilterConfig, inferencePoolExtProcModeOverrideFilterName)
+		requireExtProcDisabled(t, nonPoolAIRoute.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool))
+
+		require.Len(t, poolAIRoute.TypedPerFilterConfig, 2)
+		requireExtProcPoolOverride(t, poolAIRoute.TypedPerFilterConfig, pool, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		requireExtProcDisabled(t, poolAIRoute.TypedPerFilterConfig, inferencePoolExtProcModeOverrideFilterName)
+
+		require.Len(t, weightedAIRoute.TypedPerFilterConfig, 3)
+		requireExtProcDisabled(t, weightedAIRoute.TypedPerFilterConfig, inferencePoolExtProcFilterName)
+		requireExtProcDisabled(t, weightedAIRoute.TypedPerFilterConfig, inferencePoolExtProcModeOverrideFilterName)
+		requireExtProcDisabled(t, weightedAIRoute.TypedPerFilterConfig, legacyHTTPFilterNameForInferencePool(pool))
 	})
 }
 
@@ -2662,8 +2497,10 @@ func TestInferencePoolHelperFunctions(t *testing.T) {
 	})
 
 	t.Run("httpFilterNameForInferencePool", func(t *testing.T) {
-		filterName := httpFilterNameForInferencePool(pool)
-		require.Equal(t, "envoy.filters.http.ext_proc/endpointpicker/test-pool_test-ns_ext_proc", filterName)
+		require.Equal(t, inferencePoolExtProcFilterName, httpFilterNameForInferencePool(pool))
+		overridePool := pool.DeepCopy()
+		overridePool.Annotations = map[string]string{allowModeOverrideAnnotation: "true"}
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, httpFilterNameForInferencePool(overridePool))
 	})
 
 	t.Run("portForInferencePool default", func(t *testing.T) {
@@ -2903,75 +2740,27 @@ func TestInferencePoolAnnotationHelpers(t *testing.T) {
 	})
 }
 
-// TestBuildHTTPFilterForInferencePool tests the buildHTTPFilterForInferencePool function with annotations.
-func TestBuildHTTPFilterForInferencePool(t *testing.T) {
+// TestBuildExtProcPerRouteForInferencePool tests buildExtProcPerRouteForInferencePool with annotations.
+func TestBuildExtProcPerRouteForInferencePool(t *testing.T) {
 	t.Run("default configuration", func(t *testing.T) {
 		pool := &gwaiev1.InferencePool{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-pool",
-				Namespace: "test-ns",
-			},
-			Spec: gwaiev1.InferencePoolSpec{
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
-			},
+			ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "test-ns"},
+			Spec:       gwaiev1.InferencePoolSpec{EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"}},
 		}
-
-		filter := buildHTTPFilterForInferencePool(pool)
-		require.NotNil(t, filter)
-		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.RequestBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.ResponseBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.RequestTrailerMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.ResponseTrailerMode)
-		require.False(t, filter.AllowModeOverride)
+		anyCfg, err := buildExtProcPerRouteForInferencePool(pool)
+		require.NoError(t, err)
+		perRoute := &extprocv3.ExtProcPerRoute{}
+		require.NoError(t, anyCfg.UnmarshalTo(perRoute))
+		ov := perRoute.GetOverrides()
+		require.NotNil(t, ov)
+		require.Equal(t, clusterNameForInferencePool(pool), ov.GetGrpcService().GetEnvoyGrpc().GetClusterName())
+		require.Equal(t, authorityForInferencePool(pool), ov.GetGrpcService().GetEnvoyGrpc().GetAuthority())
+		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, ov.GetProcessingMode().RequestBodyMode)
+		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, ov.GetProcessingMode().ResponseBodyMode)
+		require.Equal(t, inferencePoolExtProcFilterName, httpFilterNameForInferencePool(pool))
 	})
 
-	t.Run("with buffered mode annotation", func(t *testing.T) {
-		pool := &gwaiev1.InferencePool{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-pool",
-				Namespace: "test-ns",
-				Annotations: map[string]string{
-					"aigateway.envoyproxy.io/processing-body-mode": "buffered",
-				},
-			},
-			Spec: gwaiev1.InferencePoolSpec{
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
-			},
-		}
-
-		filter := buildHTTPFilterForInferencePool(pool)
-		require.NotNil(t, filter)
-		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, filter.ProcessingMode.RequestBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, filter.ProcessingMode.ResponseBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.RequestTrailerMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.ResponseTrailerMode)
-		require.False(t, filter.AllowModeOverride)
-	})
-
-	t.Run("with allow mode override annotation", func(t *testing.T) {
-		pool := &gwaiev1.InferencePool{
-			ObjectMeta: metav1.ObjectMeta{
-				Name:      "test-pool",
-				Namespace: "test-ns",
-				Annotations: map[string]string{
-					"aigateway.envoyproxy.io/allow-mode-override": "true",
-				},
-			},
-			Spec: gwaiev1.InferencePoolSpec{
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
-			},
-		}
-
-		filter := buildHTTPFilterForInferencePool(pool)
-		require.NotNil(t, filter)
-		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.RequestBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED, filter.ProcessingMode.ResponseBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.RequestTrailerMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.ResponseTrailerMode)
-		require.True(t, filter.AllowModeOverride)
-	})
-
-	t.Run("with both annotations", func(t *testing.T) {
+	t.Run("with buffered mode and allow mode override", func(t *testing.T) {
 		pool := &gwaiev1.InferencePool{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "test-pool",
@@ -2981,18 +2770,17 @@ func TestBuildHTTPFilterForInferencePool(t *testing.T) {
 					"aigateway.envoyproxy.io/allow-mode-override":  "true",
 				},
 			},
-			Spec: gwaiev1.InferencePoolSpec{
-				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
-			},
+			Spec: gwaiev1.InferencePoolSpec{EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"}},
 		}
-
-		filter := buildHTTPFilterForInferencePool(pool)
-		require.NotNil(t, filter)
-		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, filter.ProcessingMode.RequestBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, filter.ProcessingMode.ResponseBodyMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.RequestTrailerMode)
-		require.Equal(t, extprocv3.ProcessingMode_SEND, filter.ProcessingMode.ResponseTrailerMode)
-		require.True(t, filter.AllowModeOverride)
+		anyCfg, err := buildExtProcPerRouteForInferencePool(pool)
+		require.NoError(t, err)
+		perRoute := &extprocv3.ExtProcPerRoute{}
+		require.NoError(t, anyCfg.UnmarshalTo(perRoute))
+		ov := perRoute.GetOverrides()
+		require.NotNil(t, ov)
+		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, ov.GetProcessingMode().RequestBodyMode)
+		require.Equal(t, extprocv3.ProcessingMode_BUFFERED, ov.GetProcessingMode().ResponseBodyMode)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, httpFilterNameForInferencePool(pool))
 	})
 }
 
@@ -3124,12 +2912,14 @@ func TestPostTranslateModify(t *testing.T) {
 		outHCM := &httpconnectionmanagerv3.HttpConnectionManager{}
 		err = resp.Listeners[0].DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(outHCM)
 		require.NoError(t, err)
-		require.Len(t, outHCM.HttpFilters, 2)
-		require.Equal(t, headerToMetadataFilterName, outHCM.HttpFilters[0].Name)
-		require.Equal(t, wellknown.Router, outHCM.HttpFilters[1].Name)
+		require.Len(t, outHCM.HttpFilters, 4)
+		require.Equal(t, inferencePoolExtProcFilterName, outHCM.HttpFilters[0].Name)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, outHCM.HttpFilters[1].Name)
+		require.Equal(t, headerToMetadataFilterName, outHCM.HttpFilters[2].Name)
+		require.Equal(t, wellknown.Router, outHCM.HttpFilters[3].Name)
 
 		htmCfg := &htomv3.Config{}
-		err = outHCM.HttpFilters[0].GetTypedConfig().UnmarshalTo(htmCfg)
+		err = outHCM.HttpFilters[2].GetTypedConfig().UnmarshalTo(htmCfg)
 		require.NoError(t, err)
 		require.Len(t, htmCfg.RequestRules, 1)
 		require.Equal(t, "agent-session-id", htmCfg.RequestRules[0].Header)
@@ -3176,8 +2966,11 @@ func TestPostTranslateModify(t *testing.T) {
 		outHCM := &httpconnectionmanagerv3.HttpConnectionManager{}
 		err = resp.Listeners[0].DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(outHCM)
 		require.NoError(t, err)
-		require.Len(t, outHCM.HttpFilters, 2)
+		require.Len(t, outHCM.HttpFilters, 4)
 		require.Equal(t, headerToMetadataFilterName, outHCM.HttpFilters[0].Name)
+		require.Equal(t, inferencePoolExtProcFilterName, outHCM.HttpFilters[1].Name)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, outHCM.HttpFilters[2].Name)
+		require.Equal(t, wellknown.Router, outHCM.HttpFilters[3].Name)
 
 		mergedCfg := &htomv3.Config{}
 		err = outHCM.HttpFilters[0].GetTypedConfig().UnmarshalTo(mergedCfg)
@@ -3189,7 +2982,7 @@ func TestPostTranslateModify(t *testing.T) {
 		require.ElementsMatch(t, []string{"x-ai-eg-mcp-backend", "agent-session-id"}, headers)
 	})
 
-	t.Run("without log header mapping leaves filters untouched", func(t *testing.T) {
+	t.Run("without log header mapping only installs static disabled inferencepool filters", func(t *testing.T) {
 		s, err := New(newFakeClient(), logger, udsPath, false, nil, ptr.To(""), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{
@@ -3214,8 +3007,12 @@ func TestPostTranslateModify(t *testing.T) {
 		outHCM := &httpconnectionmanagerv3.HttpConnectionManager{}
 		err = resp.Listeners[0].DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(outHCM)
 		require.NoError(t, err)
-		require.Len(t, outHCM.HttpFilters, 1)
-		require.Equal(t, wellknown.Router, outHCM.HttpFilters[0].Name)
+		require.Len(t, outHCM.HttpFilters, 3)
+		require.Equal(t, inferencePoolExtProcFilterName, outHCM.HttpFilters[0].Name)
+		require.True(t, outHCM.HttpFilters[0].Disabled)
+		require.Equal(t, inferencePoolExtProcModeOverrideFilterName, outHCM.HttpFilters[1].Name)
+		require.True(t, outHCM.HttpFilters[1].Disabled)
+		require.Equal(t, wellknown.Router, outHCM.HttpFilters[2].Name)
 	})
 }
 
@@ -3260,26 +3057,26 @@ func createWeightedInferencePoolRoute(pools []*gwaiev1.InferencePool, clusterNam
 	return route
 }
 
-// requireExtProcOverride unmarshals filterConfig[filterName] as an ExtProcPerRoute and asserts it
-// is present with Disabled: true. ExtProcPerRoute's "disabled" oneof is proto-constrained to only
-// ever be true (Envoy rejects Disabled: false), so this only ever checks for the disabled case -
-// see requireNoExtProcOverride for asserting a filter is left enabled.
-func requireExtProcOverride(t *testing.T, filterConfig map[string]*anypb.Any, filterName string) {
+// requireExtProcPoolOverride unmarshals filterConfig[httpFilterNameForInferencePool(pool)] as an
+// ExtProcPerRoute and asserts it overrides grpc_service and processing_mode for pool.
+func requireExtProcPoolOverride(
+	t *testing.T,
+	filterConfig map[string]*anypb.Any,
+	pool *gwaiev1.InferencePool,
+	bodyMode extprocv3.ProcessingMode_BodySendMode,
+) {
 	t.Helper()
+	filterName := httpFilterNameForInferencePool(pool)
 	anyCfg, ok := filterConfig[filterName]
 	require.True(t, ok, "missing TypedPerFilterConfig entry for %s", filterName)
 	override := &extprocv3.ExtProcPerRoute{}
 	require.NoError(t, anyCfg.UnmarshalTo(override))
-	require.True(t, override.GetDisabled())
-}
-
-// requireNoExtProcOverride asserts filterConfig has no entry for filterName at all - the way a
-// ClusterWeight leaves its own pool's EPP filter enabled, since there is no valid "force-enabled"
-// ExtProcPerRoute override to set (see setInferencePoolClusterWeightFilters).
-func requireNoExtProcOverride(t *testing.T, filterConfig map[string]*anypb.Any, filterName string) {
-	t.Helper()
-	_, ok := filterConfig[filterName]
-	require.False(t, ok, "unexpected TypedPerFilterConfig entry for %s", filterName)
+	ov := override.GetOverrides()
+	require.NotNil(t, ov)
+	require.Equal(t, clusterNameForInferencePool(pool), ov.GetGrpcService().GetEnvoyGrpc().GetClusterName())
+	require.Equal(t, authorityForInferencePool(pool), ov.GetGrpcService().GetEnvoyGrpc().GetAuthority())
+	require.Equal(t, bodyMode, ov.GetProcessingMode().GetRequestBodyMode())
+	require.Equal(t, bodyMode, ov.GetProcessingMode().GetResponseBodyMode())
 }
 
 func TestFailInferencePoolClustersWithoutEndpointPicker(t *testing.T) {
@@ -3346,8 +3143,6 @@ func TestFailInferencePoolClustersWithoutEndpointPicker(t *testing.T) {
 func TestSetInferencePoolClusterWeightFilters(t *testing.T) {
 	poolA := newTestInferencePool("default", "pool-a", "epp-a")
 	poolB := newTestInferencePool("default", "pool-b", "epp-b")
-	filterA := httpFilterNameForInferencePool(poolA)
-	filterB := httpFilterNameForInferencePool(poolB)
 	const (
 		clusterA   = "httproute/default/weighted-route/rule/0/backend/0"
 		clusterB   = "httproute/default/weighted-route/rule/0/backend/1"
@@ -3362,18 +3157,51 @@ func TestSetInferencePoolClusterWeightFilters(t *testing.T) {
 		return []*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{Routes: []*routev3.Route{route}}}}}
 	}
 
+	requireLegacyDisabled := func(t *testing.T, cfg map[string]*anypb.Any, pool *gwaiev1.InferencePool) {
+		t.Helper()
+		name := legacyHTTPFilterNameForInferencePool(pool)
+		anyCfg, ok := cfg[name]
+		require.True(t, ok, "missing legacy disable %s", name)
+		pr := &extprocv3.ExtProcPerRoute{}
+		require.NoError(t, anyCfg.UnmarshalTo(pr))
+		require.True(t, pr.GetDisabled())
+	}
+
 	t.Run("two pools", func(t *testing.T) {
 		route := createWeightedInferencePoolRoute([]*gwaiev1.InferencePool{poolA, poolB}, clusterA, clusterB)
 		setInferencePoolClusterWeightFilters(routeConfigs(route), clusters)
 
 		cws := route.GetRoute().GetWeightedClusters().Clusters
-		requireNoExtProcOverride(t, cws[0].TypedPerFilterConfig, filterA)
-		requireExtProcOverride(t, cws[0].TypedPerFilterConfig, filterB)
-		requireExtProcOverride(t, cws[1].TypedPerFilterConfig, filterA)
-		requireNoExtProcOverride(t, cws[1].TypedPerFilterConfig, filterB)
-		// The route keeps every pool, so the listener-level filters stay enabled on it.
-		require.Len(t, getInferencePoolsByMetadata(route.Metadata), 2)
+		requireExtProcPoolOverride(t, cws[0].TypedPerFilterConfig, poolA, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		requireLegacyDisabled(t, cws[0].TypedPerFilterConfig, poolB)
+		require.Len(t, cws[0].TypedPerFilterConfig, 2)
+		requireExtProcPoolOverride(t, cws[1].TypedPerFilterConfig, poolB, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		requireLegacyDisabled(t, cws[1].TypedPerFilterConfig, poolA)
+		require.Len(t, cws[1].TypedPerFilterConfig, 2)
 		require.Nil(t, route.TypedPerFilterConfig)
+	})
+
+	t.Run("two pools with distinct annotations", func(t *testing.T) {
+		bufferedPool := newTestInferencePool("default", "pool-buf", "epp-buf")
+		bufferedPool.Annotations = map[string]string{
+			processingBodyModeAnnotation: "buffered",
+			allowModeOverrideAnnotation:  "true",
+		}
+		bufCluster := "httproute/default/weighted-route/rule/0/backend/3"
+		allClusters := []*clusterv3.Cluster{
+			createInferencePoolCluster(clusterA, poolA),
+			createInferencePoolCluster(bufCluster, bufferedPool),
+		}
+		route := createWeightedInferencePoolRoute([]*gwaiev1.InferencePool{poolA, bufferedPool}, clusterA, bufCluster)
+		setInferencePoolClusterWeightFilters(routeConfigs(route), allClusters)
+
+		cws := route.GetRoute().GetWeightedClusters().Clusters
+		requireExtProcPoolOverride(t, cws[0].TypedPerFilterConfig, poolA, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		requireLegacyDisabled(t, cws[0].TypedPerFilterConfig, bufferedPool)
+		require.Len(t, cws[0].TypedPerFilterConfig, 2)
+		requireExtProcPoolOverride(t, cws[1].TypedPerFilterConfig, bufferedPool, extprocv3.ProcessingMode_BUFFERED)
+		requireLegacyDisabled(t, cws[1].TypedPerFilterConfig, poolA)
+		require.Len(t, cws[1].TypedPerFilterConfig, 2)
 	})
 
 	t.Run("pool and Service", func(t *testing.T) {
@@ -3381,8 +3209,10 @@ func TestSetInferencePoolClusterWeightFilters(t *testing.T) {
 		setInferencePoolClusterWeightFilters(routeConfigs(route), clusters)
 
 		cws := route.GetRoute().GetWeightedClusters().Clusters
-		requireExtProcOverride(t, cws[0].TypedPerFilterConfig, filterA)
-		require.Nil(t, cws[1].TypedPerFilterConfig)
+		require.Len(t, cws[0].TypedPerFilterConfig, 1)
+		requireLegacyDisabled(t, cws[0].TypedPerFilterConfig, poolA)
+		require.Len(t, cws[1].TypedPerFilterConfig, 1)
+		requireExtProcPoolOverride(t, cws[1].TypedPerFilterConfig, poolA, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
 	})
 
 	t.Run("pool and invalid backend", func(t *testing.T) {
@@ -3390,8 +3220,10 @@ func TestSetInferencePoolClusterWeightFilters(t *testing.T) {
 		setInferencePoolClusterWeightFilters(routeConfigs(route), clusters)
 
 		cws := route.GetRoute().GetWeightedClusters().Clusters
-		require.Nil(t, cws[0].TypedPerFilterConfig)
-		requireExtProcOverride(t, cws[1].TypedPerFilterConfig, filterA)
+		require.Len(t, cws[0].TypedPerFilterConfig, 1)
+		requireExtProcPoolOverride(t, cws[0].TypedPerFilterConfig, poolA, extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED)
+		require.Len(t, cws[1].TypedPerFilterConfig, 1)
+		requireLegacyDisabled(t, cws[1].TypedPerFilterConfig, poolA)
 	})
 
 	t.Run("single cluster", func(t *testing.T) {
