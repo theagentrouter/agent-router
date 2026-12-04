@@ -413,13 +413,16 @@ func (c *QuotaPolicyController) notifyAIGatewayRoutes(ctx context.Context, polic
 // the whole status update fail, which would leave the previous condition in place.
 const maxConditionMessageLength = 32768
 
+// truncatedMessageSuffix ends a condition message that was cut, so that a cut list does not read as complete.
+const truncatedMessageSuffix = "..."
+
 // updateQuotaPolicyStatus updates the status of the QuotaPolicy.
 //
 // A returned error makes controller-runtime requeue the policy, because no other event would
 // trigger the reconcile that writes the status again.
 func (c *QuotaPolicyController) updateQuotaPolicyStatus(ctx context.Context, policy *aigv1a1.QuotaPolicy, conditionType, reason, message string) error {
 	if len(message) > maxConditionMessageLength {
-		message = strings.ToValidUTF8(message[:maxConditionMessageLength], "")
+		message = strings.ToValidUTF8(message[:maxConditionMessageLength-len(truncatedMessageSuffix)], "") + truncatedMessageSuffix
 	}
 	// The retry re-reads the object, so record the generation that this reconcile processed
 	// before it, not one edited in the meantime.

@@ -1066,6 +1066,7 @@ func TestQuotaPolicyController_Reconcile_InvalidCostExpression(t *testing.T) {
 		require.Equal(t, aigv1a1.ConditionTypeNotAccepted, condition.Type)
 		require.Contains(t, condition.Message, `invalid costExpression for model "model-000": `)
 		require.Len(t, condition.Message, 32768)
+		require.True(t, strings.HasSuffix(condition.Message, "..."), "a cut message ends with an ellipsis")
 
 		// A character that straddles a bound is dropped rather than cut in half. The two expressions differ
 		// by one byte, so the bound for one expression falls inside a two-byte character of exactly one of them.
@@ -1081,10 +1082,11 @@ func TestQuotaPolicyController_Reconcile_InvalidCostExpression(t *testing.T) {
 
 		// The bound of the whole message falls inside a two-byte character of this model name.
 		const multibyteModel = "qp-multibyte-model"
-		createPolicy(t, multibyteModel, localTarget, perModelQuota(ptrTo("m"+strings.Repeat("é", 20000)), ptrTo("total_tokens +")))
+		createPolicy(t, multibyteModel, localTarget, perModelQuota(ptrTo("mm"+strings.Repeat("é", 20000)), ptrTo("total_tokens +")))
 		condition, err = reconcilePolicy(t, multibyteModel)
 		require.NoError(t, err)
 		require.Len(t, condition.Message, 32767)
+		require.True(t, strings.HasSuffix(condition.Message, "é..."), "the cut drops the split character and keeps the ellipsis")
 	})
 
 	t.Run("unauthorized target keeps its reason", func(t *testing.T) {
