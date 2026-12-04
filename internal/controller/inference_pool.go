@@ -124,7 +124,7 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 	key := client.ObjectKey{Namespace: pool.Namespace, Name: inferencepool.FallbackServiceName(pool.Name)}
 	err := c.client.Get(ctx, key, &service)
 	if client.IgnoreNotFound(err) != nil {
-		return err
+		return fmt.Errorf("failed to get fallback Service %s: %w", key, err)
 	}
 	exists := err == nil
 	owned := exists && metav1.IsControlledBy(&service, pool)
@@ -134,7 +134,10 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 			return nil
 		}
 		c.logger.Info("deleting fallback Service", "namespace", key.Namespace, "name", key.Name)
-		return client.IgnoreNotFound(c.client.Delete(ctx, &service))
+		if err = client.IgnoreNotFound(c.client.Delete(ctx, &service)); err != nil {
+			return fmt.Errorf("failed to delete fallback Service %s: %w", key, err)
+		}
+		return nil
 	}
 	if exists && !owned {
 		return fmt.Errorf("failureMode FailOpen needs Service %s, which exists and is not controlled by InferencePool %s", key, pool.Name)
@@ -160,7 +163,10 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 		service.Spec.Selector = poolSelector
 		service.Spec.Ports = ports
 		c.logger.Info("updating fallback Service", "namespace", key.Namespace, "name", key.Name)
-		return c.client.Update(ctx, &service)
+		if err = c.client.Update(ctx, &service); err != nil {
+			return fmt.Errorf("failed to update fallback Service %s: %w", key, err)
+		}
+		return nil
 	}
 
 	service.Name, service.Namespace = key.Name, key.Namespace
@@ -169,10 +175,13 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 	service.Spec.Selector = poolSelector
 	service.Spec.Ports = ports
 	if err = ctrlutil.SetControllerReference(pool, &service, c.client.Scheme()); err != nil {
-		return err
+		return fmt.Errorf("failed to set controller reference for fallback Service %s: %w", key, err)
 	}
 	c.logger.Info("creating fallback Service", "namespace", key.Namespace, "name", key.Name)
-	return c.client.Create(ctx, &service)
+	if err = c.client.Create(ctx, &service); err != nil {
+		return fmt.Errorf("failed to create fallback Service %s: %w", key, err)
+	}
+	return nil
 }
 
 func isServiceEqualToPool(service *corev1.Service, selector map[string]string, ports []corev1.ServicePort) bool {
