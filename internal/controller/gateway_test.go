@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	fake2 "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -5073,4 +5074,99 @@ func TestGatewayController_warnUndeclaredMetadataNamespaces(t *testing.T) {
 	logged = nil
 	c.warnUndeclaredMetadataNamespaces(ec, []string{"declared.ns", "missing.ns", "other-missing.ns"}, "gw", "ns")
 	require.Empty(t, logged)
+}
+
+func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *testing.T) {
+	const (
+		egNamespace = "envoy-gateway-system"
+		oldImage    = "ai-gateway-extproc:v1"
+		newImage    = "ai-gateway-extproc:v2"
+		logLevel    = "info"
+	)
+	labels := map[string]string{
+		egOwningGatewayNameLabel:      "gw",
+		egOwningGatewayNamespaceLabel: "ns",
+	}
+	ready := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+	notReady := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}}
+	// The extproc of a pod the old controller injected exits on the new filter config and restarts.
+	crashLooping := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:                 extProcContainerName,
+			RestartCount:         3,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	// Exited once and not restarted yet.
+	firstExit := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:  extProcContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	newPod := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{InitContainers: []corev1.Container{
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
+	// The Envoy deployment is mid-rollout: three pods, one of them updated.
+	rollingDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "envoy", Namespace: egNamespace, Labels: labels, Generation: 2},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+		Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 1, ReadyReplicas: 2},
+	}
+
+	for _, tc := range []struct {
+		name        string
+		pod         *corev1.Pod
+		wantDeleted bool
+	}{
+		{name: "crash-looping with the old image is deleted", pod: newPod("stale", oldImage, crashLooping), wantDeleted: true},
+		{name: "exited once with the old image is deleted", pod: newPod("exited", oldImage, firstExit), wantDeleted: true},
+		{name: "starting with the old image is kept", pod: newPod("starting-old", oldImage, notReady)},
+		{name: "ready with the old image is left to the rollout", pod: newPod("serving", oldImage, ready)},
+		{name: "crash-looping with the current image is kept", pod: newPod("crashing-new", newImage, crashLooping)},
+		{name: "not ready with the current image is kept", pod: newPod("starting", newImage, notReady)},
+		{name: "without an extproc container is kept", pod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: egNamespace, Labels: labels, UID: "plain"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy"}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake2.NewClientset()
+			c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+				newImage, logLevel, false, nil, true)
+			_, err := kube.CoreV1().Pods(egNamespace).Create(t.Context(), tc.pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*tc.pod},
+				[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+			require.NoError(t, err)
+			require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+			_, err = kube.CoreV1().Pods(egNamespace).Get(t.Context(), tc.pod.Name, metav1.GetOptions{})
+			if tc.wantDeleted {
+				require.True(t, apierrors.IsNotFound(err), "expected pod to be deleted, got %v", err)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+
+	t.Run("pod already gone is not an error", func(t *testing.T) {
+		kube := fake2.NewClientset()
+		c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+			newImage, logLevel, false, nil, true)
+		result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*newPod("gone", oldImage, crashLooping)},
+			[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+		require.NoError(t, err)
+		require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+	})
 }

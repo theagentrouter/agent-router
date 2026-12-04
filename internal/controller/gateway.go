@@ -1405,6 +1405,72 @@ func (c *GatewayController) checkMCPAddr(pod *corev1.Pod, mcpAddr string) bool {
 	return false
 }
 
+// podExtProcImage returns the image of the pod's extproc container, or "" when the pod has none.
+func (c *GatewayController) podExtProcImage(pod *corev1.Pod) string {
+	containers := pod.Spec.Containers
+	if c.extProcAsSideCar {
+		containers = pod.Spec.InitContainers
+	}
+	for i := range containers {
+		if containers[i].Name == extProcContainerName {
+			return containers[i].Image
+		}
+	}
+	return ""
+}
+
+// isPodReady reports whether the pod has the Ready condition set to True.
+func isPodReady(pod *corev1.Pod) bool {
+	for _, cond := range pod.Status.Conditions {
+		if cond.Type == corev1.PodReady {
+			return cond.Status == corev1.ConditionTrue
+		}
+	}
+	return false
+}
+
+// hasExtProcFailed reports whether the pod's extproc container has exited at
+// least once: it is terminated now, or it was terminated before its last restart.
+func (c *GatewayController) hasExtProcFailed(pod *corev1.Pod) bool {
+	statuses := pod.Status.ContainerStatuses
+	if c.extProcAsSideCar {
+		statuses = pod.Status.InitContainerStatuses
+	}
+	for i := range statuses {
+		if statuses[i].Name == extProcContainerName {
+			return statuses[i].State.Terminated != nil || statuses[i].LastTerminationState.Terminated != nil
+		}
+	}
+	return false
+}
+
+// deletePodsWithStaleSideCar deletes pods that are not ready and whose extproc
+// container runs an image other than desiredImage and has exited at least once.
+// Waiting for that exit keeps a pod that is still pulling its image or starting
+// up. Ready pods are left to the normal rollout, and pods without an extproc
+// container are not touched.
+func (c *GatewayController) deletePodsWithStaleSideCar(ctx context.Context, pods []corev1.Pod, desiredImage string) error {
+	for i := range pods {
+		pod := &pods[i]
+		if !pod.GetDeletionTimestamp().IsZero() || isPodReady(pod) {
+			continue
+		}
+		image := c.podExtProcImage(pod)
+		if image == "" || image == desiredImage || !c.hasExtProcFailed(pod) {
+			continue
+		}
+		c.logger.Info("deleting not-ready pod with a stale extproc image",
+			"namespace", pod.Namespace, "name", pod.Name, "image", image, "desiredImage", desiredImage)
+		err := c.kube.CoreV1().Pods(pod.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: &pod.UID},
+		})
+		if err != nil && !apierrors.IsNotFound(err) {
+			return fmt.Errorf("failed to delete pod %s with a stale extproc image: %w", pod.Name, err)
+		}
+	}
+	return nil
+}
+
 // isRolloutInProgress checks whether any Deployment or DaemonSet is currently rolling out.
 func isRolloutInProgress(deployments []appsv1.Deployment, daemonSets []appsv1.DaemonSet) bool {
 	for i := range deployments {
@@ -1449,6 +1515,13 @@ func (c *GatewayController) annotateGatewayPods(ctx context.Context,
 	desiredImage string,
 	desiredHash string,
 ) (ctrl.Result, error) {
+	// During a controller upgrade, an old replica's webhook can give a new pod the
+	// old extproc image. That pod crash-loops on the new config, and the rollout
+	// below waits for it forever, so delete it and let its owner recreate it.
+	if err := c.deletePodsWithStaleSideCar(ctx, pods, desiredImage); err != nil {
+		return ctrl.Result{}, err
+	}
+
 	if isRolloutInProgress(deployments, daemonSets) {
 		const requeueAfter = 5 * time.Second
 		c.logger.Info("rollout in progress - requeueing", "requeueAfter", requeueAfter.String())
