@@ -825,3 +825,39 @@ func TestBatches_RejectInvalidModel(t *testing.T) {
 		require.Nil(t, resp.GetImmediateResponse())
 	})
 }
+
+// A zero-byte cancel response can still carry Content-Encoding: gzip. The GCP Vertex AI cancel
+// translator replaces it with plain JSON, so the encoding header must be removed too, or clients try
+// to decompress the plain JSON.
+func TestBatches_ResponseBody_EmptyEncodedCancelBody(t *testing.T) {
+	codec := newTestCodec()
+	for _, encoding := range []string{"gzip", "br"} {
+		t.Run(encoding, func(t *testing.T) {
+			tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+			require.NoError(t, err)
+			_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+			require.NoError(t, err)
+			p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+			p.responseHeaders["content-encoding"] = encoding
+			p.translator = tr
+
+			resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+			require.NoError(t, err)
+			common := resp.GetResponseBody().GetResponse()
+			require.Equal(t, "cancelling", gjson.GetBytes(common.GetBodyMutation().GetBody(), "status").String())
+			require.Contains(t, common.GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
+		})
+	}
+
+	t.Run("no content-encoding is left alone", func(t *testing.T) {
+		tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+		require.NoError(t, err)
+		p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+		p.translator = tr
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+		require.NoError(t, err)
+		require.NotContains(t, resp.GetResponseBody().GetResponse().GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
+	})
+}
