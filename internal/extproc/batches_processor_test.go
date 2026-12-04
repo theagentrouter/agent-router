@@ -6,11 +6,15 @@
 package extproc
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"testing"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -22,6 +26,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
 
@@ -646,4 +651,213 @@ type userFacingErrTranslator struct{ *fakeBatchCreateTranslator }
 func (u *userFacingErrTranslator) RequestBody(_ []byte, req *translator.BatchesRequest, _ bool) ([]internalapi.Header, []byte, error) {
 	u.got = req
 	return nil, nil, fmt.Errorf("%w: bad field", internalapi.ErrInvalidRequestBody)
+}
+
+func gzipBytes(t *testing.T, s string) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	w := gzip.NewWriter(&buf)
+	_, err := w.Write([]byte(s))
+	require.NoError(t, err)
+	require.NoError(t, w.Close())
+	return buf.Bytes()
+}
+
+// Vertex AI answers batch requests with Content-Encoding: gzip. The body must be decompressed
+// before translation and re-encoding, and content-encoding dropped from the replaced body.
+func TestBatches_ResponseBody_GzipEncoded(t *testing.T) {
+	codec := newTestCodec()
+	const job = `{"name":"projects/p/locations/l/batchPredictionJobs/123","model":"publishers/google/models/gemini-2.5-flash",` +
+		`"state":"JOB_STATE_QUEUED","inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://b/in.jsonl"]}}}`
+
+	t.Run("success is decoded, translated and re-encoded", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+		p.responseHeaders["content-encoding"] = "gzip"
+		tr, err := translator.NewBatchRetrieveTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		p.translator = tr
+
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: gzipBytes(t, job), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, resp.GetImmediateResponse(), "decode failure would be an immediate 502")
+		body := resp.GetResponseBody().Response.BodyMutation.GetBody()
+		decodeOrFail(t, codec, gjson.GetBytes(body, "id").String(), idcodec.KindBatch, "123")
+		require.Equal(t, "validating", gjson.GetBytes(body, "status").String())
+		require.Equal(t, "gs://b/in.jsonl", gjson.GetBytes(body, "input_file_id").String())
+		require.Contains(t, resp.GetResponseBody().Response.HeaderMutation.RemoveHeaders, "content-encoding")
+	})
+
+	t.Run("error is decoded and translated", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "404")
+		p.responseHeaders["content-encoding"] = "gzip"
+		tr, err := translator.NewBatchRetrieveTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		p.translator = tr
+
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{
+			Body: gzipBytes(t, `{"error":{"code":404,"message":"job not found","status":"NOT_FOUND"}}`), EndOfStream: true,
+		})
+		require.NoError(t, err)
+		body := resp.GetResponseBody().Response.BodyMutation.GetBody()
+		require.Equal(t, "job not found", gjson.GetBytes(body, "error.message").String())
+		require.Contains(t, resp.GetResponseBody().Response.HeaderMutation.RemoveHeaders, "content-encoding")
+	})
+
+	t.Run("corrupt gzip is a 502", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+		p.responseHeaders["content-encoding"] = "gzip"
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte("\x1f\x8bnot-gzip"), EndOfStream: true})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+	})
+
+	t.Run("corrupt gzip error passes the upstream error through", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "429")
+		p.responseHeaders["content-encoding"] = "gzip"
+		tr, err := translator.NewBatchRetrieveTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		p.translator = tr
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte("\x1f\x8bnot-gzip"), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, resp.GetImmediateResponse(), "the upstream 429 must not become a gateway error")
+		require.Nil(t, resp.GetResponseBody().GetResponse(), "the body and headers are passed through unchanged")
+	})
+
+	t.Run("identity body keeps content-encoding untouched", func(t *testing.T) {
+		p := newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte(`{"id":"batch_1"}`)})
+		require.NoError(t, err)
+		require.NotContains(t, resp.GetResponseBody().Response.HeaderMutation.RemoveHeaders, "content-encoding")
+	})
+}
+
+// A cancel translator may synthesize the batch without a response body (GCP Vertex AI does), so an
+// empty successful cancel body must not be a 502. Other operations still need a body.
+func TestBatches_ResponseBody_EmptyCancelBody(t *testing.T) {
+	codec := newTestCodec()
+	tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.NoError(t, err)
+	_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+	require.NoError(t, err)
+
+	p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+	p.translator = tr
+	resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	body := resp.GetResponseBody().Response.BodyMutation.GetBody()
+	decodeOrFail(t, codec, gjson.GetBytes(body, "id").String(), idcodec.KindBatch, "123")
+	require.Equal(t, "cancelling", gjson.GetBytes(body, "status").String())
+
+	p = newResponseBatchesProcessor(codec, batchesOpRetrieve, "200")
+	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+
+	// An OpenAI cancel translator reads the body, so an empty cancel body is still rejected with
+	// the clear "empty body" error rather than failing later during re-encoding.
+	openAICancel, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.NoError(t, err)
+	p = newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+	p.translator = openAICancel
+	resp, err = p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+	require.NoError(t, err)
+	require.Equal(t, http.StatusBadGateway, immediateStatus(resp))
+	require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "empty body in upstream batches response")
+}
+
+// failingErrorTranslator is a translator whose ResponseError always fails.
+type failingErrorTranslator struct{ translator.BatchesTranslator }
+
+func (failingErrorTranslator) ResponseError(map[string]string, io.Reader) ([]internalapi.Header, []byte, error) {
+	return nil, nil, errors.New("boom")
+}
+
+// A failing error translation must not abort the response: the provider's error still reaches the
+// client, unchanged.
+func TestBatches_ResponseBody_ErrorTranslationFailurePassesThrough(t *testing.T) {
+	p := newResponseBatchesProcessor(newTestCodec(), batchesOpRetrieve, "404")
+	p.translator = failingErrorTranslator{}
+	resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: []byte(`{"error":{"message":"not found"}}`)})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetImmediateResponse())
+	require.Nil(t, resp.GetResponseBody().GetResponse(), "the upstream error is passed through unchanged")
+}
+
+// A client-supplied model containing a control character must be rejected with a 400 instead of
+// being written into the x-ai-eg-model header, which Envoy would reject by resetting the stream.
+func TestBatches_RejectInvalidModel(t *testing.T) {
+	codec := newTestCodec()
+	for name, model := range map[string]string{
+		"LF":  "bad\nname",
+		"CR":  "bad\rname",
+		"NUL": "bad\x00name",
+		"DEL": "bad\x7fname",
+		// A valid header value, but not recordable in a gateway id: rejecting it up front keeps the
+		// upstream from creating a job whose batch id the gateway then cannot return.
+		"pipe": "team|gemini",
+	} {
+		t.Run("storage URI create/"+name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{"input_file_id": "gs://b/in.jsonl", "model": model})
+			require.NoError(t, err)
+			p := newBatchesProcessorForPath(codec, http.MethodPost, "/v1/batches")
+			_, err = p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			resp, err := p.ProcessRequestBody(context.Background(), &extprocv3.HttpBody{Body: body})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(resp))
+			require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "model name contains invalid characters")
+		})
+		t.Run("list model query/"+name, func(t *testing.T) {
+			p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model="+url.QueryEscape(model))
+			resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(resp))
+			require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "model name contains invalid characters")
+		})
+	}
+
+	// Spaces and tabs are valid header characters, so such models still route.
+	t.Run("space and tab are accepted", func(t *testing.T) {
+		p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model="+url.QueryEscape("my\tmodel v2"))
+		resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+		require.NoError(t, err)
+		require.Nil(t, resp.GetImmediateResponse())
+	})
+}
+
+// A zero-byte cancel response can still carry Content-Encoding: gzip. The GCP Vertex AI cancel
+// translator replaces it with plain JSON, so the encoding header must be removed too, or clients try
+// to decompress the plain JSON.
+func TestBatches_ResponseBody_EmptyEncodedCancelBody(t *testing.T) {
+	codec := newTestCodec()
+	for _, encoding := range []string{"gzip", "br"} {
+		t.Run(encoding, func(t *testing.T) {
+			tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+			require.NoError(t, err)
+			_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+			require.NoError(t, err)
+			p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+			p.responseHeaders["content-encoding"] = encoding
+			p.translator = tr
+
+			resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+			require.NoError(t, err)
+			common := resp.GetResponseBody().GetResponse()
+			require.Equal(t, "cancelling", gjson.GetBytes(common.GetBodyMutation().GetBody(), "status").String())
+			require.Contains(t, common.GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
+		})
+	}
+
+	t.Run("no content-encoding is left alone", func(t *testing.T) {
+		tr, err := translator.NewBatchCancelTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+		require.NoError(t, err)
+		_, _, err = tr.RequestBody(nil, &translator.BatchesRequest{NativeID: "123", Model: "m1"}, false)
+		require.NoError(t, err)
+		p := newResponseBatchesProcessor(codec, batchesOpCancel, "200")
+		p.translator = tr
+		resp, err := p.ProcessResponseBody(context.Background(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+		require.NoError(t, err)
+		require.NotContains(t, resp.GetResponseBody().GetResponse().GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
+	})
 }
