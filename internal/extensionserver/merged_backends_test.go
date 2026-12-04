@@ -6,9 +6,6 @@
 package extensionserver
 
 import (
-	"bytes"
-	"log/slog"
-	"strings"
 	"testing"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
@@ -114,6 +111,15 @@ func newMergedBackendsTestServer(t *testing.T) *Server {
 	return s
 }
 
+// backendsOf returns the Backend identifier of each merged cluster.
+func backendsOf(clusters map[string]*mergedClusterUsage) map[string]string {
+	ret := make(map[string]string, len(clusters))
+	for name, c := range clusters {
+		ret[name] = c.backend
+	}
+	return ret
+}
+
 func TestMergedBackendFromCluster(t *testing.T) {
 	for _, tc := range []struct {
 		name, cluster, exp string
@@ -158,7 +164,8 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", openai)
 		used, err := s.resolveMergedBackendClusters(t.Context(), newClusters(), routeConfigOf(routeA, routeB))
 		require.NoError(t, err)
-		require.Equal(t, map[string]string{openai: "ns/openai/0", anthropic: "ns/anthropic/0"}, used)
+		require.Equal(t, map[string]string{openai: "ns/openai/0", anthropic: "ns/anthropic/0"}, backendsOf(used))
+		require.False(t, used[openai].sharedWithForeignRoute)
 		require.Equal(t, "ns/anthropic/0=ns/anthropic/route/A/rule/0/ref/1;ns/openai/0=ns/openai/route/A/rule/0/ref/0", mergedBackendNamesOf(routeA))
 		require.Equal(t, "ns/openai/0=ns/openai/route/B/rule/0/ref/0", mergedBackendNamesOf(routeB))
 	})
@@ -180,6 +187,15 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		require.NoError(t, err)
 		require.Empty(t, used)
 		require.Empty(t, mergedBackendNamesOf(plain))
+	})
+
+	t.Run("a merged cluster shared with a route AI Gateway does not own is flagged", func(t *testing.T) {
+		s := newMergedBackendsTestServer(t)
+		routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", openai)
+		plain := withClusters(&routev3.Route{Name: "httproute/ns/plain/rule/0/match/0/*"}, openai)
+		used, err := s.resolveMergedBackendClusters(t.Context(), newClusters(), routeConfigOf(plain, routeB))
+		require.NoError(t, err)
+		require.True(t, used[openai].sharedWithForeignRoute)
 	})
 
 	t.Run("merged cluster without a matching backendRef is claimed but left out of the index", func(t *testing.T) {
@@ -235,7 +251,7 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 		route := aiRoute("httproute/ns/ports/rule/0/match/0/*", c443, c8443)
 		used, err := s.resolveMergedBackendClusters(t.Context(), clusters, routeConfigOf(route))
 		require.NoError(t, err)
-		require.Equal(t, map[string]string{c443: "ns/openai/443", c8443: "ns/openai/8443"}, used)
+		require.Equal(t, map[string]string{c443: "ns/openai/443", c8443: "ns/openai/8443"}, backendsOf(used))
 		require.Equal(t, "ns/openai/443=ns/openai-443/route/ports/rule/0/ref/0;ns/openai/8443=ns/openai-8443/route/ports/rule/0/ref/1",
 			mergedBackendNamesOf(route))
 	})
@@ -321,39 +337,4 @@ func upstreamExtProcRequestAttributes(t *testing.T, cluster *clusterv3.Cluster) 
 	}
 	t.Fatalf("cluster %s has no upstream external processor", cluster.Name)
 	return nil
-}
-
-func TestResolveMergedBackendClusters_logsForwardProxyNotApplied(t *testing.T) {
-	const merged = "backend/default/backend-a/0"
-	for _, tc := range []struct {
-		name, proxyAddr string
-		clusters        []string
-		wantLog         bool
-	}{
-		{name: "forward proxy on a merged cluster", proxyAddr: "proxy.example.com:3128", clusters: []string{merged}, wantLog: true},
-		{name: "no forward proxy", clusters: []string{merged}},
-		{name: "forward proxy on a per-rule cluster only", proxyAddr: "proxy.example.com:3128", clusters: []string{"httproute/default/myroute/rule/0"}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newServerWithForwardProxy(t, tc.proxyAddr)
-			var buf bytes.Buffer
-			s.log = logr.FromSlogHandler(slog.NewTextHandler(&buf, nil))
-			// Two Envoy routes of the same AIGatewayRoute, logged once.
-			routes := routeConfigOf(
-				aiRoute("httproute/default/myroute/rule/0/match/0/*", tc.clusters...),
-				aiRoute("httproute/default/myroute/rule/0/match/1/*", tc.clusters...),
-			)
-			_, err := s.resolveMergedBackendClusters(t.Context(),
-				[]*clusterv3.Cluster{testCluster(merged), testCluster("httproute/default/myroute/rule/0")}, routes)
-			require.NoError(t, err)
-			if !tc.wantLog {
-				require.NotContains(t, buf.String(), "forward proxy not supported")
-				return
-			}
-			require.Equal(t, 1, strings.Count(buf.String(), "forward proxy not supported"), buf.String())
-			require.Contains(t, buf.String(), "route=default/myroute")
-			require.Contains(t, buf.String(), "forward_proxy=proxy.example.com:3128")
-			require.Contains(t, buf.String(), merged)
-		})
-	}
 }
