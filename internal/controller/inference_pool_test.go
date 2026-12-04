@@ -1850,6 +1850,16 @@ func TestInferencePoolController_SyncFallbackService(t *testing.T) {
 	require.Len(t, service.Spec.Ports, 2)
 	require.True(t, metav1.IsControlledBy(service, pool))
 
+	// The Service is not updated if it already matches the pool.
+	service.Spec.Ports[0].Protocol = corev1.ProtocolTCP
+	require.NoError(t, fakeClient.Update(t.Context(), service))
+	defaulted, err := getService()
+	require.NoError(t, err)
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	service, err = getService()
+	require.NoError(t, err)
+	require.Equal(t, defaulted.ResourceVersion, service.ResourceVersion)
+
 	// The Service follows the pool.
 	pool.Spec.TargetPorts = []gwaiev1.Port{{Number: 9000}}
 	require.NoError(t, c.syncFallbackService(t.Context(), pool))
