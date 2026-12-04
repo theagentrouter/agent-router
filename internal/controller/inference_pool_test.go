@@ -1878,7 +1878,10 @@ func TestInferencePoolController_SyncFallbackService(t *testing.T) {
 	require.NoError(t, fakeClient.Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}))
 	require.NoError(t, c.syncFallbackService(t.Context(), pool))
 	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailOpen
-	require.ErrorContains(t, c.syncFallbackService(t.Context(), pool), "is not controlled by InferencePool test-pool")
+	err = c.syncFallbackService(t.Context(), pool)
+	require.ErrorContains(t, err, "is not controlled by InferencePool test-pool")
+	// The status message says how to resolve the conflict.
+	require.ErrorContains(t, err, "rename or delete that Service")
 	service, err = getService()
 	require.NoError(t, err)
 	require.Empty(t, service.Spec.Selector)

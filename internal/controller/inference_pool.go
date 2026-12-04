@@ -140,7 +140,9 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 		return nil
 	}
 	if exists && !owned {
-		return fmt.Errorf("failureMode FailOpen needs Service %s, which exists and is not controlled by InferencePool %s", key, pool.Name)
+		// Envoy resolves this name whoever owns the Service, so say how to get out of this state.
+		return fmt.Errorf("failureMode FailOpen needs Service %s, which exists and is not controlled by InferencePool %s: "+
+			"rename or delete that Service, or rename the InferencePool", key, pool.Name)
 	}
 
 	poolSelector := make(map[string]string)
