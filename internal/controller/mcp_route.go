@@ -439,22 +439,23 @@ func (c *MCPRouteController) deleteOrphanedPerBackendResources(ctx context.Conte
 // controller always sets a controller reference on the objects it creates, so an HTTPRoute or
 // HTTPRouteFilter under these names without one is a manual copy or had its reference stripped; it is
 // deleted too. The credential Secret is deleted only when this MCPRoute controls it.
+//
+// All three objects are attempted and the errors are joined: an object that cannot be read or deleted,
+// whatever the reason and however long it lasts, must not keep the other two, the credential Secret in
+// particular.
 func (c *MCPRouteController) deletePerBackendResources(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, httpRouteName string) error {
-	if err := c.deleteControlledPerBackendObject(ctx, mcpRoute, httpRouteName, &gwapiv1.HTTPRoute{}); err != nil {
-		return err
-	}
+	routeErr := c.deleteControlledPerBackendObject(ctx, mcpRoute, httpRouteName, &gwapiv1.HTTPRoute{})
 	filterName := strings.Replace(httpRouteName, internalapi.MCPPerBackendRefHTTPRoutePrefix, internalapi.MCPPerBackendHTTPRouteFilterPrefix, 1)
-	if err := c.deleteControlledPerBackendObject(ctx, mcpRoute, filterName, &egv1a1.HTTPRouteFilter{}); err != nil {
-		return err
-	}
+	filterErr := c.deleteControlledPerBackendObject(ctx, mcpRoute, filterName, &egv1a1.HTTPRouteFilter{})
 
 	// A credential Secret exists only for secretRef API keys and inline keys with injectionPolicy
 	// IfNotPresent. It is deleted only when this MCPRoute controls it, see deleteOwnedCredentialSecret.
 	credSecretName := internalapi.MCPPerBackendCredentialSecretPrefix + strings.TrimPrefix(httpRouteName, internalapi.MCPPerBackendRefHTTPRoutePrefix)
-	if err := c.deleteOwnedCredentialSecret(ctx, mcpRoute, credSecretName); err != nil {
-		return fmt.Errorf("failed to delete credential secret %s: %w", credSecretName, err)
+	secretErr := c.deleteOwnedCredentialSecret(ctx, mcpRoute, credSecretName)
+	if secretErr != nil {
+		secretErr = fmt.Errorf("failed to delete credential secret %s: %w", credSecretName, secretErr)
 	}
-	return nil
+	return errors.Join(routeErr, filterErr, secretErr)
 }
 
 // deleteControlledPerBackendObject deletes the named object in mcpRoute's namespace unless it does not

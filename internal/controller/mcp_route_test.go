@@ -2466,7 +2466,8 @@ func TestMCPRouteController_deletePerBackendResources_KeepsReplacedObjects(t *te
 
 // TestMCPRouteController_deletePerBackendResources_Errors verifies that a failed read or delete of a
 // per-backend object is returned, so that the reconcile is retried instead of reporting the backend
-// as cleaned up, and that the orphan cleanup passes the error on.
+// as cleaned up, that the orphan cleanup passes the error on, and that the other two objects are
+// deleted all the same.
 func TestMCPRouteController_deletePerBackendResources_Errors(t *testing.T) {
 	route := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: "default", UID: "uid-a"}}
 	httpRouteName := mcpPerBackendRefHTTPRouteName(route.Name, "svc")
@@ -2477,7 +2478,8 @@ func TestMCPRouteController_deletePerBackendResources_Errors(t *testing.T) {
 		name string
 		// failGet and failDelete name the object whose Get or Delete fails; "secret" is the credential Secret.
 		failGet, failDelete string
-		expErr              string
+		// expAlsoErr is the second error of a case in which two objects fail.
+		expErr, expAlsoErr string
 	}{
 		{name: "HTTPRoute read", failGet: httpRouteName, expErr: "failed to get HTTPRoute " + httpRouteName},
 		{name: "HTTPRoute delete", failDelete: httpRouteName, expErr: "failed to delete HTTPRoute " + httpRouteName},
@@ -2485,6 +2487,10 @@ func TestMCPRouteController_deletePerBackendResources_Errors(t *testing.T) {
 		{name: "HTTPRouteFilter delete", failDelete: filterName, expErr: "failed to delete HTTPRouteFilter " + filterName},
 		{name: "credential Secret read", failGet: "secret", expErr: "failed to delete credential secret " + secretName},
 		{name: "credential Secret delete", failDelete: "secret", expErr: "failed to delete credential secret " + secretName},
+		{
+			name: "HTTPRoute read and credential Secret delete", failGet: httpRouteName, failDelete: "secret",
+			expErr: "failed to get HTTPRoute " + httpRouteName, expAlsoErr: "failed to delete credential secret " + secretName,
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -2523,6 +2529,23 @@ func TestMCPRouteController_deletePerBackendResources_Errors(t *testing.T) {
 			err := c.deleteOrphanedPerBackendResources(t.Context(), route, map[string]*gwapiv1.HTTPRoute{httpRouteName: {}})
 			require.ErrorIs(t, err, errInjected)
 			require.ErrorContains(t, err, tt.expErr)
+			require.ErrorContains(t, err, tt.expAlsoErr)
+
+			// Only the object whose read or delete failed is left.
+			for name, obj := range map[string]client.Object{httpRouteName: &gwapiv1.HTTPRoute{}, filterName: &egv1a1.HTTPRouteFilter{}} {
+				err = inner.Get(t.Context(), client.ObjectKey{Name: name, Namespace: route.Namespace}, obj)
+				if name == tt.failGet || name == tt.failDelete {
+					require.NoErrorf(t, err, "%s could not be deleted", name)
+				} else {
+					require.Truef(t, apierrors.IsNotFound(err), "%s must be deleted: %v", name, err)
+				}
+			}
+			_, err = kubeClient.Tracker().Get(corev1.SchemeGroupVersion.WithResource("secrets"), route.Namespace, secretName)
+			if tt.failGet == "secret" || tt.failDelete == "secret" {
+				require.NoError(t, err, "the credential Secret could not be deleted")
+			} else {
+				require.Truef(t, apierrors.IsNotFound(err), "the credential Secret must be deleted: %v", err)
+			}
 		})
 	}
 }
