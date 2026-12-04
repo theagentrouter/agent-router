@@ -320,7 +320,7 @@ The only limit is IAM, so grant access narrowly:
 | -------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `400 Bad Request`          | Create with a body that is not valid JSON, a missing or non-gateway `input_file_id`, a `gs://` `input_file_id` without `model` or on a non-Vertex AI backend, or an `endpoint` the backend's provider does not support; list without `?model=`; an invalid `after` cursor. |
 | `404 Not Found`            | A batch id that cannot be decoded (unknown, tampered, forged, or a file id), or an unsupported method/path.                                                                                                                                                                |
-| `422 Unprocessable Entity` | A request the GCP Vertex AI backend cannot translate: a non-`gs://` `input_file_id` or `output_uri_prefix`, a `completion_window` other than `24h`, or a list `after` cursor that is a batch id rather than the previous page's `last_id`.                                 |
+| `422 Unprocessable Entity` | A request the GCP Vertex AI backend cannot translate: a non-`gs://` `input_file_id` or `output_uri_prefix`, a `completion_window` other than `24h`, an `output_expires_after`, or a list `after` cursor that is a batch id rather than the previous page's `last_id`.      |
 | `500`                      | The matched route rule has more than one backend, the id belongs to a different backend than the one serving the route, or the backend schema is not supported.                                                                                                            |
 | `502 Bad Gateway`          | A successful upstream response that could not be decoded, translated, or safely re-encoded.                                                                                                                                                                                |
 
@@ -331,6 +331,9 @@ GCP Vertex AI errors are converted to the OpenAI error shape.
 
 - **One backend per route rule**, as for the Files API. Supported schemas are `OpenAI` and
   `GCPVertexAI`.
+- **No output expiration on GCP Vertex AI.** Vertex AI cannot expire batch output, so a create with
+  `output_expires_after` is rejected. To expire results, set an object lifecycle rule on the output
+  bucket.
 - **GCP Vertex AI input must be in Vertex AI batch format.** The gateway does not convert
   OpenAI-format JSONL, and the results stay in Cloud Storage. Batch delete is not supported, as
   the OpenAI Batch API has no delete operation.

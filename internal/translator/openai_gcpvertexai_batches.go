@@ -164,6 +164,13 @@ func (t *openAIToGCPVertexAIBatchCreateTranslator) RequestBody(raw []byte, req *
 		return nil, nil, fmt.Errorf("%w: completion_window must be %q, got %q", internalapi.ErrInvalidRequestBody,
 			openai.BatchNewParamsCompletionWindow24h, params.CompletionWindow)
 	}
+	// Vertex AI batch jobs cannot expire their output, and the results are written to the client's
+	// own Cloud Storage prefix. Reject the option rather than accept it and leave the output in
+	// place, which could violate the client's retention policy; use bucket lifecycle rules instead.
+	if params.OutputExpiresAfter != nil {
+		return nil, nil, fmt.Errorf("%w: output_expires_after is not supported for GCP Vertex AI batches; "+
+			"set an object lifecycle rule on the output bucket instead", internalapi.ErrInvalidRequestBody)
+	}
 
 	model := req.ModelNameOverride
 	if model == "" {

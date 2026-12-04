@@ -110,6 +110,8 @@ func TestGCPVertexAIBatchCreate_RequestBodyErrors(t *testing.T) {
 		{"bad output prefix", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"24h","model":"m","output_uri_prefix":"s3://x"}`, internalapi.ErrInvalidRequestBody, "output_uri_prefix"},
 		{"missing completion window", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","model":"m"}`, internalapi.ErrInvalidRequestBody, "completion_window"},
 		{"unsupported completion window", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"1h","model":"m"}`, internalapi.ErrInvalidRequestBody, `got "1h"`},
+		{"output expiration", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"24h","model":"m",` +
+			`"output_expires_after":{"anchor":"created_at","seconds":3600}}`, internalapi.ErrInvalidRequestBody, "output_expires_after"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

@@ -261,6 +261,11 @@ func TestBatchAPI_GCPVertexAIErrors(t *testing.T) {
 			body: `{"input_file_id":"` + gcpBatchTestInputURI + `","completion_window":"1h",` +
 				`"endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `"}`,
 		}, http.StatusUnprocessableEntity, "completion_window"},
+		{"create - output expiration", batchRequest{
+			method: http.MethodPost, path: "/v1/batches",
+			body: create(`,"endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `",` +
+				`"output_expires_after":{"anchor":"created_at","seconds":3600}`),
+		}, http.StatusUnprocessableEntity, "output_expires_after"},
 		{"create - missing completion window", batchRequest{
 			method: http.MethodPost, path: "/v1/batches",
 			body: `{"input_file_id":"` + gcpBatchTestInputURI + `","endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `"}`,
