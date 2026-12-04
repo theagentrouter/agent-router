@@ -1406,14 +1406,14 @@ func (c *GatewayController) checkMCPAddr(pod *corev1.Pod, mcpAddr string) bool {
 }
 
 // podExtProcImage returns the image of the pod's extproc container, or "" when the pod has none.
-func (c *GatewayController) podExtProcImage(pod *corev1.Pod) string {
-	containers := pod.Spec.Containers
-	if c.extProcAsSideCar {
-		containers = pod.Spec.InitContainers
-	}
-	for i := range containers {
-		if containers[i].Name == extProcContainerName {
-			return containers[i].Image
+// It checks both lists, since a replica started before a cluster upgrade to 1.33 injects it as
+// a regular container.
+func podExtProcImage(pod *corev1.Pod) string {
+	for _, containers := range [][]corev1.Container{pod.Spec.InitContainers, pod.Spec.Containers} {
+		for i := range containers {
+			if containers[i].Name == extProcContainerName {
+				return containers[i].Image
+			}
 		}
 	}
 	return ""
@@ -1429,16 +1429,14 @@ func isPodReady(pod *corev1.Pod) bool {
 	return false
 }
 
-// hasExtProcFailed reports whether the pod's extproc container has exited at
-// least once: it is terminated now, or it was terminated before its last restart.
-func (c *GatewayController) hasExtProcFailed(pod *corev1.Pod) bool {
-	statuses := pod.Status.ContainerStatuses
-	if c.extProcAsSideCar {
-		statuses = pod.Status.InitContainerStatuses
-	}
-	for i := range statuses {
-		if statuses[i].Name == extProcContainerName {
-			return statuses[i].State.Terminated != nil || statuses[i].LastTerminationState.Terminated != nil
+// hasExtProcFailed reports whether the pod's extproc container has exited at least once.
+// Like podExtProcImage, it checks both lists.
+func hasExtProcFailed(pod *corev1.Pod) bool {
+	for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses} {
+		for i := range statuses {
+			if statuses[i].Name == extProcContainerName {
+				return statuses[i].State.Terminated != nil || statuses[i].LastTerminationState.Terminated != nil
+			}
 		}
 	}
 	return false
@@ -1455,8 +1453,8 @@ func (c *GatewayController) deletePodsWithStaleSideCar(ctx context.Context, pods
 		if !pod.GetDeletionTimestamp().IsZero() || isPodReady(pod) {
 			continue
 		}
-		image := c.podExtProcImage(pod)
-		if image == "" || image == desiredImage || !c.hasExtProcFailed(pod) {
+		image := podExtProcImage(pod)
+		if image == "" || image == desiredImage || !hasExtProcFailed(pod) {
 			continue
 		}
 		c.logger.Info("deleting not-ready pod with a stale extproc image",

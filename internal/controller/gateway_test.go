@@ -5116,6 +5116,25 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 			Status: status,
 		}
 	}
+	// A replica started before the cluster reached Kubernetes 1.33 injects extproc
+	// as a regular container, while this controller runs in sidecar mode.
+	crashLoopingAsContainer := corev1.PodStatus{
+		Conditions: crashLooping.Conditions,
+		ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "envoy", Ready: true},
+			crashLooping.InitContainerStatuses[0],
+		},
+	}
+	newPodWithContainer := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "envoy"},
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
 	// The Envoy deployment is mid-rollout: three pods, one of them updated.
 	rollingDeployment := &appsv1.Deployment{
 		ObjectMeta: metav1.ObjectMeta{Name: "envoy", Namespace: egNamespace, Labels: labels, Generation: 2},
@@ -5134,6 +5153,8 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 		{name: "ready with the old image is left to the rollout", pod: newPod("serving", oldImage, ready)},
 		{name: "crash-looping with the current image is kept", pod: newPod("crashing-new", newImage, crashLooping)},
 		{name: "not ready with the current image is kept", pod: newPod("starting", newImage, notReady)},
+		{name: "crash-looping old image as a regular container is deleted", pod: newPodWithContainer("stale-container", oldImage, crashLoopingAsContainer), wantDeleted: true},
+		{name: "crash-looping current image as a regular container is kept", pod: newPodWithContainer("crashing-new-container", newImage, crashLoopingAsContainer)},
 		{name: "without an extproc container is kept", pod: &corev1.Pod{
 			ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: egNamespace, Labels: labels, UID: "plain"},
 			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy"}}},
