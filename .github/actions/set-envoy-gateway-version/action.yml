@@ -1,0 +1,30 @@
+name: Set the Envoy Gateway version
+description: Sets EG_VERSION for the e2e tests and shows it in the job summary.
+inputs:
+  version:
+    description: An Envoy Gateway version, or "go.mod" for the version this commit builds on.
+    default: go.mod
+  require-tag:
+    description: Fail if go.mod pins Envoy Gateway to an unreleased commit instead of a tag.
+    default: "false"
+  release-only:
+    description: Use the newest Envoy Gateway release instead of a release candidate from go.mod.
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+        REQUIRE_TAG: ${{ inputs.require-tag }}
+        RELEASE_ONLY: ${{ inputs.release-only }}
+      run: |
+        if [ "$VERSION" = go.mod ]; then
+          VERSION=$(make -s envoy-gateway-version EG_REQUIRE_TAG="$REQUIRE_TAG" EG_RELEASE_ONLY="$RELEASE_ONLY")
+        fi
+        if [ -z "$VERSION" ]; then
+          echo "::error::Could not determine the Envoy Gateway version"
+          exit 1
+        fi
+        echo "Envoy Gateway version: $VERSION" | tee -a "$GITHUB_STEP_SUMMARY"
+        echo "EG_VERSION=$VERSION" >> "$GITHUB_ENV"

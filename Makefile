@@ -237,6 +237,26 @@ test-controller: apigen ## Run the integration tests for the controller with env
 	echo "Run Controller tests on k8s"
 	@go test ./tests/controller/... $(GO_TEST_ARGS) $(GO_TEST_E2E_ARGS);
 
+# Prints the Envoy Gateway version that CI installs for e2e tests: the one in go.mod, following any
+# replace directive. An unreleased EG commit has no published Helm chart, so it uses the newest EG
+# release instead, or fails when EG_REQUIRE_TAG=true (release builds must be on an EG tag).
+# EG_RELEASE_ONLY=true also swaps an EG release candidate for the newest EG release.
+EG_REQUIRE_TAG ?= false
+EG_RELEASE_ONLY ?= false
+.PHONY: envoy-gateway-version
+envoy-gateway-version: ## Print the Envoy Gateway version from go.mod that CI installs for e2e tests.
+	@version=$$(go list -m -f '{{with .Replace}}{{.Version}}{{else}}{{.Version}}{{end}}' github.com/envoyproxy/gateway) && \
+		[ -n "$$version" ] || { echo "failed to read the Envoy Gateway version from go.mod" >&2; exit 1; }; \
+	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$' && [ "$(EG_REQUIRE_TAG)" = true ]; then \
+		echo "go.mod pins Envoy Gateway to commit $$version, but releases must build on an EG tag" >&2; exit 1; \
+	fi; \
+	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$' || \
+		{ [ "$(EG_RELEASE_ONLY)" = true ] && echo "$$version" | grep -q -- -; }; then \
+		version=$$(go list -m -versions github.com/envoyproxy/gateway | tr ' ' '\n' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | sort -V | tail -n 1); \
+		[ -n "$$version" ] || { echo "failed to list Envoy Gateway releases" >&2; exit 1; }; \
+	fi; \
+	echo "$$version"
+
 # This runs the end-to-end tests for the controller and extproc with a local kind cluster.
 .PHONY: test-e2e
 test-e2e: build-e2e ## Run the end-to-end tests with a local kind cluster.
