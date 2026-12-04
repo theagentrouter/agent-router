@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 
 	"github.com/go-logr/logr"
@@ -139,29 +140,54 @@ func (c *InferencePoolController) syncFallbackService(ctx context.Context, pool 
 		return fmt.Errorf("failureMode FailOpen needs Service %s, which exists and is not controlled by InferencePool %s", key, pool.Name)
 	}
 
-	service.Spec.Selector = make(map[string]string)
+	poolSelector := make(map[string]string)
+	var ports []corev1.ServicePort
+
 	for k, v := range pool.Spec.Selector.MatchLabels {
-		service.Spec.Selector[string(k)] = string(v)
+		poolSelector[string(k)] = string(v)
 	}
-	service.Spec.Ports = nil
+
 	for _, targetPort := range pool.Spec.TargetPorts {
 		// A Service with several ports needs them named. Protocol and targetPort are defaulted.
-		service.Spec.Ports = append(service.Spec.Ports, corev1.ServicePort{
+		ports = append(ports, corev1.ServicePort{
 			Name: fmt.Sprintf("port-%d", targetPort.Number), Port: int32(targetPort.Number),
 		})
 	}
 	if exists {
+		if isServiceEqualToPool(&service, poolSelector, ports) {
+			return nil
+		}
+		service.Spec.Selector = poolSelector
+		service.Spec.Ports = ports
+		c.logger.Info("updating fallback Service", "namespace", key.Namespace, "name", key.Name)
 		return c.client.Update(ctx, &service)
 	}
 
 	service.Name, service.Namespace = key.Name, key.Namespace
 	// Headless, so that its DNS name resolves to every ready Pod instead of to one virtual IP.
 	service.Spec.ClusterIP = corev1.ClusterIPNone
+	service.Spec.Selector = poolSelector
+	service.Spec.Ports = ports
 	if err = ctrlutil.SetControllerReference(pool, &service, c.client.Scheme()); err != nil {
 		return err
 	}
 	c.logger.Info("creating fallback Service", "namespace", key.Namespace, "name", key.Name)
 	return c.client.Create(ctx, &service)
+}
+
+func isServiceEqualToPool(service *corev1.Service, selector map[string]string, ports []corev1.ServicePort) bool {
+	if !maps.Equal(selector, service.Spec.Selector) {
+		return false
+	}
+	if len(service.Spec.Ports) != len(ports) {
+		return false
+	}
+	for i, port := range ports {
+		if service.Spec.Ports[i].Name != port.Name || service.Spec.Ports[i].Port != port.Port {
+			return false
+		}
+	}
+	return true
 }
 
 // routeReferencesInferencePool checks if an AIGatewayRoute references the given InferencePool.
