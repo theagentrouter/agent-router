@@ -793,6 +793,9 @@ func TestBatches_RejectInvalidModel(t *testing.T) {
 		"CR":  "bad\rname",
 		"NUL": "bad\x00name",
 		"DEL": "bad\x7fname",
+		// A valid header value, but not recordable in a gateway id: rejecting it up front keeps the
+		// upstream from creating a job whose batch id the gateway then cannot return.
+		"pipe": "team|gemini",
 	} {
 		t.Run("storage URI create/"+name, func(t *testing.T) {
 			body, err := json.Marshal(map[string]string{"input_file_id": "gs://b/in.jsonl", "model": model})

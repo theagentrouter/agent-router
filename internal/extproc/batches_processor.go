@@ -301,15 +301,20 @@ func (p *batchesProcessor) newRequestHeaderMutation() *extprocv3.HeaderMutation 
 	return headerMutation
 }
 
-// rejectInvalidModel returns a 400 response when model cannot be used as the model header
-// value, and nil otherwise. Envoy rejects a header mutation carrying control characters and
-// resets the stream, so a client-supplied model (the list "?model=" parameter, which is
-// percent-decoded, or a storage-URI create's JSON "model", which can hold escapes) is checked
-// before it is written. httpguts applies the same rule as Envoy's codec: SP and HTAB are valid,
-// other controls and DEL are not. Models decoded from gateway ids were checked when the id was
-// minted, so they are not checked again.
+// rejectInvalidModel returns a 400 response when a client-supplied model (the list "?model="
+// parameter, which is percent-decoded, or a storage-URI create's JSON "model", which can hold
+// escapes) cannot be used, and nil otherwise. The model must be:
+//   - a valid header value: Envoy rejects a header mutation carrying control characters and
+//     resets the stream. httpguts applies the same rule as Envoy's codec: SP and HTAB are valid,
+//     other controls and DEL are not.
+//   - recordable in a gateway id: the model is encoded into every batch id and list cursor in
+//     the response, and idcodec rejects some characters. Failing only then would return a 502
+//     after the upstream already created the job, losing its batch id.
+//
+// Models decoded from gateway ids were checked when the id was minted, so they are not checked
+// again.
 func (p *batchesProcessor) rejectInvalidModel(model string) *extprocv3.ProcessingResponse {
-	if httpguts.ValidHeaderFieldValue(model) {
+	if httpguts.ValidHeaderFieldValue(model) && idcodec.ValidModel(model) {
 		return nil
 	}
 	p.logger.Error("rejecting batches request due to invalid model name characters",
