@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/url"
 	"testing"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -25,6 +26,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
 
@@ -780,4 +782,43 @@ func TestBatches_ResponseBody_ErrorTranslationFailurePassesThrough(t *testing.T)
 	require.NoError(t, err)
 	require.Nil(t, resp.GetImmediateResponse())
 	require.Nil(t, resp.GetResponseBody().GetResponse(), "the upstream error is passed through unchanged")
+}
+
+// A client-supplied model containing a control character must be rejected with a 400 instead of
+// being written into the x-ai-eg-model header, which Envoy would reject by resetting the stream.
+func TestBatches_RejectInvalidModel(t *testing.T) {
+	codec := newTestCodec()
+	for name, model := range map[string]string{
+		"LF":  "bad\nname",
+		"CR":  "bad\rname",
+		"NUL": "bad\x00name",
+		"DEL": "bad\x7fname",
+	} {
+		t.Run("storage URI create/"+name, func(t *testing.T) {
+			body, err := json.Marshal(map[string]string{"input_file_id": "gs://b/in.jsonl", "model": model})
+			require.NoError(t, err)
+			p := newBatchesProcessorForPath(codec, http.MethodPost, "/v1/batches")
+			_, err = p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			resp, err := p.ProcessRequestBody(context.Background(), &extprocv3.HttpBody{Body: body})
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(resp))
+			require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "model name contains invalid characters")
+		})
+		t.Run("list model query/"+name, func(t *testing.T) {
+			p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model="+url.QueryEscape(model))
+			resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(resp))
+			require.Contains(t, string(resp.GetImmediateResponse().GetBody()), "model name contains invalid characters")
+		})
+	}
+
+	// Spaces and tabs are valid header characters, so such models still route.
+	t.Run("space and tab are accepted", func(t *testing.T) {
+		p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model="+url.QueryEscape("my\tmodel v2"))
+		resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+		require.NoError(t, err)
+		require.Nil(t, resp.GetImmediateResponse())
+	})
 }

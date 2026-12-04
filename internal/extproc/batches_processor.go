@@ -20,6 +20,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/bodymutator"
@@ -257,6 +258,9 @@ func (p *batchesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingResp
 		p.logger.Error("list batches request is missing the required model query parameter", slog.String("path", path))
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'model' query parameter is required"), nil
 	}
+	if resp := p.rejectInvalidModel(model); resp != nil {
+		return resp, nil
+	}
 	p.routeByModel(headerMutation, model)
 	setOverwriteHeader(headerMutation, ":path", upstreamPath)
 	p.batchesRequestMetadata.Path = upstreamPath
@@ -295,6 +299,23 @@ func (p *batchesProcessor) newRequestHeaderMutation() *extprocv3.HeaderMutation 
 	headerMutation := &extprocv3.HeaderMutation{}
 	setOverwriteHeader(headerMutation, originalPathHeader, p.requestHeaders[":path"])
 	return headerMutation
+}
+
+// rejectInvalidModel returns a 400 response when model cannot be used as the model header
+// value, and nil otherwise. Envoy rejects a header mutation carrying control characters and
+// resets the stream, so a client-supplied model (the list "?model=" parameter, which is
+// percent-decoded, or a storage-URI create's JSON "model", which can hold escapes) is checked
+// before it is written. httpguts applies the same rule as Envoy's codec: SP and HTAB are valid,
+// other controls and DEL are not. Models decoded from gateway ids were checked when the id was
+// minted, so they are not checked again.
+func (p *batchesProcessor) rejectInvalidModel(model string) *extprocv3.ProcessingResponse {
+	if httpguts.ValidHeaderFieldValue(model) {
+		return nil
+	}
+	p.logger.Error("rejecting batches request due to invalid model name characters",
+		slog.String("path", p.requestHeaders[":path"]))
+	return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
+		"malformed request: model name contains invalid characters")
 }
 
 // routeByModel records model as the routing model and sets the model header used for route matching.
@@ -376,6 +397,9 @@ func (p *batchesProcessor) handleStorageURICreate(body []byte) (*extprocv3.Proce
 	if model == "" {
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
 			"the 'model' field is required when input_file_id is a storage URI"), nil
+	}
+	if resp := p.rejectInvalidModel(model); resp != nil {
+		return resp, nil
 	}
 	p.requestBody = body
 	headerMutation := p.newRequestHeaderMutation()
