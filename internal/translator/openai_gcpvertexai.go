@@ -109,14 +109,16 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) RequestBody(_ []byte, op
 	o.stream = openAIReq.Stream
 
 	// Choose the correct endpoint based on streaming.
-	var path string
+	method, queryParams := gcpMethodGenerateContent, []string(nil)
 	if o.stream {
 		// For streaming requests, use the streamGenerateContent endpoint with SSE format.
-		path = buildGCPModelPathSuffix(gcpModelPublisherGoogle, o.requestModel, gcpMethodStreamGenerateContent, "alt=sse")
-	} else {
-		path = buildGCPModelPathSuffix(gcpModelPublisherGoogle, o.requestModel, gcpMethodGenerateContent)
+		method, queryParams = gcpMethodStreamGenerateContent, []string{"alt=sse"}
 	}
-	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, o.requestModel)
+	path, err := buildGCPGeminiPathSuffix(o.requestModel, method, queryParams...)
+	if err != nil {
+		return nil, nil, err
+	}
+	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, gcpFeatureModel(o.requestModel))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -314,7 +316,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) parseGCPStreamingChunks(
 
 	// Process all complete chunks (all but the last part).
 	for _, part := range parts {
-		part = bytes.TrimSpace(part)
+		part = bytes.TrimLeft(part, " \t\r\n")
 		if len(part) == 0 {
 			continue
 		}
@@ -705,6 +707,10 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) RedactBody(resp *openai.
 // that has been converted to OpenAI format.
 func redactGCPResponseMessage(msg *openai.ChatCompletionResponseChoiceMessage) openai.ChatCompletionResponseChoiceMessage {
 	redactedMsg := *msg
+	if msg.Refusal != nil {
+		refusal := redaction.RedactString(*msg.Refusal)
+		redactedMsg.Refusal = &refusal
+	}
 
 	// Redact message content (AI-generated text)
 	if msg.Content != nil {
@@ -735,6 +741,8 @@ func redactGCPResponseMessage(msg *openai.ChatCompletionResponseChoiceMessage) o
 	if msg.ReasoningContent != nil {
 		redactedMsg.ReasoningContent = redactReasoningContent(msg.ReasoningContent)
 	}
+	redactedMsg.ThinkingBlocks = redactThinkingBlocks(msg.ThinkingBlocks)
+	redactRefusalAndSources(msg, &redactedMsg)
 
 	return redactedMsg
 }

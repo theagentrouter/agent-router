@@ -421,6 +421,9 @@ func (c *QuotaPolicyController) updateQuotaPolicyStatus(ctx context.Context, pol
 	if len(message) > maxConditionMessageLength {
 		message = strings.ToValidUTF8(message[:maxConditionMessageLength], "")
 	}
+	// The retry re-reads the object, so record the generation that this reconcile processed
+	// before it, not one edited in the meantime.
+	observedGeneration := policy.Generation
 	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		if err := c.client.Get(ctx, client.ObjectKey{Name: policy.Name, Namespace: policy.Namespace}, policy); err != nil {
 			if apierrors.IsNotFound(err) {
@@ -433,6 +436,7 @@ func (c *QuotaPolicyController) updateQuotaPolicyStatus(ctx context.Context, pol
 			Status:             conditionStatus(conditionType),
 			Reason:             reason,
 			Message:            message,
+			ObservedGeneration: observedGeneration,
 			LastTransitionTime: metav1.Now(),
 		}}
 		return c.client.Status().Update(ctx, policy)
