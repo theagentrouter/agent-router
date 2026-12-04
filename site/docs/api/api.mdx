@@ -741,7 +741,7 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="integer"
   required="false"
   defaultValue="0"
-  description="Priority is the priority of the backend. This sets the priority on the underlying endpoints.<br />See: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority<br />Note: This will override the `faillback` property of the underlying Envoy Gateway Backend<br />This field is ignored when referencing InferencePool resources.<br />Default is 0."
+  description="Priority is the priority of the backend. This sets the priority on the underlying endpoints.<br />See: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority<br />Note: A non-zero value overrides the `fallback` property of the underlying Envoy Gateway Backend.<br />With 0, the priority derived from the `fallback` property applies.<br />This field is ignored when referencing InferencePool resources.<br />Valid range is 0 to 128.<br />Default is 0."
 />
 
 
@@ -2700,6 +2700,11 @@ the ai-gateway, but by the vendor via proper versioning.
   type="string"
   required="false"
   description="Prefix is the prefix for the API.<br />When the name is set to `OpenAI`, `chat completions` API endpoint will be `$\{this_field\}/chat/completions`.<br />When the name is set to `Anthropic`, the `messages` API endpoint will be `$\{this_field\}/messages`.<br />It can be with or without a leading slash (`/`).<br />This field is ignored for AWSAnthropic and GCPAnthropic.<br />This is especially useful when routing to a backend that has an OpenAI or Anthropic compatible API but has a different<br />prefix. For example, Gemini OpenAI compatible API (https://ai.google.dev/gemini-api/docs/openai) uses<br />`/v1beta/openai` prefix. Another example is that Cohere AI (https://docs.cohere.com/v2/docs/compatibility-api)<br />uses `/compatibility/v1` prefix. On the other hand, DeepSeek (https://api-docs.deepseek.com/) doesn't<br />use prefix, so you can leave this field unset.<br />See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details."
+/><ApiField
+  name="responsesTranslation"
+  type="string"
+  required="false"
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 
@@ -3354,7 +3359,7 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="integer"
   required="false"
   defaultValue="0"
-  description="Priority is the priority of the backend. This sets the priority on the underlying endpoints.<br />See: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority<br />Note: This will override the `faillback` property of the underlying Envoy Gateway Backend<br />This field is ignored when referencing InferencePool resources.<br />Default is 0."
+  description="Priority is the priority of the backend. This sets the priority on the underlying endpoints.<br />See: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority<br />Note: A non-zero value overrides the `fallback` property of the underlying Envoy Gateway Backend.<br />With 0, the priority derived from the `fallback` property applies.<br />This field is ignored when referencing InferencePool resources.<br />Valid range is 0 to 128.<br />Default is 0."
 />
 
 
@@ -3473,7 +3478,7 @@ AIServiceBackendSpec details the AIServiceBackend configuration.
   name="headerValueFilters"
   type="[HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter) array"
   required="false"
-  description="HeaderValueFilters filter individual values out of multi-valued request headers before sending<br />the request to this backend, so that one value an upstream provider does not accept does not<br />fail the whole request. At most one filter per header name.<br />Only GCPAnthropic and AWSAnthropic backends honor this, and today only for the<br />`anthropic-beta` header — a filter naming any other header is accepted but has no effect.<br />Setting it on a backend with any other schema is rejected."
+  description="HeaderValueFilters filter individual values out of multi-valued request headers before sending<br />the request to this backend, so that one value an upstream provider does not accept does not<br />fail the whole request. At most one filter per header name.<br />Only GCPAnthropic and AWSAnthropic backends honor this, and today only for the<br />`anthropic-beta` header — a filter naming any other header is accepted but has no effect.<br />Setting it on a backend with any other schema is rejected.<br />On AWSAnthropic backends, filter values are matched after Anthropic-API-only flag names are<br />rewritten to their Bedrock equivalents (e.g. `advanced-tool-use-2025-11-20` becomes<br />`tool-search-tool-2025-10-19`), so filters must name the Bedrock value. When no `anthropic-beta`<br />filter is configured, AWSAnthropic backends fall back to a built-in list of flags known to be<br />accepted by Bedrock. This fallback is deprecated and will be removed in a future release;<br />configure an `anthropic-beta` filter to opt out of it now."
 />
 
 
@@ -5482,6 +5487,11 @@ the ai-gateway, but by the vendor via proper versioning.
   type="string"
   required="false"
   description="Prefix is the prefix for the API.<br />When the name is set to `OpenAI`, `chat completions` API endpoint will be `$\{this_field\}/chat/completions`.<br />When the name is set to `Anthropic`, the `messages` API endpoint will be `$\{this_field\}/messages`.<br />It can be with or without a leading slash (`/`).<br />This field is ignored for AWSAnthropic and GCPAnthropic.<br />This is especially useful when routing to a backend that has an OpenAI or Anthropic compatible API but has a different<br />prefix. For example, Gemini OpenAI compatible API (https://ai.google.dev/gemini-api/docs/openai) uses<br />`/v1beta/openai` prefix. Another example is that Cohere AI (https://docs.cohere.com/v2/docs/compatibility-api)<br />uses `/compatibility/v1` prefix. On the other hand, DeepSeek (https://api-docs.deepseek.com/) doesn't<br />use prefix, so you can leave this field unset.<br />See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details."
+/><ApiField
+  name="responsesTranslation"
+  type="string"
+  required="false"
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 

@@ -25,6 +25,53 @@ import (
 )
 
 func TestOpenAIMessagesToGeminiContents(t *testing.T) {
+	userMsg := func(text string) openai.ChatCompletionMessageParamUnion {
+		return openai.ChatCompletionMessageParamUnion{OfUser: &openai.ChatCompletionUserMessageParam{
+			Role:    openai.ChatMessageRoleUser,
+			Content: openai.StringOrUserRoleContentUnion{Value: text},
+		}}
+	}
+	assistantToolCalls := func(ids ...string) openai.ChatCompletionMessageParamUnion {
+		var calls []openai.ChatCompletionMessageToolCallParam
+		for _, id := range ids {
+			calls = append(calls, openai.ChatCompletionMessageToolCallParam{
+				ID:       ptr.To(id),
+				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: "tool_" + id, Arguments: "{}"},
+				Type:     openai.ChatCompletionMessageToolCallTypeFunction,
+			})
+		}
+		return openai.ChatCompletionMessageParamUnion{OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+			Role:      openai.ChatMessageRoleAssistant,
+			ToolCalls: calls,
+		}}
+	}
+	toolMsg := func(id, output string) openai.ChatCompletionMessageParamUnion {
+		return openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
+			ToolCallID: id,
+			Content:    openai.ContentUnion{Value: output},
+		}}
+	}
+	modelToolCalls := func(ids ...string) genai.Content {
+		var parts []*genai.Part
+		for i, id := range ids {
+			p := &genai.Part{FunctionCall: &genai.FunctionCall{Name: "tool_" + id, Args: map[string]any{}}}
+			if i == 0 {
+				p.ThoughtSignature = dummyThoughtSignature
+			}
+			parts = append(parts, p)
+		}
+		return genai.Content{Role: genai.RoleModel, Parts: parts}
+	}
+	functionResponse := func(id, output string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			Name:     "tool_" + id,
+			Response: map[string]any{"output": output},
+		}}
+	}
+	userContent := func(parts ...*genai.Part) genai.Content {
+		return genai.Content{Role: genai.RoleUser, Parts: parts}
+	}
+
 	tests := []struct {
 		name                      string
 		messages                  []openai.ChatCompletionMessageParamUnion
@@ -118,6 +165,72 @@ func TestOpenAIMessagesToGeminiContents(t *testing.T) {
 					{Text: "This is a developer message"},
 					{Text: "This is a system message"},
 				},
+			},
+		},
+		{
+			name:     "tool result followed by user message becomes two user turns",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("follow-up")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				userContent(&genai.Part{Text: "follow-up"}),
+			},
+		},
+		{
+			name:     "multiple tool results followed by user message keep the tool results in one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a", "b"), toolMsg("a", "result a"), toolMsg("b", "result b"), userMsg("follow-up")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a", "b"),
+				userContent(functionResponse("a", "result a"), functionResponse("b", "result b")),
+				userContent(&genai.Part{Text: "follow-up"}),
+			},
+		},
+		{
+			name:     "tool result followed by two user messages merges the user messages",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("first"), userMsg("second")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				userContent(&genai.Part{Text: "first"}, &genai.Part{Text: "second"}),
+			},
+		},
+		{
+			name:     "user message followed by tool result stays one turn with the function response last",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), userMsg("note"), toolMsg("a", "result a")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(&genai.Part{Text: "note"}, functionResponse("a", "result a")),
+			},
+		},
+		{
+			name:     "tool result followed by empty user message stays one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+			},
+		},
+		{
+			name:     "consecutive user messages stay one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("first"), userMsg("second")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "first"}, &genai.Part{Text: "second"}),
+			},
+		},
+		{
+			name:     "tool result followed by assistant message is unchanged",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), assistantToolCalls("b"), toolMsg("b", "result b")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				modelToolCalls("b"),
+				userContent(functionResponse("b", "result b")),
 			},
 		},
 	}
@@ -1058,20 +1171,272 @@ func TestUserMsgToGeminiParts(t *testing.T) {
 			expectedErrMsg: "invalid image data URI",
 		},
 		{
-			name: "audio content - not supported",
+			name: "audio content WAV - inline base64",
 			msg: openai.ChatCompletionUserMessageParam{
 				Role: openai.ChatMessageRoleUser,
 				Content: openai.StringOrUserRoleContentUnion{
 					Value: []openai.ChatCompletionContentPartUserUnionParam{
 						{
 							OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{
-								Type: "audio",
+								Type: "input_audio",
+								InputAudio: openai.ChatCompletionContentPartInputAudioInputAudioParam{
+									Data:   base64.StdEncoding.EncodeToString([]byte("fake-wav-data")),
+									Format: openai.ChatCompletionContentPartInputAudioInputAudioFormatWAV,
+								},
 							},
 						},
 					},
 				},
 			},
-			expectedErrMsg: "audio content not supported",
+			expectedParts: []*genai.Part{
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "audio/wav",
+					},
+				},
+			},
+		},
+		{
+			name: "audio content MP3 - inline base64",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{
+								Type: "input_audio",
+								InputAudio: openai.ChatCompletionContentPartInputAudioInputAudioParam{
+									Data:   base64.StdEncoding.EncodeToString([]byte("fake-mp3-data")),
+									Format: openai.ChatCompletionContentPartInputAudioInputAudioFormatMP3,
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedParts: []*genai.Part{
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "audio/mp3",
+					},
+				},
+			},
+		},
+		{
+			name: "audio content - invalid base64 data",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{
+								Type: "input_audio",
+								InputAudio: openai.ChatCompletionContentPartInputAudioInputAudioParam{
+									Data:   "!!!not-valid-base64!!!",
+									Format: openai.ChatCompletionContentPartInputAudioInputAudioFormatWAV,
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "invalid audio data encoding",
+		},
+		{
+			name: "audio content - unsupported format",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{
+								Type: "input_audio",
+								InputAudio: openai.ChatCompletionContentPartInputAudioInputAudioParam{
+									Data:   base64.StdEncoding.EncodeToString([]byte("fake-audio")),
+									Format: "flac",
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "unsupported audio format",
+		},
+		{
+			name: "file content - PDF data URI",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileData: "data:application/pdf;base64," + base64.StdEncoding.EncodeToString([]byte("fake-pdf")),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedParts: []*genai.Part{
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "application/pdf",
+					},
+				},
+			},
+		},
+		{
+			name: "file content - video/mp4 data URI",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileData: "data:video/mp4;base64," + base64.StdEncoding.EncodeToString([]byte("fake-video")),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedParts: []*genai.Part{
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "video/mp4",
+					},
+				},
+			},
+		},
+		{
+			name: "file content - FileID not supported",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileID: "file-abc123",
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "file_id is not supported yet",
+		},
+		{
+			name: "file content - empty file_data",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "file content must provide file_data",
+		},
+		{
+			name: "file content - invalid data URI",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileData: "not-a-data-uri",
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "invalid file data URI",
+		},
+		{
+			name: "file content - data URI without MIME type",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileData: "data:," + base64.StdEncoding.EncodeToString([]byte("fake-pdf")),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedErrMsg: "file data URI must specify a MIME type",
+		},
+		{
+			name: "mixed content - text, audio, and file",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfText: &openai.ChatCompletionContentPartTextParam{
+								Type: string(openai.ChatCompletionContentPartTextTypeText),
+								Text: "Analyze these:",
+							},
+						},
+						{
+							OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{
+								Type: "input_audio",
+								InputAudio: openai.ChatCompletionContentPartInputAudioInputAudioParam{
+									Data:   base64.StdEncoding.EncodeToString([]byte("fake-wav")),
+									Format: openai.ChatCompletionContentPartInputAudioInputAudioFormatWAV,
+								},
+							},
+						},
+						{
+							OfFile: &openai.ChatCompletionContentPartFileParam{
+								Type: "file",
+								File: openai.ChatCompletionContentPartFileFileParam{
+									FileData: "data:application/pdf;base64," + base64.StdEncoding.EncodeToString([]byte("fake-pdf")),
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedParts: []*genai.Part{
+				{Text: "Analyze these:"},
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "audio/wav",
+					},
+				},
+				{
+					InlineData: &genai.Blob{
+						Data:     []byte("This field is ignored during testcase comparison"),
+						MIMEType: "application/pdf",
+					},
+				},
+			},
 		},
 		{
 			name: "unsupported content type",
@@ -1616,6 +1981,88 @@ func TestOpenAIReqToGeminiGenerationConfig(t *testing.T) {
 			},
 			expectedResponseMode: responseModeNone,
 			requestModel:         "gemini-3-pro",
+		},
+		{
+			name: "low reasoning effort on gemini-4-hydrogen maps to ThinkingLevelLow",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortLow,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelLow,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-hydrogen",
+		},
+		{
+			name: "medium reasoning effort on gemini-4-carbon maps to ThinkingLevelMedium",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortMedium,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelMedium,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-carbon",
+		},
+		{
+			name: "medium reasoning effort on gemini-4-neon maps to ThinkingLevelMedium",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortMedium,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelMedium,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-neon",
+		},
+		{
+			name: "high reasoning effort on gemini-4-hydrogen maps to ThinkingLevelHigh",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortHigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelHigh,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-hydrogen",
+		},
+		{
+			name: "reasoning effort on publisher-prefixed Gemini 4 model is forwarded",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortLow,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelLow,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "publishers/google/models/gemini-4-argon",
+		},
+		{
+			name: "none reasoning effort on Gemini 4 returns error because Gemini 4 has no minimal level",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortNone,
+			},
+			expectedErrMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+			requestModel:   "gemini-4-neon",
+		},
+		{
+			name: "reasoning effort is not forwarded to a Gemini 2.5 model whose name contains a 3",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortHigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{},
+			expectedResponseMode:     responseModeNone,
+			requestModel:             "gemini-2.5-flash-preview-03-25",
 		},
 		{
 			name: "reasoning effort unsupported value",
@@ -2959,6 +3406,36 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
 		},
 		{
+			name:             "none effort on Gemini 4 returns error",
+			reasoningEffort:  "none",
+			model:            "gemini-4-hydrogen",
+			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+		},
+		{
+			name:             "medium effort on Gemini 4 maps to ThinkingLevelMedium",
+			reasoningEffort:  openai.ReasoningEffortMedium,
+			model:            "gemini-4-carbon",
+			expectedThinking: genai.ThinkingLevelMedium,
+		},
+		{
+			name:             "minimal effort on Flash maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-flash",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Flash-Lite Image maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3.1-flash-lite-image",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Pro returns error",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-pro",
+			expectedErrorMsg: "reasoning effort 'minimal' is only supported for Gemini Flash models",
+		},
+		{
 			name:             "low effort maps to ThinkingLevelLow",
 			reasoningEffort:  openai.ReasoningEffortLow,
 			model:            "gemini-3-flash",
@@ -3082,4 +3559,115 @@ func TestGeminiPromptBlocked(t *testing.T) {
 			require.Equal(t, tc.want, geminiPromptBlocked(tc.resp))
 		})
 	}
+}
+
+func TestGeminiVersionGates(t *testing.T) {
+	tests := []struct {
+		model     internalapi.RequestModel
+		available bool
+	}{
+		{model: "gemini-4-carbon", available: true},
+		{model: "gemini-4-argon", available: true},
+		{model: "gemini-4-neon", available: true},
+		{model: "gemini-4-hydrogen", available: true},
+		{model: "publishers/google/models/gemini-4-neon", available: true},
+		{model: "Gemini-4-Neon", available: true},
+		{model: "gemini-10-pro", available: true},
+		{model: "gemini-3-pro", available: true},
+		{model: "gemini-3-pro-preview", available: true},
+		{model: "gemini-3.1-pro-preview", available: true},
+		{model: "gemini-3.5-flash", available: true},
+		{model: "gemini-3.1-flash-lite-image", available: true},
+		{model: "gemini-2.5-flash", available: false},
+		{model: "gemini-2.5-flash-preview-03-25", available: false},
+		{model: "gemini-2.0-flash-001", available: false},
+		{model: "gemini-1.5-pro-003", available: false},
+		{model: "gemini-embedding-exp-03-07", available: false},
+		{model: "gemini-pro", available: false},
+		{model: "gemini-flash", available: false},
+		{model: "gemini-robotics-er-2-preview", available: false},
+		{model: "claude-3-opus", available: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			assert.Equal(t, tc.available, reasoningEffortAvailable(tc.model), "reasoningEffortAvailable")
+			assert.Equal(t, tc.available, mediaResolutionAvailable(tc.model), "mediaResolutionAvailable")
+		})
+	}
+}
+
+func TestUserMsgToGeminiPartsMediaResolutionByModelVersion(t *testing.T) {
+	msg := openai.ChatCompletionUserMessageParam{
+		Role: openai.ChatMessageRoleUser,
+		Content: openai.StringOrUserRoleContentUnion{
+			Value: []openai.ChatCompletionContentPartUserUnionParam{
+				{
+					OfImageURL: &openai.ChatCompletionContentPartImageParam{
+						Type: openai.ChatCompletionContentPartImageTypeImageURL,
+						ImageURL: openai.ChatCompletionContentPartImageImageURLParam{
+							URL:    "https://example.com/image.jpg",
+							Detail: openai.ChatCompletionContentPartImageImageURLDetailHigh,
+						},
+					},
+				},
+			},
+		},
+	}
+	tests := []struct {
+		model    internalapi.RequestModel
+		expected *genai.PartMediaResolution
+	}{
+		{model: "gemini-4-neon", expected: &genai.PartMediaResolution{Level: genai.PartMediaResolutionLevelMediaResolutionHigh}},
+		{model: "gemini-2.5-flash-preview-03-25", expected: nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.model, func(t *testing.T) {
+			parts, err := userMsgToGeminiParts(msg, tc.model)
+			require.NoError(t, err)
+			require.Len(t, parts, 1)
+			assert.Equal(t, tc.expected, parts[0].MediaResolution)
+		})
+	}
+}
+
+func TestBuildGCPGeminiPathSuffix(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		queryParams []string
+		want        string
+		wantErr     bool
+	}{
+		{name: "publisher model", model: "gemini-3.5-flash", want: "publishers/google/models/gemini-3.5-flash:generateContent"},
+		{name: "publisher model with query params", model: "gemini-3.5-flash", queryParams: []string{"alt=sse"}, want: "publishers/google/models/gemini-3.5-flash:generateContent?alt=sse"},
+		{name: "endpoint resource", model: "endpoints/1234567890", want: "endpoints/1234567890:generateContent"},
+		{name: "endpoint resource with query params", model: "endpoints/1234567890", queryParams: []string{"alt=sse"}, want: "endpoints/1234567890:generateContent?alt=sse"},
+		{name: "missing endpoint ID", model: "endpoints/", wantErr: true},
+		{name: "endpoint ID is escaped as one path segment", model: "endpoints/1234/../../publishers/google/models/x:predict?a=b#", want: "endpoints/1234%2F..%2F..%2Fpublishers%2Fgoogle%2Fmodels%2Fx%3Apredict%3Fa=b%23:generateContent"},
+		{name: "dot endpoint ID", model: "endpoints/.", wantErr: true},
+		{name: "dot-dot endpoint ID", model: "endpoints/..", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildGCPGeminiPathSuffix(tc.model, gcpMethodGenerateContent, tc.queryParams...)
+			if tc.wantErr {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestGCPEndpointFeatureModel pins the request features enabled for an endpoint resource, so that tightening a
+// model-name check does not silently drop them again.
+func TestGCPEndpointFeatureModel(t *testing.T) {
+	require.Equal(t, "gemini-3.5-flash", gcpFeatureModel("gemini-3.5-flash"))
+	model := gcpFeatureModel("endpoints/1234567890")
+	require.Equal(t, gcpEndpointFeatureModel, model)
+	require.True(t, reasoningEffortAvailable(model))
+	require.True(t, mediaResolutionAvailable(model))
+	require.True(t, isGeminiFlashModel(model))
+	require.True(t, supportsMediumThinkingLevel(model))
 }
