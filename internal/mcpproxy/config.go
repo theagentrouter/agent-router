@@ -268,11 +268,37 @@ func (t *toolSelector) allows(tool string) bool {
 // LoadConfig implements [extproc.ConfigReceiver.LoadConfig] which will be called
 // when the configuration is updated on the file system.
 func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) error {
-	newConfig := &mcpProxyConfig{}
-	mcpConfig := config.MCPConfig
 	if config.MCPConfig == nil {
 		return nil
 	}
+	newConfig, err := buildMCPProxyConfig(config.MCPConfig, p.l)
+	if err != nil {
+		return err
+	}
+
+	toolsChanged := !p.sameTools(newConfig)
+	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
+	p.configLoaded.Store(true)
+	if toolsChanged {
+		p.toolChangeSignaler.Signal()
+	}
+
+	return nil
+}
+
+// ValidateConfig returns the error LoadConfig would return for the given configuration, without loading it.
+func ValidateConfig(config *filterapi.Config) error {
+	if config.MCPConfig == nil {
+		return nil
+	}
+	_, err := buildMCPProxyConfig(config.MCPConfig, slog.New(slog.DiscardHandler))
+	return err
+}
+
+// buildMCPProxyConfig builds the proxy configuration for the given MCP configuration. l reports inconsistencies that
+// do not fail the configuration.
+func buildMCPProxyConfig(mcpConfig *filterapi.MCPConfig, l *slog.Logger) (*mcpProxyConfig, error) {
+	newConfig := &mcpProxyConfig{}
 
 	// Talk to the backend MCP listener on the local Envoy instance.
 	newConfig.backendListenerAddr = mcpConfig.BackendListenerAddr
@@ -286,11 +312,11 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 	for _, route := range mcpConfig.Routes {
 		compiledAuth, err := compileAuthorization(route.Authorization)
 		if err != nil {
-			return fmt.Errorf("failed to compile authorization rules for route %s: %w", route.Name, err)
+			return nil, fmt.Errorf("failed to compile authorization rules for route %s: %w", route.Name, err)
 		}
 		compiledBackendSel, err := compileAuthorization(route.BackendSelector)
 		if err != nil {
-			return fmt.Errorf("failed to compile backend selector rules for route %s: %w", route.Name, err)
+			return nil, fmt.Errorf("failed to compile backend selector rules for route %s: %w", route.Name, err)
 		}
 
 		r := &mcpProxyConfigRoute{
@@ -308,14 +334,14 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 			if s := backend.ToolSelector; s != nil {
 				ts, err := buildSelector(s.Include, s.IncludeRegex, s.Exclude, s.ExcludeRegex, "include", "exclude", backend.Name, route.Name)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				r.toolSelectors[backend.Name] = ts
 			}
 			if s := backend.PromptSelector; s != nil {
 				ps, err := buildSelector(s.Include, s.IncludeRegex, s.Exclude, s.ExcludeRegex, "prompt include", "prompt exclude", backend.Name, route.Name)
 				if err != nil {
-					return err
+					return nil, err
 				}
 				r.promptSelectors[backend.Name] = ps
 			}
@@ -337,7 +363,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 						continue
 					}
 					if existing, collision := r.neverModeToolIndex[name]; collision {
-						p.l.Warn("BUG: prefixMode=Never tool name collision survived admission validation, keeping first claim",
+						l.Warn("BUG: prefixMode=Never tool name collision survived admission validation, keeping first claim",
 							slog.String("tool", name), slog.String("backend1", existing), slog.String("backend2", backend.Name))
 						continue
 					}
@@ -350,7 +376,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 						continue
 					}
 					if existing, collision := r.neverModePromptIndex[name]; collision {
-						p.l.Warn("BUG: prefixMode=Never prompt name collision survived admission validation, keeping first claim",
+						l.Warn("BUG: prefixMode=Never prompt name collision survived admission validation, keeping first claim",
 							slog.String("prompt", name), slog.String("backend1", existing), slog.String("backend2", backend.Name))
 						continue
 					}
@@ -362,14 +388,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		newConfig.routes[route.Name] = r
 	}
 
-	toolsChanged := !p.sameTools(newConfig)
-	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
-	p.configLoaded.Store(true)
-	if toolsChanged {
-		p.toolChangeSignaler.Signal()
-	}
-
-	return nil
+	return newConfig, nil
 }
 
 // newMultiWatcherSignaler creates a new multi-watcher signaler.

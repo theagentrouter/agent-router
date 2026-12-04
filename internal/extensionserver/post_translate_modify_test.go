@@ -576,6 +576,17 @@ func Test_metadataForwardingNamespacesForSnapshot(t *testing.T) {
 		require.Equal(t, []string{"envoy.filters.http.ext_authz", "other.ns"}, got)
 	})
 
+	// Envoy Gateway's file provider, used by aigw run, records the Gateway on virtual hosts without its kind.
+	t.Run("a Gateway recorded without its kind", func(t *testing.T) {
+		routes := []*routev3.RouteConfiguration{{Name: "default/eg-gateway/http", VirtualHosts: []*routev3.VirtualHost{{
+			Name:     "default/eg-gateway/http/*",
+			Metadata: resourceMetadata(map[string]string{"kind": "", "namespace": "ns", "name": "eg-gateway", "sectionName": "http"}),
+		}}}}
+		got, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), routes)
+		require.NoError(t, err)
+		require.Equal(t, []string{"envoy.filters.http.ext_authz"}, got)
+	})
+
 	t.Run("non-Gateway resources are ignored", func(t *testing.T) {
 		routes := []*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{
 			Metadata: resourceMetadata(

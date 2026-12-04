@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"slices"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -45,12 +46,16 @@ func translate(ctx context.Context, paths []string, output, stderr io.Writer) er
 	if err != nil {
 		return err
 	}
-	aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSConfigs, referenceGrants, originalGateways, originalSecrets, _, err := collectObjects(yaml, output, stderrLogger)
+	aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSConfigs, referenceGrants, originalGateways, originalSecrets, _, gatewayConfigs, err := collectObjects(yaml, output, stderrLogger)
 	if err != nil {
 		return fmt.Errorf("error translating: %w", err)
 	}
+	// The translation targets Kubernetes, where the AI Gateway controller reads GatewayConfig.
+	for _, gatewayConfig := range gatewayConfigs {
+		mustWriteObj(nil, gatewayConfig.DeepCopy(), output)
+	}
 
-	_, _, httpRoutes, extensionPolicies, httpRouteFilter, backends, secrets, backendTrafficPolicies, securityPolicies, err := translateCustomResourceObjects(ctx, aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSConfigs, referenceGrants, originalGateways, originalSecrets, stderrLogger)
+	_, _, httpRoutes, extensionPolicies, httpRouteFilter, backends, secrets, backendTrafficPolicies, securityPolicies, err := translateCustomResourceObjects(ctx, aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSConfigs, referenceGrants, originalGateways, gatewayConfigs, originalSecrets, stderrLogger)
 	if err != nil {
 		return fmt.Errorf("error emitting: %w", err)
 	}
@@ -120,6 +125,7 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 	gws []*gwapiv1.Gateway,
 	secrets []*corev1.Secret,
 	envoyProxies []*egv1a1.EnvoyProxy,
+	gatewayConfigs []*aigv1b1.GatewayConfig,
 	err error,
 ) {
 	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader([]byte(yamlInput)), 4096)
@@ -181,16 +187,52 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			mustExtractAndAppend(obj, &referenceGrants)
 			mustWriteObj(nil, obj, out)
 		case "GatewayConfig":
-			// GatewayConfig is gateway-scoped configuration for extproc containers.
-			// Write it back as-is to the output.
-			logger.Info("Writing GatewayConfig to output as-is", "name", obj.GetName())
-			mustWriteObj(nil, obj, out)
+			// The Gateway controller and the extension server resolve GatewayConfig through the client.
+			// It is not written back: Envoy Gateway does not know the kind, and aigw run passes the output to it.
+			mustExtractAndAppend(obj, &gatewayConfigs)
+			if err = validateGatewayConfig(gatewayConfigs[len(gatewayConfigs)-1]); err != nil {
+				return
+			}
 		default:
 			// Now you can inspect or manipulate the CRD.
 			logger.Info("Writing back non-target object into the output as-is", "kind", obj.GetKind(), "name", obj.GetName())
 			mustWriteObj(nil, obj, out)
 		}
 	}
+}
+
+// validateGatewayConfig checks the GatewayConfig fields that the CRD schema validates on Kubernetes,
+// since the fake client used here does not.
+func validateGatewayConfig(gatewayConfig *aigv1b1.GatewayConfig) error {
+	if p := gatewayConfig.Spec.ForwardProxy; p != nil && p.Address == "" {
+		return fmt.Errorf("GatewayConfig %s/%s: forwardProxy.address must be set", gatewayConfig.Namespace, gatewayConfig.Name)
+	}
+	for i, cost := range gatewayConfig.Spec.GlobalLLMRequestCosts {
+		if !slices.Contains(llmRequestCostTypes, cost.Type) {
+			types := make([]string, len(llmRequestCostTypes))
+			for j, t := range llmRequestCostTypes {
+				types[j] = string(t)
+			}
+			return fmt.Errorf("GatewayConfig %s/%s: globalLLMRequestCosts[%d].type %q is not one of %s",
+				gatewayConfig.Namespace, gatewayConfig.Name, i, cost.Type, strings.Join(types, ", "))
+		}
+		if cost.Type == aigv1b1.LLMRequestCostTypeCEL && (cost.CEL == nil || *cost.CEL == "") {
+			return fmt.Errorf("GatewayConfig %s/%s: globalLLMRequestCosts[%d].cel must be set for type CEL",
+				gatewayConfig.Namespace, gatewayConfig.Name, i)
+		}
+	}
+	return nil
+}
+
+// llmRequestCostTypes are the LLMRequestCost types the CRD accepts.
+var llmRequestCostTypes = []aigv1b1.LLMRequestCostType{
+	aigv1b1.LLMRequestCostTypeOutputToken,
+	aigv1b1.LLMRequestCostTypeInputToken,
+	aigv1b1.LLMRequestCostTypeCachedInputToken,
+	aigv1b1.LLMRequestCostTypeCacheCreationInputToken,
+	aigv1b1.LLMRequestCostTypeTotalToken,
+	aigv1b1.LLMRequestCostTypeReasoningToken,
+	aigv1b1.LLMRequestCostTypeCEL,
 }
 
 // translateCustomResourceObjects translates the AI Gateway custom resources to Envoy Gateway and Kubernetes objects.
@@ -203,6 +245,7 @@ func translateCustomResourceObjects(
 	backendTLSPolicies []*gwapiv1.BackendTLSPolicy,
 	referenceGrants []*gwapiv1b1.ReferenceGrant,
 	gws []*gwapiv1.Gateway,
+	gatewayConfigs []*aigv1b1.GatewayConfig,
 	usedDefinedSecrets []*corev1.Secret,
 	logger *slog.Logger,
 ) (
@@ -267,6 +310,9 @@ func translateCustomResourceObjects(
 	// Gateway is not yet present in the cache at this point.
 	for _, gw := range gws {
 		mustCreate(ctx, fakeClient, gw, logger)
+	}
+	for _, gatewayConfig := range gatewayConfigs {
+		mustCreate(ctx, fakeClient, gatewayConfig, logger)
 	}
 	// Create and reconcile the custom resources to store the translated objects.
 	// Note that the order of creation is important as some objects depend on others.
