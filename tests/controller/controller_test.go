@@ -14,6 +14,7 @@ import (
 	"log/slog"
 	"os"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -23,6 +24,7 @@ import (
 	"github.com/stretchr/testify/require"
 	"go.uber.org/goleak"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/util/retry"
@@ -842,4 +844,126 @@ func TestSecretController(t *testing.T) {
 
 func defaultLogger() logr.Logger {
 	return logr.FromSlogHandler(slog.NewTextHandler(os.Stderr, &slog.HandlerOptions{}))
+}
+
+// TestMCPRouteController_SecurityPolicyBeforeHTTPRoute checks against a real API server that the
+// SecurityPolicy of an MCPRoute with OAuth is written before its main HTTPRoute (resourceVersions are
+// monotonic, so the order of two creates can be read off them), including when a later step of the
+// reconcile fails, and that a route whose policy cannot be written gets no HTTPRoute at all.
+func TestMCPRouteController_SecurityPolicyBeforeHTTPRoute(t *testing.T) {
+	c, cfg, k := testsinternal.NewEnvTest(t)
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{
+		Scheme:         c.Scheme(),
+		LeaderElection: false,
+		Metrics:        metricsserver.Options{BindAddress: "0"},
+		Controller:     config.Controller{SkipNameValidation: ptr.To(true)},
+	})
+	require.NoError(t, err)
+	require.NoError(t, controller.ApplyIndexing(t.Context(), mgr.GetFieldIndexer().IndexField))
+	gatewayCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	require.NoError(t, controller.TypedControllerBuilderForCRD(mgr, &aigv1b1.MCPRoute{}).
+		Owns(&gwapiv1.HTTPRoute{}).
+		Owns(&egv1a1.SecurityPolicy{}).
+		Complete(controller.NewMCPRouteController(mgr.GetClient(), k, defaultLogger(), gatewayCh.Ch)))
+	go func() {
+		for {
+			select {
+			case <-t.Context().Done():
+				return
+			case <-gatewayCh.Ch:
+			}
+		}
+	}()
+	require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"},
+		Spec: gwapiv1.GatewaySpec{
+			GatewayClassName: "gwclass",
+			Listeners:        []gwapiv1.Listener{{Name: "listener1", Port: 8080, Protocol: "http"}},
+		},
+	}))
+	go func() { require.NoError(t, mgr.Start(t.Context())) }()
+	require.True(t, mgr.GetCache().WaitForCacheSync(t.Context()))
+
+	newRoute := func(name string, oauth *aigv1b1.MCPRouteOAuth, backends ...aigv1b1.MCPRouteBackendRef) *aigv1b1.MCPRoute {
+		return &aigv1b1.MCPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: aigv1b1.MCPRouteSpec{
+				ParentRefs:     []gwapiv1.ParentReference{{Name: "gw"}},
+				BackendRefs:    backends,
+				SecurityPolicy: &aigv1b1.MCPRouteSecurityPolicy{OAuth: oauth},
+			},
+		}
+	}
+	backend := func(name, secretName string) aigv1b1.MCPRouteBackendRef {
+		ref := aigv1b1.MCPRouteBackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{Name: gwapiv1.ObjectName(name), Port: ptr.To(gwapiv1.PortNumber(80))}}
+		if secretName != "" {
+			ref.SecurityPolicy = &aigv1b1.MCPBackendSecurityPolicy{APIKey: &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: gwapiv1.ObjectName(secretName)}}}
+		}
+		return ref
+	}
+	metadata := aigv1b1.ProtectedResourceMetadata{Resource: "https://api.example.com/mcp", ScopesSupported: []string{"echo"}}
+	resourceVersion := func(obj client.Object) uint64 {
+		v, err := strconv.ParseUint(obj.GetResourceVersion(), 10, 64)
+		require.NoError(t, err)
+		return v
+	}
+
+	t.Run("failing backend: policy exists and precedes the HTTPRoute", func(t *testing.T) {
+		route := newRoute("protected", &aigv1b1.MCPRouteOAuth{
+			Issuer:                    "https://auth-server.example.com",
+			JWKS:                      &aigv1b1.JWKS{RemoteJWKS: &egv1a1.RemoteJWKS{URI: "https://auth-server.example.com/jwks.json"}},
+			ProtectedResourceMetadata: metadata,
+		}, backend("svc-ok", ""), backend("svc-broken", "missing-secret"))
+		require.NoError(t, c.Create(t.Context(), route))
+		var policy egv1a1.SecurityPolicy
+		var mainRoute gwapiv1.HTTPRoute
+		require.Eventually(t, func() bool {
+			if err := c.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPGeneratedResourceCommonPrefix + route.Name, Namespace: "default"}, &policy); err != nil {
+				return false
+			}
+			return c.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPMainHTTPRoutePrefix + route.Name, Namespace: "default"}, &mainRoute) == nil
+		}, 30*time.Second, 200*time.Millisecond)
+		require.Less(t, resourceVersion(&policy), resourceVersion(&mainRoute), "the SecurityPolicy must be written before the main HTTPRoute")
+		require.Eventually(t, func() bool {
+			var current aigv1b1.MCPRoute
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(route), &current); err != nil || len(current.Status.Conditions) != 1 {
+				return false
+			}
+			return current.Status.Conditions[0].Type == aigv1b1.ConditionTypeNotAccepted && strings.Contains(current.Status.Conditions[0].Message, `secrets "missing-secret" not found`)
+		}, 30*time.Second, 200*time.Millisecond)
+	})
+
+	t.Run("deleted policy is recreated", func(t *testing.T) {
+		route := newRoute("healthy", &aigv1b1.MCPRouteOAuth{
+			Issuer:                    "https://auth-server.example.com",
+			JWKS:                      &aigv1b1.JWKS{RemoteJWKS: &egv1a1.RemoteJWKS{URI: "https://auth-server.example.com/jwks.json"}},
+			ProtectedResourceMetadata: metadata,
+		}, backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		key := client.ObjectKey{Name: internalapi.MCPGeneratedResourceCommonPrefix + route.Name, Namespace: "default"}
+		var policy egv1a1.SecurityPolicy
+		require.Eventually(t, func() bool { return c.Get(t.Context(), key, &policy) == nil }, 30*time.Second, 200*time.Millisecond)
+		first := policy.UID
+		require.NoError(t, c.Delete(t.Context(), &policy))
+		require.Eventually(t, func() bool {
+			var current egv1a1.SecurityPolicy
+			return c.Get(t.Context(), key, &current) == nil && current.UID != first
+		}, 30*time.Second, 200*time.Millisecond, "the controller must recreate a SecurityPolicy that was deleted out of band")
+	})
+
+	t.Run("failing JWKS discovery: no policy, no HTTPRoute", func(t *testing.T) {
+		route := newRoute("undiscoverable", &aigv1b1.MCPRouteOAuth{Issuer: "http://127.0.0.1:1", ProtectedResourceMetadata: metadata}, backend("svc-ok", ""))
+		require.NoError(t, c.Create(t.Context(), route))
+		require.Eventually(t, func() bool {
+			var current aigv1b1.MCPRoute
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(route), &current); err != nil || len(current.Status.Conditions) != 1 {
+				return false
+			}
+			return current.Status.Conditions[0].Type == aigv1b1.ConditionTypeNotAccepted && strings.Contains(current.Status.Conditions[0].Message, "failed to auto-discover JWKS URI")
+		}, 60*time.Second, 500*time.Millisecond)
+		var mainRoute gwapiv1.HTTPRoute
+		require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPMainHTTPRoutePrefix + route.Name, Namespace: "default"}, &mainRoute)), "a route without its policy must not be routable")
+		var policy egv1a1.SecurityPolicy
+		require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPGeneratedResourceCommonPrefix + route.Name, Namespace: "default"}, &policy)))
+	})
 }

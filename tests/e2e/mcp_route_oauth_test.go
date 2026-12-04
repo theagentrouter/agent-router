@@ -42,6 +42,7 @@ func (t *mcpAuthTransport) RoundTrip(req *http.Request) (*http.Response, error) 
 }
 
 func TestMCPRouteOAuth(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	const manifest = "testdata/mcp_route_oauth.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {
