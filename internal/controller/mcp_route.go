@@ -265,9 +265,13 @@ func (d deniedSecretRefs) has(httpRouteName string) bool {
 // revokeDeniedSecretRefs converges every backend whose apiKey.secretRef points at a Secret in another
 // namespace that no ReferenceGrant allows to the never-granted state: the per-backend HTTPRoute,
 // HTTPRouteFilter and credential Secret generated while a grant existed are deleted, so a revoked or
-// narrowed grant stops the data plane from injecting the copied credential. Any error other than a
-// denial aborts the sync so the next reconcile retries; the denials recorded before it are returned
-// with the error, because those backends' objects are already gone and the status must say why.
+// narrowed grant stops the data plane from injecting the copied credential. An error other than a
+// denial (a failed grant lookup, a failed cleanup) does not stop the sweep, because such an error can
+// last, as for a Secret namespace the cache does not watch, and the backends after it must still be
+// checked. A backend whose lookup failed keeps its objects, and one whose cleanup failed is not
+// recorded as denied. The first such error is returned, which aborts the sync so the next reconcile
+// retries, together with the recorded denials: those backends' objects are already gone and the
+// status must say why.
 //
 // This runs before the per-backend loop on purpose: that loop stops at its first error, so a backend
 // with an unrelated persistent error earlier in the spec must not keep a later backend's revoked
@@ -275,6 +279,7 @@ func (d deniedSecretRefs) has(httpRouteName string) bool {
 func (c *MCPRouteController) revokeDeniedSecretRefs(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) (deniedSecretRefs, error) {
 	denied := deniedSecretRefs{httpRouteNames: make(map[string]struct{})}
 	var denials []error
+	var firstErr error
 	omitted := 0
 	for i := range mcpRoute.Spec.BackendRefs {
 		ref := &mcpRoute.Spec.BackendRefs[i]
@@ -292,13 +297,17 @@ func (c *MCPRouteController) revokeDeniedSecretRefs(ctx context.Context, mcpRout
 		}
 		var notPermitted *ReferenceNotPermittedError
 		if !errors.As(err, &notPermitted) {
-			denied.err = joinDenials(denials, omitted)
-			return denied, fmt.Errorf("failed to validate the Secret reference of backend %s: %w", ref.Name, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to validate the Secret reference of backend %s: %w", ref.Name, err)
+			}
+			continue
 		}
 		name := mcpPerBackendRefHTTPRouteName(mcpRoute.Name, ref.Name)
 		if err = c.deletePerBackendResources(ctx, mcpRoute, name); err != nil {
-			denied.err = joinDenials(denials, omitted)
-			return denied, fmt.Errorf("failed to delete the resources of backend %s: %w", ref.Name, err)
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to delete the resources of backend %s: %w", ref.Name, err)
+			}
+			continue
 		}
 		denied.httpRouteNames[name] = struct{}{}
 		if len(denials) <= maxReportedDenials {
@@ -308,7 +317,7 @@ func (c *MCPRouteController) revokeDeniedSecretRefs(ctx context.Context, mcpRout
 		}
 	}
 	denied.err = joinDenials(denials, omitted)
-	return denied, nil
+	return denied, firstErr
 }
 
 // maxReportedDenials bounds the denials listed in the status: the CRD caps a condition message at 32768
