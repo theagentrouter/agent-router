@@ -68,7 +68,7 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 		},
 		{
 			name: "model name override wins",
-			body: `{"input_file_id":"gs://bkt/in.jsonl","endpoint":"/v1/chat/completions","model":"alias"}`,
+			body: `{"input_file_id":"gs://bkt/in.jsonl","endpoint":"/v1/chat/completions","completion_window":"24h","model":"alias"}`,
 			req:  BatchesRequest{Model: "alias", ModelNameOverride: "gemini-2.5-pro"},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"publishers/google/models/gemini-2.5-pro",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/in.jsonl"]}},
@@ -77,7 +77,7 @@ func TestGCPVertexAIBatchCreate_RequestBody(t *testing.T) {
 		},
 		{
 			name: "full resource model name kept",
-			body: `{"input_file_id":"gs://bkt/in.jsonl","endpoint":"/v1/chat/completions","model":"projects/p/locations/l/models/123"}`,
+			body: `{"input_file_id":"gs://bkt/in.jsonl","endpoint":"/v1/chat/completions","completion_window":"24h","model":"projects/p/locations/l/models/123"}`,
 			req:  BatchesRequest{},
 			wantBody: `{"displayName":"aigw-batch-1700000000","model":"projects/p/locations/l/models/123",
 				"inputConfig":{"instancesFormat":"jsonl","gcsSource":{"uris":["gs://bkt/in.jsonl"]}},
@@ -106,8 +106,10 @@ func TestGCPVertexAIBatchCreate_RequestBodyErrors(t *testing.T) {
 		{"malformed", `{`, internalapi.ErrMalformedRequest, "failed to parse"},
 		{"unsupported endpoint", `{"input_file_id":"gs://b/i","endpoint":"/v1/responses","model":"m"}`, ErrUnsupportedBatchEndpoint, "/v1/responses"},
 		{"not a gcs uri", `{"input_file_id":"file-abc","endpoint":"/v1/embeddings","model":"m"}`, internalapi.ErrInvalidRequestBody, "gs://"},
-		{"missing model", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings"}`, internalapi.ErrInvalidRequestBody, "'model'"},
-		{"bad output prefix", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","model":"m","output_uri_prefix":"s3://x"}`, internalapi.ErrInvalidRequestBody, "output_uri_prefix"},
+		{"missing model", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"24h"}`, internalapi.ErrInvalidRequestBody, "'model'"},
+		{"bad output prefix", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"24h","model":"m","output_uri_prefix":"s3://x"}`, internalapi.ErrInvalidRequestBody, "output_uri_prefix"},
+		{"missing completion window", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","model":"m"}`, internalapi.ErrInvalidRequestBody, "completion_window"},
+		{"unsupported completion window", `{"input_file_id":"gs://b/i","endpoint":"/v1/embeddings","completion_window":"1h","model":"m"}`, internalapi.ErrInvalidRequestBody, `got "1h"`},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -378,7 +380,7 @@ func TestGCPVertexAIBatchCreate_LabelCapReservesEndpointLabel(t *testing.T) {
 		labels[fmt.Sprintf("k%03d", i)] = "v"
 	}
 	raw, err := json.Marshal(map[string]any{
-		"input_file_id": "gs://b/in.jsonl", "endpoint": "/v1/embeddings", "model": "m", "labels": labels,
+		"input_file_id": "gs://b/in.jsonl", "endpoint": "/v1/embeddings", "completion_window": "24h", "model": "m", "labels": labels,
 	})
 	require.NoError(t, err)
 	_, body, err := (&openAIToGCPVertexAIBatchCreateTranslator{}).RequestBody(raw, &BatchesRequest{}, false)

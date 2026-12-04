@@ -158,6 +158,12 @@ func (t *openAIToGCPVertexAIBatchCreateTranslator) RequestBody(raw []byte, req *
 		return nil, nil, fmt.Errorf("%w: GCP Vertex AI batches require input_file_id to be a Cloud Storage URI (gs://...)",
 			internalapi.ErrInvalidRequestBody)
 	}
+	// Responses always report the 24h window, so accept only that value rather than silently
+	// running a job under a window the client did not ask for.
+	if params.CompletionWindow != openai.BatchNewParamsCompletionWindow24h {
+		return nil, nil, fmt.Errorf("%w: completion_window must be %q, got %q", internalapi.ErrInvalidRequestBody,
+			openai.BatchNewParamsCompletionWindow24h, params.CompletionWindow)
+	}
 
 	model := req.ModelNameOverride
 	if model == "" {

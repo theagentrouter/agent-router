@@ -256,6 +256,15 @@ func TestBatchAPI_GCPVertexAIErrors(t *testing.T) {
 			method: http.MethodPost, path: "/v1/batches",
 			body: create(`,"endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `","output_uri_prefix":"s3://x/"`),
 		}, http.StatusUnprocessableEntity, "output_uri_prefix"},
+		{"create - unsupported completion window", batchRequest{
+			method: http.MethodPost, path: "/v1/batches",
+			body: `{"input_file_id":"` + gcpBatchTestInputURI + `","completion_window":"1h",` +
+				`"endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `"}`,
+		}, http.StatusUnprocessableEntity, "completion_window"},
+		{"create - missing completion window", batchRequest{
+			method: http.MethodPost, path: "/v1/batches",
+			body: `{"input_file_id":"` + gcpBatchTestInputURI + `","endpoint":"/v1/embeddings","model":"` + gcpBatchTestModel + `"}`,
+		}, http.StatusUnprocessableEntity, "completion_window"},
 		{"retrieve - upstream error is translated", batchRequest{
 			method: http.MethodGet, path: "/v1/batches/" + batchID,
 			expHeaders: gcpBatchTestAuthHeader, expPath: gcpBatchTestJobsPath + "/1001",
