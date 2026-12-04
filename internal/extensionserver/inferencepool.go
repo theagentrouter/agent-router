@@ -358,9 +358,12 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 		// open. With a health check and no panic mode, an unreachable endpoint picker leaves the
 		// cluster without a host, so the stream fails at once, while Envoy still has the body.
 		c.HealthChecks = []*corev3.HealthCheck{{
-			Timeout:            durationpb.New(time.Second),
-			Interval:           durationpb.New(time.Second),
-			NoTrafficInterval:  durationpb.New(time.Second), // Otherwise 60s until the first request.
+			Timeout:           durationpb.New(time.Second),
+			Interval:          durationpb.New(time.Second),
+			NoTrafficInterval: durationpb.New(time.Second), // Otherwise 60s until the first request.
+			// One failed probe takes the endpoint picker out until a probe succeeds again. A higher
+			// threshold would tolerate a lost probe, but requests would fail for that much longer after
+			// a real outage, and a FailOpen pool prefers serving a request unscheduled over failing it.
 			UnhealthyThreshold: wrapperspb.UInt32(1),
 			HealthyThreshold:   wrapperspb.UInt32(1),
 			HealthChecker:      &corev3.HealthCheck_TcpHealthCheck_{TcpHealthCheck: &corev3.HealthCheck_TcpHealthCheck{}},
