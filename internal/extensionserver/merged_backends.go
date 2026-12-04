@@ -38,17 +38,27 @@ func mergedBackendFromCluster(cluster *clusterv3.Cluster) (string, bool) {
 	return mergedBackendFromClusterName(cluster.GetName())
 }
 
+// parseMergedBackendClusterName parses the name of an Envoy Gateway MergeBackends cluster merged from
+// a Backend, "backend/<namespace>/<name>/<port>[/<protocol>]".
+func parseMergedBackendClusterName(clusterName string) (namespace, name, port string, ok bool) {
+	parts := strings.Split(clusterName, "/")
+	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
+	}
+	if _, err := strconv.ParseUint(parts[3], 10, 16); err != nil {
+		return "", "", "", false
+	}
+	return parts[1], parts[2], parts[3], true
+}
+
 // mergedBackendFromClusterName is mergedBackendFromCluster for a cluster known by name, such as one a
 // route sends to.
 func mergedBackendFromClusterName(name string) (string, bool) {
-	parts := strings.Split(name, "/")
-	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+	namespace, backend, port, ok := parseMergedBackendClusterName(name)
+	if !ok {
 		return "", false
 	}
-	if _, err := strconv.ParseUint(parts[3], 10, 16); err != nil {
-		return "", false
-	}
-	return mergedBackendIdentifier(parts[1]+"/"+parts[2], parts[3]), true
+	return mergedBackendIdentifier(namespace+"/"+backend, port), true
 }
 
 // mergedBackendIdentifier returns the identifier of the Backend ("namespace/name") on the port.
