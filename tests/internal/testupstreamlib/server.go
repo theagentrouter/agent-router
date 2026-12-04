@@ -62,10 +62,10 @@ func (s *Server) DoMain(ct context.Context, l net.Listener) {
 	s.Logger.Println("server shutdown gracefully")
 }
 
-// s.logAndSendError logs the error and sends a proper error response with details
+// s.logAndSendError logs the error and sends a proper error response with details.
+// The message is logged quoted so request-controlled newlines cannot forge log entries.
 func (s *Server) logAndSendError(w http.ResponseWriter, code int, format string, a ...any) {
-	msg := fmt.Sprintf(format, a...)
-	s.Logger.Printf("ERROR [%d]: %s", code, msg)
+	s.Logger.Printf("ERROR [%d]: %q", code, fmt.Sprintf(format, a...))
 	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 	w.Header().Set("X-TestUpstream-Error", "true")
 	w.WriteHeader(code)
@@ -135,8 +135,7 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 
 	if v := r.Header.Get(ExpectedTestUpstreamIDKey); v != "" {
 		if s.ID != v {
-			msg := fmt.Sprintf("unexpected testupstream-id: received by '%s' but expected '%s'\n", s.ID, v)
-			s.logAndSendError(w, http.StatusBadRequest, "%s", msg)
+			s.logAndSendError(w, http.StatusBadRequest, "unexpected testupstream-id: received by '%s' but expected '%s'", s.ID, v)
 			return
 		}
 		s.Logger.Println("testupstream-id matched:", v)
