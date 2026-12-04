@@ -199,11 +199,11 @@ flowchart TB
   loopback or a Unix socket only.
   It terminates the client WebSocket, runs the protocol adapter, and opens one upstream WebSocket per client
   connection.
-- **Inbound rule.** For an `AIGatewayRoute` with WebSocket enabled, the controller adds a single WebSocket rule
-  to the `HTTPRoute` it already generates, pointing at the proxy. Because it is a rule
-  of the route's own `HTTPRoute`, the `SecurityPolicy` authentication and authorization attached to the route or
-  Gateway apply to the handshake as they do to HTTP requests. The one difference is that checks that read the request
-  body see an empty body (see [Interaction with other policies](#interaction-with-other-policies)).
+- **Inbound rule.** For an `AIGatewayRoute` with WebSocket enabled, the controller adds a single WebSocket rule to the
+  `HTTPRoute` it already generates, pointing at the proxy. The handshake must be covered by the same `SecurityPolicy`
+  authentication and authorization as the rules whose models it can reach, including policies that target a single
+  named rule; where that can't be guaranteed, WebSocket is refused for the route. The one difference is that checks
+  that read the request body see an empty body (see [Interaction with other policies](#interaction-with-other-policies)).
   - The router-level AI ExtProc runs on the handshake without buffering. For Realtime, the model from `?model=` is
     visible to authorization that runs after it (such as RBAC rules on the model header), as on HTTP; earlier filters
     see it only in the request path.
@@ -341,8 +341,10 @@ sequenceDiagram
     its terminal event, or until the upstream's own session limit, and charges it. `maxSessionDuration` is set below
     that limit, so the proxy ends sessions itself, with time to settle.
 
-  A client can't avoid charges by disconnecting. A session that is settling still counts toward the session limits
-  until it ends, and settling has a hard time bound.
+  Disconnecting should not let a client avoid charges. A session that is settling still counts toward the session
+  limits until it ends, and settling has a hard time bound, so a response that outlives it is recorded as interrupted.
+  How far the gateway narrows that window, for example by not admitting responses that can't finish before the session
+  ends, is left to the implementation.
 
 - **Other ends.** Every end initiated by the proxy (an idle or duration limit, drain, exhaustion, a limit violation)
   settles responses in flight the same way, within the same bounds. For Responses WebSocket, where nothing can be
