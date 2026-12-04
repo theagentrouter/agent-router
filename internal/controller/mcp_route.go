@@ -838,12 +838,6 @@ func (c *MCPRouteController) updateMCPRouteStatus(ctx context.Context, route *ai
 	}
 }
 
-// mcpProxySharedBackendName is the fixed name of the shared MCP proxy Backend. One Backend per
-// namespace is shared by every MCPRoute in that namespace, across all the Gateways they attach to.
-// The extension server rewrites the generated cluster to the in-pod proxy regardless of this
-// Backend's endpoint (see modifyMCPGatewayGeneratedCluster), so a single placeholder suffices.
-const mcpProxySharedBackendName = internalapi.MCPGeneratedResourceCommonPrefix + "proxy"
-
 // ensureMCPProxyBackend ensures that the shared MCP proxy Backend exists in the given namespace.
 // It is referenced by every main HTTPRoute in the namespace and lives in the same namespace as
 // those HTTPRoutes, so the reference is valid for any number of parent Gateways (including
@@ -855,7 +849,7 @@ const mcpProxySharedBackendName = internalapi.MCPGeneratedResourceCommonPrefix +
 // Owns Backends); this call runs on every MCPRoute reconcile, so an out-of-band deletion self-heals
 // on the next reconcile of any MCPRoute in the namespace. Returns the Backend's name.
 func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, namespace string) (string, error) {
-	name := mcpProxySharedBackendName
+	name := internalapi.MCPProxyBackendName
 	var backend egv1a1.Backend
 	err := c.client.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, &backend)
 	if err != nil && !apierrors.IsNotFound(err) {
@@ -924,9 +918,9 @@ func (c *MCPRouteController) cleanupSharedMCPProxyBackend(ctx context.Context, m
 	// Fetch first and only delete a Backend we created: a user may own a Backend that happens to
 	// share the fixed name, and it lacks our managed-by label. Deleting it would not be ours to do.
 	var backend egv1a1.Backend
-	if err := c.client.Get(ctx, client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: mcpRoute.Namespace}, &backend); err != nil {
+	if err := c.client.Get(ctx, client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: mcpRoute.Namespace}, &backend); err != nil {
 		if !apierrors.IsNotFound(err) {
-			c.logger.Error(err, "failed to get shared MCP proxy Backend for cleanup", "name", mcpProxySharedBackendName)
+			c.logger.Error(err, "failed to get shared MCP proxy Backend for cleanup", "name", internalapi.MCPProxyBackendName)
 		}
 		return
 	}
@@ -937,9 +931,9 @@ func (c *MCPRouteController) cleanupSharedMCPProxyBackend(ctx context.Context, m
 	// the MCPRoute is gone, so there is a brief window where it dangles; harmless, as the whole route
 	// is being torn down.
 	c.logger.Info("Deleting shared MCP proxy Backend (last MCPRoute in namespace removed)",
-		"namespace", mcpRoute.Namespace, "name", mcpProxySharedBackendName)
+		"namespace", mcpRoute.Namespace, "name", internalapi.MCPProxyBackendName)
 	if err := c.client.Delete(ctx, &backend); err != nil && !apierrors.IsNotFound(err) {
-		c.logger.Error(err, "failed to delete shared MCP proxy Backend", "name", mcpProxySharedBackendName)
+		c.logger.Error(err, "failed to delete shared MCP proxy Backend", "name", internalapi.MCPProxyBackendName)
 	}
 }
 
@@ -948,7 +942,7 @@ func (c *MCPRouteController) cleanupSharedMCPProxyBackend(ctx context.Context, m
 // ({ns}-{routeName}-mcp-proxy) to the shared per-namespace Backend (ai-eg-mcp-proxy).
 func (c *MCPRouteController) deleteOldMCPRouteBackend(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) {
 	oldName := fmt.Sprintf("%s-%s-mcp-proxy", mcpRoute.Namespace, mcpRoute.Name)
-	if oldName == mcpProxySharedBackendName {
+	if oldName == internalapi.MCPProxyBackendName {
 		return // Degenerate name collision (e.g. ns "ai"/route "eg"); never touch the shared Backend here.
 	}
 	var backend egv1a1.Backend
