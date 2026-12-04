@@ -1446,8 +1446,8 @@ func hasExtProcFailed(pod *corev1.Pod) bool {
 // container runs an image other than desiredImage and has exited at least once.
 // Waiting for that exit keeps a pod that is still pulling its image or starting
 // up. Ready pods are left to the normal rollout, and pods without an extproc
-// container are not touched.
-func (c *GatewayController) deletePodsWithStaleSideCar(ctx context.Context, pods []corev1.Pod, desiredImage string) error {
+// container are not touched. It reports whether it deleted any pod.
+func (c *GatewayController) deletePodsWithStaleSideCar(ctx context.Context, pods []corev1.Pod, desiredImage string) (deleted bool, err error) {
 	for i := range pods {
 		pod := &pods[i]
 		if !pod.GetDeletionTimestamp().IsZero() || isPodReady(pod) {
@@ -1463,10 +1463,11 @@ func (c *GatewayController) deletePodsWithStaleSideCar(ctx context.Context, pods
 			Preconditions: &metav1.Preconditions{UID: &pod.UID},
 		})
 		if err != nil && !apierrors.IsNotFound(err) {
-			return fmt.Errorf("failed to delete pod %s with a stale extproc image: %w", pod.Name, err)
+			return false, fmt.Errorf("failed to delete pod %s with a stale extproc image: %w", pod.Name, err)
 		}
+		deleted = true
 	}
-	return nil
+	return deleted, nil
 }
 
 // isRolloutInProgress checks whether any Deployment or DaemonSet is currently rolling out.
@@ -1516,8 +1517,14 @@ func (c *GatewayController) annotateGatewayPods(ctx context.Context,
 	// During a controller upgrade, an old replica's webhook can give a new pod the
 	// old extproc image. That pod crash-loops on the new config, and the rollout
 	// below waits for it forever, so delete it and let its owner recreate it.
-	if err := c.deletePodsWithStaleSideCar(ctx, pods, desiredImage); err != nil {
+	deleted, err := c.deletePodsWithStaleSideCar(ctx, pods, desiredImage)
+	if err != nil {
 		return ctrl.Result{}, err
+	}
+	if deleted {
+		const requeueAfter = 5 * time.Second
+		c.logger.Info("deleted pods with a stale extproc image - requeueing", "requeueAfter", requeueAfter.String())
+		return ctrl.Result{RequeueAfter: requeueAfter}, nil
 	}
 
 	if isRolloutInProgress(deployments, daemonSets) {

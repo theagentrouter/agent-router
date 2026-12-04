@@ -5168,15 +5168,16 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 			require.NoError(t, err)
 
 			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*tc.pod},
-				[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+				nil, nil, "some-uuid", true, false, newImage, "")
 			require.NoError(t, err)
-			require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
 
 			_, err = kube.CoreV1().Pods(egNamespace).Get(t.Context(), tc.pod.Name, metav1.GetOptions{})
 			if tc.wantDeleted {
 				require.True(t, apierrors.IsNotFound(err), "expected pod to be deleted, got %v", err)
+				require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
 			} else {
 				require.NoError(t, err)
+				require.Equal(t, ctrl.Result{}, result)
 			}
 		})
 	}
