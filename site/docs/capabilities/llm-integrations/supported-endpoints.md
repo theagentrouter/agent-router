@@ -329,6 +329,10 @@ curl -F "model=whisper-1" \
 - Azure OpenAI with an API version that supports Responses, such as `2025-04-01-preview`
 - Any OpenAI-compatible provider (Groq, Together AI, Mistral, Tetrate Agent Router Service, etc.)
 
+Responses requests can also use AWS-hosted Claude (`AWSAnthropic`), Vertex AI Gemini (`GCPVertexAI`), and Vertex AI Claude (`GCPAnthropic`) through their Chat Completions translators.
+
+For `OpenAI`, `AWSOpenAI`, and `AzureOpenAI` backends without a native Responses API, opt in with `schema.responsesTranslation: ChatCompletions`. See [Responses Through Chat Completions](./connect-providers.md#responses-through-chat-completions) for configuration and limitations. Bridged backends do not support all native Responses features listed above.
+
 **Example:**
 
 ```bash
@@ -686,6 +690,48 @@ curl "$GATEWAY_URL/v1/files?model=gpt-4o-mini&limit=20"
 ```
 
 See the [Files API](./files-api.md) guide for full usage, configuration, and caveats.
+
+### Batches
+
+**Endpoints:**
+
+- `POST /v1/batches` (create)
+- `GET /v1/batches` (list)
+- `GET /v1/batches/{batch_id}` (retrieve)
+- `POST /v1/batches/{batch_id}/cancel` (cancel)
+
+**Status:** ✅ Supported (OpenAI schema only)
+
+**Description:** Create and manage asynchronous batch jobs. A batch is routed to the backend that
+holds its input file; batch output and error files are downloadable via the Files API.
+
+**Features:**
+
+- ✅ Backend-sticky routing via gateway-issued, encrypted batch ids
+- ✅ No `model` needed on create: the backend is taken from the gateway `input_file_id`
+- ✅ List pagination (`?model=` on the first page; `after` cursors are gateway-issued ids)
+- ✅ Output and error file ids are gateway file ids, downloadable via `/v1/files/{id}/content`
+- ⚠️ Exactly **one backend per route rule** — rules with multiple `backendRefs` are rejected, so
+  provider fallback and load balancing are not supported for Batches
+- ❌ Token usage of batch work is not metered
+
+**Supported Providers:**
+
+- OpenAI
+- Any OpenAI-compatible provider that supports the Batch API
+
+Non-OpenAI backend schemas are not supported and the request fails with an error.
+
+Batch ids use the same encryption seed as file ids; see the warning in [Files](#files).
+
+**Example:**
+
+```bash
+curl $GATEWAY_URL/v1/batches -H "Content-Type: application/json" \
+  -d '{"input_file_id":"file-<gateway-id>","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+```
+
+See the [Batch API](./batch-api.md) guide for full usage and caveats.
 
 ## Provider-Endpoint Compatibility Table
 
