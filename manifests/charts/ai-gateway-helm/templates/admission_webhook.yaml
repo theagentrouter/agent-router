@@ -34,7 +34,7 @@ webhooks:
     sideEffects: None
     admissionReviewVersions: ["v1"]
     timeoutSeconds: 10
-    failurePolicy: Fail
+    failurePolicy: {{ .Values.controller.mutatingWebhook.failurePolicy | default "Fail" }}
 ---
 apiVersion: cert-manager.io/v1
 kind: Certificate
@@ -120,5 +120,5 @@ webhooks:
     sideEffects: None
     admissionReviewVersions: ["v1"]
     timeoutSeconds: 10
-    failurePolicy: Fail
+    failurePolicy: {{ .Values.controller.mutatingWebhook.failurePolicy | default "Fail" }}
 {{- end }}

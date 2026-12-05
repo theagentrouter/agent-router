@@ -400,6 +400,11 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.logFormat=json --set extProc.logFormat=json | grep -q -- "extProcLogFormat=json"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "startupProbe:"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "failureThreshold: 75"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml | grep -qx '    failurePolicy: Fail'
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml --set controller.mutatingWebhook.failurePolicy=Ignore | grep -qx '    failurePolicy: Ignore'
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml --set controller.mutatingWebhook.certManager.enable=true | grep -qx '    failurePolicy: Fail'
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml --set controller.mutatingWebhook.certManager.enable=true --set controller.mutatingWebhook.failurePolicy=Ignore | grep -qx '    failurePolicy: Ignore'
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml --set controller.mutatingWebhook.failurePolicy=null | grep -qx '    failurePolicy: Fail'
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: ai-gateway-controller-mcp-session-encryption"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: MCP_SESSION_ENCRYPTION_SEED"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--mcpSessionEncryptionSeed"
