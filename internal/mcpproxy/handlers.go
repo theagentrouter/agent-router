@@ -32,6 +32,10 @@ import (
 // The struct can be extended with additional fields as needed (e.g., custom metrics tags).
 type handlerResult struct {
 	backendName string
+	// toolName is the upstream tool name of a tools/call request. It is only set once the
+	// request passed tool selection and authorization, so client-supplied names that the
+	// gateway rejects never reach the metrics.
+	toolName string
 }
 
 // postCompletion is the final bookkeeping for a POST, shared by serveLegacyPOST
@@ -276,6 +280,9 @@ func (m *mcpRequestContext) recordPOSTCompletion(c *postCompletion) {
 	metricsInstance := m.metrics
 	if c.result.backendName != "" {
 		metricsInstance = m.metrics.WithBackend(c.result.backendName)
+	}
+	if c.result.toolName != "" {
+		metricsInstance = metricsInstance.WithToolName(c.result.toolName)
 	}
 
 	if c.err != nil {

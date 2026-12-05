@@ -35,6 +35,7 @@ type stubMetrics struct{}
 
 func (s stubMetrics) WithRequestAttributes(*http.Request) metrics.MCPMetrics        { return s }
 func (s stubMetrics) WithBackend(string) metrics.MCPMetrics                         { return s }
+func (s stubMetrics) WithToolName(string) metrics.MCPMetrics                        { return s }
 func (stubMetrics) RecordRequestDuration(context.Context, time.Time, mcpsdk.Params) {}
 func (stubMetrics) RecordRequestErrorDuration(context.Context, time.Time, metrics.MCPErrorType, mcpsdk.Params) {
 }

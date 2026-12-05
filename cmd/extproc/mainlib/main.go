@@ -59,6 +59,7 @@ type extProcFlags struct {
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
 	metricsRequestHeaderAttributes         *string       // comma-separated key-value pairs for mapping HTTP request headers to otel metric attributes.
 	logRequestHeaderAttributes             *string       // comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
+	mcpMetricsToolNameAttribute            bool          // record gen_ai.tool.name on mcp.method.count for tools/call.
 	mcpAddr                                string        // address for the MCP proxy server which can be either tcp or unix domain socket.
 	mcpSessionEncryptionSeed               string        // Seed for deriving the key for encrypting MCP sessions.
 	mcpSessionEncryptionIterations         int           // Number of iterations to use for PBKDF2 key derivation for MCP session encryption.
@@ -152,6 +153,8 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		"Comma-separated key-value pairs for mapping HTTP request headers to access log attributes. Format: agent-session-id:session.id,x-tenant-id:tenant.id. Default: agent-session-id:session.id (when unset). Set to empty to disable.",
 		setOptionalString(&flags.logRequestHeaderAttributes),
 	)
+	fs.BoolVar(&flags.mcpMetricsToolNameAttribute, "mcpMetricsToolNameAttribute", false,
+		"Record the gen_ai.tool.name attribute on the mcp.method.count metric for tools/call requests. Adds one series per tool and backend.")
 	fs.StringVar(&flags.rootPrefix,
 		"rootPrefix",
 		"/",
@@ -342,7 +345,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	tokenizeMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationTokenize)
 	responsesInputTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationResponsesInputTokens)
 	countTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationCountTokens)
-	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes)
+	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes, flags.mcpMetricsToolNameAttribute)
 
 	extproc.LogRequestHeaderAttributes = logRequestHeaderAttributes
 

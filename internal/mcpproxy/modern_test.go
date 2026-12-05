@@ -3994,3 +3994,53 @@ func TestHandleModernPromptsGet_RewritesResultURIs(t *testing.T) {
 	require.True(t, ok)
 	require.Equal(t, downstreamResourceURI("ui://prefab/embed.html", "backend2"), embedded.Resource.URI)
 }
+
+func TestServeModernPOST_ToolsCallToolNameMetric(t *testing.T) {
+	respFn := func(_, _ string) any {
+		return mcp.CallToolResult{Content: []mcp.Content{&mcp.TextContent{Text: "ok"}}}
+	}
+	server := httptest.NewServer(modernBackendHandler(t, nil, nil, respFn))
+	defer server.Close()
+
+	tests := []struct {
+		name      string
+		toolName  string
+		wantCode  int
+		wantAttrs attribute.Set
+	}{
+		{
+			name:     "resolved tool records upstream name",
+			toolName: downstreamResourceName("do-it", "backend2"),
+			wantCode: http.StatusOK,
+			wantAttrs: attribute.NewSet(
+				attribute.String("mcp.backend", "backend2"),
+				attribute.String("mcp.method.name", "tools/call"),
+				attribute.String("status", string(metrics.MCPStatusSuccess)),
+				attribute.String("gen_ai.tool.name", "do-it"),
+			),
+		},
+		{
+			name:     "unresolved tool has no tool name",
+			toolName: "not-prefixed",
+			wantCode: http.StatusBadRequest,
+			wantAttrs: attribute.NewSet(
+				attribute.String("mcp.method.name", "tools/call"),
+				attribute.String("status", string(metrics.MCPStatusError)),
+			),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := sdkmetric.NewManualReader()
+			proxy := newTestMCPProxyWithToolNameMetrics(mr)
+			proxy.backendListenerAddr = server.URL
+
+			rr := httptest.NewRecorder()
+			req := modernReq(t, "tools/call", fmt.Appendf(nil, `{"name":%q}`, tc.toolName))
+			proxy.serveModernPOST(rr, newModernRequest("tools/call"), req, time.Now())
+
+			require.Equal(t, tc.wantCode, rr.Code, rr.Body.String())
+			require.Equal(t, 1, int(testotel.GetCounterValue(t, mr, "mcp.method.count", tc.wantAttrs)))
+		})
+	}
+}
