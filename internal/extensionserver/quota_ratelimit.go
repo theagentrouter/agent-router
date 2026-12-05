@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -727,9 +728,9 @@ func (s *Server) resolveRouteModelInfo(ctx context.Context, route *routev3.Route
 }
 
 // enableQuotaRateLimitOnRoute sets per-route rate limit actions via TypedPerFilterConfig.
-// modelInfo provides the backend→ModelNameOverride mapping used for filtering (a policy's
-// target and modelName must match a backend override) and for request-time descriptors.
-// If nil, all models are included.
+// modelInfo provides the route's backend→ModelNameOverride mapping: a PerModelQuota applies to
+// the policy targets whose override on the route matches its model name, and only those targets
+// get request-time descriptors. If nil, all models and targets are included.
 func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies []aigv1a1.QuotaPolicy, modelInfo *routeModelInfo) error {
 	var rateLimitActions []*routev3.RateLimit
 
@@ -752,34 +753,23 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				continue
 			}
 			modelName := *pmq.ModelName
-			// Skip this PerModelQuota unless at least one policy target is a backendRef
-			// on this route whose ModelNameOverride matches the quota's model name.
-			// The model name in the QuotaPolicy must match the ModelNameOverride set
-			// in the AIGatewayRoute's BackendRef for the policy to apply.
+			// The model name in the QuotaPolicy must match the ModelNameOverride set in the
+			// AIGatewayRoute's BackendRef for the policy to apply. Request-time descriptors are
+			// generated only for the policy targets that this route sends the model to, the
+			// (backend, model) match backendRefHasQuotaForModel uses to stamp endpoints. The rate limit
+			// service advertises the pairs whose descriptors are under their limit as passedBackends,
+			// so a descriptor for another target of a shared policy would count as a live candidate
+			// for this route although the route never sends this model to it.
+			targets := policy.Spec.TargetRefs
 			if modelInfo != nil {
-				matched := false
-				for _, target := range policy.Spec.TargetRefs {
-					targetName := controller.NamespacedNameKey(
-						controller.TargetNamespace(target, policy.Namespace), string(target.Name))
-					if overrides, ok := modelInfo.backendModels[targetName]; ok {
-						for _, override := range overrides {
-							if override == modelName {
-								matched = true
-								break
-							}
-						}
-						if matched {
-							break
-						}
-					}
-				}
-				if !matched {
+				targets = routeTargetsForModel(policy, modelName, modelInfo.backendModels)
+				if len(targets) == 0 {
 					continue
 				}
 			}
 
 			if len(pmq.Quota.BucketRules) == 0 && pmq.Quota.DefaultBucket.Limit > 0 {
-				entries := buildSimpleModelEntries(modelName, policy.Namespace, policy.Spec.TargetRefs, backendModels, &pmq.Quota.DefaultBucket)
+				entries := buildSimpleModelEntries(modelName, policy.Namespace, targets, backendModels, &pmq.Quota.DefaultBucket)
 				rateLimitActions = append(rateLimitActions, entries...)
 				// Simple case: 2-level stream-done (backend_name + model_name_override).
 				const simpleStreamDoneKey = "_simple_"
@@ -801,7 +791,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				seenStreamDoneActions[simpleStreamDoneKey] = action
 				streamDoneActions = append(streamDoneActions, action)
 			} else if len(pmq.Quota.BucketRules) > 0 {
-				bucketActions := buildBucketRuleLimitEntries(modelName, policy.Namespace, &pmq.Quota, policy.Spec.TargetRefs, backendModels)
+				bucketActions := buildBucketRuleLimitEntries(modelName, policy.Namespace, &pmq.Quota, targets, backendModels)
 				rateLimitActions = append(rateLimitActions, bucketActions...)
 				// Bucket rules: one stream-done per unique rule/header structure.
 				// Stream-done actions read backend/model from dynamic metadata and
@@ -885,6 +875,20 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 	}
 	route.TypedPerFilterConfig[quotaRateLimitFilterName] = perRouteAny
 	return nil
+}
+
+// routeTargetsForModel returns the targets of policy that the route sends modelName to: the
+// targets whose backend has modelName among its ModelNameOverrides in routeModelNames.
+func routeTargetsForModel(policy *aigv1a1.QuotaPolicy, modelName string, routeModelNames map[string][]string) []gwapiv1a2.NamespacedPolicyTargetReference {
+	var targets []gwapiv1a2.NamespacedPolicyTargetReference
+	for _, target := range policy.Spec.TargetRefs {
+		targetKey := controller.NamespacedNameKey(
+			controller.TargetNamespace(target, policy.Namespace), string(target.Name))
+		if slices.Contains(routeModelNames[targetKey], modelName) {
+			targets = append(targets, target)
+		}
+	}
+	return targets
 }
 
 // baseDescriptorActions returns the two base actions that read ai_service_backend_name
