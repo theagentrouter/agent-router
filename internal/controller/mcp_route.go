@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 
@@ -127,6 +128,18 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 	if onDelete {
 		return nil
 	}
+
+	// A failed sync leaves the backends it did not reach as they were. That must not keep a credential in
+	// place that was copied from a Secret in another namespace for a backend that no longer references
+	// it, see revokeReplacedSecretRefs.
+	defer func() {
+		if err == nil {
+			return
+		}
+		if revokeErr := c.revokeReplacedSecretRefs(ctx, mcpRoute); revokeErr != nil {
+			err = errors.Join(err, revokeErr)
+		}
+	}()
 
 	// A backend whose Secret reference is not permitted by a ReferenceGrant must not keep the credential
 	// the controller copied for it while a grant existed. Converge those backends first, sync the rest of
@@ -318,6 +331,81 @@ func (c *MCPRouteController) revokeDeniedSecretRefs(ctx context.Context, mcpRout
 	}
 	denied.err = joinDenials(denials, omitted)
 	return denied, firstErr
+}
+
+// mcpAPIKeySecretAnnotationKey is set on a per-backend HTTPRoute whose backend's API key was copied from
+// a Secret in another namespace, with that Secret as "<namespace>/<name>". The copy is in the backend's
+// credential Secret or, for a query parameter key, in the HTTPRoute itself.
+const mcpAPIKeySecretAnnotationKey = "aigateway.envoyproxy.io/mcp-api-key-secret"
+
+// mcpAPIKeySecretSource returns the Secret in another namespace that the backend's API key is read
+// from, as "<namespace>/<name>", and "" for a backend without such a reference.
+func mcpAPIKeySecretSource(mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBackendRef) string {
+	if ref.SecurityPolicy == nil || ref.SecurityPolicy.APIKey == nil {
+		return ""
+	}
+	apiKey := ref.SecurityPolicy.APIKey
+	if apiKey.SecretRef == nil || ptr.Deref(apiKey.Inline, "") != "" {
+		return "" // Inline keys never read a Secret, see readAPIKey.
+	}
+	namespace := resolveAPIKeySecretNamespace(mcpRoute, apiKey.SecretRef)
+	if namespace == mcpRoute.Namespace {
+		return ""
+	}
+	return namespace + "/" + string(apiKey.SecretRef.Name)
+}
+
+// revokeReplacedSecretRefs deletes the objects of every backend whose per-backend HTTPRoute records that
+// its credential was copied from a Secret in another namespace that the backend no longer references: its
+// reference was edited, or it left the spec. It runs when a sync fails. A sync that succeeds replaces
+// such a copy, or removes it with its backend. After a failed one the copy would stay in use with no
+// reference behind it, and a later change to the ReferenceGrant that allowed it would not always remove
+// it: a grant's change reaches only the routes whose spec references its namespace, and only each
+// backend's current reference is checked. The backend is set up again from its current reference once a
+// later sync reaches it.
+func (c *MCPRouteController) revokeReplacedSecretRefs(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
+	existing, err := c.listExistingPerBackendHTTPRoutes(ctx, mcpRoute)
+	if err != nil {
+		return fmt.Errorf("failed to find the credentials copied from replaced Secret references: %w", err)
+	}
+	current := make(map[string]string, len(mcpRoute.Spec.BackendRefs))
+	for i := range mcpRoute.Spec.BackendRefs {
+		ref := &mcpRoute.Spec.BackendRefs[i]
+		current[mcpPerBackendRefHTTPRouteName(mcpRoute.Name, ref.Name)] = mcpAPIKeySecretSource(mcpRoute, ref)
+	}
+	// Every backend is attempted, in name order, but only the first failure is reported, as in the sweep:
+	// the status message is capped, see maxReportedDenials.
+	var firstErr error
+	for _, name := range slices.Sorted(maps.Keys(existing)) {
+		httpRoute := existing[name]
+		recorded := httpRoute.Annotations[mcpAPIKeySecretAnnotationKey]
+		if recorded == "" || recorded == current[name] {
+			continue
+		}
+		// The record was read from the cache, which can be behind the last write to the HTTPRoute, a
+		// write of this reconcile included. So ask the API server first: a dry-run delete with the
+		// resourceVersion that was read is refused with a conflict when the HTTPRoute has changed since,
+		// or with NotFound when it is gone, and the retry judges what the cache holds by then.
+		err = c.client.Delete(ctx, httpRoute, client.DryRunAll,
+			client.Preconditions{ResourceVersion: ptr.To(httpRoute.ResourceVersion)})
+		if apierrors.IsNotFound(err) || apierrors.IsConflict(err) {
+			continue
+		}
+		if err == nil {
+			c.logger.Info("Deleting the resources of a backend that no longer references the Secret its credential was copied from",
+				"namespace", mcpRoute.Namespace, "name", name, "secret", recorded)
+			// The credential Secret goes first, and the HTTPRoute, which holds the record, only once it
+			// is gone: a cleanup that fails halfway is found again on the next reconcile.
+			credential := internalapi.MCPPerBackendCredentialSecretPrefix + strings.TrimPrefix(name, internalapi.MCPPerBackendRefHTTPRoutePrefix)
+			if err = c.deleteOwnedCredentialSecret(ctx, mcpRoute, credential); err == nil {
+				err = c.deletePerBackendResources(ctx, mcpRoute, name)
+			}
+		}
+		if err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("failed to delete the credential copied from %s for %s: %w", recorded, name, err)
+		}
+	}
+	return firstErr
 }
 
 // maxReportedDenials bounds the denials listed in the status: the CRD caps a condition message at 32768
@@ -791,6 +879,13 @@ func (c *MCPRouteController) newPerBackendRefHTTPRoute(ctx context.Context, dst 
 	dst.Spec.Rules = []gwapiv1.HTTPRouteRule{mcpBackendToHTTPRouteRule}
 
 	copyMCPRouteMetadataToHTTPRoute(dst, mcpRoute)
+	// The rule above carries or references a copy of the backend's API key. Record the Secret in another
+	// namespace it was read from, see revokeReplacedSecretRefs.
+	if source := mcpAPIKeySecretSource(mcpRoute, ref); source != "" {
+		dst.Annotations[mcpAPIKeySecretAnnotationKey] = source
+	} else {
+		delete(dst.Annotations, mcpAPIKeySecretAnnotationKey)
+	}
 	return nil
 }
 

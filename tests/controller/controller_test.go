@@ -990,6 +990,34 @@ func TestMCPRouteController_ReferenceGrantRevocation(t *testing.T) {
 		require.NoError(t, c.Create(t.Context(), newGrant()))
 		requireState(t, aigv1b1.ConditionTypeAccepted, "", true)
 	})
+
+	t.Run("reference replaced by one that cannot be resolved", func(t *testing.T) {
+		// The generated HTTPRoute records the Secret its credential was copied from.
+		var httpRoute gwapiv1.HTTPRoute
+		require.NoError(t, c.Get(t.Context(), httpRouteKey, &httpRoute))
+		require.Equal(t, secretNS+"/some-secret", httpRoute.Annotations["aigateway.envoyproxy.io/mcp-api-key-secret"])
+
+		// The controller deletes by that record only after a dry-run delete with the resourceVersion it
+		// read. The API server must refuse one whose resourceVersion is out of date.
+		stale := httpRoute.DeepCopy()
+		httpRoute.Labels = map[string]string{"touched": "true"}
+		require.NoError(t, c.Update(t.Context(), &httpRoute))
+		err := c.Delete(t.Context(), stale, client.DryRunAll, client.Preconditions{ResourceVersion: ptr.To(stale.ResourceVersion)})
+		require.True(t, apierrors.IsConflict(err), "want a conflict, got: %v", err)
+
+		// The backend stops referencing shared/some-secret, and the Secret it names now is missing: the
+		// copy goes although the grant is still there.
+		require.Eventually(t, func() bool {
+			var current aigv1b1.MCPRoute
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(route), &current); err != nil {
+				return false
+			}
+			current.Spec.BackendRefs[0].SecurityPolicy.APIKey.SecretRef = &gwapiv1.SecretObjectReference{Name: "missing-secret"}
+			return c.Update(t.Context(), &current) == nil
+		}, 30*time.Second, 200*time.Millisecond)
+		requireState(t, aigv1b1.ConditionTypeNotAccepted, "missing-secret", false)
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(newGrant()), &gwapiv1b1.ReferenceGrant{}))
+	})
 }
 
 // TestMCPRouteController_UnwatchedGrantNamespaceIsAnError runs the MCPRoute controller on a cache that

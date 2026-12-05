@@ -140,7 +140,7 @@ securityPolicy:
       namespace: credentials # the Secret's namespace
 ```
 
-It also needs a [ReferenceGrant](https://gateway-api.sigs.k8s.io/api-types/referencegrant/) in the Secret's namespace that allows the reference. Without it, the MCPRoute is marked `NotAccepted`. If the grant is removed later, or narrowed so that it no longer covers the Secret, the controller deletes the resources it generated for that backend, including its copy of the credential, and the backend stays unavailable until a grant allows the reference again.
+It also needs a [ReferenceGrant](https://gateway-api.sigs.k8s.io/api-types/referencegrant/) in the Secret's namespace that allows the reference. Without it, the MCPRoute is marked `NotAccepted`. If the grant is removed later, or narrowed so that it no longer covers the Secret, the controller deletes the resources it generated for that backend, including its copy of the credential, and the backend stays unavailable until a grant allows the reference again. The copy is also deleted when the backend stops referencing that Secret and a sync of the route fails before updating the backend, for example because the new Secret does not exist yet; the backend is then unavailable until a later sync of the route sets it up from its new reference.
 
 ```yaml
 apiVersion: gateway.networking.k8s.io/v1beta1
