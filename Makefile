@@ -386,7 +386,7 @@ helm-package: helm-lint ## Package envoy ai gateway relevant helm charts.
 helm-test: HELM_CHART_VERSION = v9.9.9-latest
 helm-test: TAG = v9.9.9
 helm-test: HELM_CHART_PATH = $(OUTPUT_DIR)/ai-gateway-helm-${HELM_CHART_VERSION}.tgz
-helm-test: helm-package  ## Test the helm chart with a dummy version.
+helm-test: helm-package helm-rbac-test  ## Test the helm chart with a dummy version.
 	@$(GO_TOOL) helm show chart ${HELM_CHART_PATH} | grep -q "version: ${HELM_CHART_VERSION}"
 	@$(GO_TOOL) helm show chart ${HELM_CHART_PATH} | grep -q "appVersion: ${TAG}"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q "docker.io/envoyproxy/ai-gateway-extproc:${TAG}"
@@ -428,3 +428,7 @@ helm-push: helm-package ## Push envoy ai gateway relevant helm charts to OCI reg
 	@echo "helm-push => .${HELM_DIR}"
 	@$(GO_TOOL) helm push ${OUTPUT_DIR}/ai-gateway-crds-helm-${HELM_CHART_VERSION}.tgz oci://${OCI_REGISTRY}
 	@$(GO_TOOL) helm push ${OUTPUT_DIR}/ai-gateway-helm-${HELM_CHART_VERSION}.tgz oci://${OCI_REGISTRY}
+
+.PHONY: helm-rbac-test
+helm-rbac-test: ## Verify effective controller permissions in rendered Helm RBAC.
+	@HELM="$(GO_TOOL) helm" go test ./tests/helm
