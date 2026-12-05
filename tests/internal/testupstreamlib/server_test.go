@@ -359,6 +359,29 @@ func Test_main(t *testing.T) {
 		require.Equal(t, io.EOF, err)
 	})
 
+	t.Run("aws-event-stream exception", func(t *testing.T) {
+		t.Parallel()
+		request, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+l.Addr().String()+"/", strings.NewReader("some-body"))
+		require.NoError(t, err)
+		request.Header.Set(ResponseTypeKey, "aws-event-stream")
+		request.Header.Set(ResponseBodyHeaderKey,
+			base64.StdEncoding.EncodeToString([]byte(`{"exception":"throttlingException","message":"slow down"}`)))
+
+		response, err := http.DefaultClient.Do(request)
+		require.NoError(t, err)
+		defer func() {
+			_ = response.Body.Close()
+		}()
+		require.Equal(t, http.StatusOK, response.StatusCode)
+
+		decoder := eventstream.NewDecoder()
+		message, err := decoder.Decode(response.Body, nil)
+		require.NoError(t, err)
+		require.Equal(t, "exception", message.Headers.Get(":message-type").String())
+		require.Equal(t, "throttlingException", message.Headers.Get(":exception-type").String())
+		require.JSONEq(t, `{"message":"slow down"}`, string(message.Payload))
+	})
+
 	t.Run("expected host not match", func(t *testing.T) {
 		t.Parallel()
 		request, err := http.NewRequestWithContext(t.Context(), "GET",
