@@ -7,6 +7,7 @@ package helm
 
 import (
 	"bytes"
+	"errors"
 	"io"
 	"os"
 	"os/exec"
@@ -52,11 +53,12 @@ func TestControllerRBAC(t *testing.T) {
 			if len(command) == 0 {
 				command = []string{"go", "tool", "-modfile=tools/go.mod", "helm"}
 			}
-			args := append(command[1:], "template", "rbac-test", "manifests/charts/ai-gateway-helm", "--namespace", "router-system")
+			args := append([]string{}, command[1:]...)
+			args = append(args, "template", "rbac-test", "manifests/charts/ai-gateway-helm", "--namespace", "router-system")
 			for _, setting := range tc.settings {
 				args = append(args, "--set", setting)
 			}
-			cmd := exec.Command(command[0], args...)
+			cmd := exec.Command(command[0], args...) // #nosec G204 -- HELM selects a developer test tool; arguments are test fixtures.
 			cmd.Dir = root
 			out, err := cmd.Output()
 			if err != nil {
@@ -68,7 +70,7 @@ func TestControllerRBAC(t *testing.T) {
 			for {
 				var obj rbacObject
 				if err := decoder.Decode(&obj); err != nil {
-					if err == io.EOF {
+					if errors.Is(err, io.EOF) {
 						break
 					}
 					t.Fatal(err)
