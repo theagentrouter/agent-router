@@ -728,6 +728,48 @@ func effortAvailable(model internalapi.RequestModel) bool {
 	return modelContainsAny(model, effortModels)
 }
 
+// noSamplingSettingsModels lists model identifiers that reject temperature and top_p
+// with HTTP 400 ("`temperature` is deprecated for this model"). Verified against
+// Claude Opus 4.7, Opus 4.8, Opus 5, Opus 5.5, Sonnet 5, Sonnet 5.5 and Haiku 5.5;
+// Sonnet 4.6 and Haiku 4.5 still accept them. "opus-5" and "sonnet-5" also cover
+// their 5.5 versions.
+var noSamplingSettingsModels = []string{
+	"opus-4-7",  // Claude Opus 4.7
+	"opus-4-8",  // Claude Opus 4.8
+	"opus-5",    // Claude Opus 5 and 5.5
+	"sonnet-5",  // Claude Sonnet 5 and 5.5
+	"haiku-5-5", // Claude Haiku 5.5
+}
+
+func samplingSettingsAvailable(model internalapi.RequestModel) bool {
+	return !modelContainsAny(model, noSamplingSettingsModels)
+}
+
+// noForcedToolChoiceModels lists model identifiers that reject a tool_choice of type
+// "any" or "tool" with HTTP 400 ("tool_choice: type \"tool\" and \"any\" are not
+// supported for this model"). Verified against Claude Opus 5.5 and Sonnet 5.5; Opus 5,
+// Sonnet 5 and Haiku 5.5 still accept them.
+var noForcedToolChoiceModels = []string{
+	"opus-5-5",   // Claude Opus 5.5
+	"sonnet-5-5", // Claude Sonnet 5.5
+}
+
+// relaxForcedToolChoice turns a forced tool_choice ("any" or "tool") into "auto" for models
+// that reject forcing, keeping disable_parallel_tool_use. The model is then free to call a
+// tool but isn't required to.
+func relaxForcedToolChoice(toolChoice anthropic.ToolChoiceUnionParam, model internalapi.RequestModel) anthropic.ToolChoiceUnionParam {
+	if !modelContainsAny(model, noForcedToolChoiceModels) {
+		return toolChoice
+	}
+	switch {
+	case toolChoice.OfAny != nil:
+		return anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: toolChoice.OfAny.DisableParallelToolUse}}
+	case toolChoice.OfTool != nil:
+		return anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: toolChoice.OfTool.DisableParallelToolUse}}
+	}
+	return toolChoice
+}
+
 // mapReasoningEffortToOutputConfigEffort converts OpenAI reasoning effort levels to Anthropic output config effort levels.
 // Supported levels: "low", "medium", "high", "xhigh", "max".
 func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort) (anthropic.OutputConfigEffort, error) {
@@ -828,14 +870,20 @@ func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema fil
 		params.OutputConfig.Effort = effort
 	}
 
-	if openAIReq.Temperature != nil {
-		if err = validateTemperatureForAnthropic(openAIReq.Temperature); err != nil {
-			return nil, err
+	params.ToolChoice = relaxForcedToolChoice(params.ToolChoice, featureCheckModel)
+
+	// Some newer models reject temperature and top_p outright, so leave them unset for those
+	// instead of failing a request that sets a default such as temperature.
+	if samplingSettingsAvailable(featureCheckModel) {
+		if openAIReq.Temperature != nil {
+			if err = validateTemperatureForAnthropic(openAIReq.Temperature); err != nil {
+				return nil, err
+			}
+			params.Temperature = anthropic.Float(*openAIReq.Temperature)
 		}
-		params.Temperature = anthropic.Float(*openAIReq.Temperature)
-	}
-	if openAIReq.TopP != nil {
-		params.TopP = anthropic.Float(*openAIReq.TopP)
+		if openAIReq.TopP != nil {
+			params.TopP = anthropic.Float(*openAIReq.TopP)
+		}
 	}
 	if openAIReq.Stop.OfString.Valid() {
 		params.StopSequences = []string{openAIReq.Stop.OfString.String()}
