@@ -228,7 +228,7 @@ static_resources:
                             headers:
                               - name: x-ai-eg-model
                                 string_match:
-                                  exact: openai/gpt-4o-mini
+                                  exact: openai/gpt-5.4-nano
                           route:
                             auto_host_rewrite: true
                             cluster: openrouter
