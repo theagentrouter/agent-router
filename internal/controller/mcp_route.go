@@ -1437,6 +1437,14 @@ func (c *MCPRouteController) ensureCredentialSecret(ctx context.Context, secretN
 	if controlledByAnotherOwner(existing, mcpRoute) {
 		return fmt.Errorf("credential secret %s is controlled by another MCPRoute whose backend derives the same object names; rename the backend", secretName)
 	}
+	// A key copied from another namespace is written only into a Secret shaped like the ones this controller
+	// creates: controlled by this MCPRoute, with no other owner and no finalizer. The cleanups that remove the
+	// copy when the grant is revoked or the reference replaced delete only Secrets the MCPRoute controls, see
+	// deleteOwnedCredentialSecret and revokeReplacedSecretCopies. A key from the route's own namespace and an
+	// inline key only need the check above.
+	if source != "" && (!metav1.IsControlledBy(existing, mcpRoute) || len(existing.OwnerReferences) != 1 || len(existing.Finalizers) != 0) {
+		return fmt.Errorf("credential secret %s must be controlled by this MCPRoute, with no other owner and no finalizers, before the key copied from %s is written into it; delete it or rename the backend", secretName, source)
+	}
 
 	// Update if the credential value or its record changed: the annotation names the source, and the label,
 	// by which the copies are listed, is set exactly when there is one.
@@ -1444,7 +1452,13 @@ func (c *MCPRouteController) ensureCredentialSecret(ctx context.Context, secretN
 		existing.Annotations[mcpAPIKeySecretAnnotationKey] != source ||
 		(existing.Labels[mcpAPIKeyCopyLabelKey] == "true") != (source != "") {
 		existing.Data = desired.Data
-		setAPIKeyCopyRecord(existing, source)
+		if source != "" {
+			// When a copy from another namespace is written, the Secret gets only the controller's labels and
+			// annotations, in the same request as the value; any others it had are removed.
+			existing.Labels, existing.Annotations = desired.Labels, desired.Annotations
+		} else {
+			setAPIKeyCopyRecord(existing, source)
+		}
 		c.logger.Info("Updating credential secret", "namespace", mcpRoute.Namespace, "name", secretName)
 		if _, err = c.kube.CoreV1().Secrets(mcpRoute.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("failed to update credential secret: %w", err)

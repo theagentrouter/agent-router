@@ -6,6 +6,7 @@
 package controller
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -2270,6 +2271,246 @@ func TestMCPRouteController_Reconcile_CollidingBackendLeavesTheOtherRouteAlone(t
 			requireMCPRouteCondition(t, fakeClient, second, aigv1b1.ConditionTypeNotAccepted, tt.expError)
 		})
 	}
+}
+
+// TestMCPRouteController_ensureCredentialSecret_NotControlledByTheRoute verifies that a key copied from a
+// Secret in another namespace is written only into a credential Secret shaped like the ones the controller
+// creates: controlled by the MCPRoute, with no other owner and no finalizer. Any other Secret under the
+// managed name is left as it is and the write fails. A key from the route's own namespace and an inline key
+// are written into a Secret with no controller reference.
+func TestMCPRouteController_ensureCredentialSecret_NotControlledByTheRoute(t *testing.T) {
+	const routeNS, secretNS, name = "default", "shared", "managed"
+	route := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: routeNS, UID: "uid-route-a"}}
+	controlledBy := func(name string, uid types.UID) []metav1.OwnerReference {
+		return []metav1.OwnerReference{{APIVersion: aigv1b1.SchemeGroupVersion.String(), Kind: "MCPRoute", Name: name, UID: uid, Controller: ptr.To(true)}}
+	}
+	crossNamespace := &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: "some-secret", Namespace: ptr.To(gwapiv1.Namespace(secretNS))}}
+	const notControlled = "credential secret managed must be controlled by this MCPRoute, with no other owner and no finalizers, before the key copied from shared/some-secret is written into it"
+	tests := []struct {
+		name       string
+		owners     []metav1.OwnerReference
+		finalizers []string
+		// existing, labels and annotations make up the Secret before the call; existing defaults to "existing".
+		existing    string
+		labels      map[string]string
+		annotations map[string]string
+		apiKey      *aigv1b1.MCPBackendAPIKey
+		// wantCredential is the value the Secret holds after the call.
+		wantCredential string
+		wantErr        string
+		// wantLabels and wantAnnotations, when set, are the Secret's labels and annotations after a write.
+		wantLabels      map[string]string
+		wantAnnotations map[string]string
+	}{
+		{
+			name:           "cross-namespace key, no controller reference",
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, owners that are not controllers",
+			owners:         []metav1.OwnerReference{{APIVersion: "v1", Kind: "ConfigMap", Name: "cm", UID: "uid-cm"}},
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, owned by the route without being its controller",
+			owners:         []metav1.OwnerReference{{APIVersion: aigv1b1.SchemeGroupVersion.String(), Kind: "MCPRoute", Name: "route-a", UID: "uid-route-a"}},
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, controlled by an earlier MCPRoute of the same name",
+			owners:         controlledBy("route-a", "uid-earlier-route-a"),
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, controlled by an earlier MCPRoute of the same name, already holding the copy and its record",
+			owners:         controlledBy("route-a", "uid-earlier-route-a"),
+			existing:       "Bearer shared-value",
+			labels:         map[string]string{mcpAPIKeyCopyLabelKey: "true"},
+			annotations:    map[string]string{mcpAPIKeySecretAnnotationKey: "shared/some-secret"},
+			apiKey:         crossNamespace,
+			wantCredential: "Bearer shared-value",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, controlled by another MCPRoute",
+			owners:         controlledBy("route-b", "uid-route-b"),
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        "credential secret managed is controlled by another MCPRoute",
+		},
+		{
+			name:           "cross-namespace key, controlled by the route and owned by another object as well",
+			owners:         append(controlledBy("route-a", "uid-route-a"), metav1.OwnerReference{APIVersion: "v1", Kind: "ConfigMap", Name: "cm", UID: "uid-cm"}),
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:           "cross-namespace key, controlled by the route, with a finalizer",
+			owners:         controlledBy("route-a", "uid-route-a"),
+			finalizers:     []string{"example.com/hold"},
+			apiKey:         crossNamespace,
+			wantCredential: "existing",
+			wantErr:        notControlled,
+		},
+		{
+			name:            "cross-namespace key, controlled by the route",
+			owners:          controlledBy("route-a", "uid-route-a"),
+			apiKey:          crossNamespace,
+			wantCredential:  "Bearer shared-value",
+			wantLabels:      map[string]string{mcpAPIKeyCopyLabelKey: "true"},
+			wantAnnotations: map[string]string{mcpAPIKeySecretAnnotationKey: "shared/some-secret"},
+		},
+		{
+			name:            "cross-namespace key, controlled by the route, with labels and annotations of its own, replaced on the write",
+			owners:          controlledBy("route-a", "uid-route-a"),
+			labels:          map[string]string{"example.com/team": "team-a"},
+			annotations:     map[string]string{"example.com/note": "added by hand"},
+			apiKey:          crossNamespace,
+			wantCredential:  "Bearer shared-value",
+			wantLabels:      map[string]string{mcpAPIKeyCopyLabelKey: "true"},
+			wantAnnotations: map[string]string{mcpAPIKeySecretAnnotationKey: "shared/some-secret"},
+		},
+		{
+			name:           "same-namespace key, no controller reference",
+			apiKey:         &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: "some-secret"}},
+			wantCredential: "Bearer route-ns-value",
+		},
+		{
+			name:            "same-namespace key, no controller reference, with labels and annotations of its own",
+			labels:          map[string]string{"example.com/team": "team-a"},
+			annotations:     map[string]string{"example.com/note": "added by hand"},
+			apiKey:          &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: "some-secret"}},
+			wantCredential:  "Bearer route-ns-value",
+			wantLabels:      map[string]string{"example.com/team": "team-a"},
+			wantAnnotations: map[string]string{"example.com/note": "added by hand"},
+		},
+		{
+			name: "key from the route's own namespace named explicitly, no controller reference",
+			apiKey: &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{
+				Name: "some-secret", Namespace: ptr.To(gwapiv1.Namespace(routeNS)),
+			}},
+			wantCredential: "Bearer route-ns-value",
+		},
+		{
+			name: "inline key with injection policy IfNotPresent, no controller reference",
+			apiKey: &aigv1b1.MCPBackendAPIKey{
+				Inline: ptr.To("inline-key"), InjectionPolicy: ptr.To(aigv1b1.MCPBackendAPIKeyInjectionIfNotPresent),
+			},
+			wantCredential: "Bearer inline-key",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			c := requireNewFakeClientWithIndexesForMCP(t)
+			require.NoError(t, c.Create(t.Context(), mcpRouteSecretGrant(secretNS, routeNS, "some-secret")))
+			kubeClient := fakekube.NewClientset(
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: routeNS}, Data: map[string][]byte{"apiKey": []byte("route-ns-value")}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: secretNS}, Data: map[string][]byte{"apiKey": []byte("shared-value")}},
+				&corev1.Secret{
+					ObjectMeta: metav1.ObjectMeta{
+						Name: name, Namespace: routeNS, OwnerReferences: tt.owners, Finalizers: tt.finalizers,
+						Labels: tt.labels, Annotations: tt.annotations,
+					},
+					Data: map[string][]byte{egv1a1.InjectedCredentialKey: []byte(cmp.Or(tt.existing, "existing"))},
+				},
+			)
+			ctrlr := NewMCPRouteController(c, kubeClient, logr.Discard(), internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+
+			err := ctrlr.ensureCredentialSecret(t.Context(), name, route, tt.apiKey)
+			if tt.wantErr != "" {
+				require.ErrorContains(t, err, tt.wantErr)
+			} else {
+				require.NoError(t, err)
+			}
+			secret, err := kubeClient.CoreV1().Secrets(routeNS).Get(t.Context(), name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Equal(t, tt.wantCredential, string(secret.Data[egv1a1.InjectedCredentialKey]))
+			require.Equal(t, tt.owners, secret.OwnerReferences, "the owners must not change")
+			require.Equal(t, tt.finalizers, secret.Finalizers, "the finalizers must not change")
+			if tt.wantErr != "" {
+				require.Equal(t, tt.labels, secret.Labels, "a refused write must leave the Secret as it was")
+				require.Equal(t, tt.annotations, secret.Annotations, "a refused write must leave the Secret as it was")
+			}
+			if tt.wantLabels != nil {
+				require.Equal(t, tt.wantLabels, secret.Labels)
+				require.Equal(t, tt.wantAnnotations, secret.Annotations)
+			}
+		})
+	}
+}
+
+// TestMCPRouteController_Reconcile_CrossNamespaceKeyNeedsAControlledSecret verifies that a Secret under the
+// managed name that the route does not control never receives the key copied from another namespace, so
+// nothing of the key is left in it when the grant is revoked. Once that Secret is gone, the backend is set up
+// with a Secret the route controls, and that copy is deleted when the grant is deleted.
+func TestMCPRouteController_Reconcile_CrossNamespaceKeyNeedsAControlledSecret(t *testing.T) {
+	const routeNS, secretNS = "default", "shared"
+	fakeClient := requireNewFakeClientWithIndexesForMCP(t)
+	kubeClient := fakekube.NewClientset(
+		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: secretNS}, Data: map[string][]byte{"apiKey": []byte("shared-value")}},
+	)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewMCPRouteController(fakeClient, kubeClient, logr.Discard(), eventCh.Ch)
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: routeNS}}))
+	route := &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: routeNS, UID: "uid-route-a"},
+		Spec: aigv1b1.MCPRouteSpec{
+			ParentRefs:  []gwapiv1.ParentReference{{Name: "gw"}},
+			BackendRefs: []aigv1b1.MCPRouteBackendRef{mcpRouteSecretRefBackend("svc-a", routeNS, secretNS, "some-secret")},
+		},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+	grant := mcpRouteSecretGrant(secretNS, routeNS, "some-secret")
+	require.NoError(t, fakeClient.Create(t.Context(), grant))
+	secrets := kubeClient.CoreV1().Secrets(routeNS)
+	credName := mcpCredentialSecretName(route, "svc-a")
+	_, err := secrets.Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: credName, Namespace: routeNS},
+		Data:       map[string][]byte{egv1a1.InjectedCredentialKey: []byte("existing")},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+	requireUntouched := func() {
+		t.Helper()
+		secret, getErr := secrets.Get(t.Context(), credName, metav1.GetOptions{})
+		require.NoError(t, getErr)
+		require.Equal(t, "existing", string(secret.Data[egv1a1.InjectedCredentialKey]))
+		require.Empty(t, secret.OwnerReferences)
+	}
+
+	_, err = c.Reconcile(t.Context(), req)
+	const notControlled = "credential secret ai-eg-mcp-cred-route-a-svc-a must be controlled by this MCPRoute, with no other owner and no finalizers"
+	require.ErrorContains(t, err, notControlled)
+	requireMCPRouteCondition(t, fakeClient, route, aigv1b1.ConditionTypeNotAccepted, notControlled)
+	requireUntouched()
+
+	// Revoked: nothing was copied, and the Secret the route does not control is kept as it is.
+	require.NoError(t, fakeClient.Delete(t.Context(), grant))
+	_, err = c.Reconcile(t.Context(), req)
+	require.ErrorContains(t, err, "is not permitted")
+	requireUntouched()
+
+	// Granted again once that Secret is gone: the copy is in a Secret the route controls, and it is deleted
+	// when the grant is deleted.
+	require.NoError(t, secrets.Delete(t.Context(), credName, metav1.DeleteOptions{}))
+	grant = mcpRouteSecretGrant(secretNS, routeNS, "some-secret")
+	require.NoError(t, fakeClient.Create(t.Context(), grant))
+	_, err = c.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", true, "Bearer shared-value")
+	require.NoError(t, fakeClient.Delete(t.Context(), grant))
+	_, err = c.Reconcile(t.Context(), req)
+	require.ErrorContains(t, err, "is not permitted")
+	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", false, "")
 }
 
 // TestMCPRouteController_deletePerBackendResources verifies which objects the per-backend cleanup
