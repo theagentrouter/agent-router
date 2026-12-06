@@ -118,7 +118,7 @@ func TestWithRealProviders(t *testing.T) {
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					cc.MaybeSkip(t, tc.required)
-					requireEventuallyChatCompletionNonStreamingRequestOK(t, listenerAddress, tc.modelName, "Say this is a test")
+					requireEventuallyChatCompletionNonStreamingRequestOK(t, listenerAddress, tc.modelName, "What is the capital of France? Answer in one word.")
 				})
 			}
 		})
