@@ -133,6 +133,12 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 	// place that was copied from a Secret in another namespace for a backend that no longer references
 	// it, see revokeReplacedSecretRefs.
 	defer func() {
+		// A credential Secret that holds such a copy records its source as well, see ensureCredentialSecret.
+		// That record is checked on every exit, success included, so it also covers a copy whose per-backend
+		// HTTPRoute was never written.
+		if revokeErr := c.revokeReplacedSecretCopies(ctx, mcpRoute); revokeErr != nil {
+			err = errors.Join(err, revokeErr)
+		}
 		if err == nil {
 			return
 		}
@@ -333,10 +339,17 @@ func (c *MCPRouteController) revokeDeniedSecretRefs(ctx context.Context, mcpRout
 	return denied, firstErr
 }
 
-// mcpAPIKeySecretAnnotationKey is set on a per-backend HTTPRoute whose backend's API key was copied from
-// a Secret in another namespace, with that Secret as "<namespace>/<name>". The copy is in the backend's
-// credential Secret or, for a query parameter key, in the HTTPRoute itself.
+// mcpAPIKeySecretAnnotationKey is set on the per-backend HTTPRoute and on the credential Secret of a
+// backend whose API key was copied from a Secret in another namespace, with that Secret as
+// "<namespace>/<name>". The copy is in the credential Secret or, for a query parameter key, in the
+// HTTPRoute itself.
 const mcpAPIKeySecretAnnotationKey = "aigateway.envoyproxy.io/mcp-api-key-secret"
+
+// mcpAPIKeyCopyLabelKey is set to "true" on a credential Secret that holds a key copied from a Secret in
+// another namespace. Such a Secret also carries mcpAPIKeySecretAnnotationKey, written in the same request
+// as the copy, so the copy can be found and judged without its per-backend HTTPRoute, see
+// revokeReplacedSecretCopies.
+const mcpAPIKeyCopyLabelKey = "aigateway.envoyproxy.io/mcp-api-key-copy"
 
 // mcpAPIKeySecretSource returns the Secret in another namespace that the backend's API key is read
 // from, as "<namespace>/<name>", and "" for a backend without such a reference.
@@ -344,7 +357,11 @@ func mcpAPIKeySecretSource(mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBack
 	if ref.SecurityPolicy == nil || ref.SecurityPolicy.APIKey == nil {
 		return ""
 	}
-	apiKey := ref.SecurityPolicy.APIKey
+	return mcpAPIKeySourceOf(mcpRoute, ref.SecurityPolicy.APIKey)
+}
+
+// mcpAPIKeySourceOf is mcpAPIKeySecretSource for an API key instead of a backend reference.
+func mcpAPIKeySourceOf(mcpRoute *aigv1b1.MCPRoute, apiKey *aigv1b1.MCPBackendAPIKey) string {
 	if apiKey.SecretRef == nil || ptr.Deref(apiKey.Inline, "") != "" {
 		return "" // Inline keys never read a Secret, see readAPIKey.
 	}
@@ -403,6 +420,66 @@ func (c *MCPRouteController) revokeReplacedSecretRefs(ctx context.Context, mcpRo
 		}
 		if err != nil && firstErr == nil {
 			firstErr = fmt.Errorf("failed to delete the credential copied from %s for %s: %w", recorded, name, err)
+		}
+	}
+	return firstErr
+}
+
+// revokeReplacedSecretCopies deletes every credential Secret of this MCPRoute that holds a key copied from
+// a Secret in another namespace that its backend no longer references, and the HTTPRouteFilter and
+// HTTPRoute of such a backend once it has left the spec. It finds the copies by their own record, so it also
+// reaches a copy whose per-backend HTTPRoute was never written; query parameter keys, whose copy is in the
+// HTTPRoute, are handled by revokeReplacedSecretRefs. The copies are listed from the API server, not the cache: one
+// written by an earlier reconcile may not be in the cache yet, and nothing reconciles the route once it
+// is. Each is deleted with the UID and resourceVersion it was listed with, so a copy replaced or
+// rewritten in between is not deleted on the strength of an old record.
+func (c *MCPRouteController) revokeReplacedSecretCopies(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
+	copies, err := c.kube.CoreV1().Secrets(mcpRoute.Namespace).List(ctx, metav1.ListOptions{LabelSelector: mcpAPIKeyCopyLabelKey + "=true"})
+	if err != nil {
+		return fmt.Errorf("failed to list the credentials copied from Secrets in other namespaces: %w", err)
+	}
+	prefix := internalapi.MCPPerBackendCredentialSecretPrefix + mcpRoute.Name + "-"
+	var firstErr error
+	for i := range copies.Items {
+		secret := &copies.Items[i]
+		backend, ok := strings.CutPrefix(secret.Name, prefix)
+		recorded := secret.Annotations[mcpAPIKeySecretAnnotationKey]
+		if !ok || recorded == "" || !metav1.IsControlledBy(secret, mcpRoute) {
+			continue
+		}
+		inSpec, current := false, ""
+		for j := range mcpRoute.Spec.BackendRefs {
+			if string(mcpRoute.Spec.BackendRefs[j].Name) == backend {
+				inSpec, current = true, mcpAPIKeySecretSource(mcpRoute, &mcpRoute.Spec.BackendRefs[j])
+				break
+			}
+		}
+		if recorded == current {
+			continue
+		}
+		err = c.kube.CoreV1().Secrets(mcpRoute.Namespace).Delete(ctx, secret.Name, metav1.DeleteOptions{
+			Preconditions: &metav1.Preconditions{UID: ptr.To(secret.UID), ResourceVersion: ptr.To(secret.ResourceVersion)},
+		})
+		switch {
+		case err == nil:
+			c.logger.Info("Deleted a credential copied from a Secret its backend no longer references",
+				"namespace", mcpRoute.Namespace, "name", secret.Name, "secret", recorded)
+		case apierrors.IsNotFound(err):
+		default:
+			// A copy that changed since it was listed is reported too, so that the retry judges it again.
+			if firstErr == nil {
+				firstErr = fmt.Errorf("failed to delete the credential copied from %s into %s: %w", recorded, secret.Name, err)
+			}
+			continue
+		}
+		// A backend still in the spec keeps its other objects until a sync reaches it and sets it up from its
+		// current reference. Those of a backend that left the spec go as well: its HTTPRoute, which would
+		// otherwise lead to them, may never have been written.
+		if inSpec {
+			continue
+		}
+		if err = c.deletePerBackendResources(ctx, mcpRoute, mcpPerBackendRefHTTPRouteName(mcpRoute.Name, gwapiv1.ObjectName(backend))); err != nil && firstErr == nil {
+			firstErr = fmt.Errorf("failed to delete the objects of backend %s, whose credential copied from %s is gone: %w", backend, recorded, err)
 		}
 	}
 	return firstErr
@@ -1335,6 +1412,9 @@ func (c *MCPRouteController) ensureCredentialSecret(ctx context.Context, secretN
 			egv1a1.InjectedCredentialKey: []byte(credentialValue),
 		},
 	}
+	// A copy from another namespace records its source on itself, in the same write as the value.
+	source := mcpAPIKeySourceOf(mcpRoute, apiKey)
+	setAPIKeyCopyRecord(desired, source)
 	setRefErr := ctrlutil.SetControllerReference(mcpRoute, desired, c.client.Scheme())
 	if setRefErr != nil {
 		return fmt.Errorf("failed to set controller reference for credential secret: %w", setRefErr)
@@ -1358,15 +1438,37 @@ func (c *MCPRouteController) ensureCredentialSecret(ctx context.Context, secretN
 		return fmt.Errorf("credential secret %s is controlled by another MCPRoute whose backend derives the same object names; rename the backend", secretName)
 	}
 
-	// Update if the credential value changed.
-	if string(existing.Data[egv1a1.InjectedCredentialKey]) != credentialValue {
+	// Update if the credential value or its record changed: the annotation names the source, and the label,
+	// by which the copies are listed, is set exactly when there is one.
+	if string(existing.Data[egv1a1.InjectedCredentialKey]) != credentialValue ||
+		existing.Annotations[mcpAPIKeySecretAnnotationKey] != source ||
+		(existing.Labels[mcpAPIKeyCopyLabelKey] == "true") != (source != "") {
 		existing.Data = desired.Data
+		setAPIKeyCopyRecord(existing, source)
 		c.logger.Info("Updating credential secret", "namespace", mcpRoute.Namespace, "name", secretName)
 		if _, err = c.kube.CoreV1().Secrets(mcpRoute.Namespace).Update(ctx, existing, metav1.UpdateOptions{}); err != nil {
 			return fmt.Errorf("failed to update credential secret: %w", err)
 		}
 	}
 	return nil
+}
+
+// setAPIKeyCopyRecord marks secret as a copy of source, a Secret in another namespace, or removes the mark
+// when source is empty. See mcpAPIKeyCopyLabelKey.
+func setAPIKeyCopyRecord(secret *corev1.Secret, source string) {
+	if source == "" {
+		delete(secret.Labels, mcpAPIKeyCopyLabelKey)
+		delete(secret.Annotations, mcpAPIKeySecretAnnotationKey)
+		return
+	}
+	if secret.Labels == nil {
+		secret.Labels = map[string]string{}
+	}
+	if secret.Annotations == nil {
+		secret.Annotations = map[string]string{}
+	}
+	secret.Labels[mcpAPIKeyCopyLabelKey] = "true"
+	secret.Annotations[mcpAPIKeySecretAnnotationKey] = source
 }
 
 // readAPIKey returns the API key configured for a backend, reading the referenced Secret when the

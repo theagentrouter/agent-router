@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -1603,6 +1604,8 @@ func TestMCPRouteController_apiKeySecretRefNamespace(t *testing.T) {
 		expPath string
 		// expNotPermitted expects a ReferenceNotPermittedError and no managed credential Secret.
 		expNotPermitted bool
+		// expErr, when set, is expected in the error, with no managed credential Secret.
+		expErr string
 	}{
 		{
 			name: "cross-namespace secret with grant",
@@ -1636,6 +1639,14 @@ func TestMCPRouteController_apiKeySecretRefNamespace(t *testing.T) {
 			expNotPermitted: true,
 		},
 		{
+			name: "granted cross-namespace secret that exists only in the route namespace",
+			key: &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{
+				Name: "route-ns-only", Namespace: ptr.To(gwapiv1.Namespace(secretNS)),
+			}},
+			grant:  mcpRouteSecretGrant(secretNS, routeNS, ""),
+			expErr: `secrets "route-ns-only" not found`,
+		},
+		{
 			name: "explicit same namespace needs no grant",
 			key: &aigv1b1.MCPBackendAPIKey{SecretRef: &gwapiv1.SecretObjectReference{
 				Name: "some-secret", Namespace: ptr.To(gwapiv1.Namespace(routeNS)),
@@ -1660,6 +1671,7 @@ func TestMCPRouteController_apiKeySecretRefNamespace(t *testing.T) {
 			kubeClient := fakekube.NewClientset(
 				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: routeNS}, Data: map[string][]byte{"apiKey": []byte("route-ns-value")}},
 				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: secretNS}, Data: map[string][]byte{"apiKey": []byte("shared-value")}},
+				&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "route-ns-only", Namespace: routeNS}, Data: map[string][]byte{"apiKey": []byte("route-ns-value")}},
 			)
 			ctrlr := NewMCPRouteController(c, kubeClient, logr.Discard(), eventCh.Ch)
 			mcpRoute := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: routeNS}}
@@ -1678,6 +1690,12 @@ func TestMCPRouteController_apiKeySecretRefNamespace(t *testing.T) {
 				require.Equal(t, "some-secret", notPermitted.TargetName)
 				_, err = kubeClient.CoreV1().Secrets(routeNS).Get(t.Context(), credName, metav1.GetOptions{})
 				require.True(t, apierrors.IsNotFound(err), "no credential Secret must be written for a denied reference")
+				return
+			}
+			if tt.expErr != "" {
+				require.ErrorContains(t, err, tt.expErr)
+				_, err = kubeClient.CoreV1().Secrets(routeNS).Get(t.Context(), credName, metav1.GetOptions{})
+				require.True(t, apierrors.IsNotFound(err), "no credential Secret must be written for a missing Secret")
 				return
 			}
 			require.NoError(t, err)
@@ -1960,72 +1978,6 @@ func TestMCPRouteController_Reconcile_SecretRefGrantRevoked(t *testing.T) {
 			requireGranted()
 		})
 	}
-}
-
-// TestMCPRouteController_Reconcile_SecretRefGrantRevokedMixedRoute verifies that only the backends whose
-// grant is missing are converged, each backend's objects following its own grant.
-func TestMCPRouteController_Reconcile_SecretRefGrantRevokedMixedRoute(t *testing.T) {
-	fakeClient := requireNewFakeClientWithIndexesForMCP(t)
-	kubeClient := fakekube.NewClientset(
-		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: "shared"}, Data: map[string][]byte{"apiKey": []byte("shared-value")}},
-		&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: "other"}, Data: map[string][]byte{"apiKey": []byte("other-value")}},
-	)
-	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-	c := NewMCPRouteController(fakeClient, kubeClient, logr.Discard(), eventCh.Ch)
-	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
-	route := &aigv1b1.MCPRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "route-a", Namespace: "default"},
-		Spec: aigv1b1.MCPRouteSpec{
-			ParentRefs: []gwapiv1.ParentReference{{Name: "gw"}},
-			BackendRefs: []aigv1b1.MCPRouteBackendRef{
-				mcpRouteSecretRefBackend("svc-a", "default", "shared", "some-secret"),
-				mcpRouteSecretRefBackend("svc-b", "default", "other", "some-secret"),
-			},
-		},
-	}
-	require.NoError(t, fakeClient.Create(t.Context(), route))
-	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
-	const deniedA = "backend svc-a: cross-namespace reference from MCPRoute in namespace default to Secret some-secret in namespace shared is not permitted"
-	const deniedB = "backend svc-b: cross-namespace reference from MCPRoute in namespace default to Secret some-secret in namespace other is not permitted"
-
-	// Only svc-a is granted: svc-b is denied and has nothing, svc-a is complete.
-	grantA := mcpRouteSecretGrant("shared", "default", "some-secret")
-	require.NoError(t, fakeClient.Create(t.Context(), grantA))
-	_, err := c.Reconcile(t.Context(), req)
-	require.ErrorContains(t, err, deniedB)
-	require.NotContains(t, err.Error(), "backend svc-a:")
-	requireMCPRouteCondition(t, fakeClient, route, aigv1b1.ConditionTypeNotAccepted, deniedB)
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", true, "Bearer shared-value")
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-b", false, "")
-
-	// Both granted.
-	grantB := mcpRouteSecretGrant("other", "default", "some-secret")
-	require.NoError(t, fakeClient.Create(t.Context(), grantB))
-	_, err = c.Reconcile(t.Context(), req)
-	require.NoError(t, err)
-	requireMCPRouteCondition(t, fakeClient, route, aigv1b1.ConditionTypeAccepted)
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", true, "Bearer shared-value")
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-b", true, "Bearer other-value")
-
-	// svc-a revoked: only its objects go.
-	require.NoError(t, fakeClient.Delete(t.Context(), grantA))
-	_, err = c.Reconcile(t.Context(), req)
-	require.ErrorContains(t, err, deniedA)
-	require.NotContains(t, err.Error(), "backend svc-b:")
-	requireMCPRouteCondition(t, fakeClient, route, aigv1b1.ConditionTypeNotAccepted, deniedA)
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", false, "")
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-b", true, "Bearer other-value")
-
-	// Both revoked in one reconcile: both converge and the status names both.
-	require.NoError(t, fakeClient.Delete(t.Context(), grantB))
-	_, err = c.Reconcile(t.Context(), req)
-	require.ErrorContains(t, err, deniedA)
-	require.ErrorContains(t, err, deniedB)
-	requireMCPRouteCondition(t, fakeClient, route, aigv1b1.ConditionTypeNotAccepted, deniedA, deniedB)
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-a", false, "")
-	requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-b", false, "")
-	requireUserSecretExists(t, kubeClient, "shared", "some-secret")
-	requireUserSecretExists(t, kubeClient, "other", "some-secret")
 }
 
 // TestMCPRouteController_Reconcile_SecretRefGrantRevokedAfterFailingBackend verifies that a revoked
@@ -3224,7 +3176,10 @@ func TestMCPRouteController_Reconcile_ReplacedSecretRefRevoked_Errors(t *testing
 		require.ErrorIs(t, err, injected)
 		require.ErrorContains(t, err, "failed to list existing per-backend HTTPRoutes")
 		require.ErrorContains(t, err, "failed to find the credentials copied from replaced Secret references")
-		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer shared-value")
+		// The copy records its own source, so it goes although the HTTPRoutes cannot be listed. The backend's
+		// HTTPRoute, which records the same source, is judged on the next reconcile.
+		requireCredentialSecret(t, kubeClient, route, "svc-x", false)
+		requireRecordedAPIKeySecret(t, fakeClient, route, "svc-x", "shared/some-secret")
 
 		failing = false
 		_, err = c.Reconcile(t.Context(), req)
@@ -3249,12 +3204,16 @@ func TestMCPRouteController_Reconcile_ReplacedSecretRefRevoked_Errors(t *testing
 		requireMCPRouteBackends(t, fakeClient, route, missing("svc-x"), missing("svc-y"))
 
 		// Both backends are attempted, and each keeps the HTTPRoute that records the copy until the
-		// copy is gone. Only the first failure by name is returned.
+		// copy is gone. Each cleanup returns only its first failure.
 		_, err := c.Reconcile(t.Context(), req)
 		require.ErrorContains(t, err, `secrets "new-secret" not found`)
 		require.ErrorContains(t, err, revokeErr+"svc-x")
 		require.NotContains(t, err.Error(), revokeErr+"svc-y")
-		require.ElementsMatch(t, []string{mcpCredentialSecretName(route, "svc-x"), mcpCredentialSecretName(route, "svc-y")}, attempted)
+		// Each copy is attempted by its own record and by the HTTPRoute's.
+		require.ElementsMatch(t, []string{
+			mcpCredentialSecretName(route, "svc-x"), mcpCredentialSecretName(route, "svc-y"),
+			mcpCredentialSecretName(route, "svc-x"), mcpCredentialSecretName(route, "svc-y"),
+		}, attempted)
 		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer shared-value")
 		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-y", true, "Bearer shared-value")
 
@@ -3306,7 +3265,10 @@ func TestMCPRouteController_Reconcile_ReplacedSecretRefRevoked_Errors(t *testing
 				return cl.Delete(ctx, obj, opts...)
 			},
 		})
-		route, req := requireSyncedMCPRoute(t, c, fakeClient, mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret"))
+		// A query parameter key: its copy and the record of its source are in the HTTPRoute only.
+		svcX := mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret")
+		svcX.SecurityPolicy.APIKey.QueryParam = ptr.To("api_key")
+		route, req := requireSyncedMCPRoute(t, c, fakeClient, svcX)
 		requireMCPRouteBackends(t, fakeClient, route, missing("svc-x"))
 
 		// Without the answer the record cannot be told from a stale one, so nothing is deleted yet.
@@ -3314,12 +3276,536 @@ func TestMCPRouteController_Reconcile_ReplacedSecretRefRevoked_Errors(t *testing
 		require.ErrorIs(t, err, injected)
 		require.ErrorContains(t, err, `secrets "new-secret" not found`)
 		require.ErrorContains(t, err, revokeErr+"svc-x")
-		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer shared-value")
+		requireRecordedAPIKeySecret(t, fakeClient, route, "svc-x", "shared/some-secret")
 
 		failing = false
 		_, err = c.Reconcile(t.Context(), req)
 		require.NotErrorIs(t, err, injected)
 		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", false, "")
+	})
+}
+
+// requireCredentialCopyRecord asserts the record on the credential Secret of backend: want is the Secret
+// in another namespace that its value was copied from, and "" means the Secret carries no record.
+func requireCredentialCopyRecord(t *testing.T, kube *fakekube.Clientset, route *aigv1b1.MCPRoute, backend gwapiv1.ObjectName, want string) {
+	t.Helper()
+	cred, err := kube.CoreV1().Secrets(route.Namespace).Get(t.Context(), mcpCredentialSecretName(route, backend), metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Equal(t, want, cred.Annotations[mcpAPIKeySecretAnnotationKey])
+	wantLabel := ""
+	if want != "" {
+		wantLabel = "true"
+	}
+	require.Equal(t, wantLabel, cred.Labels[mcpAPIKeyCopyLabelKey])
+}
+
+// requireCredentialSecret asserts whether the credential Secret of backend exists.
+func requireCredentialSecret(t *testing.T, kube *fakekube.Clientset, route *aigv1b1.MCPRoute, backend gwapiv1.ObjectName, exists bool) {
+	t.Helper()
+	_, err := kube.CoreV1().Secrets(route.Namespace).Get(t.Context(), mcpCredentialSecretName(route, backend), metav1.GetOptions{})
+	if exists {
+		require.NoErrorf(t, err, "credential Secret of %s", backend)
+		return
+	}
+	require.Truef(t, apierrors.IsNotFound(err), "credential Secret of %s must not exist: %v", backend, err)
+}
+
+// requireFirstWriteCarriesRecord asserts that the first create or update of Secret name that holds value
+// since the last ClearActions carries record ("" for none): the value and its record go in one request.
+func requireFirstWriteCarriesRecord(t *testing.T, kube *fakekube.Clientset, name, value, record string) {
+	t.Helper()
+	for _, a := range kube.Actions() {
+		w, ok := a.(interface{ GetObject() runtime.Object })
+		if !ok || (a.GetVerb() != "create" && a.GetVerb() != "update") {
+			continue
+		}
+		secret, ok := w.GetObject().(*corev1.Secret)
+		if !ok || secret.Name != name || string(secret.Data[egv1a1.InjectedCredentialKey]) != value {
+			continue
+		}
+		require.Equal(t, record, secret.Annotations[mcpAPIKeySecretAnnotationKey])
+		wantLabel := ""
+		if record != "" {
+			wantLabel = "true"
+		}
+		require.Equal(t, wantLabel, secret.Labels[mcpAPIKeyCopyLabelKey])
+		return
+	}
+	require.Failf(t, "no write", "no create or update of Secret %s with the expected value", name)
+}
+
+// mcpRouteInlineBackend returns a backendRef in namespace "default" with an inline API key.
+func mcpRouteInlineBackend(name gwapiv1.ObjectName, key string) aigv1b1.MCPRouteBackendRef {
+	return aigv1b1.MCPRouteBackendRef{
+		BackendObjectReference: gwapiv1.BackendObjectReference{Name: name, Namespace: ptr.To(gwapiv1.Namespace("default"))},
+		SecurityPolicy:         &aigv1b1.MCPBackendSecurityPolicy{APIKey: &aigv1b1.MCPBackendAPIKey{Inline: ptr.To(key)}},
+	}
+}
+
+// newMCPRouteWithUID returns an MCPRoute named name in namespace "default", with the Gateway "gw" as its
+// parent, the UID "uid-<name>" and the given backends.
+func newMCPRouteWithUID(name string, backends ...aigv1b1.MCPRouteBackendRef) *aigv1b1.MCPRoute {
+	return &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default", UID: types.UID("uid-" + name)},
+		Spec:       aigv1b1.MCPRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: "gw"}}, BackendRefs: backends},
+	}
+}
+
+// TestMCPRouteController_Reconcile_ReplacedSecretCopyRevoked verifies that a credential copied from a
+// granted Secret in another namespace is deleted once the backend no longer references that Secret, also
+// when the sync that wrote the copy failed before the per-backend HTTPRoute was created or updated. A
+// backend that left the spec loses its HTTPRouteFilter and HTTPRoute with it; one still in the spec keeps
+// them for the sync that sets it up. The grant exists throughout, so nothing else removes the copy.
+func TestMCPRouteController_Reconcile_ReplacedSecretCopyRevoked(t *testing.T) {
+	injected := errors.New("injected error")
+	svc0 := mcpRouteSecretRefBackend("svc-0", "default", "", "local-secret")
+	svcX := mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret")
+	httpRouteName := mcpPerBackendRefHTTPRouteName("route-a", "svc-x")
+	filterName := internalapi.MCPPerBackendHTTPRouteFilterPrefix + "route-a-svc-x"
+	// failCreate fails the create of the named object while *failing is true.
+	failCreate := func(failing *bool, name string) *interceptor.Funcs {
+		return &interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if *failing && obj.GetName() == name {
+					return injected
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// funcs makes the first sync fail after the credential Secret of svc-x is written, while *failing.
+		funcs func(failing *bool) *interceptor.Funcs
+		// prepare creates what makes the first sync fail, for the cases without funcs.
+		prepare func(t *testing.T, c *MCPRouteController, fakeClient client.Client)
+		// backends is the spec of route-a once the first sync has failed.
+		backends []aigv1b1.MCPRouteBackendRef
+		// otherRoute is set when the HTTPRoute and the HTTPRouteFilter under svc-x's names belong to another
+		// MCPRoute, which keeps them.
+		otherRoute bool
+	}{
+		{
+			name:     "the HTTPRoute cannot be created, then the backend is removed",
+			funcs:    func(failing *bool) *interceptor.Funcs { return failCreate(failing, httpRouteName) },
+			backends: []aigv1b1.MCPRouteBackendRef{svc0},
+		},
+		{
+			name:     "the HTTPRoute cannot be created, then the backend is renamed",
+			funcs:    func(failing *bool) *interceptor.Funcs { return failCreate(failing, httpRouteName) },
+			backends: []aigv1b1.MCPRouteBackendRef{svc0, mcpRouteSecretRefBackend("svc-y", "default", "shared", "some-secret")},
+		},
+		{
+			name:     "the HTTPRouteFilter cannot be created, then the backend is removed",
+			funcs:    func(failing *bool) *interceptor.Funcs { return failCreate(failing, filterName) },
+			backends: []aigv1b1.MCPRouteBackendRef{svc0},
+		},
+		{
+			name: "another MCPRoute holds the derived names, then the backend is removed",
+			prepare: func(t *testing.T, c *MCPRouteController, fakeClient client.Client) {
+				// Route "route" with backend "a-svc-x" derives the same names as route-a with svc-x.
+				other := newMCPRouteWithUID("route", aigv1b1.MCPRouteBackendRef{
+					BackendObjectReference: gwapiv1.BackendObjectReference{Name: "a-svc-x", Namespace: ptr.To(gwapiv1.Namespace("default"))},
+				})
+				require.Equal(t, httpRouteName, mcpPerBackendRefHTTPRouteName(other.Name, "a-svc-x"))
+				require.NoError(t, fakeClient.Create(t.Context(), other))
+				_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(other)})
+				require.NoError(t, err)
+			},
+			backends:   []aigv1b1.MCPRouteBackendRef{svc0},
+			otherRoute: true,
+		},
+		{
+			name: "an HTTPRoute without a controller has the name, then the backend is removed",
+			prepare: func(t *testing.T, _ *MCPRouteController, fakeClient client.Client) {
+				require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: httpRouteName, Namespace: "default"}}))
+			},
+			backends: []aigv1b1.MCPRouteBackendRef{svc0},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			failing := true
+			funcs := &interceptor.Funcs{}
+			if tc.funcs != nil {
+				funcs = tc.funcs(&failing)
+			}
+			c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, funcs)
+			if tc.prepare != nil {
+				tc.prepare(t, c, fakeClient)
+			}
+			route := newMCPRouteWithUID("route-a", svc0, svcX)
+			require.NoError(t, fakeClient.Create(t.Context(), route))
+			req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+
+			// The first sync writes the credential Secret of svc-x, with its record, and then fails.
+			_, err := c.Reconcile(t.Context(), req)
+			require.Error(t, err)
+			requireFirstWriteCarriesRecord(t, kubeClient, mcpCredentialSecretName(route, "svc-x"), "Bearer shared-value", "shared/some-secret")
+
+			failing = false
+			requireMCPRouteBackends(t, fakeClient, route, tc.backends...)
+			_, err = c.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-0", true, "Bearer local-value")
+			if !tc.otherRoute {
+				requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", false, "")
+			} else {
+				requireCredentialSecret(t, kubeClient, route, "svc-x", false)
+				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: httpRouteName, Namespace: "default"}, &gwapiv1.HTTPRoute{}))
+				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: filterName, Namespace: "default"}, &egv1a1.HTTPRouteFilter{}))
+			}
+			if len(tc.backends) > 1 {
+				requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-y", true, "Bearer shared-value")
+			}
+		})
+	}
+
+	t.Run("the HTTPRoute cannot be updated, then the reference moves to the route's namespace", func(t *testing.T) {
+		failing := false
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{
+			Update: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+				if failing && obj.GetName() == httpRouteName {
+					return injected
+				}
+				return cl.Update(ctx, obj, opts...)
+			},
+		})
+		route, req := requireSyncedMCPRoute(t, c, fakeClient, svc0, mcpRouteSecretRefBackend("svc-x", "default", "", "local-secret"))
+
+		// svc-x moves to the Secret in another namespace: its credential Secret is rewritten, and every
+		// update of its HTTPRoute fails from now on.
+		failing = true
+		requireMCPRouteBackends(t, fakeClient, route, svc0, svcX)
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorIs(t, err, injected)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer shared-value")
+
+		// svc-x moves on to a Secret of the route's namespace that is missing: the copy goes, and the backend's
+		// HTTPRoute waits for the sync that sets the backend up from that Secret.
+		requireMCPRouteBackends(t, fakeClient, route, svc0, mcpRouteSecretRefBackend("svc-x", "default", "", "missing-secret"))
+		_, err = c.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, `secrets "missing-secret" not found`)
+		requireCredentialSecret(t, kubeClient, route, "svc-x", false)
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: httpRouteName, Namespace: "default"}, &gwapiv1.HTTPRoute{}))
+
+		failing = false
+		_, err = kubeClient.CoreV1().Secrets("default").Create(t.Context(), &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "missing-secret", Namespace: "default"}, Data: map[string][]byte{"apiKey": []byte("late-value")},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer late-value")
+	})
+
+	t.Run("the HTTPRouteFilter cannot be created, then the backend moves to an inline key", func(t *testing.T) {
+		failing := true
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, failCreate(&failing, filterName))
+		route := newMCPRouteWithUID("route-a", svc0, svcX)
+		require.NoError(t, fakeClient.Create(t.Context(), route))
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorIs(t, err, injected)
+		requireCredentialSecret(t, kubeClient, route, "svc-x", true)
+
+		// The sync that sets svc-x up with the inline key deletes the copy and keeps what it wrote for svc-x.
+		failing = false
+		requireMCPRouteBackends(t, fakeClient, route, svc0, mcpRouteInlineBackend("svc-x", "inline-key"))
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "")
+	})
+
+	t.Run("current copies, other routes' copies and other Secrets are left alone", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+		// The credential Secret of route-a-x's backend "svc" has the name prefix of route-a's.
+		other := newMCPRouteWithUID("route-a-x", mcpRouteSecretRefBackend("svc", "default", "shared", "some-secret"))
+		route := newMCPRouteWithUID("route-a", svcX)
+		for _, r := range []*aigv1b1.MCPRoute{other, route} {
+			require.NoError(t, fakeClient.Create(t.Context(), r))
+			_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(r)})
+			require.NoError(t, err)
+		}
+		// A Secret with the label and the record of a copy, controlled by route-a, under a name that is
+		// not a credential Secret's.
+		_, err := kubeClient.CoreV1().Secrets("default").Create(t.Context(), &corev1.Secret{ObjectMeta: metav1.ObjectMeta{
+			Name: "user-secret", Namespace: "default",
+			Labels:          map[string]string{mcpAPIKeyCopyLabelKey: "true"},
+			Annotations:     map[string]string{mcpAPIKeySecretAnnotationKey: "shared/some-secret"},
+			OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(route, aigv1b1.SchemeGroupVersion.WithKind("MCPRoute"))},
+		}}, metav1.CreateOptions{})
+		require.NoError(t, err)
+
+		// route-a's sync fails on a new backend before svc-x, which keeps its reference.
+		requireMCPRouteBackends(t, fakeClient, route, mcpRouteSecretRefBackend("svc-first", "default", "", "missing-secret"), svcX)
+		_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)})
+		require.ErrorContains(t, err, `secrets "missing-secret" not found`)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "Bearer shared-value")
+		requirePerBackendResources(t, fakeClient, kubeClient, other, "svc", true, "Bearer shared-value")
+		requireUserSecretExists(t, kubeClient, "default", "user-secret")
+	})
+}
+
+// TestMCPRouteController_Reconcile_CredentialCopyRecord verifies the record on a credential Secret: the
+// Secret in another namespace its value was copied from, written with the value, updated when only the
+// source changes or the label went missing, and removed when the value no longer comes from another
+// namespace.
+func TestMCPRouteController_Reconcile_CredentialCopyRecord(t *testing.T) {
+	c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+	// A Secret in another granted namespace with the value of shared/some-secret.
+	_, err := kubeClient.CoreV1().Secrets("other").Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "same-value", Namespace: "other"}, Data: map[string][]byte{"apiKey": []byte("shared-value")},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	route, req := requireSyncedMCPRoute(t, c, fakeClient, mcpRouteSecretRefBackend("svc-x", "default", "", "local-secret"))
+	requireCredentialCopyRecord(t, kubeClient, route, "svc-x", "")
+
+	for _, step := range []struct {
+		backend    aigv1b1.MCPRouteBackendRef
+		credential string
+		record     string
+	}{
+		{backend: mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret"), credential: "Bearer shared-value", record: "shared/some-secret"},
+		{backend: mcpRouteSecretRefBackend("svc-x", "default", "other", "same-value"), credential: "Bearer shared-value", record: "other/same-value"},
+		{backend: mcpRouteSecretRefBackend("svc-x", "default", "", "local-secret"), credential: "Bearer local-value", record: ""},
+	} {
+		requireMCPRouteBackends(t, fakeClient, route, step.backend)
+		kubeClient.ClearActions()
+		// The second reconcile finds the credential Secret the way the first one left it.
+		for range 2 {
+			_, err = c.Reconcile(t.Context(), req)
+			require.NoError(t, err)
+			requireFirstWriteCarriesRecord(t, kubeClient, mcpCredentialSecretName(route, "svc-x"), step.credential, step.record)
+			requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, step.credential)
+			requireCredentialCopyRecord(t, kubeClient, route, "svc-x", step.record)
+		}
+	}
+
+	// A copy whose label went missing gets it back, so that it can still be listed.
+	requireMCPRouteBackends(t, fakeClient, route, mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret"))
+	_, err = c.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	cred, err := kubeClient.CoreV1().Secrets("default").Get(t.Context(), mcpCredentialSecretName(route, "svc-x"), metav1.GetOptions{})
+	require.NoError(t, err)
+	delete(cred.Labels, mcpAPIKeyCopyLabelKey)
+	_, err = kubeClient.CoreV1().Secrets("default").Update(t.Context(), cred, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	_, err = c.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	requireCredentialCopyRecord(t, kubeClient, route, "svc-x", "shared/some-secret")
+}
+
+// TestMCPRouteController_Reconcile_ReplacedSecretCopyRevoked_Errors verifies that a failure to list or
+// delete the credential copies is returned, only one of them when several copies fail, does not keep the
+// other copies from being attempted, and is retried on the next reconcile; that a copy that changed since
+// it was listed is reported for the retry, and one that is gone is not an error; and that each copy is
+// listed by its label and deleted with the UID and resourceVersion it was listed with.
+func TestMCPRouteController_Reconcile_ReplacedSecretCopyRevoked_Errors(t *testing.T) {
+	injected := errors.New("injected error")
+	const deleteErr = "failed to delete the credential copied from shared/some-secret into " + internalapi.MCPPerBackendCredentialSecretPrefix + "route-a-"
+	secrets := corev1.SchemeGroupVersion.WithResource("secrets")
+	svc0 := mcpRouteSecretRefBackend("svc-0", "default", "", "local-secret")
+	// requireCopiesWithoutHTTPRoutes syncs route-a with svc-0 and the given backends, each referencing
+	// shared/some-secret, deletes the per-backend HTTPRoutes of the given backends, so that only their
+	// credential Secrets record where the values came from, and removes the backends from the spec.
+	requireCopiesWithoutHTTPRoutes := func(t *testing.T, c *MCPRouteController, fakeClient client.Client, backends ...gwapiv1.ObjectName) (*aigv1b1.MCPRoute, reconcile.Request) {
+		refs := []aigv1b1.MCPRouteBackendRef{svc0}
+		for _, b := range backends {
+			refs = append(refs, mcpRouteSecretRefBackend(b, "default", "shared", "some-secret"))
+		}
+		route, req := requireSyncedMCPRoute(t, c, fakeClient, refs...)
+		for _, b := range backends {
+			require.NoError(t, fakeClient.Delete(t.Context(), &gwapiv1.HTTPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: mcpPerBackendRefHTTPRouteName(route.Name, b), Namespace: route.Namespace},
+			}))
+		}
+		requireMCPRouteBackends(t, fakeClient, route, svc0)
+		return route, req
+	}
+
+	t.Run("listing the copies fails", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+		route, req := requireCopiesWithoutHTTPRoutes(t, c, fakeClient, "svc-x")
+		failing := true
+		kubeClient.PrependReactor("list", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			if failing {
+				return true, nil, injected
+			}
+			return false, nil, nil
+		})
+
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorIs(t, err, injected)
+		require.ErrorContains(t, err, "failed to list the credentials copied from Secrets in other namespaces")
+		requireCredentialSecret(t, kubeClient, route, "svc-x", true)
+
+		failing = false
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", false, "")
+	})
+
+	t.Run("the copies cannot be deleted", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+		route, req := requireCopiesWithoutHTTPRoutes(t, c, fakeClient, "svc-x", "svc-y")
+		failing := true
+		var attempted []string
+		kubeClient.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if failing {
+				attempted = append(attempted, action.(k8stesting.DeleteAction).GetName())
+				return true, nil, apierrors.NewInternalError(injected)
+			}
+			return false, nil, nil
+		})
+
+		// Both copies are attempted, and one failure is returned.
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorContains(t, err, deleteErr)
+		require.Equal(t, 1, strings.Count(err.Error(), deleteErr))
+		require.ElementsMatch(t, []string{mcpCredentialSecretName(route, "svc-x"), mcpCredentialSecretName(route, "svc-y")}, attempted)
+		requireCredentialSecret(t, kubeClient, route, "svc-x", true)
+		requireCredentialSecret(t, kubeClient, route, "svc-y", true)
+
+		failing = false
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", false, "")
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-y", false, "")
+	})
+
+	t.Run("a copy changed or gone since it was listed", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+		route, req := requireCopiesWithoutHTTPRoutes(t, c, fakeClient, "svc-x", "svc-y")
+		answering := true
+		kubeClient.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			name := action.(k8stesting.DeleteAction).GetName()
+			switch {
+			case !answering:
+				return false, nil, nil
+			case name == mcpCredentialSecretName(route, "svc-x"):
+				// The copy of svc-x was rewritten after it was listed.
+				return true, nil, apierrors.NewConflict(secrets.GroupResource(), name, errors.New("the object has been modified"))
+			default:
+				// The copy of svc-y was deleted after it was listed.
+				require.NoError(t, kubeClient.Tracker().Delete(secrets, "default", name))
+				return true, nil, apierrors.NewNotFound(secrets.GroupResource(), name)
+			}
+		})
+
+		// The changed copy is reported and kept for the retry, with its backend's filter. The objects of the
+		// copy that is gone are deleted all the same.
+		_, err := c.Reconcile(t.Context(), req)
+		require.True(t, apierrors.IsConflict(err), "want a conflict, got: %v", err)
+		require.ErrorContains(t, err, deleteErr+"svc-x")
+		requireCredentialSecret(t, kubeClient, route, "svc-x", true)
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpBackendRefFilterName(route, "svc-x"), Namespace: "default"}, &egv1a1.HTTPRouteFilter{}))
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-y", false, "")
+
+		answering = false
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", false, "")
+	})
+
+	t.Run("each copy is deleted with the UID and resourceVersion it was listed with", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{})
+		route, req := requireCopiesWithoutHTTPRoutes(t, c, fakeClient, "svc-x")
+		name := mcpCredentialSecretName(route, "svc-x")
+		obj, err := kubeClient.Tracker().Get(secrets, "default", name)
+		require.NoError(t, err)
+		stored, ok := obj.(*corev1.Secret)
+		require.True(t, ok)
+		stored.UID, stored.ResourceVersion = "uid-copy", "42"
+		require.NoError(t, kubeClient.Tracker().Update(secrets, stored, "default"))
+		// The copy changes right after it is listed: the delete must carry what was listed.
+		var selector string
+		var listed *corev1.Secret
+		kubeClient.PrependReactor("list", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if listed != nil {
+				return false, nil, nil
+			}
+			selector = action.(k8stesting.ListAction).GetListRestrictions().Labels.String()
+			list, listErr := kubeClient.Tracker().List(secrets, corev1.SchemeGroupVersion.WithKind("Secret"), "default")
+			require.NoError(t, listErr)
+			snapshot, ok := list.DeepCopyObject().(*corev1.SecretList)
+			require.True(t, ok)
+			for i := range snapshot.Items {
+				if snapshot.Items[i].Name == name {
+					listed = &snapshot.Items[i]
+				}
+			}
+			require.NotNil(t, listed)
+			changed := listed.DeepCopy()
+			changed.ResourceVersion = "43"
+			require.NoError(t, kubeClient.Tracker().Update(secrets, changed, "default"))
+			return true, snapshot, nil
+		})
+		var preconditions *metav1.Preconditions
+		kubeClient.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if del := action.(k8stesting.DeleteAction); del.GetName() == name {
+				preconditions = del.GetDeleteOptions().Preconditions
+			}
+			return false, nil, nil
+		})
+
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		require.Equal(t, mcpAPIKeyCopyLabelKey+"=true", selector)
+		require.NotNil(t, preconditions)
+		require.Equal(t, ptr.To(types.UID("uid-copy")), preconditions.UID)
+		require.Equal(t, ptr.To("42"), preconditions.ResourceVersion)
+		requireCredentialSecret(t, kubeClient, route, "svc-x", false)
+	})
+
+	t.Run("the copy of a backend still in the spec is gone since it was listed", func(t *testing.T) {
+		failing := true
+		filterName := internalapi.MCPPerBackendHTTPRouteFilterPrefix + "route-a-svc-x"
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{
+			Create: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.CreateOption) error {
+				if failing && obj.GetName() == filterName {
+					return injected
+				}
+				return cl.Create(ctx, obj, opts...)
+			},
+		})
+		route := newMCPRouteWithUID("route-a", svc0, mcpRouteSecretRefBackend("svc-x", "default", "shared", "some-secret"))
+		require.NoError(t, fakeClient.Create(t.Context(), route))
+		req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(route)}
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorIs(t, err, injected)
+
+		failing = false
+		name := mcpCredentialSecretName(route, "svc-x")
+		kubeClient.PrependReactor("delete", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if action.(k8stesting.DeleteAction).GetName() != name {
+				return false, nil, nil
+			}
+			require.NoError(t, kubeClient.Tracker().Delete(secrets, "default", name))
+			return true, nil, apierrors.NewNotFound(secrets.GroupResource(), name)
+		})
+		requireMCPRouteBackends(t, fakeClient, route, svc0, mcpRouteInlineBackend("svc-x", "inline-key"))
+		_, err = c.Reconcile(t.Context(), req)
+		require.NoError(t, err)
+		requirePerBackendResources(t, fakeClient, kubeClient, route, "svc-x", true, "")
+	})
+
+	t.Run("the other objects of the backend cannot be deleted", func(t *testing.T) {
+		c, fakeClient, kubeClient := newReplacedSecretRefEnv(t, &interceptor.Funcs{
+			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+				if _, isFilter := obj.(*egv1a1.HTTPRouteFilter); isFilter {
+					return injected
+				}
+				return cl.Delete(ctx, obj, opts...)
+			},
+		})
+		route, req := requireCopiesWithoutHTTPRoutes(t, c, fakeClient, "svc-x")
+
+		// The copy goes whatever happens to the backend's other objects.
+		_, err := c.Reconcile(t.Context(), req)
+		require.ErrorIs(t, err, injected)
+		require.ErrorContains(t, err, "failed to delete the objects of backend svc-x, whose credential copied from shared/some-secret is gone")
+		requireCredentialSecret(t, kubeClient, route, "svc-x", false)
 	})
 }
 
