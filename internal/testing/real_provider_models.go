@@ -36,7 +36,7 @@ const (
 	// DeepInfraModelName is the DeepInfra chat completion model.
 	DeepInfraModelName = "meta-llama/Meta-Llama-3-8B-Instruct"
 	// OpenRouterModelName is the OpenRouter chat completion model.
-	OpenRouterModelName = "openai/gpt-4o-mini"
+	OpenRouterModelName = "openai/gpt-5.4-nano"
 
 	// Embeddings models (one per real provider that supports embeddings).
 
