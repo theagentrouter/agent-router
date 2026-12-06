@@ -16,10 +16,11 @@ import (
 //
 // Note that this is vendor specific, and the stability of the API schema is not guaranteed by
 // the ai-gateway, but by the vendor via proper versioning.
+// +kubebuilder:validation:XValidation:rule="!has(self.responsesTranslation) || self.name in ['OpenAI', 'AWSOpenAI', 'AzureOpenAI']",message="responsesTranslation is only supported for OpenAI, AWSOpenAI, and AzureOpenAI"
 type VersionedAPISchema struct {
 	// Name is the name of the API schema of the AIGatewayRoute or AIServiceBackend.
 	//
-	// +kubebuilder:validation:Enum=OpenAI;Cohere;AWSBedrock;AzureOpenAI;GCPVertexAI;GCPAnthropic;Anthropic;AWSAnthropic
+	// +kubebuilder:validation:Enum=OpenAI;Cohere;AWSBedrock;AzureOpenAI;GCPVertexAI;GCPAnthropic;Anthropic;AWSAnthropic;AWSOpenAI;TypeSafe
 	Name APISchema `json:"name"`
 
 	// Version is the version of the API schema.
@@ -49,6 +50,14 @@ type VersionedAPISchema struct {
 	// See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details.
 	// +optional
 	Prefix *string `json:"prefix,omitempty"`
+
+	// ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.
+	// Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.
+	// Set ChatCompletions to use their Chat Completions API instead.
+	// Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge.
+	// +kubebuilder:validation:Enum=Responses;ChatCompletions
+	// +optional
+	ResponsesTranslation string `json:"responsesTranslation,omitempty"`
 }
 
 // APISchema defines the API schema.
@@ -93,6 +102,13 @@ const (
 	// https://aws.amazon.com/bedrock/anthropic/
 	// https://docs.claude.com/en/api/claude-on-amazon-bedrock
 	APISchemaAWSAnthropic APISchema = "AWSAnthropic"
+	// APISchemaAWSOpenAI is the OpenAI-compatible API schema provided by AWS.
+	APISchemaAWSOpenAI APISchema = "AWSOpenAI"
+	// APISchemaTypeSafe is the native TypeSafe AI schema used by the Jev System One model.
+	// Requests to /v1/systemone are passed through unchanged, and the version defaults to v1.
+	//
+	// https://docs.typesafe.ai/api.md
+	APISchemaTypeSafe APISchema = "TypeSafe"
 )
 
 const (
@@ -163,6 +179,50 @@ const (
 const (
 	// AIGatewayFilterMetadataNamespace is the namespace for the ai-gateway filter metadata.
 	AIGatewayFilterMetadataNamespace = "io.envoy.ai_gateway"
+)
+
+// HTTPHeaderValueFilter filters individual values out of a multi-valued request header before the
+// request is forwarded to this backend.
+//
+// This drops (or restricts to) specific values from a comma-separated header while forwarding the
+// rest untouched, so one unsupported value does not fail the whole request.
+//
+// Only comma-delimited headers are supported. Values are matched exactly, after surrounding
+// whitespace is trimmed. To remove a header entirely, use HeaderMutation.Remove instead.
+type HTTPHeaderValueFilter struct {
+	// Name is the name of the header whose values are filtered. Header names are
+	// case-insensitive (see https://datatracker.ietf.org/doc/html/rfc2616#section-4.2).
+	//
+	// +kubebuilder:validation:Required
+	Name gwapiv1.HTTPHeaderName `json:"name"`
+
+	// Mode selects the filtering semantics. Defaults to Denylist.
+	//
+	// +optional
+	// +kubebuilder:default=Denylist
+	Mode HTTPHeaderValueFilterMode `json:"mode,omitempty"`
+
+	// Values is the list of header values to drop (Denylist) or keep (Allowlist).
+	// An empty list leaves the header unchanged.
+	//
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=64
+	Values []string `json:"values,omitempty"`
+}
+
+// HTTPHeaderValueFilterMode specifies the filtering semantics of an HTTPHeaderValueFilter.
+//
+// +kubebuilder:validation:Enum=Denylist;Allowlist
+type HTTPHeaderValueFilterMode string
+
+const (
+	// HTTPHeaderValueFilterModeDenylist drops the values listed in Values, keeping everything else.
+	// New values the gateway has not been configured for pass through untouched.
+	HTTPHeaderValueFilterModeDenylist HTTPHeaderValueFilterMode = "Denylist"
+	// HTTPHeaderValueFilterModeAllowlist keeps only the values listed in Values, dropping everything
+	// else. New values the gateway has not been configured for are dropped.
+	HTTPHeaderValueFilterModeAllowlist HTTPHeaderValueFilterMode = "Allowlist"
 )
 
 // HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to the request

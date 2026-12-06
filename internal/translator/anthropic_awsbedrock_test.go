@@ -18,6 +18,7 @@ import (
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
@@ -612,9 +613,11 @@ func TestAnthropicToAWSBedrockTranslator_ResponseError(t *testing.T) {
 			{"401", "authentication_error"},
 			{"403", "permission_error"},
 			{"404", "not_found_error"},
+			{"413", "request_too_large"},
 			{"429", "rate_limit_error"},
 			{"500", "internal_server_error"},
 			{"503", "service_unavailable_error"},
+			{"529", "overloaded_error"},
 			{"502", "internal_server_error"}, // default
 		}
 		for _, tt := range tests {
@@ -789,6 +792,59 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_Thinking(t *testing.T) {
 		thinkingMap, ok := thinking.(map[string]any)
 		require.True(t, ok)
 		assert.Equal(t, "disabled", thinkingMap["type"])
+	})
+
+	t.Run("thinking adaptive", func(t *testing.T) {
+		translator := NewAnthropicToAWSBedrockTranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "test-model",
+			MaxTokens: 100,
+			Thinking: &anthropicschema.Thinking{
+				Adaptive: &anthropicschema.ThinkingAdaptive{Type: "adaptive", Display: "summarized"},
+			},
+			Messages: []anthropicschema.MessageParam{
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}},
+			},
+		}
+		rawBody, _ := json.Marshal(req)
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+
+		var bedrockReq awsbedrock.ConverseInput
+		err = json.Unmarshal(body, &bedrockReq)
+		require.NoError(t, err)
+		require.NotNil(t, bedrockReq.AdditionalModelRequestFields)
+		thinking, ok := bedrockReq.AdditionalModelRequestFields["thinking"]
+		require.True(t, ok)
+		thinkingMap, ok := thinking.(map[string]any)
+		require.True(t, ok)
+		assert.Equal(t, "adaptive", thinkingMap["type"])
+		assert.Equal(t, "summarized", thinkingMap["display"])
+	})
+
+	t.Run("thinking between_tools", func(t *testing.T) {
+		translator := NewAnthropicToAWSBedrockTranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "test-model",
+			MaxTokens: 100,
+			Thinking: &anthropicschema.Thinking{
+				BetweenTools: &anthropicschema.ThinkingBetweenTools{Type: "between_tools"},
+			},
+			Messages: []anthropicschema.MessageParam{
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}},
+			},
+		}
+		rawBody, _ := json.Marshal(req)
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+
+		var bedrockReq awsbedrock.ConverseInput
+		err = json.Unmarshal(body, &bedrockReq)
+		require.NoError(t, err)
+		require.NotNil(t, bedrockReq.AdditionalModelRequestFields)
+		thinking, ok := bedrockReq.AdditionalModelRequestFields["thinking"]
+		require.True(t, ok)
+		assert.Equal(t, map[string]any{"type": "between_tools"}, thinking)
 	})
 
 	t.Run("top_k in additional fields", func(t *testing.T) {
@@ -1884,4 +1940,192 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_MixedUserContentWithToolRes
 	assert.Equal(t, "tu_abc", *mixedMsg.Content[1].ToolResult.ToolUseID)
 	require.Len(t, mixedMsg.Content[1].ToolResult.Content, 1)
 	assert.Equal(t, "72°F and sunny", *mixedMsg.Content[1].ToolResult.Content[0].Text)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_CacheControl(t *testing.T) {
+	ephemeral := func() *anthropicschema.CacheControl {
+		return &anthropicschema.CacheControl{Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"}}
+	}
+
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 100,
+		System: &anthropicschema.SystemPrompt{
+			Texts: []anthropicschema.TextBlockParam{
+				{Type: "text", Text: "You are a helpful assistant", CacheControl: ephemeral()},
+			},
+		},
+		Tools: []anthropicschema.ToolUnion{
+			{
+				Tool: &anthropicschema.Tool{
+					Type:         "custom",
+					Name:         "get_weather",
+					Description:  "Get the weather",
+					InputSchema:  json.RawMessage(`{"type":"object"}`),
+					CacheControl: ephemeral(),
+				},
+			},
+		},
+		Messages: []anthropicschema.MessageParam{
+			{
+				Role: anthropicschema.MessageRoleUser,
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "cache this", CacheControl: ephemeral()}},
+					},
+				},
+			},
+			{
+				Role: anthropicschema.MessageRoleAssistant,
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "and this", CacheControl: ephemeral()}},
+					},
+				},
+			},
+			{
+				Role: anthropicschema.MessageRoleUser,
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{ToolResult: &anthropicschema.ToolResultBlockParam{
+							Type:         "tool_result",
+							ToolUseID:    "tu_abc",
+							Content:      &anthropicschema.ToolResultContent{Text: "72°F and sunny"},
+							CacheControl: ephemeral(),
+						}},
+					},
+				},
+			},
+		},
+	}
+
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	var bedrockReq awsbedrock.ConverseInput
+	require.NoError(t, json.Unmarshal(body, &bedrockReq))
+
+	// System: text block followed by its own cache point block.
+	require.Len(t, bedrockReq.System, 2)
+	require.NotNil(t, bedrockReq.System[0].Text)
+	require.Nil(t, bedrockReq.System[1].Text)
+	require.NotNil(t, bedrockReq.System[1].CachePoint)
+	assert.Equal(t, "default", bedrockReq.System[1].CachePoint.Type)
+
+	// Tools: tool spec followed by its own cache point element. Bedrock's Tool is a union, so the
+	// cache point element must not carry a toolSpec key at all.
+	require.Len(t, bedrockReq.ToolConfig.Tools, 2)
+	require.NotNil(t, bedrockReq.ToolConfig.Tools[0].ToolSpec)
+	require.Nil(t, bedrockReq.ToolConfig.Tools[0].CachePoint)
+	require.Nil(t, bedrockReq.ToolConfig.Tools[1].ToolSpec)
+	require.NotNil(t, bedrockReq.ToolConfig.Tools[1].CachePoint)
+	rawTool, err := json.Marshal(bedrockReq.ToolConfig.Tools[1])
+	require.NoError(t, err)
+	assert.NotContains(t, string(rawTool), "toolSpec")
+
+	// User text, assistant text and tool result each get their own trailing cache point block.
+	require.Len(t, bedrockReq.Messages, 3)
+	for i, msg := range bedrockReq.Messages {
+		require.Len(t, msg.Content, 2, "messages[%d] should have a content block and a cache point block", i)
+		require.NotNil(t, msg.Content[1].CachePoint, "messages[%d] is missing its cache point block", i)
+		assert.Equal(t, "default", msg.Content[1].CachePoint.Type)
+	}
+	require.NotNil(t, bedrockReq.Messages[0].Content[0].Text)
+	require.NotNil(t, bedrockReq.Messages[1].Content[0].Text)
+	require.NotNil(t, bedrockReq.Messages[2].Content[0].ToolResult)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_NoCacheControl(t *testing.T) {
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 100,
+		System: &anthropicschema.SystemPrompt{
+			Texts: []anthropicschema.TextBlockParam{{Type: "text", Text: "You are a helpful assistant"}},
+		},
+		Tools: []anthropicschema.ToolUnion{
+			{Tool: &anthropicschema.Tool{Type: "custom", Name: "get_weather", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+		},
+		Messages: []anthropicschema.MessageParam{
+			{
+				Role: anthropicschema.MessageRoleUser,
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "hello"}},
+					},
+				},
+			},
+		},
+	}
+
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+	assert.NotContains(t, string(body), "cachePoint")
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_CacheControlOnPromotedSystemMessage(t *testing.T) {
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 100,
+		Messages: []anthropicschema.MessageParam{
+			{
+				Role: "system",
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{Text: &anthropicschema.TextBlockParam{
+							Type:         "text",
+							Text:         "You are a helpful assistant",
+							CacheControl: &anthropicschema.CacheControl{Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"}},
+						}},
+					},
+				},
+			},
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}},
+		},
+	}
+
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	var bedrockReq awsbedrock.ConverseInput
+	require.NoError(t, json.Unmarshal(body, &bedrockReq))
+
+	require.Len(t, bedrockReq.System, 2)
+	require.NotNil(t, bedrockReq.System[0].Text)
+	assert.Equal(t, "You are a helpful assistant", *bedrockReq.System[0].Text)
+	require.NotNil(t, bedrockReq.System[1].CachePoint)
+	assert.Equal(t, "default", bedrockReq.System[1].CachePoint.Type)
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testing.T) {
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "anthropic.claude-3-sonnet-20240229-v1:0",
+		MaxTokens: 1024,
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}},
+		},
+	}
+	rawBody, _ := json.Marshal(req)
+	_, _, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	// A null element in the Converse content list must be skipped, not dereferenced.
+	respBody := []byte(`{"output":{"message":{"role":"assistant","content":[null,{"text":"Hello!"}]}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`)
+	var body []byte
+	var tokenUsage metrics.TokenUsage
+	require.NotPanics(t, func() {
+		_, body, tokenUsage, _, err = translator.ResponseBody(nil, bytes.NewReader(respBody), false, nil)
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(body), "Hello!")
+	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
 }

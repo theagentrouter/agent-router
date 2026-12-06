@@ -22,9 +22,11 @@ import (
 
 // The following are helper functions for creating an OpenAI ChatCompletionRequest from an Anthropic MessagesRequest
 
+const anthropicOutputFormatName = "structured_output"
+
 // buildOpenAIChatCompletionRequest converts an Anthropic MessagesRequest into an OpenAI ChatCompletionRequest.
 // It handles model override, system prompts, message conversion, tools, and tool choice.
-func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride) *openai.ChatCompletionRequest {
+func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride) (*openai.ChatCompletionRequest, error) {
 	model := cmp.Or(modelNameOverride, body.Model)
 	messages := anthropicMessagesToOpenAI(body)
 	tools := anthropicToolsToOpenAI(body.Tools)
@@ -58,7 +60,61 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 		req.Thinking = anthropicThinkingToOpenAI(body.Thinking)
 	}
 
-	return req
+	if body.OutputConfig != nil {
+		var err error
+		req.ReasoningEffort, err = anthropicEffortToOpenAI(body.OutputConfig.Effort)
+		if err != nil {
+			return nil, err
+		}
+		if body.OutputConfig.Format != nil {
+			if body.OutputConfig.Format.Type != "json_schema" {
+				return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, body.OutputConfig.Format.Type)
+			}
+			var schema map[string]any
+			if err = json.Unmarshal(body.OutputConfig.Format.Schema, &schema); err != nil {
+				return nil, fmt.Errorf("%w: output_config.format.schema must be a JSON object: %w", internalapi.ErrInvalidRequestBody, err)
+			}
+			if schema == nil {
+				return nil, fmt.Errorf("%w: output_config.format.schema is required", internalapi.ErrInvalidRequestBody)
+			}
+			// OpenAI strict mode requires every object property to be listed in
+			// "required", but Anthropic allows properties to be optional. Keep strict
+			// mode disabled so the schema can be forwarded without changing optional
+			// properties into required nullable properties.
+			req.ResponseFormat = &openai.ChatCompletionResponseFormatUnion{
+				OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+					Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
+					JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+						Name:   anthropicOutputFormatName,
+						Schema: body.OutputConfig.Format.Schema,
+					},
+				},
+			}
+		}
+	}
+
+	return req, nil
+}
+
+func anthropicEffortToOpenAI(effort anthropic.OutputConfigEffort) (openai.ReasoningEffort, error) {
+	switch effort {
+	case "":
+		return "", nil
+	case anthropic.OutputConfigEffortLow:
+		return openai.ReasoningEffortLow, nil
+	case anthropic.OutputConfigEffortMedium:
+		return openai.ReasoningEffortMedium, nil
+	case anthropic.OutputConfigEffortHigh:
+		return openai.ReasoningEffortHigh, nil
+	case anthropic.OutputConfigEffortXhigh:
+		return openai.ReasoningEffortXhigh, nil
+	case anthropic.OutputConfigEffortMax:
+		// "max" is not part of the OpenAI spec, but OpenAI-compatible servers such as
+		// vLLM accept it, so forward it and let the backend decide.
+		return openai.ReasoningEffortMax, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported output_config.effort %q (supported: low, medium, high, xhigh, max)", internalapi.ErrInvalidRequestBody, effort)
+	}
 }
 
 // anthropicThinkingToOpenAI converts an Anthropic Thinking config to OpenAI ThinkingUnion.
@@ -79,6 +135,10 @@ func anthropicThinkingToOpenAI(t *anthropic.Thinking) *openai.ThinkingUnion {
 	case t.Adaptive != nil:
 		return &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{
 			Type: "adaptive",
+		}}
+	case t.BetweenTools != nil:
+		return &openai.ThinkingUnion{OfBetweenTools: &openai.ThinkingBetweenTools{
+			Type: "between_tools",
 		}}
 	default:
 		return nil
@@ -372,10 +432,30 @@ func anthropicToolChoiceToOpenAI(tc anthropic.ToolChoice, hasTools bool) *openai
 
 // The following are helper functions that convert an OpenAI ChatCompletionResponse to an Anthropic MessagesRepsonse
 
+// splitPromptTokens splits OpenAI's prompt_tokens, which include the tokens
+// read from and written to a prompt cache, into the uncached part, the cache
+// read and the cache write, as Anthropic reports them. The three add up to
+// promptTokens. Counts that are negative are taken as 0, and counts that
+// together exceed the prompt are ignored.
+func splitPromptTokens(promptTokens int, details *openai.PromptTokensDetails) (uncached, cacheRead, cacheWrite int) {
+	if details != nil {
+		cacheRead, cacheWrite = max(details.CachedTokens, 0), max(details.CacheWriteTokensValue(), 0)
+		// One count at a time: the sum of two large counts could overflow
+		// and pass the check.
+		if cacheRead > promptTokens || cacheWrite > promptTokens-cacheRead {
+			cacheRead, cacheWrite = 0, 0
+		}
+	}
+	return promptTokens - cacheRead - cacheWrite, cacheRead, cacheWrite
+}
+
 // openAIResponseToAnthropic converts an OpenAI ChatCompletionResponse to an Anthropic MessagesResponse.
 func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string) *anthropic.MessagesResponse {
-	var content []anthropic.MessagesContentBlock
+	// Anthropic requires content to be an array, so start non-nil to marshal as [] rather than null
+	// when the response has no blocks (e.g. a refusal-only response with content null).
+	content := []anthropic.MessagesContentBlock{}
 	var stopReason *anthropic.StopReason
+	var stopDetails *anthropic.RefusalStopDetails
 
 	if len(resp.Choices) > 0 {
 		choice := &resp.Choices[0]
@@ -390,7 +470,6 @@ func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string
 				Text: &anthropic.TextBlock{Type: "text", Text: *msg.Content},
 			})
 		}
-
 		// Convert tool calls to tool_use content blocks.
 		for _, tc := range msg.ToolCalls {
 			var input map[string]any
@@ -417,22 +496,37 @@ func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string
 		}
 
 		sr := openAIFinishReasonToAnthropic(choice.FinishReason)
+		if msg.Refusal != nil && *msg.Refusal != "" {
+			sr = anthropic.StopReasonRefusal
+		}
+		if sr == anthropic.StopReasonRefusal {
+			stopDetails = &anthropic.RefusalStopDetails{
+				Type: anthropic.ConstantRefusalStopDetailsTypeRefusal("refusal"),
+			}
+			if msg.Refusal != nil && *msg.Refusal != "" {
+				stopDetails.Explanation = msg.Refusal
+			}
+		}
 		stopReason = &sr
 	}
 
+	uncached, cacheRead, cacheWrite := splitPromptTokens(resp.Usage.PromptTokens, resp.Usage.PromptTokensDetails)
 	usage := &anthropic.Usage{
-		InputTokens:  float64(resp.Usage.PromptTokens),
-		OutputTokens: float64(resp.Usage.CompletionTokens),
+		InputTokens:              float64(uncached),
+		CacheReadInputTokens:     float64(cacheRead),
+		CacheCreationInputTokens: float64(cacheWrite),
+		OutputTokens:             float64(resp.Usage.CompletionTokens),
 	}
 
 	return &anthropic.MessagesResponse{
-		ID:         resp.ID,
-		Type:       anthropic.ConstantMessagesResponseTypeMessages("message"),
-		Role:       anthropic.ConstantMessagesResponseRoleAssistant("assistant"),
-		Content:    content,
-		Model:      model,
-		StopReason: stopReason,
-		Usage:      usage,
+		ID:          resp.ID,
+		Type:        anthropic.ConstantMessagesResponseTypeMessages("message"),
+		Role:        anthropic.ConstantMessagesResponseRoleAssistant("assistant"),
+		Content:     content,
+		Model:       model,
+		StopReason:  stopReason,
+		StopDetails: stopDetails,
+		Usage:       usage,
 	}
 }
 
@@ -502,6 +596,10 @@ func openAIFinishReasonToAnthropic(reason openai.ChatCompletionChoicesFinishReas
 		return anthropic.StopReasonToolUse
 	case openai.ChatCompletionChoicesFinishReasonContentFilter:
 		return anthropic.StopReasonRefusal
+	case openai.ChatCompletionChoicesFinishReasonPauseTurn:
+		return anthropic.StopReasonPauseTurn
+	case openai.ChatCompletionChoicesFinishReasonContextWindowExceeded:
+		return anthropic.StopReasonModelContextWindowExceeded
 	default:
 		return anthropic.StopReasonEndTurn
 	}
@@ -625,41 +723,57 @@ type sseMessageDelta struct {
 }
 
 type sseMessageDeltaBody struct {
-	StopReason   string `json:"stop_reason"`
-	StopSequence any    `json:"stop_sequence"`
+	StopReason   string                        `json:"stop_reason"`
+	StopSequence any                           `json:"stop_sequence"`
+	StopDetails  *anthropic.RefusalStopDetails `json:"stop_details,omitempty"`
 }
 
 type sseOutputUsage struct {
-	InputTokens  int `json:"input_tokens"`
-	OutputTokens int `json:"output_tokens"`
+	InputTokens              int `json:"input_tokens"`
+	CacheReadInputTokens     int `json:"cache_read_input_tokens,omitempty"`
+	CacheCreationInputTokens int `json:"cache_creation_input_tokens,omitempty"`
+	OutputTokens             int `json:"output_tokens"`
 }
 
 type sseMessageStop struct {
 	Type string `json:"type"`
 }
 
+type anthropicStreamBlockType uint8
+
+const (
+	anthropicStreamBlockNone anthropicStreamBlockType = iota
+	anthropicStreamBlockText
+	anthropicStreamBlockThinking
+	anthropicStreamBlockTool
+)
+
 // openAIStreamToAnthropicState tracks the state for converting OpenAI SSE chunks to Anthropic SSE events.
 type openAIStreamToAnthropicState struct {
 	buffer           bytes.Buffer
 	messageStarted   bool // flag indicating emitted message_start
-	hasOpenBlock     bool // flag indicating emitted content_block_start but not content_block_stop
-	hasThinkingBlock bool // flag indicating the open block is a thinking block
+	openBlock        anthropicStreamBlockType
 	closingEmitted   bool // flag indicating emitted content_block_stop + message_delta + message_stop
 	messageID        string
 	model            string
 	stopReason       string // Anthropic stop_reason, mapped from OpenAI finish_reason
+	refusal          strings.Builder
 	inputTokens      int
+	cacheReadTokens  int
+	cacheWriteTokens int
 	outputTokens     int
 	tokenUsage       metrics.TokenUsage
 	blockIndex       int                       // current Anthropic content block index
 	activeTools      map[int64]*streamToolCall // keyed by OpenAI tool_call index
+	deferredDeltas   []*openai.ChatCompletionResponseChunkChoiceDelta
+	toolsStarted     bool
 	requestModel     string
 }
 
 type streamToolCall struct {
-	blockIdx int
-	id       string
-	name     string
+	id        string
+	name      string
+	arguments strings.Builder
 }
 
 // processBuffer processes the buffered OpenAI SSE data and emits Anthropic SSE events.
@@ -737,16 +851,20 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	// Usage-only chunk (emitted when stream_options.include_usage=true)
 	// One of the two ways to indicate stream end (other is endOfStream)
 	if len(chunk.Choices) == 0 && chunk.Usage != nil {
-		s.inputTokens = chunk.Usage.PromptTokens
+		// OpenAI's cached_tokens and cache_write_tokens are parts of
+		// prompt_tokens, while Anthropic counts cache_read_input_tokens and
+		// cache_creation_input_tokens next to input_tokens. Split the prompt
+		// so that the three add up to it and nothing is counted twice.
+		uncached, cacheRead, cacheWrite := splitPromptTokens(chunk.Usage.PromptTokens, chunk.Usage.PromptTokensDetails)
+		s.inputTokens = uncached
+		s.cacheReadTokens = cacheRead
+		s.cacheWriteTokens = cacheWrite
 		s.outputTokens = chunk.Usage.CompletionTokens
-		// OpenAI's cached_tokens/cache_creation_input_tokens are a breakdown within
-		// prompt_tokens, not additive like Anthropic's native cache fields, so we don't
-		// forward them here to avoid double-counting.
 		s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
-			int64(s.inputTokens),
+			int64(uncached),
 			int64(s.outputTokens),
-			ptr.To(int64(0)),
-			ptr.To(int64(0)),
+			ptr.To(int64(cacheRead)),
+			ptr.To(int64(cacheWrite)),
 		)
 		return s.emitClosingEvents(out)
 	}
@@ -767,45 +885,119 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	}
 
 	if delta != nil {
-		// Handle reasoning/thinking content (must come before text).
-		if delta.ReasoningContent != nil {
-			if err := s.handleReasoningDelta(delta.ReasoningContent, out); err != nil {
-				return err
-			}
+		// OpenAI emits structured-output refusal explanations separately from content.
+		// Preserve any content already emitted and include the explanation in the final
+		// Anthropic message_delta stop_details object.
+		if delta.Refusal != nil && *delta.Refusal != "" {
+			s.refusal.WriteString(*delta.Refusal)
+			s.stopReason = string(anthropic.StopReasonRefusal)
 		}
-
-		// Handle text content.
-		if delta.Content != nil && *delta.Content != "" {
-			// Close any open thinking block before starting a text block.
-			if s.hasThinkingBlock {
-				if err := s.closeThinkingBlock(out); err != nil {
-					return err
-				}
-			}
-			// Emit textblockstart if not started
-			if !s.hasOpenBlock {
-				if err := s.emitTextBlockStart(out); err != nil {
-					return err
-				}
-			}
-			if err := s.emitTextDelta(*delta.Content, out); err != nil {
-				return err
-			}
-		}
-
-		// Handle tool call deltas.
-		for i := range delta.ToolCalls {
-			if err := s.handleToolCallDelta(&delta.ToolCalls[i], out); err != nil {
-				return err
-			}
+		if s.toolsStarted || len(delta.ToolCalls) > 0 {
+			s.deferToolDelta(delta)
+		} else if err := s.handleDelta(delta, out); err != nil {
+			return err
 		}
 	}
 
 	// Store finish_reason for use in the closing events.
 	if choice.FinishReason != "" {
-		s.stopReason = string(openAIFinishReasonToAnthropic(choice.FinishReason))
+		if s.stopReason != string(anthropic.StopReasonRefusal) {
+			s.stopReason = string(openAIFinishReasonToAnthropic(choice.FinishReason))
+		}
+		return s.flushDeferredDeltas(out)
+	}
+	return nil
+}
+
+// deferToolDelta assembles each tool once, keeping later content in first-appearance order.
+// OpenAI can interleave arguments, but Anthropic consumers assemble JSON per block index.
+func (s *openAIStreamToAnthropicState) deferToolDelta(delta *openai.ChatCompletionResponseChunkChoiceDelta) {
+	s.toolsStarted = true
+	content := *delta
+	content.ToolCalls = nil
+	if content.Content != nil || content.ReasoningContent != nil || len(content.ThinkingBlocks) > 0 {
+		s.deferredDeltas = append(s.deferredDeltas, &content)
+	}
+	for _, tc := range delta.ToolCalls {
+		tool := s.activeTools[tc.Index]
+		if tool == nil {
+			tool = &streamToolCall{}
+			s.activeTools[tc.Index] = tool
+			s.deferredDeltas = append(s.deferredDeltas, &openai.ChatCompletionResponseChunkChoiceDelta{
+				ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{Index: tc.Index}},
+			})
+		}
+		if tc.ID != nil {
+			tool.id = *tc.ID
+		}
+		if tc.Function.Name != "" {
+			tool.name = tc.Function.Name
+		}
+		tool.arguments.WriteString(tc.Function.Arguments)
+	}
+}
+
+// flushDeferredDeltas emits one complete tool block per OpenAI tool index.
+func (s *openAIStreamToAnthropicState) flushDeferredDeltas(out *[]byte) error {
+	for _, delta := range s.deferredDeltas {
+		for i := range delta.ToolCalls {
+			tc := &delta.ToolCalls[i]
+			tool := s.activeTools[tc.Index]
+			tc.ID = ptr.To(tool.id)
+			tc.Function.Name = tool.name
+			tc.Function.Arguments = tool.arguments.String()
+		}
+		if err := s.handleDelta(delta, out); err != nil {
+			return err
+		}
+	}
+	s.deferredDeltas = nil
+	return nil
+}
+
+// handleDelta emits reasoning, text and tool content in an OpenAI delta.
+func (s *openAIStreamToAnthropicState) handleDelta(delta *openai.ChatCompletionResponseChunkChoiceDelta, out *[]byte) error {
+	// Handle reasoning/thinking content (must come before text).
+	if delta.ReasoningContent != nil {
+		if err := s.handleReasoningDelta(delta.ReasoningContent, out); err != nil {
+			return err
+		}
+	}
+	// Signatures ride on thinking_blocks (reasoning_content is a plain string).
+	for i := range delta.ThinkingBlocks {
+		tb := &delta.ThinkingBlocks[i]
+		if err := s.handleReasoningDelta(&openai.StreamReasoningContent{
+			Text: tb.Thinking, Signature: tb.Signature,
+		}, out); err != nil {
+			return err
+		}
 	}
 
+	// Handle text content.
+	if delta.Content != nil && *delta.Content != "" {
+		// Close any open non-text block before starting a text block.
+		if s.openBlock != anthropicStreamBlockText {
+			if err := s.closeOpenBlock(out); err != nil {
+				return err
+			}
+		}
+		// Emit textblockstart if not started
+		if s.openBlock == anthropicStreamBlockNone {
+			if err := s.emitTextBlockStart(out); err != nil {
+				return err
+			}
+		}
+		if err := s.emitTextDelta(*delta.Content, out); err != nil {
+			return err
+		}
+	}
+
+	// Handle tool call deltas.
+	for i := range delta.ToolCalls {
+		if err := s.handleToolCallDelta(&delta.ToolCalls[i], out); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -836,7 +1028,7 @@ func (s *openAIStreamToAnthropicState) emitMessageStart(out *[]byte) error {
 
 // emitTextBlockStart emits a content_block_start SSE event for a text content block.
 func (s *openAIStreamToAnthropicState) emitTextBlockStart(out *[]byte) error {
-	s.hasOpenBlock = true
+	s.openBlock = anthropicStreamBlockText
 	payload := sseContentBlockStartText{
 		Type:         "content_block_start",
 		Index:        s.blockIndex,
@@ -877,15 +1069,13 @@ func (s *openAIStreamToAnthropicState) handleReasoningDelta(rc *openai.StreamRea
 	}
 	// Close any open non-thinking block (e.g., text) before starting a thinking block.
 	// This handles the unlikely case where reasoning arrives after text content.
-	if !s.hasThinkingBlock && s.hasOpenBlock {
-		if err := s.emitContentBlockStop(out); err != nil {
+	if s.openBlock != anthropicStreamBlockThinking {
+		if err := s.closeOpenBlock(out); err != nil {
 			return err
 		}
-		s.hasOpenBlock = false
-		s.blockIndex++
 	}
 	// Ensure the thinking block is open before emitting any delta.
-	if !s.hasThinkingBlock {
+	if s.openBlock == anthropicStreamBlockNone {
 		if err := s.emitThinkingBlockStart(out); err != nil {
 			return err
 		}
@@ -907,8 +1097,7 @@ func (s *openAIStreamToAnthropicState) handleReasoningDelta(rc *openai.StreamRea
 
 // emitThinkingBlockStart emits a content_block_start SSE event for a thinking content block.
 func (s *openAIStreamToAnthropicState) emitThinkingBlockStart(out *[]byte) error {
-	s.hasOpenBlock = true
-	s.hasThinkingBlock = true
+	s.openBlock = anthropicStreamBlockThinking
 	payload := sseContentBlockStartThinking{
 		Type:         "content_block_start",
 		Index:        s.blockIndex,
@@ -952,65 +1141,49 @@ func (s *openAIStreamToAnthropicState) emitSignatureDelta(signature string, out 
 	return nil
 }
 
-// closeThinkingBlock closes an open thinking block by emitting content_block_stop and advancing the block index.
-func (s *openAIStreamToAnthropicState) closeThinkingBlock(out *[]byte) error {
+// closeOpenBlock emits content_block_stop and advances the block index.
+// It is a no-op when no block is open.
+func (s *openAIStreamToAnthropicState) closeOpenBlock(out *[]byte) error {
+	if s.openBlock == anthropicStreamBlockNone {
+		return nil
+	}
 	if err := s.emitContentBlockStop(out); err != nil {
 		return err
 	}
-	s.hasOpenBlock = false
-	s.hasThinkingBlock = false
+	s.openBlock = anthropicStreamBlockNone
 	s.blockIndex++
 	return nil
 }
 
-// handleToolCallDelta handles an OpenAI tool call delta and emits Anthropic tool_use content block events.
+// handleToolCallDelta emits a single Anthropic tool_use block with assembled arguments.
 func (s *openAIStreamToAnthropicState) handleToolCallDelta(tc *openai.ChatCompletionChunkChoiceDeltaToolCall, out *[]byte) error {
-	tool, exists := s.activeTools[tc.Index]
-	if !exists {
-		// New tool call: close any open block (e.g., text or thinking block) and open a new tool_use block.
-		if s.hasOpenBlock {
-			if err := s.emitContentBlockStop(out); err != nil {
-				return err
-			}
-			s.hasThinkingBlock = false
-			s.blockIndex++
-		}
-
-		id := ""
-		if tc.ID != nil {
-			id = *tc.ID
-		}
-		tool = &streamToolCall{
-			blockIdx: s.blockIndex,
-			id:       id,
-			name:     tc.Function.Name,
-		}
-		s.activeTools[tc.Index] = tool
-		s.hasOpenBlock = true
-
-		// Emit content_block_start for the new tool_use block.
-		payload := sseContentBlockStartTool{
-			Type:  "content_block_start",
-			Index: tool.blockIdx,
-			ContentBlock: sseToolBlock{
-				Type:  "tool_use",
-				ID:    id,
-				Name:  tc.Function.Name,
-				Input: map[string]any{},
-			},
-		}
-		data, err := json.Marshal(payload)
-		if err != nil {
-			return fmt.Errorf("failed to marshal tool content_block_start: %w", err)
-		}
-		appendAnthropicSSEEvent(out, "content_block_start", data)
+	if err := s.closeOpenBlock(out); err != nil {
+		return err
 	}
+	s.openBlock = anthropicStreamBlockTool
+
+	// Emit content_block_start for the new tool_use block.
+	payload := sseContentBlockStartTool{
+		Type:  "content_block_start",
+		Index: s.blockIndex,
+		ContentBlock: sseToolBlock{
+			Type:  "tool_use",
+			ID:    ptr.Deref(tc.ID, ""),
+			Name:  tc.Function.Name,
+			Input: map[string]any{},
+		},
+	}
+	data, err := json.Marshal(payload)
+	if err != nil {
+		return fmt.Errorf("failed to marshal tool content_block_start: %w", err)
+	}
+	appendAnthropicSSEEvent(out, "content_block_start", data)
 
 	// Emit input_json_delta for accumulated tool arguments.
 	if tc.Function.Arguments != "" {
 		payload := sseContentBlockDeltaTool{
 			Type:  "content_block_delta",
-			Index: tool.blockIdx,
+			Index: s.blockIndex,
 			Delta: sseInputJSONDelta{Type: "input_json_delta", PartialJSON: tc.Function.Arguments},
 		}
 		data, err := json.Marshal(payload)
@@ -1041,26 +1214,37 @@ func (s *openAIStreamToAnthropicState) emitClosingEvents(out *[]byte) error {
 	}
 	s.closingEmitted = true
 
-	// Close the currently open content block.
-	if s.hasOpenBlock {
-		if err := s.emitContentBlockStop(out); err != nil {
-			return err
-		}
-		s.hasOpenBlock = false
+	if err := s.flushDeferredDeltas(out); err != nil {
+		return err
+	}
+	if err := s.closeOpenBlock(out); err != nil {
+		return err
 	}
 
 	stopReason := s.stopReason
 	if stopReason == "" {
 		stopReason = string(anthropic.StopReasonEndTurn)
 	}
+	var stopDetails *anthropic.RefusalStopDetails
+	if stopReason == string(anthropic.StopReasonRefusal) {
+		stopDetails = &anthropic.RefusalStopDetails{
+			Type: anthropic.ConstantRefusalStopDetailsTypeRefusal("refusal"),
+		}
+		if s.refusal.Len() > 0 {
+			explanation := s.refusal.String()
+			stopDetails.Explanation = &explanation
+		}
+	}
 
 	// Backfill input_tokens here (not message_start): OpenAI doesn't report it until now.
 	msgDeltaPayload := sseMessageDelta{
 		Type:  "message_delta",
-		Delta: sseMessageDeltaBody{StopReason: stopReason, StopSequence: nil},
+		Delta: sseMessageDeltaBody{StopReason: stopReason, StopSequence: nil, StopDetails: stopDetails},
 		Usage: sseOutputUsage{
-			InputTokens:  s.inputTokens,
-			OutputTokens: s.outputTokens,
+			InputTokens:              s.inputTokens,
+			CacheReadInputTokens:     s.cacheReadTokens,
+			CacheCreationInputTokens: s.cacheWriteTokens,
+			OutputTokens:             s.outputTokens,
 		},
 	}
 	data, err := json.Marshal(msgDeltaPayload)

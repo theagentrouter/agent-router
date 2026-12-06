@@ -149,7 +149,6 @@ spec:
   apiKey:
     secretRef:
       name: translation-testupstream-cool-model-backend-api-key
-      namespace: default
 ---
 apiVersion: v1
 kind: Secret
@@ -292,3 +291,35 @@ spec:
         - path:
             type: PathPrefix
             value: /non-llm-route
+---
+# A route AI Gateway does not own, on the testupstream Backend that the AI routes above also use.
+# With Envoy Gateway MergeBackends, it shares their merged cluster and so its upstream filters, which
+# must pass its requests through unchanged. It has a path of its own, so that a request only succeeds
+# through it, and rewrites it to the /non-llm-route that testupstream answers.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: non-llm-route-on-backend
+  namespace: default
+spec:
+  parentRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: translation-testupstream
+      namespace: default
+  rules:
+    - backendRefs:
+        # No port, like the backendRefs AI Gateway generates, so that Envoy Gateway merges them.
+        - name: testupstream
+          kind: Backend
+          group: gateway.envoyproxy.io
+      matches:
+        - path:
+            type: PathPrefix
+            value: /non-llm-route-on-backend
+      filters:
+        - type: URLRewrite
+          urlRewrite:
+            path:
+              type: ReplacePrefixMatch
+              replacePrefixMatch: /non-llm-route

@@ -7,10 +7,13 @@ package dataplane
 
 import (
 	"cmp"
+	"context"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"regexp"
 	"strconv"
 	"strings"
@@ -19,6 +22,7 @@ import (
 
 	openaigo "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"sigs.k8s.io/yaml"
 
@@ -26,6 +30,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/version"
+	"github.com/envoyproxy/ai-gateway/tests/internal/dataplaneenv"
 	"github.com/envoyproxy/ai-gateway/tests/internal/testupstreamlib"
 )
 
@@ -62,6 +67,8 @@ func TestWithTestUpstream(t *testing.T) {
 			testUpstreamOpenAIBackend,
 			testUpstreamModelNameOverride,
 			testUpstreamAAWSBackend,
+			testUpstreamDynMdCredBackend,
+			testUpstreamAWSDynMdCredBackend,
 			testUpstreamAzureBackend,
 			testUpstreamGCPVertexAIBackend,
 			testUpstreamGCPAnthropicAIBackend,
@@ -206,12 +213,11 @@ func TestWithTestUpstream(t *testing.T) {
 			path:            "/v1/chat/completions",
 			method:          http.MethodPost,
 			requestBody:     `{"model":"claude-3-sonnet","messages":[{"role":"user","content":"Hello"}]}`,
-			expRequestBody:  `{"max_tokens":0,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"anthropic_version":"vertex-2023-10-16"}`,
+			expRequestBody:  `{"max_tokens":4096,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"anthropic_version":"vertex-2023-10-16"}`,
 			expPath:         "/v1/projects/gcp-project-name/locations/gcp-region/publishers/anthropic/models/claude-3-sonnet:rawPredict",
-			responseStatus:  strconv.Itoa(http.StatusBadRequest),
-			responseBody:    `{"error":{"type":"invalid_request_error","message":"max_tokens: Value must be greater than or equal to 1"}}`,
-			expStatus:       http.StatusBadRequest,
-			expResponseBody: `{"type":"error","error":{"type":"invalid_request_error","code":"400","message":"max_tokens: Value must be greater than or equal to 1"}}`,
+			responseBody:    `{"id":"msg_123","type":"message","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello!"}],"usage":{"input_tokens":10,"output_tokens":3}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"Hello!","role":"assistant"}}],"created":123,"id":"msg_123","model":"claude-3-sonnet","object":"chat.completion","usage":{"completion_tokens":3,"completion_tokens_details":{},"prompt_tokens":10,"total_tokens":13,"prompt_tokens_details":{}}}`,
 		},
 		{
 			name:            "aws-anthropic - /v1/chat/completions - missing max_tokens",
@@ -219,13 +225,11 @@ func TestWithTestUpstream(t *testing.T) {
 			path:            "/v1/chat/completions",
 			method:          http.MethodPost,
 			requestBody:     `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","messages":[{"role":"user","content":"Hello"}]}`,
-			expRequestBody:  `{"max_tokens":0,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"anthropic_version":"bedrock-2023-05-31"}`,
+			expRequestBody:  `{"max_tokens":4096,"messages":[{"content":[{"text":"Hello","type":"text"}],"role":"user"}],"anthropic_version":"bedrock-2023-05-31"}`,
 			expPath:         "/model/anthropic.claude-3-sonnet-20240229-v1:0/invoke",
-			responseHeaders: "x-amzn-errortype:invalid_request_error",
-			responseStatus:  strconv.Itoa(http.StatusBadRequest),
-			responseBody:    `{"message":"max_tokens: Value must be greater than or equal to 1"}`,
-			expStatus:       http.StatusBadRequest,
-			expResponseBody: `{"type":"error","error":{"type":"invalid_request_error","code":"400","message":"max_tokens: Value must be greater than or equal to 1"}}`,
+			responseBody:    `{"id":"msg_123","type":"message","role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Hello!"}],"usage":{"input_tokens":10,"output_tokens":3}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"Hello!","role":"assistant"}}],"created":123,"id":"msg_123","model":"anthropic.claude-3-sonnet-20240229-v1:0","object":"chat.completion","usage":{"completion_tokens":3,"completion_tokens_details":{},"prompt_tokens":10,"total_tokens":13,"prompt_tokens_details":{}}}`,
 		},
 		{
 			name:            "aws system role - /v1/chat/completions",
@@ -255,6 +259,91 @@ func TestWithTestUpstream(t *testing.T) {
 			expResponseBody:           `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"response","role":"assistant"}}],"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","created":123,"model":"something","object":"chat.completion","usage":{"completion_tokens":20,"prompt_tokens":10,"total_tokens":30}}`,
 			requestHeaders:            map[string]string{"x-ai-eg-upstream-host": "attacker.example.com"},
 			nonExpectedRequestHeaders: []string{"x-ai-eg-upstream-host"},
+		},
+		{
+			// A trusted filter injects a per-request credential. The upstream must see a signature
+			// carrying that session token and none of the credential headers. Only Envoy can prove
+			// the second half: dropping them from the extproc's local map leaves them on the wire.
+			name:            "aws-bedrock - per-request credential signs and is stripped before upstream",
+			backend:         "aws-bedrock",
+			path:            "/v1/chat/completions",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}]}`,
+			expPath:         "/model/something/converse",
+			responseBody:    `{"output":{"message":{"content":[{"text":"response"},{"text":"from"},{"text":"assistant"}],"role":"assistant"}},"stopReason":null,"usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`,
+			expRequestBody:  `{"inferenceConfig":{},"messages":[],"system":[{"text":"You are a chatbot."}]}`,
+			expStatus:       http.StatusOK,
+			responseHeaders: "x-amzn-requestid:2bc5b090-a26c-4007-9467-ce5adc4ffa1d",
+			expResponseBody: `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"response","role":"assistant"}}],"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","created":123,"model":"something","object":"chat.completion","usage":{"completion_tokens":20,"prompt_tokens":10,"total_tokens":30}}`,
+			requestHeaders: map[string]string{
+				"x-aigw-aws-access-key-id":     "ASIAPERREQUEST",
+				"x-aigw-aws-secret-access-key": "per-request-secret",
+				"x-aigw-aws-session-token":     fakeAWSPerRequestSessionToken,
+			},
+			// The static fallback has no session token, so this can only be the per-request one.
+			expRequestHeaders:         map[string]string{"X-Amz-Security-Token": fakeAWSPerRequestSessionToken},
+			nonExpectedRequestHeaders: awsCredentialOverrideHeaders,
+		},
+		{
+			// A downstream filter turns x-test-dynmd-api-key into dynamic metadata, which must
+			// reach the upstream. Only a real Envoy proves the forwarding_namespaces link.
+			name:                      "openai - per-request credential from dynamic metadata",
+			backend:                   "dynmd-cred",
+			path:                      "/v1/chat/completions",
+			method:                    http.MethodPost,
+			requestBody:               `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}]}`,
+			expPath:                   "/v1/chat/completions",
+			responseBody:              `{"choices":[{"message":{"content":"This is a test."}}]}`,
+			expStatus:                 http.StatusOK,
+			expResponseBody:           `{"choices":[{"message":{"content":"This is a test."}}]}`,
+			requestHeaders:            map[string]string{"x-test-dynmd-api-key": "metadata-sourced-key"},
+			expRequestHeaders:         map[string]string{"Authorization": "Bearer metadata-sourced-key"},
+			nonExpectedRequestHeaders: []string{"x-test-dynmd-api-key"},
+		},
+		{
+			// Without the header the namespace is empty, so the static credential is used.
+			name:              "openai - absent dynamic metadata falls back to the configured credential",
+			backend:           "dynmd-cred",
+			path:              "/v1/chat/completions",
+			method:            http.MethodPost,
+			requestBody:       `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}]}`,
+			expPath:           "/v1/chat/completions",
+			responseBody:      `{"choices":[{"message":{"content":"This is a test."}}]}`,
+			expStatus:         http.StatusOK,
+			expResponseBody:   `{"choices":[{"message":{"content":"This is a test."}}]}`,
+			expRequestHeaders: map[string]string{"Authorization": "Bearer dummy-configured-key"},
+		},
+		{
+			// The credential arrives as one struct value. The static fallback has no session
+			// token, so X-Amz-Security-Token can only come from the forwarded metadata.
+			name:              "aws-bedrock - struct credential from dynamic metadata signs the request",
+			backend:           "aws-dynmd-cred",
+			path:              "/v1/chat/completions",
+			method:            http.MethodPost,
+			requestBody:       `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}]}`,
+			expPath:           "/model/something/converse",
+			responseBody:      `{"output":{"message":{"content":[{"text":"response"},{"text":"from"},{"text":"assistant"}],"role":"assistant"}},"stopReason":null,"usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`,
+			expRequestBody:    `{"inferenceConfig":{},"messages":[],"system":[{"text":"You are a chatbot."}]}`,
+			expStatus:         http.StatusOK,
+			responseHeaders:   "x-amzn-requestid:2bc5b090-a26c-4007-9467-ce5adc4ffa1d",
+			expResponseBody:   `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"response","role":"assistant"}}],"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","created":123,"model":"something","object":"chat.completion","usage":{"completion_tokens":20,"prompt_tokens":10,"total_tokens":30}}`,
+			expRequestHeaders: map[string]string{"X-Amz-Security-Token": fakeAWSMetadataSessionToken},
+		},
+		{
+			// Falls back to the configured credential file, which has no session token, so no
+			// X-Amz-Security-Token reaches the upstream.
+			name:                      "aws-bedrock - no per-request credential falls back to the configured one",
+			backend:                   "aws-bedrock",
+			path:                      "/v1/chat/completions",
+			method:                    http.MethodPost,
+			requestBody:               `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}]}`,
+			expPath:                   "/model/something/converse",
+			responseBody:              `{"output":{"message":{"content":[{"text":"response"},{"text":"from"},{"text":"assistant"}],"role":"assistant"}},"stopReason":null,"usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`,
+			expRequestBody:            `{"inferenceConfig":{},"messages":[],"system":[{"text":"You are a chatbot."}]}`,
+			expStatus:                 http.StatusOK,
+			responseHeaders:           "x-amzn-requestid:2bc5b090-a26c-4007-9467-ce5adc4ffa1d",
+			expResponseBody:           `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"response","role":"assistant"}}],"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","created":123,"model":"something","object":"chat.completion","usage":{"completion_tokens":20,"prompt_tokens":10,"total_tokens":30}}`,
+			nonExpectedRequestHeaders: []string{"X-Amz-Security-Token"},
 		},
 		{
 			name:            "openai - /v1/chat/completions",
@@ -332,42 +421,42 @@ func TestWithTestUpstream(t *testing.T) {
 			backend:           "gcp-vertexai",
 			path:              "/v1/chat/completions",
 			method:            http.MethodPost,
-			requestBody:       `{"model":"gemini-1.5-pro","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
+			requestBody:       `{"model":"gemini-3.5-flash","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
 			expRequestBody:    `{"contents":null,"tools":null,"generationConfig":{},"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]}}`,
-			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-1.5-pro:generateContent",
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-3.5-flash:generateContent",
 			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
 			responseStatus:    strconv.Itoa(http.StatusOK),
 			responseBody:      `{"candidates":[{"content":{"parts":[{"text":"This is a test response from Gemini."}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":10,"totalTokenCount":35,"cachedContentTokenCount":10,"thoughtsTokenCount":10}}`,
 			expStatus:         http.StatusOK,
-			expResponseBody:   `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"This is a test response from Gemini.","role":"assistant"}}],"model":"gemini-1.5-pro","object":"chat.completion","usage":{"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":10},"prompt_tokens":15,"prompt_tokens_details":{"cached_tokens":10},"total_tokens":35}}`,
+			expResponseBody:   `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"This is a test response from Gemini.","role":"assistant"}}],"model":"gemini-3.5-flash","object":"chat.completion","usage":{"completion_tokens":20,"completion_tokens_details":{"reasoning_tokens":10},"prompt_tokens":15,"prompt_tokens_details":{"cached_tokens":10},"total_tokens":35}}`,
 		},
 		{
 			name:              "gcp-vertexai - /v1/chat/completions",
 			backend:           "gcp-vertexai",
 			path:              "/v1/chat/completions",
 			method:            http.MethodPost,
-			requestBody:       `{"model":"gemini-1.5-pro","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
+			requestBody:       `{"model":"gemini-3.5-flash","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
 			expRequestBody:    `{"contents":null,"tools":null,"generationConfig":{},"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]}}`,
-			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-1.5-pro:generateContent",
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-3.5-flash:generateContent",
 			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
 			responseStatus:    strconv.Itoa(http.StatusOK),
 			responseBody:      `{"candidates":[{"content":{"parts":[{"text":"This is a test response from Gemini."}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":15,"candidatesTokenCount":10,"totalTokenCount":25}}`,
 			expStatus:         http.StatusOK,
-			expResponseBody:   `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"This is a test response from Gemini.","role":"assistant"}}],"model":"gemini-1.5-pro","object":"chat.completion","usage":{"completion_tokens":10,"completion_tokens_details":{},"prompt_tokens":15,"total_tokens":25,"prompt_tokens_details":{}}}`,
+			expResponseBody:   `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"This is a test response from Gemini.","role":"assistant"}}],"model":"gemini-3.5-flash","object":"chat.completion","usage":{"completion_tokens":10,"completion_tokens_details":{},"prompt_tokens":15,"total_tokens":25,"prompt_tokens_details":{}}}`,
 		},
 		{
 			name:              "gcp-vertexai - /v1/chat/completions - tool use",
 			backend:           "gcp-vertexai",
 			path:              "/v1/chat/completions",
 			method:            http.MethodPost,
-			requestBody:       `{"model":"gemini-1.5-pro","messages":[{"role":"user","content":"tell me the delivery date for order 123"}],"tools":[{"type":"function","function":{"name":"get_delivery_date","description":"Get the delivery date for a customer's order. Call this whenever you need to know the delivery date, for example when a customer asks 'Where is my package'","parameters":{"type":"object","properties":{"order_id":{"type":"string","description":"The customer's order ID."}},"required":["order_id"]}}}]}`,
-			expRequestBody:    `{"contents":[{"parts":[{"text":"tell me the delivery date for order 123"}],"role":"user"}],"tools":[{"functionDeclarations":[{"description":"Get the delivery date for a customer's order. Call this whenever you need to know the delivery date, for example when a customer asks 'Where is my package'","name":"get_delivery_date","parameters":{"properties":{"order_id":{"description":"The customer's order ID.","type":"string"}},"required":["order_id"],"type":"object"}}]}],"generationConfig":{}}`,
-			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-1.5-pro:generateContent",
+			requestBody:       `{"model":"gemini-3.5-flash","messages":[{"role":"user","content":"tell me the delivery date for order 123"}],"tools":[{"type":"function","function":{"name":"get_delivery_date","description":"Get the delivery date for a customer's order. Call this whenever you need to know the delivery date, for example when a customer asks 'Where is my package'","parameters":{"type":"object","properties":{"order_id":{"type":"string","description":"The customer's order ID."}},"required":["order_id"]}}}]}`,
+			expRequestBody:    `{"contents":[{"parts":[{"text":"tell me the delivery date for order 123"}],"role":"user"}],"tools":[{"functionDeclarations":[{"description":"Get the delivery date for a customer's order. Call this whenever you need to know the delivery date, for example when a customer asks 'Where is my package'","name":"get_delivery_date","parametersJsonSchema":{"type":"object","properties":{"order_id":{"description":"The customer's order ID.","type":"string"}},"required":["order_id"]}}]}],"generationConfig":{}}`,
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-3.5-flash:generateContent",
 			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
 			responseStatus:    strconv.Itoa(http.StatusOK),
-			responseBody:      `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_delivery_date","args":{"order_id":"123"}}}]},"finishReason":"STOP","avgLogprobs":0.000001220789272338152}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":11,"totalTokenCount":61,"trafficType":"ON_DEMAND","promptTokensDetails":[{"modality":"TEXT","tokenCount":50}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":11}]},"modelVersion":"gemini-2.0-flash-001","createTime":"2025-07-11T22:15:44.956335Z","responseId":"EI5xaK-vOtqJm22IPmuCR14AI"}`,
+			responseBody:      `{"candidates":[{"content":{"role":"model","parts":[{"functionCall":{"name":"get_delivery_date","args":{"order_id":"123"}}}]},"finishReason":"STOP","avgLogprobs":0.000001220789272338152}],"usageMetadata":{"promptTokenCount":50,"candidatesTokenCount":11,"totalTokenCount":61,"trafficType":"ON_DEMAND","promptTokensDetails":[{"modality":"TEXT","tokenCount":50}],"candidatesTokensDetails":[{"modality":"TEXT","tokenCount":11}]},"modelVersion":"gemini-3.5-flash-001","createTime":"2025-07-11T22:15:44.956335Z","responseId":"EI5xaK-vOtqJm22IPmuCR14AI"}`,
 			expStatus:         http.StatusOK,
-			expResponseBody:   `{"choices":[{"finish_reason":"tool_calls","index":0,"message":{"role":"assistant","tool_calls":[{"id":"703482f8-2e5b-4dcc-a872-d74bd66c3866","function":{"arguments":"{\"order_id\":\"123\"}","name":"get_delivery_date"},"type":"function"}]}}],"created":123, "id":"EI5xaK-vOtqJm22IPmuCR14AI","model":"gemini-2.0-flash-001","object":"chat.completion","usage":{"completion_tokens":11,"completion_tokens_details":{},"prompt_tokens":50,"total_tokens":61,"prompt_tokens_details":{}}}`,
+			expResponseBody:   `{"choices":[{"finish_reason":"tool_calls","index":0,"message":{"role":"assistant","tool_calls":[{"id":"703482f8-2e5b-4dcc-a872-d74bd66c3866","function":{"arguments":"{\"order_id\":\"123\"}","name":"get_delivery_date"},"type":"function"}]}}],"created":123, "id":"EI5xaK-vOtqJm22IPmuCR14AI","model":"gemini-3.5-flash-001","object":"chat.completion","usage":{"completion_tokens":11,"completion_tokens_details":{},"prompt_tokens":50,"total_tokens":61,"prompt_tokens_details":{}}}`,
 		},
 		{
 			name:              "gcp-anthropicai - /v1/chat/completions",
@@ -449,21 +538,21 @@ func TestWithTestUpstream(t *testing.T) {
 			expStatus: http.StatusOK,
 			expResponseBody: `data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"Don","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"Don"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"'t worry,  I'm here to help. It","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"'t worry,  I'm here to help. It"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":" seems like you're testing my ability to respond appropriately","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":" seems like you're testing my ability to respond appropriately"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": \"17\"}","name":""},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": \"17\"}","name":""},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":1,"id":"tooluse_stream2","function":{"arguments":"","name":"sine"},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"tooluse_stream2","function":{"arguments":"","name":"sine"},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":1,"id":null,"function":{"arguments":"{\"x\": \"17\"}","name":""},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":null,"function":{"arguments":"{\"x\": \"17\"}","name":""},"type":"function"}]}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls"}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
 data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[],"created":123,"model":"something","object":"chat.completion.chunk","usage":{"prompt_tokens":41,"completion_tokens":36,"total_tokens":77}}
 
@@ -492,11 +581,11 @@ data: [DONE]
 			responseHeaders: "x-amzn-requestid:2bc5b090-a26c-4007-9467-ce5adc4ffa1d",
 			expResponseBody: `data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":{"text":"First, I'll start by acknowledging the user..."}}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"reasoning_content":"First, I'll start by acknowledging the user..."}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"Hello!","role":"assistant"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"Hello!"}}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
-data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"stop"}],"created":123,"model":"something","object":"chat.completion.chunk"}
+data: {"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","choices":[{"index":0,"delta":{"content":""},"finish_reason":"stop"}],"created":123,"model":"something","object":"chat.completion.chunk"}
 
 data: [DONE]
 `,
@@ -529,9 +618,9 @@ data: [DONE]
 			path:              "/v1/chat/completions",
 			responseType:      "sse",
 			method:            http.MethodPost,
-			requestBody:       `{"model":"gemini-1.5-pro","messages":[{"role":"system","content":"You are a helpful assistant."}], "stream": true}`,
+			requestBody:       `{"model":"gemini-3.5-flash","messages":[{"role":"system","content":"You are a helpful assistant."}], "stream": true}`,
 			expRequestBody:    `{"contents":null,"tools":null,"generationConfig":{},"systemInstruction":{"parts":[{"text":"You are a helpful assistant."}]}}`,
-			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-1.5-pro:streamGenerateContent",
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-3.5-flash:streamGenerateContent",
 			expRawQuery:       "alt=sse",
 			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
 			responseStatus:    strconv.Itoa(http.StatusOK),
@@ -543,21 +632,21 @@ data: [DONE]
 {"responseId":"msg_123","createTime":"2024-11-15T09:00:00Z","candidates":[{"content":{"parts":[{"text":" today"}],"role":"model"}}]}
 {"responseId":"msg_123","createTime":"2024-11-15T09:00:00Z","candidates":[{"content":{"parts":[{"text":"?"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":10,"candidatesTokenCount":7,"totalTokenCount":17}}`,
 			expStatus: http.StatusOK,
-			expResponseBody: `data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"Hello","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+			expResponseBody: `data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"Hello","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"! How","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"! How","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" can I","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" can I","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" help","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" help","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" you","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" you","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" today","role":"assistant"}}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":" today","role":"assistant"}}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"?","role":"assistant"},"finish_reason":"stop"}],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk"}
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"?","role":"assistant"},"finish_reason":"stop"}],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk"}
 
-data: {"id":"msg_123","choices":[],"created":123,"model":"gemini-1.5-pro","object":"chat.completion.chunk","usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"completion_tokens_details":{},"prompt_tokens_details":{}}}
+data: {"id":"msg_123","choices":[],"created":123,"model":"gemini-3.5-flash","object":"chat.completion.chunk","usage":{"prompt_tokens":10,"completion_tokens":7,"total_tokens":17,"completion_tokens_details":{},"prompt_tokens_details":{}}}
 
 data: [DONE]
 `,
@@ -672,6 +761,63 @@ data: [DONE]
 `,
 		},
 		{
+			// Extended thinking must stream as reasoning_content and thinking_blocks,
+			// never as content (issue #3135).
+			name:              "gcp-anthropicai - /v1/chat/completions - streaming with extended thinking",
+			backend:           "gcp-anthropicai",
+			path:              "/v1/chat/completions",
+			method:            http.MethodPost,
+			responseType:      "sse",
+			requestBody:       `{"model":"claude-3-sonnet","max_completion_tokens":20000,"thinking":{"type":"enabled","budget_tokens":16000},"messages":[{"role":"user","content":"What is 27 * 453? Reply with the number only."}],"stream":true}`,
+			expPath:           "/v1/projects/gcp-project-name/locations/gcp-region/publishers/anthropic/models/claude-3-sonnet:streamRawPredict",
+			expRequestHeaders: map[string]string{"Authorization": "Bearer " + fakeGCPAuthToken},
+			responseStatus:    strconv.Itoa(http.StatusOK),
+			responseBody: `event: message_start
+data: {"type": "message_start", "message": {"id": "msg_123", "usage": {"input_tokens": 20, "output_tokens": 1}}}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "27 * 453 = 12231"}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": "c2ln"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 0}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "12231"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 1}
+
+event: message_delta
+data: {"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 30}}
+
+event: message_stop
+data: {"type": "message_stop"}
+`,
+			expStatus: http.StatusOK,
+			expResponseBody: `data: {"id":"msg_123","choices":[{"index":0,"delta":{"role":"assistant","reasoning_content":"27 * 453 = 12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","signature":"c2ln"}]}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{"content":"12231"}}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk"}
+
+data: {"id":"msg_123","choices":[],"created":123,"model":"claude-3-sonnet","object":"chat.completion.chunk","usage":{"prompt_tokens":20,"completion_tokens":30,"total_tokens":50,"completion_tokens_details":{},"prompt_tokens_details":{}}}
+
+data: [DONE]
+
+`,
+		},
+		{
 			name:            "openai - /v1/chat/completions - error response",
 			backend:         "openai",
 			path:            "/v1/chat/completions",
@@ -704,8 +850,8 @@ data: [DONE]
 			path:            "/v1/chat/completions",
 			responseType:    "",
 			method:          http.MethodPost,
-			requestBody:     `{"model":"gemini-1.5-pro","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
-			expPath:         "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-1.5-pro:generateContent",
+			requestBody:     `{"model":"gemini-3.5-flash","messages":[{"role":"system","content":"You are a helpful assistant."}]}`,
+			expPath:         "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-3.5-flash:generateContent",
 			responseStatus:  "400",
 			expStatus:       http.StatusBadRequest,
 			responseBody:    `{"error":{"code":400,"message":"Invalid request: missing required field","status":"INVALID_ARGUMENT"}}`,
@@ -1162,6 +1308,32 @@ data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCoun
 			expResponseBody: `{"type":"error","error":{"type":"validation_error","message":"Invalid request format"}}`,
 		},
 		{
+			name:            "aws-anthropic - /anthropic/v1/messages - bedrock error response",
+			backend:         "aws-anthropic",
+			path:            "/anthropic/v1/messages",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","max_tokens":100,"temperature":5,"messages":[{"role":"user","content":[{"type":"text","text":"Test error"}]}]}`,
+			expPath:         "/model/anthropic.claude-3-sonnet-20240229-v1:0/invoke",
+			responseStatus:  strconv.Itoa(http.StatusBadRequest),
+			responseHeaders: "x-amzn-errortype:ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/",
+			responseBody:    `{"message":"temperature: range: 0..1"}`,
+			expStatus:       http.StatusBadRequest,
+			expResponseBody: `{"error":{"type":"invalid_request_error","message":"temperature: range: 0..1"},"request_id":"","type":"error"}`,
+		},
+		{
+			name:            "aws-anthropic - /anthropic/v1/messages/count_tokens - bedrock error response",
+			backend:         "aws-anthropic",
+			path:            "/anthropic/v1/messages/count_tokens",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","messages":[{"role":"user","content":[{"type":"text","text":"Test error"}]}]}`,
+			expPath:         "/model/anthropic.claude-3-sonnet-20240229-v1:0/count-tokens",
+			responseStatus:  strconv.Itoa(http.StatusBadRequest),
+			responseHeaders: "x-amzn-errortype:ValidationException:http://internal.amazon.com/coral/com.amazon.bedrock/",
+			responseBody:    `{"message":"The provided model doesn't support counting tokens"}`,
+			expStatus:       http.StatusBadRequest,
+			expResponseBody: `{"error":{"type":"invalid_request_error","message":"The provided model doesn't support counting tokens"},"request_id":"","type":"error"}`,
+		},
+		{
 			name:            "aws-bedrock - /anthropic/v1/messages",
 			backend:         "aws-bedrock",
 			path:            "/anthropic/v1/messages",
@@ -1209,6 +1381,41 @@ data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCoun
 			responseBody:    `{"id":"resp_67cc","object":"response","created_at":1741476542,"status":"completed","model":"something","output":[{"type":"message","id":"msg_67c","status":"completed","role":"assistant","content":[{"type":"output_text","text":"This is a test."}]}],"parallel_tool_calls":true,"store":true,"temperature":1,"text":{"format":{"type":"text"}},"tool_choice":"auto","top_p":1,"truncation":"disabled","usage":{"input_tokens":16,"input_tokens_details":{"cached_tokens":5},"output_tokens":6,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":22}}`,
 			expStatus:       http.StatusOK,
 			expResponseBody: `{"id":"resp_67cc","object":"response","created_at":1741476542,"status":"completed","model":"something","output":[{"type":"message","id":"msg_67c","status":"completed","role":"assistant","content":[{"type":"output_text","text":"This is a test."}]}],"parallel_tool_calls":true,"store":true,"temperature":1,"text":{"format":{"type":"text"}},"tool_choice":"auto","top_p":1,"truncation":"disabled","usage":{"input_tokens":16,"input_tokens_details":{"cached_tokens":5},"output_tokens":6,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":22}}`,
+		},
+		{
+			name:            "openai - /v1/decisions",
+			backend:         "openai",
+			path:            "/v1/decisions",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			expPath:         "/v1/decisions",
+			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+		},
+		{
+			name:            "openai - /v1/decisions - instructions with images",
+			backend:         "openai",
+			path:            "/v1/decisions",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"gpt-6-luna","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
+			expPath:         "/v1/decisions",
+			expRequestBody:  `{"model":"gpt-6-luna","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
+			responseBody:    `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"gpt-6-luna","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"gpt-6-luna","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
+		},
+		{
+			name:            "azure-openai - /v1/decisions",
+			backend:         "azure-openai",
+			path:            "/v1/decisions",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			expPath:         "/openai/v1/decisions",
+			expRequestBody:  `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
 		},
 		{
 			name:            "azure-openai - /v1/responses",
@@ -1393,10 +1600,7 @@ event: content_block_start
 data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_abc","name":"get_weather","input":{}}}
 
 event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"location\":"}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"\"Paris\"}"}}
+data: {"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"location\":\"Paris\"}"}}
 
 event: content_block_stop
 data: {"type":"content_block_stop","index":0}
@@ -1657,7 +1861,7 @@ func TestStreamingUsageInclusionWithCosts(t *testing.T) {
 			name:           "streaming - forced to include usage",
 			backend:        "openai",
 			requestBody:    `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true, "stream_options": {"include_usage": false}}`,
-			expRequestBody: `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true, "stream_options": {"include_usage": true}}`,
+			expRequestBody: `{"model":"something","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true,"stream_options":{"include_usage": true}}`,
 			responseBody: `
 {"id":"chatcmpl-foo","object":"chat.completion.chunk","created":1731618222,"model":"gpt-4o-mini-2024-07-18","system_fingerprint":"fp_0ba0d124f1","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}
 {"id":"chatcmpl-foo","object":"chat.completion.chunk","created":1731618222,"model":"gpt-4o-mini-2024-07-18","system_fingerprint":"fp_0ba0d124f1","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":12,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}
@@ -1693,7 +1897,7 @@ data: [DONE]
 			name:           "streaming - model override forced to include usage",
 			backend:        "modelname-override",
 			requestBody:    `{"model":"requested-model","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true, "stream_options": {"include_usage": false}}`,
-			expRequestBody: `{"model":"override-model","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true, "stream_options": {"include_usage": true}}`,
+			expRequestBody: `{"model":"override-model","messages":[{"role":"system","content":"You are a chatbot."}], "stream": true,"stream_options":{"include_usage": true}}`,
 			responseBody: `
 {"id":"chatcmpl-foo","object":"chat.completion.chunk","created":1731618222,"model":"gpt-4o-mini-2024-07-18","system_fingerprint":"fp_0ba0d124f1","choices":[{"index":0,"delta":{"role":"assistant","content":"","refusal":null},"logprobs":null,"finish_reason":null}],"usage":null}
 {"id":"chatcmpl-foo","object":"chat.completion.chunk","created":1731618222,"model":"gpt-4o-mini-2024-07-18","system_fingerprint":"fp_0ba0d124f1","choices":[],"usage":{"prompt_tokens":13,"completion_tokens":12,"total_tokens":25,"prompt_tokens_details":{"cached_tokens":0,"audio_tokens":0},"completion_tokens_details":{"reasoning_tokens":0,"audio_tokens":0,"accepted_prediction_tokens":0,"rejected_prediction_tokens":0}}}
@@ -1792,4 +1996,318 @@ data: [DONE]
 			}
 		})
 	}
+}
+
+// TestLocalReplyIsNotReprocessedAsUpstreamResponse tests that an error the gateway answers itself
+// reaches the client intact and is counted once, since Envoy sends such a local reply back through
+// the response path.
+func TestLocalReplyIsNotReprocessedAsUpstreamResponse(t *testing.T) {
+	config := &filterapi.Config{
+		Version: version.Parse(),
+		Backends: []filterapi.Backend{
+			testUpstreamAWSAnthropicBackend,
+			testUpstreamOpenAIRequiringPerRequestCredential,
+			alwaysFailingBackend, // a fallback endpoint of the openai cluster.
+		},
+	}
+	configBytes, err := yaml.Marshal(config)
+	require.NoError(t, err)
+	env := startTestEnvironment(t, string(configBytes), true, false)
+
+	for _, tc := range []struct {
+		name       string
+		backend    string
+		body       string
+		expStatus  int
+		expMessage string
+	}{
+		{
+			// Cross-schema: the error body would be re-translated on the way back.
+			name:       "translation rejects the request body",
+			backend:    "aws-anthropic",
+			body:       `{"model":"anthropic.claude-3-sonnet-20240229-v1:0","temperature":2.0,"messages":[{"role":"user","content":"hi"}]}`,
+			expStatus:  http.StatusUnprocessableEntity,
+			expMessage: "temperature 2.00 is not supported by Anthropic",
+		},
+		{
+			// "something" matches no x-ai-eg-model route, so x-test-backend selects the route.
+			name:       "the per-request credential is missing",
+			backend:    "openai",
+			body:       `{"model":"something","messages":[{"role":"user","content":"hi"}]}`,
+			expStatus:  http.StatusUnauthorized,
+			expMessage: "missing upstream credential",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const requests = 2
+			for range requests {
+				req, rerr := http.NewRequest(http.MethodPost,
+					fmt.Sprintf("http://localhost:%d/v1/chat/completions", env.EnvoyListenerPort()),
+					strings.NewReader(tc.body))
+				require.NoError(t, rerr)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("x-test-backend", tc.backend)
+
+				resp, rerr := http.DefaultClient.Do(req)
+				require.NoError(t, rerr)
+				respBody, rerr := io.ReadAll(resp.Body)
+				require.NoError(t, rerr)
+				_ = resp.Body.Close()
+
+				require.Equal(t, tc.expStatus, resp.StatusCode)
+				require.Contains(t, string(respBody), tc.expMessage)
+			}
+
+			// One completion per request, not one per response-path pass.
+			require.Equal(t, requests, requestCompletionCount(t, env.ExtProcAdminPort(), tc.backend))
+		})
+	}
+}
+
+// requestCompletionCount returns how many request completions extproc recorded for the backend,
+// read from its Prometheus endpoint.
+func requestCompletionCount(t *testing.T, adminPort int, backend string) int {
+	resp, err := http.Get(fmt.Sprintf("http://localhost:%d/metrics", adminPort))
+	require.NoError(t, err)
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+
+	// The provider name is what keeps the two backends' series apart.
+	provider := map[string]string{"aws-anthropic": "aws.anthropic", "openai": "openai"}[backend]
+	require.NotEmpty(t, provider, "unmapped backend %q", backend)
+
+	total := 0
+	for _, line := range strings.Split(string(body), "\n") {
+		if !strings.HasPrefix(line, "gen_ai_server_request_duration_seconds_count") {
+			continue
+		}
+		if !strings.Contains(line, `gen_ai_provider_name="`+provider+`"`) {
+			continue
+		}
+		fields := strings.Fields(line)
+		count, err := strconv.Atoi(fields[len(fields)-1])
+		require.NoError(t, err, "parsing %q", line)
+		total += count
+	}
+	return total
+}
+
+// TestMalformedUpstreamResponseDoesNotTerminateExtProc sends 2xx upstream responses that are missing fields
+// or contain null values through Envoy and an out-of-process external processor. After each one, a well-formed
+// request through the same Envoy must still succeed, which fails if the response terminated the external processor.
+func TestMalformedUpstreamResponseDoesNotTerminateExtProc(t *testing.T) {
+	config := &filterapi.Config{
+		Version: version.Parse(),
+		GlobalLLMRequestCosts: []filterapi.GlobalLLMRequestCost{
+			{MetadataKey: "used_token", Type: filterapi.LLMRequestCostTypeInputToken},
+		},
+		Backends: []filterapi.Backend{
+			testUpstreamOpenAIBackend,
+			testUpstreamAAWSBackend,
+			testUpstreamGCPVertexAIBackend,
+			testUpstreamGCPAnthropicAIBackend,
+			testUpstreamAWSAnthropicBackend,
+			{
+				Name:   "testupstream-anthropic",
+				Schema: anthropicSchema,
+				Auth:   &filterapi.BackendAuth{AnthropicAPIKey: &filterapi.AnthropicAPIKeyAuth{Key: "anthropic-api-key"}},
+			},
+		},
+	}
+	configBytes, err := yaml.Marshal(config)
+	require.NoError(t, err)
+
+	const messagesRequest = `{"model":"claude-x","max_tokens":16,"messages":[{"role":"user","content":"hi"}]}`
+	for _, tc := range []struct {
+		name, backend, path, requestBody, responseBody, expPath string
+	}{
+		{
+			name:         "anthropic - /anthropic/v1/messages - no usage",
+			backend:      "anthropic",
+			path:         "/anthropic/v1/messages",
+			requestBody:  messagesRequest,
+			responseBody: `{}`,
+			expPath:      "/v1/messages",
+		},
+		{
+			name:         "aws-anthropic - /anthropic/v1/messages - null body",
+			backend:      "aws-anthropic",
+			path:         "/anthropic/v1/messages",
+			requestBody:  messagesRequest,
+			responseBody: `null`,
+			expPath:      "/model/claude-x/invoke",
+		},
+		{
+			name:         "gcp-anthropicai - /anthropic/v1/messages - no usage",
+			backend:      "gcp-anthropicai",
+			path:         "/anthropic/v1/messages",
+			requestBody:  messagesRequest,
+			responseBody: `{"model":"claude-x","type":"message","role":"assistant","content":[]}`,
+			expPath:      "/v1/projects/gcp-project-name/locations/gcp-region/publishers/anthropic/models/claude-x:rawPredict",
+		},
+		{
+			name:         "aws-bedrock - /anthropic/v1/messages - null content block",
+			backend:      "aws-bedrock",
+			path:         "/anthropic/v1/messages",
+			requestBody:  messagesRequest,
+			responseBody: `{"output":{"message":{"role":"assistant","content":[null]}},"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`,
+			expPath:      "/model/claude-x/converse",
+		},
+		{
+			name:         "aws-bedrock - /v1/chat/completions - null content block",
+			backend:      "aws-bedrock",
+			path:         "/v1/chat/completions",
+			requestBody:  `{"model":"bedrock-x","messages":[{"role":"user","content":"hi"}]}`,
+			responseBody: `{"output":{"message":{"role":"assistant","content":[null]}},"stopReason":"end_turn","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2}}`,
+			expPath:      "/model/bedrock-x/converse",
+		},
+		{
+			name:         "gcp-vertexai - /v1/chat/completions - null body",
+			backend:      "gcp-vertexai",
+			path:         "/v1/chat/completions",
+			requestBody:  `{"model":"gemini-x","messages":[{"role":"user","content":"hi"}]}`,
+			responseBody: `null`,
+			expPath:      "/v1/projects/gcp-project-name/locations/gcp-region/publishers/google/models/gemini-x:generateContent",
+		},
+		{
+			name:         "openai - /v1/images/generations - null body",
+			backend:      "openai",
+			path:         "/v1/images/generations",
+			requestBody:  `{"model":"gpt-image-1-mini","prompt":"a cat"}`,
+			responseBody: `null`,
+			expPath:      "/v1/images/generations",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := startTestEnvironment(t, string(configBytes), true, false)
+			listenerAddress := fmt.Sprintf("http://localhost:%d", env.EnvoyListenerPort())
+
+			status, body := postToTestUpstream(t, listenerAddress, tc.backend, tc.path, tc.requestBody, tc.responseBody, tc.expPath)
+			require.Equal(t, http.StatusOK, status, "malformed response: %s", body)
+
+			status, body = postToTestUpstream(t, listenerAddress, "openai", "/v1/chat/completions",
+				`{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`,
+				`{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
+				"/v1/chat/completions")
+			require.Equal(t, http.StatusOK, status, "well-formed request after the malformed one: %s", body)
+		})
+	}
+}
+
+// TestRequestsBeforeTheFirstConfigLoad starts the external processor on an incomplete config bundle, as when a pod
+// mounts the bundle while it is being rewritten. The config watcher tolerates a part that does not match the index
+// checksum, or a listed part that is missing, on the initial load and retries on every tick, so requests can arrive
+// before any config is loaded.
+func TestRequestsBeforeTheFirstConfigLoad(t *testing.T) {
+	configBytes, err := yaml.Marshal(&filterapi.Config{Version: version.Parse(), Backends: []filterapi.Backend{testUpstreamOpenAIBackend}})
+	require.NoError(t, err)
+	part := filterapi.ConfigBundlePart{Name: "config", Path: filterapi.ConfigBundlePartPath(0), SizeBytes: len(configBytes)}
+	writeIndex := func(t *testing.T, bundlePath string, checksumOf []byte) {
+		indexRaw, err := filterapi.MarshalConfigBundleIndex(&filterapi.ConfigBundleIndex{
+			Checksum: filterapi.ConfigBundleChecksum(checksumOf),
+			Parts:    []filterapi.ConfigBundlePart{part},
+		})
+		require.NoError(t, err)
+		require.NoError(t, os.MkdirAll(bundlePath, 0o700))
+		require.NoError(t, os.WriteFile(filepath.Join(bundlePath, filterapi.ConfigBundleIndexFileName), indexRaw, 0o600))
+	}
+	writePart := func(t *testing.T, bundlePath string, content []byte) {
+		partPath := filepath.Join(bundlePath, filepath.FromSlash(part.Path))
+		require.NoError(t, os.MkdirAll(filepath.Dir(partPath), 0o700))
+		require.NoError(t, os.WriteFile(partPath, content, 0o600))
+	}
+	const (
+		chatRequest  = `{"model":"gpt-4o-mini","messages":[{"role":"user","content":"hi"}]}`
+		chatResponse = `{"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`
+	)
+
+	for _, tc := range []struct {
+		name          string
+		start, repair func(t *testing.T, bundlePath string)
+	}{
+		{
+			name: "index checksum does not match the part",
+			start: func(t *testing.T, bundlePath string) {
+				writePart(t, bundlePath, configBytes)
+				writeIndex(t, bundlePath, []byte("something else"))
+			},
+			repair: func(t *testing.T, bundlePath string) { writeIndex(t, bundlePath, configBytes) },
+		},
+		{
+			name: "part does not match the index checksum",
+			start: func(t *testing.T, bundlePath string) {
+				writePart(t, bundlePath, []byte("version: stale\n"))
+				writeIndex(t, bundlePath, configBytes)
+			},
+			repair: func(t *testing.T, bundlePath string) { writePart(t, bundlePath, configBytes) },
+		},
+		{
+			name:   "listed part missing",
+			start:  func(t *testing.T, bundlePath string) { writeIndex(t, bundlePath, configBytes) },
+			repair: func(t *testing.T, bundlePath string) { writePart(t, bundlePath, configBytes) },
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bundlePath := filepath.Join(t.TempDir(), "extproc-config-bundle")
+			tc.start(t, bundlePath)
+
+			// The last -configBundlePath wins, so the external processor reads this bundle instead of the harness's own.
+			env := dataplaneenv.StartTestEnvironment(t, requireUpstream, map[string]int{"upstream": 8080}, string(configBytes), nil,
+				envoyConfig, true, false, 120*time.Second, "-configBundlePath", bundlePath)
+			listenerAddress := fmt.Sprintf("http://localhost:%d", env.EnvoyListenerPort())
+			health := func() int {
+				resp, err := http.Get(fmt.Sprintf("http://localhost:%d/health", env.ExtProcAdminPort()))
+				require.NoError(t, err)
+				_ = resp.Body.Close()
+				return resp.StatusCode
+			}
+
+			// Until a config is loaded, every AI request gets a retryable 503 and the readiness endpoint reports not ready.
+			for range 3 {
+				status, body := postToTestUpstream(t, listenerAddress, "openai", "/v1/chat/completions", chatRequest, chatResponse, "/v1/chat/completions")
+				require.Equal(t, http.StatusServiceUnavailable, status, "body: %s", body)
+				require.Contains(t, body, "the filter config is not loaded yet, retry the request")
+			}
+			require.Equal(t, http.StatusInternalServerError, health())
+
+			// Once the bundle is consistent, the next watcher tick loads it and the same request succeeds.
+			tc.repair(t, bundlePath)
+			require.EventuallyWithT(t, func(c *assert.CollectT) {
+				status, body, err := tryPostToTestUpstream(t.Context(), listenerAddress, "openai", "/v1/chat/completions",
+					chatRequest, chatResponse, "/v1/chat/completions")
+				assert.NoError(c, err)
+				assert.Equal(c, http.StatusOK, status, "body: %s", body)
+			}, 30*time.Second, 200*time.Millisecond)
+			require.Equal(t, http.StatusOK, health())
+		})
+	}
+}
+
+// postToTestUpstream sends a request through Envoy to the test upstream, telling it which response body to
+// return and which path to expect, and returns the status code and body the client received.
+func postToTestUpstream(t *testing.T, listenerAddress, backend, path, requestBody, responseBody, expPath string) (int, string) {
+	t.Helper()
+	status, body, err := tryPostToTestUpstream(t.Context(), listenerAddress, backend, path, requestBody, responseBody, expPath)
+	require.NoError(t, err)
+	return status, body
+}
+
+// tryPostToTestUpstream is postToTestUpstream returning the error, for callers that must not stop the test, such as
+// the condition of require.EventuallyWithT, which runs on another goroutine.
+func tryPostToTestUpstream(ctx context.Context, listenerAddress, backend, path, requestBody, responseBody, expPath string) (int, string, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, listenerAddress+path, strings.NewReader(requestBody))
+	if err != nil {
+		return 0, "", err
+	}
+	req.Header.Set("x-test-backend", backend)
+	req.Header.Set(testupstreamlib.ResponseBodyHeaderKey, base64.StdEncoding.EncodeToString([]byte(responseBody)))
+	req.Header.Set(testupstreamlib.ExpectedPathHeaderKey, base64.StdEncoding.EncodeToString([]byte(expPath)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return 0, "", err
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(body), err
 }

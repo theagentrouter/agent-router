@@ -19,6 +19,7 @@ import (
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 func newFanoutSubsetTestServer() (*httptest.Server, *perBackendCallCount) {
@@ -47,10 +48,15 @@ func mustCompileBackendSelector(t *testing.T, sel *filterapi.MCPRouteAuthorizati
 	return compiled
 }
 
-func bearerTokenWithClaims(claims jwt.MapClaims) string {
-	token := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
-	signed, _ := token.SignedString(jwt.UnsafeAllowNoneSignatureType)
-	return signed
+// jwtClaimsHeaderKey is the canonical form of internalapi.MCPJWTClaimsHeader, for use as a key in
+// http.Header literals.
+var jwtClaimsHeaderKey = http.CanonicalHeaderKey(internalapi.MCPJWTClaimsHeader)
+
+// verifiedJWTClaims returns the value of internalapi.MCPJWTClaimsHeader for the given claims, i.e.
+// the JSON payload that the gateway renders from the JWT verified by Envoy's jwt_authn filter.
+func verifiedJWTClaims(claims jwt.MapClaims) string {
+	b, _ := json.Marshal(claims)
+	return string(b)
 }
 
 func TestNewSession_BackendSelector(t *testing.T) {
@@ -73,6 +79,9 @@ func TestNewSession_BackendSelector(t *testing.T) {
 			name: "JWT claims rule selects a single backend (no shim required)",
 			backendSelector: &filterapi.MCPRouteAuthorization{
 				DefaultAction: filterapi.AuthorizationActionDeny,
+				// Models a route with securityPolicy.oauth configured, so Envoy has already
+				// verified the bearer JWT before this request reached the proxy.
+				VerifiedJWT: true,
 				Rules: []filterapi.MCPRouteAuthorizationRule{
 					{
 						Action: filterapi.AuthorizationActionAllow,
@@ -81,8 +90,8 @@ func TestNewSession_BackendSelector(t *testing.T) {
 				},
 			},
 			setHeaders: func(h http.Header) {
-				token := bearerTokenWithClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})
-				h.Set("Authorization", "Bearer "+token)
+				token := verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})
+				h.Set(internalapi.MCPJWTClaimsHeader, token)
 			},
 			wantCalls:           map[string]int{"backend1": 0, "backend2": 2},
 			wantSessionBackends: []filterapi.MCPBackendName{"backend2"},
@@ -148,4 +157,52 @@ func TestNewSession_BackendSelector(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestSelectBackends(t *testing.T) {
+	jwtSelector := mustCompileBackendSelector(t, &filterapi.MCPRouteAuthorization{
+		DefaultAction: filterapi.AuthorizationActionDeny,
+		// Models a route with securityPolicy.oauth configured, so Envoy has already verified
+		// the bearer JWT before this request reached the proxy.
+		VerifiedJWT: true,
+		Rules: []filterapi.MCPRouteAuthorizationRule{
+			{
+				Action: filterapi.AuthorizationActionAllow,
+				CEL:    ptr.To(`request.mcp.backend in request.auth.jwt.claims.mcp_backends`),
+			},
+		},
+	})
+
+	t.Run("no selector returns all route backends", func(t *testing.T) {
+		proxy := newTestMCPProxy()
+		proxy.requestHeaders = http.Header{}
+		got, err := proxy.selectAuthorizedBackends("test-route", proxy.routes["test-route"])
+		require.NoError(t, err)
+		require.Len(t, got, 2)
+		require.Contains(t, got, filterapi.MCPBackendName("backend1"))
+		require.Contains(t, got, filterapi.MCPBackendName("backend2"))
+	})
+
+	t.Run("JWT selector returns the claimed subset", func(t *testing.T) {
+		proxy := newTestMCPProxy()
+		proxy.requestHeaders = http.Header{
+			jwtClaimsHeaderKey: []string{verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})},
+		}
+		proxy.routes["test-route"].backendSelector = jwtSelector
+		got, err := proxy.selectAuthorizedBackends("test-route", proxy.routes["test-route"])
+		require.NoError(t, err)
+		require.Len(t, got, 1)
+		require.Contains(t, got, filterapi.MCPBackendName("backend2"))
+	})
+
+	t.Run("no match returns errNoMatchingBackendSelector", func(t *testing.T) {
+		proxy := newTestMCPProxy()
+		proxy.requestHeaders = http.Header{}
+		proxy.routes["test-route"].backendSelector = mustCompileBackendSelector(t, &filterapi.MCPRouteAuthorization{
+			DefaultAction: filterapi.AuthorizationActionDeny,
+		})
+		got, err := proxy.selectAuthorizedBackends("test-route", proxy.routes["test-route"])
+		require.ErrorIs(t, err, errNoMatchingBackendSelector)
+		require.Nil(t, got)
+	})
 }

@@ -8,10 +8,10 @@ package translator
 import (
 	"bytes"
 	"cmp"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"log/slog"
-	"net/url"
 	"strconv"
 	"time"
 
@@ -40,13 +40,10 @@ type openAIToAWSBedrockTranslatorV1ChatCompletion struct {
 	stream            bool
 	bufferedBody      []byte
 	events            []awsbedrock.ConverseStreamEvent
-	// role is from MessageStartEvent in chunked messages, and used for all openai chat completion chunk choices.
-	// Translator is created for each request/response stream inside external processor, accordingly the role is not reused by multiple streams.
-	role             string
-	requestModel     internalapi.RequestModel
-	responseID       string
-	toolIndex        int64
-	activeToolStream bool
+	requestModel      internalapi.RequestModel
+	responseID        string
+	toolIndex         int64
+	activeToolStream  bool
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -83,6 +80,10 @@ func getAwsBedrockThinkingMap(tu *openai.ThinkingUnion) map[string]any {
 			reasoningConfigMap["display"] = tu.OfAdaptive.Display
 		}
 		resultMap["thinking"] = reasoningConfigMap
+	case tu.OfBetweenTools != nil:
+		resultMap["thinking"] = map[string]any{
+			"type": "between_tools",
+		}
 	}
 
 	return resultMap
@@ -117,7 +118,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 	}
 
 	// URL encode the model name for the path to handle ARNs with special characters
-	encodedModelName := url.PathEscape(o.requestModel)
+	encodedModelName, err := modelPathSegment(o.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var bedrockReq awsbedrock.ConverseInput
 	// Convert InferenceConfiguration.
@@ -308,12 +312,20 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) bedrockStopReasonToOpenAI
 		return openai.ChatCompletionChoicesFinishReasonStop
 	case awsbedrock.StopReasonMaxTokens:
 		return openai.ChatCompletionChoicesFinishReasonLength
-	case awsbedrock.StopReasonContentFiltered:
+	case awsbedrock.StopReasonContentFiltered, awsbedrock.StopReasonGuardrailIntervened:
 		return openai.ChatCompletionChoicesFinishReasonContentFilter
 	case awsbedrock.StopReasonToolUse:
 		return openai.ChatCompletionChoicesFinishReasonToolCalls
+	case awsbedrock.StopReasonModelContextWindowExceeded:
+		return openai.ChatCompletionChoicesFinishReasonContextWindowExceeded
+	case awsbedrock.StopReasonMalformedToolUse:
+		return openai.ChatCompletionChoicesFinishReasonMalformedFunctionCall
+	case awsbedrock.StopReasonMalformedModelOutput:
+		return openai.ChatCompletionChoicesFinishReasonError
 	default:
-		return openai.ChatCompletionChoicesFinishReasonStop
+		// Unknown stop reasons are surfaced as an error rather than silently
+		// reported as a normal completion.
+		return openai.ChatCompletionChoicesFinishReasonError
 	}
 }
 
@@ -439,13 +451,13 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 		}
 		if bedrockResp.Usage.CacheWriteInputTokens != nil {
 			tokenUsage.SetCacheCreationInputTokens(uint32(*bedrockResp.Usage.CacheWriteInputTokens)) //nolint:gosec
-			openAIResp.Usage.PromptTokensDetails.CacheCreationTokens = int(*bedrockResp.Usage.CacheWriteInputTokens)
+			openAIResp.Usage.PromptTokensDetails.CacheWriteTokens = int(*bedrockResp.Usage.CacheWriteInputTokens)
 		}
 	}
 
 	// AWS Bedrock Converse API does not support N(multiple choices) > 0, so there could be only one choice.
 	choice := openai.ChatCompletionResponseChoice{
-		Index: (int64)(0),
+		Index: int64(0),
 		Message: openai.ChatCompletionResponseChoiceMessage{
 			Role: bedrockResp.Output.Message.Role,
 		},
@@ -453,6 +465,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 	}
 
 	for _, output := range bedrockResp.Output.Message.Content {
+		// Content elements are pointers, so a null element decodes to nil.
+		if output == nil {
+			continue
+		}
 		// The AWS Content Block data type is a UNION,
 		// so only one of the members can be specified when used or returned.
 		// see: https: //docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ContentBlock.html
@@ -466,10 +482,27 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 				choice.Message.Content = output.Text
 			}
 		case output.ReasoningContent != nil:
-			choice.Message.ReasoningContent = &openai.ReasoningContentUnion{
-				Value: &openai.ReasoningContent{
-					ReasoningContent: output.ReasoningContent,
-				},
+			// Reasoning text goes to the plain-string reasoning_content; signature and
+			// redacted content go to thinking_blocks (they cannot be represented in a
+			// plain string). This mirrors the streaming path and the Gemini helper.
+			if rt := output.ReasoningContent.ReasoningText; rt != nil {
+				// Only set reasoning_content when there is actual text; a
+				// signature-only block must not emit an empty string.
+				if rt.Text != "" {
+					choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: rt.Text}
+				}
+				// Surface the block (text and/or signature) so a signature still
+				// round-trips even without accompanying text.
+				if rt.Text != "" || rt.Signature != "" {
+					choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, openai.ThinkingBlock{
+						Type: "thinking", Thinking: rt.Text, Signature: rt.Signature,
+					})
+				}
+			}
+			if rc := output.ReasoningContent.RedactedContent; rc != nil {
+				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, openai.ThinkingBlock{
+					Type: "redacted_thinking", Data: base64.StdEncoding.EncodeToString(rc),
+				})
 			}
 		}
 	}
@@ -524,7 +557,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) extractAmazonEventStreamE
 var emptyString = ""
 
 // convertEvent converts an [awsbedrock.ConverseStreamEvent] to an [openai.ChatCompletionResponseChunk].
-// This is a static method and does not require a receiver, but defined as a method for namespacing.
 func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbedrock.ConverseStreamEvent) (*openai.ChatCompletionResponseChunk, bool) {
 	const object = "chat.completion.chunk"
 	chunk := &openai.ChatCompletionResponseChunk{
@@ -560,7 +592,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 			chunk.Usage.PromptTokensDetails.CachedTokens = int(*event.Usage.CacheReadInputTokens)
 		}
 		if event.Usage.CacheWriteInputTokens != nil {
-			chunk.Usage.PromptTokensDetails.CacheCreationTokens = int(*event.Usage.CacheWriteInputTokens)
+			chunk.Usage.PromptTokensDetails.CacheWriteTokens = int(*event.Usage.CacheWriteInputTokens)
 		}
 	// messageStart event.
 	case awsbedrock.ConverseStreamEventTypeMessageStart.String():
@@ -574,7 +606,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 				Content: &emptyString,
 			},
 		})
-		o.role = *event.Role
 	// contentBlockDelta event.
 	case awsbedrock.ConverseStreamEventTypeContentBlockDelta.String():
 		if event.Delta == nil {
@@ -585,7 +616,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 			chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{
 				Index: 0,
 				Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
-					Role:    o.role,
 					Content: event.Delta.Text,
 				},
 			})
@@ -593,7 +623,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 			chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{
 				Index: 0,
 				Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
-					Role: o.role,
 					ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{
 						{
 							Function: openai.ChatCompletionMessageToolCallFunctionParam{
@@ -606,23 +635,26 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 				},
 			})
 		case event.Delta.ReasoningContent != nil:
-			reasoningDelta := &openai.StreamReasoningContent{}
+			delta := &openai.ChatCompletionResponseChunkChoiceDelta{}
 
-			// Map all relevant fields from the Bedrock delta to our flattened OpenAI delta struct.
-			if event.Delta.ReasoningContent != nil {
-				reasoningDelta.Text = event.Delta.ReasoningContent.Text
-				reasoningDelta.Signature = event.Delta.ReasoningContent.Signature
+			// Reasoning text goes to the plain-string reasoning_content; signatures and
+			// redacted content go to thinking_blocks (they cannot be represented in a
+			// plain string).
+			if event.Delta.ReasoningContent.Text != "" {
+				delta.ReasoningContent = &openai.StreamReasoningContent{
+					Text: event.Delta.ReasoningContent.Text,
+				}
 			}
-			if event.Delta.ReasoningContent.RedactedContent != nil {
-				reasoningDelta.RedactedContent = event.Delta.ReasoningContent.RedactedContent
+			if sig := event.Delta.ReasoningContent.Signature; sig != "" {
+				delta.ThinkingBlocks = append(delta.ThinkingBlocks, thinkingSignatureBlock(sig))
+			}
+			if rc := event.Delta.ReasoningContent.RedactedContent; rc != nil {
+				delta.ThinkingBlocks = append(delta.ThinkingBlocks, redactedThinkingBlock(base64.StdEncoding.EncodeToString(rc)))
 			}
 
 			chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{
 				Index: 0,
-				Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
-					Role:             o.role,
-					ReasoningContent: reasoningDelta,
-				},
+				Delta: delta,
 			})
 		}
 	// contentBlockStart event.
@@ -635,7 +667,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 			chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{
 				Index: 0,
 				Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
-					Role: o.role,
 					ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{
 						{
 							ID: &event.Start.ToolUse.ToolUseID,
@@ -657,7 +688,6 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 		chunk.Choices = append(chunk.Choices, openai.ChatCompletionResponseChunkChoice{
 			Index: 0,
 			Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
-				Role:    o.role,
 				Content: ptr.To(emptyString),
 			},
 			FinishReason: o.bedrockStopReasonToOpenAIStopReason(event.StopReason),
@@ -710,6 +740,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RedactBody(resp *openai.C
 // that has been converted to OpenAI format.
 func redactAWSBedrockResponseMessage(msg *openai.ChatCompletionResponseChoiceMessage) openai.ChatCompletionResponseChoiceMessage {
 	redactedMsg := *msg
+	if msg.Refusal != nil {
+		refusal := redaction.RedactString(*msg.Refusal)
+		redactedMsg.Refusal = &refusal
+	}
 
 	// Redact message content (AI-generated text)
 	if msg.Content != nil {
@@ -740,6 +774,8 @@ func redactAWSBedrockResponseMessage(msg *openai.ChatCompletionResponseChoiceMes
 	if msg.ReasoningContent != nil {
 		redactedMsg.ReasoningContent = redactReasoningContent(msg.ReasoningContent)
 	}
+	redactedMsg.ThinkingBlocks = redactThinkingBlocks(msg.ThinkingBlocks)
+	redactRefusalAndSources(msg, &redactedMsg)
 
 	return redactedMsg
 }

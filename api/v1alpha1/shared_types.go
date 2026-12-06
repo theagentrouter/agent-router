@@ -12,10 +12,11 @@ package v1alpha1
 //
 // Note that this is vendor specific, and the stability of the API schema is not guaranteed by
 // the ai-gateway, but by the vendor via proper versioning.
+// +kubebuilder:validation:XValidation:rule="!has(self.responsesTranslation) || self.name in ['OpenAI', 'AWSOpenAI', 'AzureOpenAI']",message="responsesTranslation is only supported for OpenAI, AWSOpenAI, and AzureOpenAI"
 type VersionedAPISchema struct {
 	// Name is the name of the API schema of the AIGatewayRoute or AIServiceBackend.
 	//
-	// +kubebuilder:validation:Enum=OpenAI;Cohere;AWSBedrock;AzureOpenAI;GCPVertexAI;GCPAnthropic;Anthropic;AWSAnthropic
+	// +kubebuilder:validation:Enum=OpenAI;Cohere;AWSBedrock;AzureOpenAI;GCPVertexAI;GCPAnthropic;Anthropic;AWSAnthropic;AWSOpenAI;TypeSafe
 	Name APISchema `json:"name"`
 
 	// Version is the version of the API schema.
@@ -45,6 +46,14 @@ type VersionedAPISchema struct {
 	// See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details.
 	// +optional
 	Prefix *string `json:"prefix,omitempty"`
+
+	// ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.
+	// Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.
+	// Set ChatCompletions to use their Chat Completions API instead.
+	// Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge.
+	// +kubebuilder:validation:Enum=Responses;ChatCompletions
+	// +optional
+	ResponsesTranslation string `json:"responsesTranslation,omitempty"`
 }
 
 // APISchema defines the API schema.
@@ -89,6 +98,13 @@ const (
 	// https://aws.amazon.com/bedrock/anthropic/
 	// https://docs.claude.com/en/api/claude-on-amazon-bedrock
 	APISchemaAWSAnthropic APISchema = "AWSAnthropic"
+	// APISchemaAWSOpenAI is the OpenAI-compatible API schema provided by AWS.
+	APISchemaAWSOpenAI APISchema = "AWSOpenAI"
+	// APISchemaTypeSafe is the native TypeSafe AI schema used by the Jev System One model.
+	// Requests to /v1/systemone are passed through unchanged, and the version defaults to v1.
+	//
+	// https://docs.typesafe.ai/api.md
+	APISchemaTypeSafe APISchema = "TypeSafe"
 )
 
 const (

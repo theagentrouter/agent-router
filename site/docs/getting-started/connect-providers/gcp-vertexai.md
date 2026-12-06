@@ -9,7 +9,7 @@ import vars from '../../\_vars.json';
 
 # Connect GCP VertexAI
 
-This guide will help you configure Envoy AI Gateway to work with GCP VertexAI's Gemini and Anthropic models.
+This guide will help you configure Agent Router to work with GCP VertexAI's Gemini and Anthropic models.
 
 ## Prerequisites
 
@@ -21,7 +21,7 @@ Before you begin, you'll need:
 
 ## Authentication Options
 
-Envoy AI Gateway supports three authentication methods for GCP VertexAI:
+Agent Router supports three authentication methods for GCP VertexAI:
 
 1. **Application Default Credentials (ADC)** - Recommended for GKE with Workload Identity
 2. **Service Account Key Files** - For explicit JSON credentials
@@ -66,7 +66,7 @@ Service account key files should be avoided in production when possible. Use ADC
 ### 1. Download configuration template
 
 <CodeBlock language="shell">
-{`curl -O https://raw.githubusercontent.com/envoyproxy/ai-gateway/${vars.aigwGitRef}/examples/basic/gcp_vertex.yaml`}
+{`curl -O https://raw.githubusercontent.com/theagentrouter/agent-router/${vars.aigwGitRef}/examples/basic/gcp_vertex.yaml`}
 </CodeBlock>
 
 ### 2. Configure GCP Credentials
@@ -214,6 +214,27 @@ spec:
       backendRefs:
         - name: envoy-ai-gateway-basic-gcp
 ```
+
+## Tuned Gemini Models
+
+A tuned Gemini model is served from a Vertex AI endpoint instead of a publisher model. To route chat completions to it, set `modelNameOverride` to `endpoints/<ENDPOINT_ID>` on the backend reference:
+
+```yaml
+rules:
+  - matches:
+      - headers:
+          - type: Exact
+            name: x-ai-eg-model
+            value: my-tuned-model
+    backendRefs:
+      - name: envoy-ai-gateway-basic-gcp
+        modelNameOverride: endpoints/1234567890
+```
+
+The request is sent to `/v1/projects/<PROJECT>/locations/<REGION>/endpoints/<ENDPOINT_ID>:generateContent`, with the project and region of the `BackendSecurityPolicy`.
+
+- A tuned Gemini endpoint may be served from a multi-region location such as `eu` or `us` rather than a single region. Set `region` in the `BackendSecurityPolicy` to the location of the endpoint, and point the `Backend` at `aiplatform.<REGION>.rep.googleapis.com`. Set `validation.hostname` of the `BackendTLSPolicy` that targets this `Backend` to the same hostname, otherwise the TLS handshake with Vertex AI fails.
+- An endpoint ID does not say which model it serves, so features that depend on the model, such as `reasoning_effort` and image `detail`, are enabled as for a current Gemini Flash model. If the tuned model does not support one of them, Vertex AI may reject the request.
 
 [AIGatewayRouteRule]: ../../api/api.mdx#aigatewayrouterule
 [model ID]: https://cloud.google.com/vertex-ai/generative-ai/docs/models

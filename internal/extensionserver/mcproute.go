@@ -6,8 +6,10 @@
 package extensionserver
 
 import (
+	"errors"
 	"fmt"
 	"maps"
+	"net/http"
 	"slices"
 	"strings"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/durationpb"
+	"k8s.io/apimachinery/pkg/util/sets"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -65,6 +68,8 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(req *egextension.PostTransl
 
 	// Modify routes with mcp-gateway-generated annotation to use mcpproxy-cluster.
 	s.modifyMCPGatewayGeneratedCluster(req.Clusters)
+	// Walks every route, including those moved to the backend listener above.
+	s.rejectForeignRoutesOnMergedMCPProxyClusters(req.Clusters, req.Routes)
 	return nil
 }
 
@@ -174,6 +179,14 @@ func (s *Server) maybeUpdateMCPRoutes(routes []*routev3.RouteConfiguration) {
 		for _, vh := range routeConfig.VirtualHosts {
 			for _, route := range vh.Routes {
 				if strings.Contains(route.Name, internalapi.MCPMainHTTPRoutePrefix) {
+					// Unlike the cluster rewrite above, the rule index is the right test here:
+					// this branch is not "the rule that reaches the proxy" but "the rule that
+					// carries MCP traffic". Every other rule, the well-known endpoints included,
+					// must fall through to the authn-filter removal below, which is what keeps
+					// OAuth discovery reachable without a token. Widening this condition to match
+					// any rule forwarding to the proxy would re-apply JWT auth to the metadata
+					// endpoint and break discovery.
+					//
 					// The frontend mcp proxy route(rule/0) forwards to the in-process HTTP MCP proxy.
 					if strings.Contains(route.Name, "rule/0") {
 						// The MCP proxy can only read HTTP headers, so render the trusted shim's
@@ -195,29 +208,118 @@ func (s *Server) maybeUpdateMCPRoutes(routes []*routev3.RouteConfiguration) {
 	}
 }
 
-// mcpProxyDynamicMetadataHeaders returns the request header mutations applied on the
-// route into the in-process MCP proxy. The MCP proxy is a plain HTTP server and can
-// only read headers, so values the trusted shim sets as (unforgeable) dynamic metadata
-// are rendered into headers here. When a metadata value is empty/absent, Envoy overwrites
-// the subset header with an empty value so a client-supplied value cannot bypass the proxy's
-// static fallback behavior.
-func mcpProxyDynamicMetadataHeaders() []*corev3.HeaderValueOption {
-	return []*corev3.HeaderValueOption{
-		dynamicMetadataHeader(internalapi.MCPBackendSubsetHeader, internalapi.MCPBackendSubsetMetadataKey),
+// clusterTargetsMCPProxyBackend reports whether a generated cluster was produced from the MCP
+// proxy Backend, and so needs its endpoint rewritten to the in-process proxy.
+//
+// Envoy Gateway emits one cluster per HTTPRoute rule, and more than one rule on the main MCP
+// HTTPRoute now forwards to the proxy: the MCP traffic rule and the OAuth protected resource
+// metadata rule.
+//
+// The name is the only usable signal here. The endpoint cannot be inspected: a Backend with
+// static IP endpoints becomes an EDS cluster (buildXdsCluster's EndpointTypeStatic case sets
+// Cluster_EDS with an EdsClusterConfig), so endpoints arrive as a separate resource and
+// GetLoadAssignment() is nil on every cluster this sees.
+//
+// Not matching the rule index is what makes this robust to rules being added or reordered.
+// Only rules with a backendRef produce a cluster; the well-known authorization server rules are
+// direct responses and produce none; and every rule on this HTTPRoute that does forward,
+// forwards to the proxy. Per-backend routes to the real MCP servers carry
+// MCPPerBackendRefHTTPRoutePrefix, so they are not matched.
+//
+// Only the name segment is tested. A namespace is a DNS-1123 label and may itself start with
+// the prefix, and a cluster wrongly claimed here would send someone else's traffic to the MCP
+// proxy.
+//
+// Under Envoy Gateway MergeBackends, the main HTTPRoutes of a namespace share one cluster merged
+// from the MCP proxy Backend, named after the Backend instead of a route. It is matched on the
+// Backend name. Any other route referencing that Backend would be merged into the same cluster
+// and reach the proxy without the main route's authentication and trusted headers, so such routes
+// are rejected; see rejectForeignRoutesOnMergedMCPProxyClusters.
+func clusterTargetsMCPProxyBackend(c *clusterv3.Cluster) bool {
+	if _, name, _, ok := parseMergedBackendClusterName(c.GetName()); ok {
+		return name == internalapi.MCPProxyBackendName
+	}
+	// <routeType>/<namespace>/<name>/rule/<N>, per Envoy Gateway's irRoutePrefix.
+	parts := strings.Split(c.GetName(), "/")
+	return len(parts) >= 3 && strings.HasPrefix(parts[2], internalapi.MCPMainHTTPRoutePrefix)
+}
+
+// rejectForeignRoutesOnMergedMCPProxyClusters makes every route that sends to a merged MCP proxy
+// cluster, other than a route of a main MCP HTTPRoute, answer every request with a 500.
+//
+// Under MergeBackends, the cluster merged from the MCP proxy Backend is shared by every route that
+// references that Backend, not only by the main MCP HTTPRoutes, and it is pointed at the in-process
+// proxy. The proxy relies on what only the main routes provide: the client authentication
+// SecurityPolicy, the MCP route header, and the overwrite of the trusted metadata headers (see
+// maybeUpdateMCPRoutes and mcpProxyDynamicMetadataHeaders). Any other route would reach the proxy
+// without them, so it fails closed instead. Without MergeBackends such a route gets its own
+// per-rule cluster, which is not rewritten, so this only applies to merged clusters.
+func (s *Server) rejectForeignRoutesOnMergedMCPProxyClusters(clusters []*clusterv3.Cluster, routeConfigs []*routev3.RouteConfiguration) {
+	proxyClusters := sets.New[string]()
+	for _, c := range clusters {
+		if _, name, _, ok := parseMergedBackendClusterName(c.GetName()); ok && name == internalapi.MCPProxyBackendName {
+			proxyClusters.Insert(c.GetName())
+		}
+	}
+	if len(proxyClusters) == 0 {
+		return
+	}
+	for _, rc := range routeConfigs {
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, route := range vh.GetRoutes() {
+				if key, _, ok := parseHTTPRouteRuleFromRouteName(route.GetName()); ok &&
+					strings.HasPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix) {
+					continue
+				}
+				for _, c := range routeActionClusters(route.GetRoute()) {
+					if !proxyClusters.Has(c) {
+						continue
+					}
+					s.log.Error(errors.New("route sends to the merged MCP proxy cluster"),
+						"only main MCP HTTPRoutes may reference the MCP proxy Backend; rejecting the route",
+						"route", route.GetName(), "cluster", c)
+					route.Action = &routev3.Route_DirectResponse{DirectResponse: &routev3.DirectResponseAction{Status: http.StatusInternalServerError}}
+					break
+				}
+			}
+		}
 	}
 }
 
-// dynamicMetadataHeader builds a request header whose value is sourced from the dynamic
-// metadata key under internalapi.InternalEndpointMetadataNamespace using Envoy's
-// %DYNAMIC_METADATA% command operator. OVERWRITE and KeepEmptyValue ensure any
-// client-supplied copy is replaced even when trusted metadata is empty or absent.
-func dynamicMetadataHeader(header, metadataKey string) *corev3.HeaderValueOption {
+// mcpProxyDynamicMetadataHeaders returns the request header mutations applied on the
+// route into the in-process MCP proxy. The MCP proxy is a plain HTTP server and can
+// only read headers, so trusted (unforgeable) dynamic metadata is rendered into headers here:
+//
+//   - the backend subset set by the trusted shim.
+//   - the payload of the JWT verified by Envoy's jwt_authn filter, which the MCP proxy uses for
+//     JWT scope/claim based authorization. The proxy must never re-parse the client-controlled
+//     Authorization header for that, since it is not necessarily the token Envoy verified.
+//
+// When a metadata value is empty/absent, Envoy overwrites the header with an empty value so a
+// client-supplied value can never reach the proxy.
+//
+// The %DYNAMIC_METADATA(namespace:key)% formatter renders string values as is and structured
+// values (such as the JWT payload Struct) as JSON. The legacy JSON-array form
+// %DYNAMIC_METADATA(["namespace", "key"])% is obsolete in Envoy and must not be used.
+func mcpProxyDynamicMetadataHeaders() []*corev3.HeaderValueOption {
+	return []*corev3.HeaderValueOption{
+		dynamicMetadataHeader(internalapi.MCPBackendSubsetHeader,
+			fmt.Sprintf(`%%DYNAMIC_METADATA(%s:%s)%%`, internalapi.InternalEndpointMetadataNamespace, internalapi.MCPBackendSubsetMetadataKey)),
+		dynamicMetadataHeader(internalapi.MCPJWTClaimsHeader,
+			fmt.Sprintf(`%%DYNAMIC_METADATA(%s:%s)%%`, internalapi.EnvoyJWTAuthnFilterMetadataNamespace, internalapi.MCPJWTProviderName)),
+	}
+}
+
+// dynamicMetadataHeader builds a request header whose value is the given %DYNAMIC_METADATA%
+// command operator. OVERWRITE and KeepEmptyValue ensure any client-supplied copy is replaced
+// even when trusted metadata is empty or absent.
+func dynamicMetadataHeader(header, value string) *corev3.HeaderValueOption {
 	return &corev3.HeaderValueOption{
 		AppendAction:   corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		KeepEmptyValue: true,
 		Header: &corev3.HeaderValue{
 			Key:   header,
-			Value: fmt.Sprintf(`%%DYNAMIC_METADATA(["%s", "%s"])%%`, internalapi.InternalEndpointMetadataNamespace, metadataKey),
+			Value: value,
 		},
 	}
 }
@@ -275,11 +377,12 @@ func (s *Server) createRoutesForBackendListener(routes []*routev3.RouteConfigura
 	return mcpRouteConfig
 }
 
-// modifyMCPGatewayGeneratedRoutes finds the mcp proxy dummy IP in the clusters and
-// swaps it to the localhost.
+// modifyMCPGatewayGeneratedCluster points every cluster generated from the MCP proxy Backend at
+// the in-process proxy on localhost. The clusters are identified by name, not by the placeholder
+// address they were built from; see clusterTargetsMCPProxyBackend.
 func (s *Server) modifyMCPGatewayGeneratedCluster(clusters []*clusterv3.Cluster) {
 	for _, c := range clusters {
-		if strings.Contains(c.Name, internalapi.MCPMainHTTPRoutePrefix) && strings.HasSuffix(c.Name, "/rule/0") {
+		if clusterTargetsMCPProxyBackend(c) {
 			name := c.Name
 			*c = clusterv3.Cluster{
 				Name:                 name,

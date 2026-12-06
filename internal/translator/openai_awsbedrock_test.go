@@ -1252,6 +1252,37 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) 
 			},
 		},
 		{
+			name: "test thinking between_tools config",
+			input: openai.ChatCompletionRequest{
+				Model: "bedrock.unit-test-model",
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{
+						OfUser: &openai.ChatCompletionUserMessageParam{
+							Role:    openai.ChatMessageRoleUser,
+							Content: openai.StringOrUserRoleContentUnion{Value: "Hello"},
+						},
+					},
+				},
+				Thinking: &openai.ThinkingUnion{
+					OfBetweenTools: &openai.ThinkingBetweenTools{
+						Type: "between_tools",
+					},
+				},
+			},
+			output: awsbedrock.ConverseInput{
+				AdditionalModelRequestFields: map[string]interface{}{
+					"thinking": map[string]interface{}{"type": "between_tools"},
+				},
+				InferenceConfig: &awsbedrock.InferenceConfiguration{},
+				Messages: []*awsbedrock.Message{
+					{
+						Role:    openai.ChatMessageRoleUser,
+						Content: []*awsbedrock.ContentBlock{{Text: ptr.To("Hello")}},
+					},
+				},
+			},
+		},
+		{
 			name: "test assistant message with mixed text and thinking content",
 			input: openai.ChatCompletionRequest{
 				Model: "unit-test-model",
@@ -1429,6 +1460,95 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) 
 	})
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinkingHistory(t *testing.T) {
+	const textRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"messages": [{"role": "user", "content": "Say hello."}, %s, {"role": "user", "content": "Continue."}]
+	}`
+	const toolRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}, "required": ["timezone"]}}}],
+		"messages": [{"role": "user", "content": "What time is it in UTC?"}, %s, {"role": "tool", "tool_call_id": "call_clock_01", "content": "12:00:00Z"}]
+	}`
+	const toolHistoryFields = `"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}],
+		"tool_calls": [{"type": "function", "id": "call_clock_01", "function": {"name": "get_time", "arguments": "{\"timezone\":\"UTC\"}"}}]`
+	const wantText = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"text": "Hello!"}
+		]
+	}`
+	const wantTool = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"toolUse": {"toolUseId": "call_clock_01", "name": "get_time", "input": {"timezone": "UTC"}}}
+		]
+	}`
+	for _, tc := range []struct {
+		name, request, assistant, want string
+	}{
+		{
+			name:    "content parts",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			]}`,
+		},
+		{
+			name:    "top-level thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": "Hello!", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]
+			}`,
+		},
+		{
+			name:    "same thinking block in content and thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			], "thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]}`,
+		},
+		{
+			name:      "tool call with empty content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", "content": "", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:      "tool call with omitted content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:    "streamed tool call with separate reasoning text and signature",
+			request: toolRequest,
+			want:    wantTool,
+			assistant: `{"role": "assistant", "content": "", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "signature": "sig_local_roundtrip_01"}],
+				"tool_calls": [{"id": "call_clock_01", "function": {"arguments": "{\"timezone\":\"UTC\"}", "name": "get_time"}, "type": "function", "index": 0}]
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(tc.request, tc.assistant))
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			translator := NewChatCompletionOpenAIToAWSBedrockTranslator("")
+			_, body, err := translator.RequestBody(raw, &req, false)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages.1").Raw)
+		})
+	}
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {
 	t.Run("streaming", func(t *testing.T) {
 		o := &openAIToAWSBedrockTranslatorV1ChatCompletion{stream: true}
@@ -1486,47 +1606,47 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_ResponseBody(t *
 		require.Equal(t,
 			`data: {"id":"123","choices":[{"index":0,"delta":{"content":"","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"To","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"To"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" calculate the cosine","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" calculate the cosine"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" of 7,","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" of 7,"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" we can use the","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" we can use the"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" \"","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" \""}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"cosine\" function","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"cosine\" function"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" that","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" that"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" is","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" is"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" available to","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" available to"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" us.","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" us."}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" Let","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" Let"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"'s use","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"'s use"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" this","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" this"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" function to","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" function to"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" get","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" get"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" the result","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" the result"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":".","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"."}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":null,"function":{"arguments":"","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": 7}","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": 7}","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls"}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
 data: {"id":"123","choices":[],"created":1731679200,"model":"claude-sonnet-4","service_tier":"default","object":"chat.completion.chunk","usage":{"prompt_tokens":386,"completion_tokens":75,"total_tokens":461}}
 
@@ -1647,6 +1767,7 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody(t *testing.T)
 					CompletionTokens: 20,
 					PromptTokensDetails: &openai.PromptTokensDetails{
 						CachedTokens:        5,
+						CacheWriteTokens:    7,
 						CacheCreationTokens: 7,
 					},
 				},
@@ -1840,16 +1961,11 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody(t *testing.T)
 						Index:        0,
 						FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Role:    awsbedrock.ConversationRoleAssistant,
-							Content: ptr.To("This is the final answer."),
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										ReasoningText: &awsbedrock.ReasoningTextBlock{
-											Text: "This is the model's thought process.",
-										},
-									},
-								},
+							Role:             awsbedrock.ConversationRoleAssistant,
+							Content:          ptr.To("This is the final answer."),
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "This is the model's thought process."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{Type: "thinking", Thinking: "This is the model's thought process."},
 							},
 						},
 					},
@@ -1900,7 +2016,7 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody(t *testing.T)
 					expectedUsage.SetCachedInputTokens(uint32(tt.output.Usage.PromptTokensDetails.CachedTokens)) //nolint:gosec
 				}
 				if tt.input.Usage.CacheWriteInputTokens != nil {
-					expectedUsage.SetCacheCreationInputTokens(uint32(tt.output.Usage.PromptTokensDetails.CacheCreationTokens)) //nolint:gosec
+					expectedUsage.SetCacheCreationInputTokens(uint32(tt.output.Usage.PromptTokensDetails.CacheWriteTokens)) //nolint:gosec
 				}
 			} else {
 				expectedUsage = tokenUsageFrom(-1, -1, -1, -1, -1, -1)
@@ -2199,6 +2315,38 @@ func TestOpenAIToAWSBedrockTranslator_convertEvent(t *testing.T) {
 	}
 }
 
+func TestOpenAIToAWSBedrockTranslator_StreamingRoleOnlyOnMessageStart(t *testing.T) {
+	translator := &openAIToAWSBedrockTranslatorV1ChatCompletion{stream: true}
+	var eventsWithRole []string
+	var deltaCount int
+	for _, event := range []struct{ eventType, payload string }{
+		{"messageStart", `{"role":"assistant"}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"synthetic reasoning for turn one"}}}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"sig_local_roundtrip_01"}}}`},
+		{"contentBlockStop", `{"contentBlockIndex":0}`},
+		{"contentBlockStart", `{"contentBlockIndex":1,"start":{"toolUse":{"name":"get_time","toolUseId":"call_clock_01"}}}`},
+		{"contentBlockDelta", `{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"timezone\":\"UTC\"}"}}}`},
+		{"contentBlockStop", `{"contentBlockIndex":1}`},
+		{"messageStop", `{"stopReason":"tool_use"}`},
+		{"metadata", `{"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}`},
+	} {
+		var frame bytes.Buffer
+		writeEventStreamMessage(t, &frame, event.eventType, []byte(event.payload))
+		_, body, _, _, err := translator.ResponseBody(nil, &frame, false, nil)
+		require.NoError(t, err)
+		delta := gjson.GetBytes(bytes.TrimPrefix(body, []byte("data: ")), "choices.0.delta")
+		if delta.Exists() {
+			deltaCount++
+			if role := delta.Get("role"); role.Exists() {
+				require.Equal(t, "assistant", role.String())
+				eventsWithRole = append(eventsWithRole, event.eventType)
+			}
+		}
+	}
+	require.Equal(t, 6, deltaCount)
+	require.Equal(t, []string{"messageStart"}, eventsWithRole)
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_WithReasoning(t *testing.T) {
 	inputEvents := []awsbedrock.ConverseStreamEvent{
 		{Role: ptr.To(awsbedrock.ConversationRoleAssistant)},
@@ -2291,10 +2439,9 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_WithReasoning(t 
 						choices, _ := untypedChunk["choices"].([]interface{})
 						choice, _ := choices[0].(map[string]interface{})
 						deltaMap, _ := choice["delta"].(map[string]interface{})
-						reasoningContent, ok := deltaMap["reasoning_content"].(map[string]interface{})
-						require.True(t, ok, "Delta should have a 'reasoning_content' map")
-						_, textOk := reasoningContent["text"]
-						require.True(t, textOk, "Reasoning content should have a 'text' key")
+						reasoningContent, ok := deltaMap["reasoning_content"].(string)
+						require.True(t, ok, "Delta should have a 'reasoning_content' string")
+						require.NotEmpty(t, reasoningContent)
 					}
 				}
 			}
@@ -2356,15 +2503,19 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_WithReasoning
 	require.Equal(t, "9.11 is greater than 9.8.", *message.Content)
 
 	require.NotNil(t, message.ReasoningContent, "Reasoning content should not be nil")
-	reasoningBlock, _ := message.ReasoningContent.Value.(*openai.ReasoningContent)
-	require.NotNil(t, reasoningBlock, "The nested reasoning content block should not be nil")
-	require.NotEmpty(t, reasoningBlock.ReasoningContent.ReasoningText.Text, "The reasoning text itself should not be empty")
+	reasoningText, ok := message.ReasoningContent.Value.(string)
+	require.True(t, ok, "reasoning_content should be a plain string")
+	require.Equal(t, "The user wants to compare two numbers. 9.11 is larger than 9.8.", reasoningText)
+
+	require.Len(t, message.ThinkingBlocks, 1, "Reasoning text should be echoed in thinking_blocks")
+	require.Equal(t, "thinking", message.ThinkingBlocks[0].Type)
+	require.Equal(t, reasoningText, message.ThinkingBlocks[0].Thinking)
 
 	var untypedResponse map[string]interface{}
 	err = json.Unmarshal(outputBody, &untypedResponse)
 	require.NoError(t, err)
 
-	// Traverse the map to verify the structure: reasoning_content["reasoningContent"].
+	// Verify reasoning_content is serialized as a plain string on the wire.
 	choices, ok := untypedResponse["choices"].([]interface{})
 	require.True(t, ok, "JSON should have a 'choices' array")
 	require.Len(t, choices, 1)
@@ -2374,11 +2525,120 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_WithReasoning
 
 	messageMap, ok := choice["message"].(map[string]interface{})
 	require.True(t, ok, "Choice should have a 'message' map")
-	reasoningContent, ok := messageMap["reasoning_content"].(map[string]interface{})
-	require.True(t, ok, "Message should have a 'reasoning_content' map")
+	reasoningContent, ok := messageMap["reasoning_content"].(string)
+	require.True(t, ok, "Message should have a 'reasoning_content' string")
+	require.Equal(t, "The user wants to compare two numbers. 9.11 is larger than 9.8.", reasoningContent)
+}
 
-	_, ok = reasoningContent["reasoningContent"]
-	require.True(t, ok, "The 'reasoning_content' object should have a nested 'reasoningContent' key")
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_WithReasoningSignatureAndRedacted(t *testing.T) {
+	// A signature and redacted reasoning content cannot live in the plain-string
+	// reasoning_content, so they must surface via thinking_blocks.
+	redactedBytes := []byte("a redacted thought")
+	mockBedrockResponse := awsbedrock.ConverseResponse{
+		Output: &awsbedrock.ConverseOutput{
+			Message: awsbedrock.Message{
+				Role: awsbedrock.ConversationRoleAssistant,
+				Content: []*awsbedrock.ContentBlock{
+					{
+						ReasoningContent: &awsbedrock.ReasoningContentBlock{
+							ReasoningText: &awsbedrock.ReasoningTextBlock{
+								Text:      "Let me think about this.",
+								Signature: "sig_xyz",
+							},
+						},
+					},
+					{
+						ReasoningContent: &awsbedrock.ReasoningContentBlock{
+							RedactedContent: redactedBytes,
+						},
+					},
+					{
+						Text: ptr.To("The answer is 42."),
+					},
+				},
+			},
+		},
+		StopReason: ptr.To(awsbedrock.StopReasonEndTurn),
+	}
+
+	body, err := json.Marshal(mockBedrockResponse)
+	require.NoError(t, err)
+
+	o := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	_, outputBody, _, _, err := o.ResponseBody(nil, bytes.NewBuffer(body), false, nil)
+	require.NoError(t, err)
+	require.NotNil(t, outputBody)
+
+	var openAIResponse openai.ChatCompletionResponse
+	require.NoError(t, json.Unmarshal(outputBody, &openAIResponse))
+	require.Len(t, openAIResponse.Choices, 1)
+	message := openAIResponse.Choices[0].Message
+
+	require.NotNil(t, message.Content)
+	require.Equal(t, "The answer is 42.", *message.Content)
+
+	reasoningText, ok := message.ReasoningContent.Value.(string)
+	require.True(t, ok, "reasoning_content should be a plain string")
+	require.Equal(t, "Let me think about this.", reasoningText)
+
+	require.Len(t, message.ThinkingBlocks, 2)
+	require.Equal(t, "thinking", message.ThinkingBlocks[0].Type)
+	require.Equal(t, "Let me think about this.", message.ThinkingBlocks[0].Thinking)
+	require.Equal(t, "sig_xyz", message.ThinkingBlocks[0].Signature)
+	require.Equal(t, "redacted_thinking", message.ThinkingBlocks[1].Type)
+	require.Equal(t, base64.StdEncoding.EncodeToString(redactedBytes), message.ThinkingBlocks[1].Data)
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_WithReasoningSignatureOnly(t *testing.T) {
+	// A reasoning block carrying only a signature (no text) must not emit an empty
+	// reasoning_content string; the signature still round-trips via thinking_blocks.
+	mockBedrockResponse := awsbedrock.ConverseResponse{
+		Output: &awsbedrock.ConverseOutput{
+			Message: awsbedrock.Message{
+				Role: awsbedrock.ConversationRoleAssistant,
+				Content: []*awsbedrock.ContentBlock{
+					{
+						ReasoningContent: &awsbedrock.ReasoningContentBlock{
+							ReasoningText: &awsbedrock.ReasoningTextBlock{
+								Signature: "sig_only",
+							},
+						},
+					},
+					{
+						Text: ptr.To("The answer is 42."),
+					},
+				},
+			},
+		},
+		StopReason: ptr.To(awsbedrock.StopReasonEndTurn),
+	}
+
+	body, err := json.Marshal(mockBedrockResponse)
+	require.NoError(t, err)
+
+	o := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	_, outputBody, _, _, err := o.ResponseBody(nil, bytes.NewBuffer(body), false, nil)
+	require.NoError(t, err)
+	require.NotNil(t, outputBody)
+
+	var openAIResponse openai.ChatCompletionResponse
+	require.NoError(t, json.Unmarshal(outputBody, &openAIResponse))
+	require.Len(t, openAIResponse.Choices, 1)
+	message := openAIResponse.Choices[0].Message
+
+	require.Nil(t, message.ReasoningContent, "reasoning_content must be absent when there is no reasoning text")
+	require.Len(t, message.ThinkingBlocks, 1)
+	require.Equal(t, "thinking", message.ThinkingBlocks[0].Type)
+	require.Empty(t, message.ThinkingBlocks[0].Thinking)
+	require.Equal(t, "sig_only", message.ThinkingBlocks[0].Signature)
+
+	// reasoning_content must not appear on the wire at all.
+	var untypedResponse map[string]interface{}
+	require.NoError(t, json.Unmarshal(outputBody, &untypedResponse))
+	choices := untypedResponse["choices"].([]interface{})
+	messageMap := choices[0].(map[string]interface{})["message"].(map[string]interface{})
+	_, hasReasoning := messageMap["reasoning_content"]
+	require.False(t, hasReasoning, "reasoning_content key must be omitted for a signature-only block")
 }
 
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_WithRedactedContent(t *testing.T) {
@@ -2436,23 +2696,12 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_WithRedactedCont
 			err := json.Unmarshal([]byte(data), &chunk)
 			require.NoError(t, err)
 
-			if len(chunk.Choices) > 0 && chunk.Choices[0].Delta != nil && chunk.Choices[0].Delta.ReasoningContent != nil {
-				reasoning := chunk.Choices[0].Delta.ReasoningContent
-				require.Equal(t, redactedBytes, reasoning.RedactedContent)
-				require.Empty(t, reasoning.Text)
+			if len(chunk.Choices) > 0 && chunk.Choices[0].Delta != nil && len(chunk.Choices[0].Delta.ThinkingBlocks) > 0 {
+				require.Nil(t, chunk.Choices[0].Delta.ReasoningContent)
+				block := chunk.Choices[0].Delta.ThinkingBlocks[0]
+				require.Equal(t, "redacted_thinking", block.Type)
+				require.Equal(t, base64.StdEncoding.EncodeToString(redactedBytes), block.Data)
 				foundReasoningChunk = true
-
-				var untypedChunk map[string]interface{}
-				err = json.Unmarshal([]byte(data), &untypedChunk)
-				require.NoError(t, err)
-
-				choices, _ := untypedChunk["choices"].([]interface{})
-				choice, _ := choices[0].(map[string]interface{})
-				deltaMap, _ := choice["delta"].(map[string]interface{})
-				reasoningContent, ok := deltaMap["reasoning_content"].(map[string]interface{})
-				require.True(t, ok, "Delta should have a 'reasoning_content' map")
-				_, redactedOk := reasoningContent["redactedContent"]
-				require.True(t, redactedOk, "Reasoning content should have a 'redactedContent' key")
 			}
 		}
 	}
@@ -2817,4 +3066,45 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_ResponseBody_Mar
 	require.Error(t, err)
 	require.ErrorContains(t, err, "failed to marshal streaming event")
 	require.ErrorContains(t, err, "injected marshal error")
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody_NullContentBlock(t *testing.T) {
+	// A null element in the Converse content list must be skipped, not dereferenced.
+	respBody := []byte(`{"output":{"message":{"role":"assistant","content":[null,{"text":"Hello!"}]}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`)
+	o := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	var body []byte
+	var tokenUsage metrics.TokenUsage
+	var err error
+	require.NotPanics(t, func() {
+		_, body, tokenUsage, _, err = o.ResponseBody(nil, bytes.NewBuffer(respBody), false, nil)
+	})
+	require.NoError(t, err)
+	require.Contains(t, string(body), "Hello!")
+	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func TestBedrockStopReasonToOpenAIStopReason(t *testing.T) {
+	tests := []struct {
+		name       string
+		stopReason *string
+		want       openai.ChatCompletionChoicesFinishReason
+	}{
+		{"missing stop reason", nil, openai.ChatCompletionChoicesFinishReasonStop},
+		{"end turn", ptr.To(awsbedrock.StopReasonEndTurn), openai.ChatCompletionChoicesFinishReasonStop},
+		{"stop sequence", ptr.To(awsbedrock.StopReasonStopSequence), openai.ChatCompletionChoicesFinishReasonStop},
+		{"max tokens", ptr.To(awsbedrock.StopReasonMaxTokens), openai.ChatCompletionChoicesFinishReasonLength},
+		{"tool use", ptr.To(awsbedrock.StopReasonToolUse), openai.ChatCompletionChoicesFinishReasonToolCalls},
+		{"content filtered", ptr.To(awsbedrock.StopReasonContentFiltered), openai.ChatCompletionChoicesFinishReasonContentFilter},
+		{"guardrail intervened", ptr.To(awsbedrock.StopReasonGuardrailIntervened), openai.ChatCompletionChoicesFinishReasonContentFilter},
+		{"model context window exceeded", ptr.To(awsbedrock.StopReasonModelContextWindowExceeded), openai.ChatCompletionChoicesFinishReasonContextWindowExceeded},
+		{"malformed tool use", ptr.To(awsbedrock.StopReasonMalformedToolUse), openai.ChatCompletionChoicesFinishReasonMalformedFunctionCall},
+		{"malformed model output", ptr.To(awsbedrock.StopReasonMalformedModelOutput), openai.ChatCompletionChoicesFinishReasonError},
+		{"unknown stop reason", ptr.To("something_new"), openai.ChatCompletionChoicesFinishReasonError},
+	}
+	translator := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, translator.bedrockStopReasonToOpenAIStopReason(tt.stopReason))
+		})
+	}
 }
