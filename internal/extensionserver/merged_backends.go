@@ -7,7 +7,6 @@ package extensionserver
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -17,7 +16,6 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	"google.golang.org/protobuf/types/known/structpb"
-	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -38,17 +36,27 @@ func mergedBackendFromCluster(cluster *clusterv3.Cluster) (string, bool) {
 	return mergedBackendFromClusterName(cluster.GetName())
 }
 
+// parseMergedBackendClusterName parses the name of an Envoy Gateway MergeBackends cluster merged from
+// a Backend, "backend/<namespace>/<name>/<port>[/<protocol>]".
+func parseMergedBackendClusterName(clusterName string) (namespace, name, port string, ok bool) {
+	parts := strings.Split(clusterName, "/")
+	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+		return "", "", "", false
+	}
+	if _, err := strconv.ParseUint(parts[3], 10, 16); err != nil {
+		return "", "", "", false
+	}
+	return parts[1], parts[2], parts[3], true
+}
+
 // mergedBackendFromClusterName is mergedBackendFromCluster for a cluster known by name, such as one a
 // route sends to.
 func mergedBackendFromClusterName(name string) (string, bool) {
-	parts := strings.Split(name, "/")
-	if (len(parts) != 4 && len(parts) != 5) || parts[0] != "backend" || parts[1] == "" || parts[2] == "" {
+	namespace, backend, port, ok := parseMergedBackendClusterName(name)
+	if !ok {
 		return "", false
 	}
-	if _, err := strconv.ParseUint(parts[3], 10, 16); err != nil {
-		return "", false
-	}
-	return mergedBackendIdentifier(parts[1]+"/"+parts[2], parts[3]), true
+	return mergedBackendIdentifier(namespace+"/"+backend, port), true
 }
 
 // mergedBackendIdentifier returns the identifier of the Backend ("namespace/name") on the port.
@@ -70,6 +78,15 @@ func routeActionClusters(action *routev3.RouteAction) []string {
 	return clusters
 }
 
+// mergedClusterUsage describes how an Envoy Gateway MergeBackends cluster that AIGatewayRoutes send to
+// is used: the Backend it was merged from and whether other routes share it.
+type mergedClusterUsage struct {
+	// backend is the identifier of the Backend the cluster was merged from. See mergedBackendFromCluster.
+	backend string
+	// sharedWithForeignRoute is true when a route AI Gateway does not own also reaches the cluster.
+	sharedWithForeignRoute bool
+}
+
 // resolveMergedBackendClusters finds the Envoy Gateway MergeBackends clusters that AIGatewayRoutes
 // send to, and writes the index each of those routes needs to resolve its backend on them.
 //
@@ -79,12 +96,11 @@ func routeActionClusters(action *routev3.RouteAction) []string {
 // an index from merged Backend to backend name (InternalMetadataMergedBackendNamesKey), and the
 // upstream external processor picks the entry for the Backend of the cluster that was selected.
 //
-// It returns the merged clusters that an AIGatewayRoute reaches, keyed by cluster name, with the
-// Backend each was merged from. Every one of them gets the upstream filters, even when no index
-// entry could be written for it, so that such a request fails in the external processor instead of
-// reaching the provider without translation or credentials. It returns nil when no cluster is
-// merged, so nothing changes when MergeBackends is off.
-func (s *Server) resolveMergedBackendClusters(ctx context.Context, clusters []*clusterv3.Cluster, routeConfigs []*routev3.RouteConfiguration) (map[string]string, error) {
+// It returns the merged clusters that an AIGatewayRoute reaches, keyed by cluster name. Every one of
+// them gets the upstream filters, even when no index entry could be written for it, so that such a
+// request fails in the external processor instead of reaching the provider without translation or
+// credentials. It returns nil when no cluster is merged, so nothing changes when MergeBackends is off.
+func (s *Server) resolveMergedBackendClusters(ctx context.Context, clusters []*clusterv3.Cluster, routeConfigs []*routev3.RouteConfiguration) (map[string]*mergedClusterUsage, error) {
 	mergedBackends := make(map[string]string)
 	for _, c := range clusters {
 		if backend, ok := mergedBackendFromCluster(c); ok {
@@ -97,9 +113,8 @@ func (s *Server) resolveMergedBackendClusters(ctx context.Context, clusters []*c
 
 	routeCache := make(map[client.ObjectKey]*aigv1b1.AIGatewayRoute)
 	backendCache := make(map[client.ObjectKey]*aigv1b1.AIServiceBackend)
-	used := make(map[string]string)
-	// AIGatewayRoute -> the merged clusters its rules send to.
-	clustersOfRoute := make(map[client.ObjectKey]sets.Set[string])
+	used := make(map[string]*mergedClusterUsage)
+	foreign := make(map[string]bool)
 	for _, rc := range routeConfigs {
 		for _, vh := range rc.GetVirtualHosts() {
 			for _, route := range vh.GetRoutes() {
@@ -109,19 +124,21 @@ func (s *Server) resolveMergedBackendClusters(ctx context.Context, clusters []*c
 						mergedClusters = append(mergedClusters, c)
 					}
 				}
-				if len(mergedClusters) == 0 || !s.isRouteGeneratedByAIGateway(route) {
+				if len(mergedClusters) == 0 {
+					continue
+				}
+				if !s.isRouteGeneratedByAIGateway(route) {
 					// A route that AI Gateway does not own carries no index, and the external processor
 					// passes its requests through unchanged.
+					for _, c := range mergedClusters {
+						foreign[c] = true
+					}
 					continue
 				}
 				for _, c := range mergedClusters {
-					used[c] = mergedBackends[c]
-				}
-				if key, _, ok := parseHTTPRouteRuleFromRouteName(route.GetName()); ok {
-					if clustersOfRoute[key] == nil {
-						clustersOfRoute[key] = sets.New[string]()
+					if used[c] == nil {
+						used[c] = &mergedClusterUsage{backend: mergedBackends[c]}
 					}
-					clustersOfRoute[key].Insert(mergedClusters...)
 				}
 				index, err := s.mergedBackendIndexForRoute(ctx, route, mergedClusters, mergedBackends, routeCache, backendCache)
 				if err != nil {
@@ -134,39 +151,10 @@ func (s *Server) resolveMergedBackendClusters(ctx context.Context, clusters []*c
 			}
 		}
 	}
-	s.logForwardProxyNotAppliedOnMergedClusters(ctx, routeCache, clustersOfRoute)
-	return used, nil
-}
-
-// logForwardProxyNotAppliedOnMergedClusters logs an error for each AIGatewayRoute that sends to an Envoy
-// Gateway MergeBackends cluster while its Gateway's GatewayConfig configures a forward proxy. The forward
-// proxy is only applied to per-rule clusters, so its requests on those clusters bypass the proxy.
-//
-// TODO: remove once the forward proxy is applied to merged clusters.
-func (s *Server) logForwardProxyNotAppliedOnMergedClusters(
-	ctx context.Context,
-	routeCache map[client.ObjectKey]*aigv1b1.AIGatewayRoute,
-	clustersOfRoute map[client.ObjectKey]sets.Set[string],
-) {
-	for key, clusters := range clustersOfRoute {
-		aigwRoute := routeCache[key]
-		if aigwRoute == nil {
-			continue
-		}
-		addr, err := s.resolveForwardProxyAddr(ctx, aigwRoute)
-		if err != nil {
-			s.log.Error(err, "failed to resolve the forward proxy of an AIGatewayRoute on merged backend clusters",
-				"route", key.String())
-			continue
-		}
-		if addr == "" {
-			continue
-		}
-		s.log.Error(errors.New("forward proxy not supported on Envoy Gateway MergeBackends clusters"),
-			"requests of the AIGatewayRoute on these clusters do not go through the GatewayConfig forward proxy; "+
-				"disable MergeBackends for its Gateway",
-			"route", key.String(), "forward_proxy", addr, "clusters", sets.List(clusters))
+	for c, usage := range used {
+		usage.sharedWithForeignRoute = foreign[c]
 	}
+	return used, nil
 }
 
 // mergedBackendIndexForRoute maps each merged Backend that the route can send to the route-scoped
@@ -258,16 +246,15 @@ func (s *Server) backendOfBackendRef(
 }
 
 // modifyMergedBackendCluster prepares an Envoy Gateway MergeBackends cluster that AIGatewayRoutes
-// send to. backend is the identifier of the Backend the cluster was merged from (see
-// mergedBackendFromCluster).
+// send to. forwardProxyAddr is the forward proxy of the snapshot's Gateway, "" for none; see
+// forwardProxyAddrForSnapshot.
 //
 // Unlike a per-rule cluster, its endpoints get no backend name: they are shared by every route that
 // uses the Backend. The upstream external processor resolves the name from the route's index and the
 // Backend stamped here. They do get the upstream host, as on a per-rule cluster, since it depends only
-// on the endpoint and is the same for every route.
-//
-// The GatewayConfig forward proxy is not applied yet; see logForwardProxyNotAppliedOnMergedClusters.
-func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, backend string, metadataForwardingNamespaces []string) error {
+// on the endpoint and is the same for every route. The cluster is also wrapped in the forward proxy,
+// if any; see maybeWrapMergedClusterInForwardProxy.
+func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string, metadataForwardingNamespaces []string) error {
 	if cluster.Metadata == nil {
 		cluster.Metadata = &corev3.Metadata{}
 	}
@@ -282,12 +269,43 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, backend 
 	if m.Fields == nil {
 		m.Fields = make(map[string]*structpb.Value)
 	}
-	m.Fields[internalapi.InternalMetadataMergedBackendKey] = structpb.NewStringValue(backend)
+	m.Fields[internalapi.InternalMetadataMergedBackendKey] = structpb.NewStringValue(usage.backend)
 	// The AWS backend auth handler signs requests for this host, e.g. a VPC endpoint.
 	for _, endpoints := range cluster.GetLoadAssignment().GetEndpoints() {
 		for _, endpoint := range endpoints.GetLbEndpoints() {
 			stampUpstreamHostMetadata(endpoint)
 		}
 	}
+	if err := s.maybeWrapMergedClusterInForwardProxy(cluster, usage, forwardProxyAddr); err != nil {
+		return err
+	}
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, true)
+}
+
+// maybeWrapMergedClusterInForwardProxy wraps an Envoy Gateway MergeBackends cluster in forwardProxyAddr,
+// the forward proxy of the snapshot's Gateway, as maybeModifyCluster does for a per-rule cluster.
+//
+// The proxy comes from the snapshot's Gateway, not from the AIGatewayRoutes on the cluster: an
+// AIGatewayRoute attached to several Gateways would otherwise bring in the proxy of another Gateway.
+// MergeBackends cannot be combined with mergeGateways, so every route on a merged cluster belongs to
+// that one Gateway and the same proxy applies to all of them.
+//
+// The transport socket belongs to the cluster, so a route AI Gateway does not own that shares the
+// cluster is proxied too, unlike on a per-rule cluster. The cluster is wrapped anyway and a warning is
+// logged: the forward proxy exists so that AI traffic always goes through it, while sending the other
+// route's traffic through it is the lesser problem, since the proxy already allows egress to that
+// backend.
+func (s *Server) maybeWrapMergedClusterInForwardProxy(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string) error {
+	if forwardProxyAddr == "" {
+		return nil
+	}
+	if usage.sharedWithForeignRoute {
+		s.log.Info("WARNING: wrapping a merged cluster in the forward proxy also proxies the routes sharing it that AI Gateway does not own",
+			"cluster", cluster.Name, "proxy", forwardProxyAddr)
+	}
+	proxyAddress, err := parseForwardProxyAddress(forwardProxyAddr)
+	if err != nil {
+		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", forwardProxyAddr, cluster.Name, err)
+	}
+	return wrapClusterInForwardProxy(cluster, proxyAddress)
 }

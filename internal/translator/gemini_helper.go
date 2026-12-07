@@ -80,6 +80,15 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 	var systemInstruction *genai.Content
 	knownToolCalls := make(map[string]string)
 	var gcpParts []*genai.Part
+	// hasToolResult is true when gcpParts holds at least one functionResponse part.
+	hasToolResult := false
+	flushUserParts := func() {
+		if len(gcpParts) > 0 {
+			gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
+			gcpParts = nil
+		}
+		hasToolResult = false
+	}
 
 	for _, msgUnion := range messages {
 		switch {
@@ -114,6 +123,12 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid user message: %w", err)
 			}
+			// Gemini rejects a user turn in which a functionResponse part is followed by other
+			// parts ("Requests ending with a model turn are not supported."), so tool results
+			// followed by a user message are sent as two consecutive user turns, keeping message order.
+			if hasToolResult && len(parts) > 0 {
+				flushUserParts()
+			}
 			gcpParts = append(gcpParts, parts...)
 		case msgUnion.OfTool != nil:
 			msg := msgUnion.OfTool
@@ -122,12 +137,10 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 				return nil, nil, fmt.Errorf("invalid tool message: %w", err)
 			}
 			gcpParts = append(gcpParts, part)
+			hasToolResult = true
 		case msgUnion.OfAssistant != nil:
 			// Flush any accumulated user/tool parts before assistant.
-			if len(gcpParts) > 0 {
-				gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
-				gcpParts = nil
-			}
+			flushUserParts()
 			msg := msgUnion.OfAssistant
 			assistantParts, toolCalls, err := assistantMsgToGeminiParts(msg)
 			if err != nil {
@@ -141,9 +154,7 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 	}
 
 	// If there are any remaining parts after processing all messages, add them as user content.
-	if len(gcpParts) > 0 {
-		gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
-	}
+	flushUserParts()
 	return gcpContents, systemInstruction, nil
 }
 
