@@ -238,7 +238,24 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 //
 // This returns an error if the external processor fails to start, or nil otherwise. When the `ctx` is canceled,
 // the function will return nil.
+// Listeners holds pre-bound sockets for the external processor. Nil fields fall back to
+// binding from flags.
+type Listeners struct {
+	ExtProc net.Listener
+	Admin   net.Listener
+	MCP     net.Listener
+}
+
+// MainWithListeners is Main with pre-bound listeners for test use.
+func MainWithListeners(ctx context.Context, args []string, stderr io.Writer, lis Listeners) error {
+	return mainImpl(ctx, args, stderr, lis)
+}
+
 func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
+	return mainImpl(ctx, args, stderr, Listeners{})
+}
+
+func mainImpl(ctx context.Context, args []string, stderr io.Writer, lis Listeners) (err error) {
 	defer func() {
 		// Don't err the caller about normal shutdown scenarios.
 		if errors.Is(err, context.Canceled) || errors.Is(err, grpc.ErrServerStopped) {
@@ -259,9 +276,12 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	)
 
 	network, address := listenAddress(flags.extProcAddr)
-	extProcLis, err := listen(ctx, "external processor", network, address)
-	if err != nil {
-		return err
+	extProcLis := lis.ExtProc
+	if extProcLis == nil {
+		extProcLis, err = listen(ctx, "external processor", network, address)
+		if err != nil {
+			return err
+		}
 	}
 	if network == "unix" {
 		// Change the permission of the UDS to 0775 so that the envoy process (the same group) can access it.
@@ -271,13 +291,16 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		}
 	}
 
-	adminLis, err := listen(ctx, "admin server", "tcp", fmt.Sprintf(":%d", flags.adminPort))
-	if err != nil {
-		return err
+	adminLis := lis.Admin
+	if adminLis == nil {
+		adminLis, err = listen(ctx, "admin server", "tcp", fmt.Sprintf(":%d", flags.adminPort))
+		if err != nil {
+			return err
+		}
 	}
 
-	var mcpLis net.Listener
-	if flags.mcpAddr != "" {
+	mcpLis := lis.MCP
+	if mcpLis == nil && flags.mcpAddr != "" {
 		mcpNetwork, mcpAddress := listenAddress(flags.mcpAddr)
 		mcpLis, err = listen(ctx, "mcp proxy", mcpNetwork, mcpAddress)
 		if err != nil {

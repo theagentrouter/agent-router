@@ -37,7 +37,8 @@ func setupOtelTestEnvironment(t *testing.T) *otelTestEnvironment {
 
 	buffers := internaltesting.DumpLogsOnFail(t, "testopenai")
 
-	openAIServer, err := testopenai.NewServer(buffers[0], 0)
+	openAILis := internaltesting.RequireListener(t)
+	openAIServer, err := testopenai.NewServer(buffers[0], openAILis)
 	require.NoError(t, err)
 	t.Cleanup(openAIServer.Close)
 

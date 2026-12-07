@@ -47,7 +47,11 @@ func (r *spanRecorder) recordSpan(ctx context.Context, cassette testopenai.Casse
 	r.logger.Printf("Recording span for cassette: %s", cassette)
 
 	r.logger.Printf("Starting test OpenAI server")
-	openAIServer, err := testopenai.NewServer(r.logger.Writer(), 0)
+	lis, err := net.Listen("tcp", ":0") // #nosec G102 - need to bind to all interfaces for Docker
+	if err != nil {
+		return nil, fmt.Errorf("failed to listen for test OpenAI server: %w", err)
+	}
+	openAIServer, err := testopenai.NewServer(r.logger.Writer(), lis)
 	if err != nil {
 		return nil, fmt.Errorf("failed to create test OpenAI server: %w", err)
 	}

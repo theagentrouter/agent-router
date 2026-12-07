@@ -8,6 +8,7 @@ package vcr
 import (
 	_ "embed"
 	"io"
+	"net"
 	"os"
 	"testing"
 	"time"
@@ -31,8 +32,8 @@ func startTestEnvironment(t *testing.T, extprocEnv []string) *dataplaneenv.TestE
 	)
 }
 
-func requireUpstream(t testing.TB, out io.Writer, ports map[string]int) {
-	openAIServer, err := testopenai.NewServer(out, ports["upstream"])
+func requireUpstream(t testing.TB, out io.Writer, listeners map[string]net.Listener) {
+	openAIServer, err := testopenai.NewServer(out, listeners["upstream"])
 	require.NoError(t, err, "failed to create test OpenAI server")
 	t.Cleanup(openAIServer.Close)
 }

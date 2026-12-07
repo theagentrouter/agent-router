@@ -6,18 +6,19 @@
 package e2elib
 
 import (
+	"bufio"
 	"bytes"
 	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/exec"
 	"path"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -771,7 +772,7 @@ func RequireWaitForPodReady(t *testing.T, namespace, selector string) {
 // RequireNewHTTPPortForwarder creates a new port forwarder for the given namespace and selector.
 // Returns a PortForwarder that automatically handles connection recovery during pod rolling updates.
 func RequireNewHTTPPortForwarder(t *testing.T, namespace string, selector string, servicePort int) PortForwarder {
-	f, err := newServicePortForwarder(t.Context(), newKubectlPortForward, namespace, selector, 0, servicePort)
+	f, err := newServicePortForwarder(t.Context(), newKubectlPortForward, namespace, selector, servicePort)
 	require.NoError(t, err)
 	return f
 }
@@ -789,31 +790,22 @@ type PortForwarder interface {
 }
 
 // newServicePortForwarder creates a new local port forwarder for the namespace and selector.
-func newServicePortForwarder(ctx context.Context, newPortForward newPortForwardFn, namespace, selector string, localPort, servicePort int) (PortForwarder, error) {
-	var lc net.ListenConfig
-	l, err := lc.Listen(ctx, "tcp", fmt.Sprintf("localhost:%d", localPort))
-	if err != nil {
-		return nil, fmt.Errorf("failed to get a local available port for Pod %q: %w", selector, err)
-	}
-	err = l.Close()
+func newServicePortForwarder(ctx context.Context, newPortForward newPortForwardFn, namespace, selector string, servicePort int) (PortForwarder, error) {
+	pf := newPortForward(namespace, selector, servicePort)
+	addr, err := pf.start(ctx)
 	if err != nil {
 		return nil, err
 	}
-
-	localPort = l.Addr().(*net.TCPAddr).Port
-
 	f := &portForwarder{
-		localURL: &url.URL{
-			Scheme: "http",
-			Host:   fmt.Sprintf("127.0.0.1:%d", localPort),
-		},
-		portForward: newPortForward(namespace, selector, localPort, servicePort),
+		localURL:       &url.URL{Scheme: "http", Host: addr},
+		portForward:    pf,
+		newPortForward: newPortForward,
+		namespace:      namespace,
+		selector:       selector,
+		servicePort:    servicePort,
 	}
-
-	if err = f.portForward.start(ctx); err != nil {
-		return nil, err
-	} else if err = f.waitReady(ctx); err != nil {
-		f.portForward.kill()
+	if err = f.waitReady(ctx); err != nil {
+		pf.kill()
 		return nil, err
 	}
 	return f, nil
@@ -821,27 +813,28 @@ func newServicePortForwarder(ctx context.Context, newPortForward newPortForwardF
 
 // portForward starts a port forwarding process.
 type portForward interface {
-	start(ctx context.Context) error
+	start(ctx context.Context) (addr string, err error)
 	kill()
 }
+
+// forwardingLine matches the line kubectl prints once the local port is listening.
+var forwardingLine = regexp.MustCompile(`^Forwarding from (127\.0\.0\.1:\d+) -> \d+`)
 
 // kubectlPortForward implements portForward using kubectl.
 type kubectlPortForward struct {
 	namespace   string
 	selector    string
-	localPort   int
 	servicePort int
 	cmd         *exec.Cmd
 	cmdMu       sync.Mutex
 }
 
-type newPortForwardFn func(namespace, selector string, localPort, servicePort int) portForward
+type newPortForwardFn func(namespace, selector string, servicePort int) portForward
 
-func newKubectlPortForward(namespace, selector string, localPort, servicePort int) portForward {
+func newKubectlPortForward(namespace, selector string, servicePort int) portForward {
 	return &kubectlPortForward{
 		namespace:   namespace,
 		selector:    selector,
-		localPort:   localPort,
 		servicePort: servicePort,
 	}
 }
@@ -854,37 +847,59 @@ type serviceList struct {
 	} `json:"items"`
 }
 
-func (k *kubectlPortForward) start(ctx context.Context) error {
+func (k *kubectlPortForward) start(ctx context.Context) (string, error) {
 	cmd := Kubectl(ctx, "get", "svc", "-n", k.namespace,
 		"--selector="+k.selector, "-o", "json")
 	cmd.Stdout = nil
 	out, err := cmd.Output()
 	if err != nil {
-		return fmt.Errorf("failed to get service name: %w", err)
+		return "", fmt.Errorf("failed to get service name: %w", err)
 	}
 
 	var svcs serviceList
-	if err := json.Unmarshal(out, &svcs); err != nil {
-		return fmt.Errorf("failed to parse service list: %w", err)
+	if err = json.Unmarshal(out, &svcs); err != nil {
+		return "", fmt.Errorf("failed to parse service list: %w", err)
 	}
 	if len(svcs.Items) == 0 {
-		return fmt.Errorf("no service found for selector %q", k.selector)
+		return "", fmt.Errorf("no service found for selector %q", k.selector)
 	}
 	serviceName := svcs.Items[0].Metadata.Name
 
 	cmd = Kubectl(ctx, "port-forward",
-		"-n", k.namespace, "svc/"+serviceName,
-		fmt.Sprintf("%d:%d", k.localPort, k.servicePort),
+		"-n", k.namespace, "--address", "127.0.0.1", "svc/"+serviceName,
+		fmt.Sprintf(":%d", k.servicePort),
 	)
-	cmd.Stdout = io.Discard
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		return "", fmt.Errorf("port-forward stdout: %w", err)
+	}
 	cmd.Stderr = os.Stderr
-	if err := cmd.Start(); err != nil {
-		return fmt.Errorf("failed to start port-forward: %w", err)
+	if err = cmd.Start(); err != nil {
+		return "", fmt.Errorf("failed to start port-forward: %w", err)
 	}
 	k.cmdMu.Lock()
 	k.cmd = cmd
 	k.cmdMu.Unlock()
-	return nil
+	reader := bufio.NewReader(stdout)
+	addr, err := readForwardedAddr(reader)
+	if err != nil {
+		k.kill()
+		return "", err
+	}
+	go io.Copy(io.Discard, reader) //nolint:errcheck
+	return addr, nil
+}
+
+func readForwardedAddr(out *bufio.Reader) (string, error) {
+	for {
+		line, err := out.ReadString('\n')
+		if m := forwardingLine.FindStringSubmatch(line); m != nil {
+			return m[1], nil
+		}
+		if err != nil {
+			return "", fmt.Errorf("kubectl port-forward exited before forwarding: %w", err)
+		}
+	}
 }
 
 func (k *kubectlPortForward) kill() {
@@ -897,9 +912,13 @@ func (k *kubectlPortForward) kill() {
 
 // portForwarder implements PortForwarder.
 type portForwarder struct {
-	localURL      *url.URL
-	portForward   portForward
-	restartFlight singleflight.Group
+	localURL       *url.URL
+	portForward    portForward
+	newPortForward newPortForwardFn
+	namespace      string
+	selector       string
+	servicePort    int
+	restartFlight  singleflight.Group
 }
 
 // poll repeatedly checks a condition until it succeeds or the context is done.
@@ -916,28 +935,15 @@ func poll(ctx context.Context, interval time.Duration, check func() error) error
 	}
 }
 
-// restart recreates the port-forward connection on the same local port.
+// restart creates a fresh port-forward so kubectl picks a new port.
 func (f *portForwarder) restart(ctx context.Context) error {
 	f.Kill()
-
-	// Wait for port to actually be released by the dying process.
-	err := poll(ctx, 50*time.Millisecond, func() error {
-		dialer := net.Dialer{Timeout: 100 * time.Millisecond}
-		conn, err := dialer.DialContext(ctx, "tcp", f.localURL.Host)
-		if err != nil {
-			// Connection refused = port is free.
-			return nil
-		}
-		_ = conn.Close()
-		return errors.New("port still in use")
-	})
+	f.portForward = f.newPortForward(f.namespace, f.selector, f.servicePort)
+	addr, err := f.portForward.start(ctx)
 	if err != nil {
 		return err
 	}
-
-	if err = f.portForward.start(ctx); err != nil {
-		return err
-	}
+	f.localURL = &url.URL{Scheme: "http", Host: addr}
 	return f.waitReady(ctx)
 }
 
@@ -974,11 +980,10 @@ func (f *portForwarder) handleStaleConnection(ctx context.Context) (bool, error)
 
 // Post sends an HTTP POST request with automatic retry on stale connections.
 func (f *portForwarder) Post(ctx context.Context, path, body string) ([]byte, error) {
-	addr := f.localURL.String() + path
-
 	const maxRestarts = 5
 	restarts := 0
 	for {
+		addr := f.localURL.String() + path
 		if restarts > 0 {
 			time.Sleep(time.Duration(restarts*100) * time.Millisecond)
 		}

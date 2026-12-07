@@ -42,8 +42,10 @@ type TestEnvironment struct {
 	extprocConfig                                     string
 	extprocEnv                                        []string
 	extProcPort, extProcAdminPort, extProcMCPPort     int
+	extProcLis, extProcAdminLis, extProcMCPLis        net.Listener
 	envoyConfig                                       string
 	envoyListenerPort, envoyAdminPort                 int
+	envoyListenerLis, envoyAdminLis                   net.Listener
 	upstreamOut, extprocOut, envoyStdout, envoyStderr internaltesting.OutBuffer
 	mcpWriteTimeout                                   time.Duration
 	miscPortDefaults, miscPorts                       map[string]int
@@ -85,18 +87,22 @@ func (e *TestEnvironment) ExtProcConfig() string {
 // mainlib.Main instead of the built binary. This allows the benchmark test suite to directly do the profiling
 // without the extroc.
 func StartTestEnvironment(t testing.TB,
-	requireNewUpstream func(t testing.TB, out io.Writer, miscPorts map[string]int), miscPortDefauls map[string]int,
+	requireNewUpstream func(t testing.TB, out io.Writer, miscListeners map[string]net.Listener), miscPortDefauls map[string]int,
 	extprocConfig string, extprocEnv []string, envoyConfig string, okToDumpLogOnFailure, extProcInProcess bool,
 	mcpWriteTimeout time.Duration, extprocArgs ...string,
 ) *TestEnvironment {
-	// Get random ports for all services.
+	// Bind listeners upfront to eliminate TOCTOU races.
 	const defaultPortCount = 5
-	ports := internaltesting.RequireRandomPorts(t, defaultPortCount+len(miscPortDefauls))
-	miscPorts := make(map[string]int)
+	listeners := internaltesting.RequireListeners(t, defaultPortCount+len(miscPortDefauls))
+	miscListeners := make(map[string]net.Listener)
 	index := 0
 	for key := range miscPortDefauls {
-		miscPorts[key] = ports[defaultPortCount+index]
+		miscListeners[key] = listeners[defaultPortCount+index]
 		index++
+	}
+	miscPorts := make(map[string]int, len(miscListeners))
+	for name, lis := range miscListeners {
+		miscPorts[name] = internaltesting.ListenerPort(lis)
 	}
 
 	// Create log buffers that dump only on failure.
@@ -113,12 +119,17 @@ func StartTestEnvironment(t testing.TB,
 	env := &TestEnvironment{
 		extprocConfig:     extprocConfig,
 		extprocEnv:        extprocEnv,
-		extProcPort:       ports[0],
-		extProcAdminPort:  ports[1],
-		extProcMCPPort:    ports[2],
+		extProcLis:        listeners[0],
+		extProcAdminLis:   listeners[1],
+		extProcMCPLis:     listeners[2],
+		extProcPort:       internaltesting.ListenerPort(listeners[0]),
+		extProcAdminPort:  internaltesting.ListenerPort(listeners[1]),
+		extProcMCPPort:    internaltesting.ListenerPort(listeners[2]),
 		envoyConfig:       envoyConfig,
-		envoyListenerPort: ports[3],
-		envoyAdminPort:    ports[4],
+		envoyListenerLis:  listeners[3],
+		envoyAdminLis:     listeners[4],
+		envoyListenerPort: internaltesting.ListenerPort(listeners[3]),
+		envoyAdminPort:    internaltesting.ListenerPort(listeners[4]),
 		upstreamOut:       buffers[0],
 		extprocOut:        buffers[1],
 		envoyStdout:       buffers[2],
@@ -132,7 +143,7 @@ func StartTestEnvironment(t testing.TB,
 		env.extProcPort, env.envoyListenerPort, env.envoyAdminPort, env.miscPorts)
 
 	// The startup order is required: upstream, extProc, then envoy.
-	requireNewUpstream(t, env.upstreamOut, env.miscPorts)
+	requireNewUpstream(t, env.upstreamOut, miscListeners)
 
 	// Replaces ports in extProcConfig.
 	replacements := map[string]string{}
@@ -150,9 +161,9 @@ func StartTestEnvironment(t testing.TB,
 		env.extprocConfig,
 		env.extprocEnv,
 		extprocArgs,
-		env.extProcPort,
-		env.extProcAdminPort,
-		env.extProcMCPPort,
+		env.extProcLis,
+		env.extProcAdminLis,
+		env.extProcMCPLis,
 		env.mcpWriteTimeout,
 		extProcInProcess,
 	)
@@ -162,11 +173,11 @@ func StartTestEnvironment(t testing.TB,
 		env.envoyStdout,
 		env.envoyStderr,
 		env.envoyConfig,
-		env.envoyListenerPort,
-		env.envoyAdminPort,
+		env.envoyListenerLis,
+		env.envoyAdminLis,
 		env.extProcPort,
 		env.extProcMCPPort,
-		env.miscPorts,
+		miscListeners,
 		env.miscPortDefaults,
 	)
 
@@ -224,9 +235,16 @@ func (e *TestEnvironment) checkConnection(port int, name string) error {
 func requireEnvoy(t testing.TB,
 	stdout, stderr io.Writer,
 	config string,
-	listenerPort, adminPort, extProcPort, extProcMCPPort int,
-	miscPorts, miscPortDefaults map[string]int,
+	listenerLis, adminLis net.Listener,
+	extProcPort, extProcMCPPort int,
+	miscListeners map[string]net.Listener, miscPortDefaults map[string]int,
 ) {
+	listenerPort := internaltesting.ListenerPort(listenerLis)
+	adminPort := internaltesting.ListenerPort(adminLis)
+	miscPorts := make(map[string]int, len(miscListeners))
+	for name, lis := range miscListeners {
+		miscPorts[name] = internaltesting.ListenerPort(lis)
+	}
 	processedConfig := replaceTokens(config, envoyConfigReplacements(t, listenerPort, adminPort, extProcPort, extProcMCPPort, miscPorts, miscPortDefaults))
 
 	envoyYamlPath := t.TempDir() + "/envoy.yaml"
@@ -275,11 +293,19 @@ func requireEnvoy(t testing.TB,
 	})
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
+	listenerLis.Close()
+	adminLis.Close()
+	for _, lis := range miscListeners {
+		lis.Close()
+	}
 	require.NoError(t, cmd.Start())
 }
 
 // requireExtProc starts the external processor with the given configuration.
-func requireExtProc(t testing.TB, out io.Writer, config string, env []string, extraArgs []string, port, adminPort, mcpPort int, mcpWriteTimeout time.Duration, inProcess bool) {
+func requireExtProc(t testing.TB, out io.Writer, config string, env []string, extraArgs []string, extProcLis, adminLis, mcpLis net.Listener, mcpWriteTimeout time.Duration, inProcess bool) {
+	port := internaltesting.ListenerPort(extProcLis)
+	adminPort := internaltesting.ListenerPort(adminLis)
+	mcpPort := internaltesting.ListenerPort(mcpLis)
 	configRaw := []byte(config)
 	configBundlePath := filepath.Join(t.TempDir(), "extproc-config-bundle")
 	part := filterapi.ConfigBundlePart{Name: "config", Path: filterapi.ConfigBundlePartPath(0), SizeBytes: len(configRaw)}
@@ -315,12 +341,19 @@ func requireExtProc(t testing.TB, out io.Writer, config string, env []string, ex
 				}
 				t.Setenv(parts[0], parts[1])
 			}
-			err := mainlib.Main(t.Context(), args, out)
+			err := mainlib.MainWithListeners(t.Context(), args, out, mainlib.Listeners{
+				ExtProc: extProcLis,
+				Admin:   adminLis,
+				MCP:     mcpLis,
+			})
 			if err != nil {
 				panic(err)
 			}
 		}()
 	} else {
+		extProcLis.Close()
+		adminLis.Close()
+		mcpLis.Close()
 		binary, err := extprocBin()
 		require.NoError(t, err)
 		cmd := exec.CommandContext(t.Context(), binary)

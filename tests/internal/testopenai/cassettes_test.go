@@ -16,6 +16,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 )
 
 type cassetteTestCase[R any] struct {
@@ -27,7 +28,8 @@ type cassetteTestCase[R any] struct {
 func testNewRequest[R any](t *testing.T, tests []cassetteTestCase[R]) {
 	// Use the real cassettes directory when writing as this test is the
 	// documented way to backfill cassettes.
-	server, err := NewServer(os.Stdout, 0)
+	lis := internaltesting.RequireListener(t)
+	server, err := NewServer(os.Stdout, lis)
 	require.NoError(t, err)
 	defer func() {
 		// This sleep is required to wait until large cassettes are recorded.

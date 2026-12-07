@@ -226,17 +226,10 @@ func startTestEnvironment(t testing.TB, extprocConfig string, okToDumpLogOnFailu
 }
 
 // requireUpstream starts the external processor with the given configuration.
-func requireUpstream(t testing.TB, out io.Writer, ports map[string]int) {
+func requireUpstream(t testing.TB, out io.Writer, listeners map[string]net.Listener) {
 	s := testupstreamlib.Server{ID: "extproc_test", Logger: log.New(out, "[testupstream] ", 0)}
-	l, err := net.Listen("tcp", ":"+strconv.Itoa(ports["upstream"])) // nolint: gosec
-	if err != nil {
-		log.Fatalf("failed to listen: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = l.Close()
-	})
 	go func() {
-		s.DoMain(t.Context(), l)
+		s.DoMain(t.Context(), listeners["upstream"])
 	}()
 }
 

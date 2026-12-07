@@ -15,6 +15,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 )
 
 func TestMain(m *testing.M) {
@@ -120,7 +122,8 @@ func TestServer_Recording(t *testing.T) {
 
 	// Use temp directory for recording.
 	tempDir := t.TempDir()
-	server, err := newServer(io.Discard, 0, allVCRCassettes, tempDir)
+	lis := internaltesting.RequireListener(t)
+	server, err := newServer(io.Discard, lis, allVCRCassettes, tempDir)
 	require.NoError(t, err)
 	defer server.Close()
 
@@ -211,7 +214,8 @@ func TestServer_JSONMatching(t *testing.T) {
 }
 
 func newTestServer(t *testing.T) *Server {
-	server, err := newServer(io.Discard, 0, allVCRCassettes, t.TempDir())
+	lis := internaltesting.RequireListener(t)
+	server, err := newServer(io.Discard, lis, allVCRCassettes, t.TempDir())
 	require.NoError(t, err)
 	return server
 }

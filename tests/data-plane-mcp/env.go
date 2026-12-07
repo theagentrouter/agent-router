@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"net"
 	"net/http"
 	"sync"
 	"testing"
@@ -124,16 +125,16 @@ func requireNewMCPEnvWithExtProcEnv(t *testing.T, extraEnv []string, forceJSONRe
 
 	var mcp1, mcp2 *mcp.Server
 	env := dataplaneenv.StartTestEnvironment(t,
-		func(_ testing.TB, _ io.Writer, ports map[string]int) {
+		func(_ testing.TB, _ io.Writer, listeners map[string]net.Listener) {
 			var srv1, srv2 *http.Server
 			srv1, mcp1 = testmcp.NewServer(&testmcp.Options{
-				Port:              ports["ts1"],
+				Listener:          listeners["ts1"],
 				ForceJSONResponse: forceJSONResponse,
 				DumbEchoServer:    false,
 				WriteTimeout:      writeTimeout,
 			})
 			srv2, mcp2 = testmcp.NewServer(&testmcp.Options{
-				Port:              ports["ts2"],
+				Listener:          listeners["ts2"],
 				ForceJSONResponse: forceJSONResponse,
 				DumbEchoServer:    true,
 				WriteTimeout:      writeTimeout,
@@ -452,14 +453,14 @@ func requireNewModernMCPEnv(t *testing.T, writeTimeout time.Duration, path strin
 	require.NoError(t, err)
 
 	env := dataplaneenv.StartTestEnvironment(t,
-		func(_ testing.TB, _ io.Writer, ports map[string]int) {
+		func(_ testing.TB, _ io.Writer, listeners map[string]net.Listener) {
 			srv1 := testmcp.NewModernServer(&testmcp.ModernOptions{
-				Port:           ports["ts1"],
+				Listener:       listeners["ts1"],
 				DumbEchoServer: false,
 				WriteTimeout:   writeTimeout,
 			})
 			srv2 := testmcp.NewModernServer(&testmcp.ModernOptions{
-				Port:           ports["ts2"],
+				Listener:       listeners["ts2"],
 				DumbEchoServer: true,
 				WriteTimeout:   writeTimeout,
 			})
