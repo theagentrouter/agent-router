@@ -370,12 +370,19 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 		dir := out.GCSOutputDirectory
 		batch.OutputFileID = &dir
 	}
-	if job.Error != nil && (job.Error.Message != "" || job.Error.Code != nil) {
-		e := openai.BatchError{Message: job.Error.Message}
-		if job.Error.Code != nil {
-			e.Code = strconv.Itoa(int(*job.Error.Code))
+	// The job error is set only for failed or cancelled jobs. Partial failures (for example input
+	// files that could not be read) are reported on otherwise successful jobs, so both are returned.
+	var errs []openai.BatchError
+	if e, ok := gcpRPCStatusToBatchError(job.Error); ok {
+		errs = append(errs, e)
+	}
+	for i := range job.PartialFailures {
+		if e, ok := gcpRPCStatusToBatchError(&job.PartialFailures[i]); ok {
+			errs = append(errs, e)
 		}
-		batch.Errors = &openai.BatchErrors{Object: "list", Data: []openai.BatchError{e}}
+	}
+	if len(errs) > 0 {
+		batch.Errors = &openai.BatchErrors{Object: "list", Data: errs}
 	}
 	if s := job.CompletionStats; s != nil {
 		total := s.SuccessfulCount + s.FailedCount
@@ -413,6 +420,19 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 		}
 	}
 	return batch, nil
+}
+
+// gcpRPCStatusToBatchError converts a Vertex AI error status to an OpenAI batch error. It reports
+// false for a nil or empty status.
+func gcpRPCStatusToBatchError(st *gcp.RPCStatus) (openai.BatchError, bool) {
+	if st == nil || (st.Message == "" && st.Code == nil) {
+		return openai.BatchError{}, false
+	}
+	e := openai.BatchError{Message: st.Message}
+	if st.Code != nil {
+		e.Code = strconv.Itoa(int(*st.Code))
+	}
+	return e, true
 }
 
 // gcpJobStateToBatchStatus maps a Vertex AI job state to an OpenAI batch status.

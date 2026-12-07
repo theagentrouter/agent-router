@@ -409,3 +409,35 @@ func TestDefaultGCSOutputPrefix(t *testing.T) {
 	require.Equal(t, "gs://b/d/output/", defaultGCSOutputPrefix("gs://b/d/in.jsonl"))
 	require.Equal(t, "gs://b/output/", defaultGCSOutputPrefix("gs://b"))
 }
+
+// A partially succeeded job has no job error; the per-file failures are in partialFailures and must
+// still reach the client as batch errors.
+func TestGCPBatchPredictionJobToOpenAI_PartialFailures(t *testing.T) {
+	const job = `{"name":"projects/p/locations/l/batchPredictionJobs/7",
+		"model":"publishers/google/models/gemini-2.5-flash","state":"JOB_STATE_PARTIALLY_SUCCEEDED",
+		"partialFailures":[
+			{"code":5,"message":"gs://b/in-2.jsonl not found"},
+			{"code":3,"message":"gs://b/in-3.jsonl is not valid JSONL","details":[{"@type":"type.googleapis.com/google.rpc.BadRequest"}]},
+			{}
+		]}`
+	_, body, _, _, err := (&openAIToGCPVertexAIBatchRetrieveTranslator{}).ResponseBody(nil, strings.NewReader(job), true, nil)
+	require.NoError(t, err)
+	var got openai.Batch
+	require.NoError(t, json.Unmarshal(body, &got))
+	require.Equal(t, openai.BatchStatusCompleted, got.Status)
+	require.NotNil(t, got.Errors)
+	require.Equal(t, []openai.BatchError{
+		{Code: "5", Message: "gs://b/in-2.jsonl not found"},
+		{Code: "3", Message: "gs://b/in-3.jsonl is not valid JSONL"},
+	}, got.Errors.Data, "empty statuses are skipped")
+
+	// A failed job keeps its job error first, followed by any partial failures.
+	code := int32(13)
+	b, err := gcpBatchPredictionJobToOpenAI(&gcp.BatchPredictionJob{
+		Name: "x/8", State: gcp.JobStateFailed,
+		Error:           &gcp.RPCStatus{Code: &code, Message: "internal"},
+		PartialFailures: []gcp.RPCStatus{{Message: "gs://b/in-4.jsonl unreadable"}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []openai.BatchError{{Code: "13", Message: "internal"}, {Message: "gs://b/in-4.jsonl unreadable"}}, b.Errors.Data)
+}
