@@ -22,6 +22,7 @@ require (
 	github.com/envoyproxy/go-control-plane v0.14.1-0.20261026152606-b388a5327766
 	github.com/envoyproxy/go-control-plane/envoy v1.40.1-0.20261026152606-b388a5327766
 	github.com/envoyproxy/go-control-plane/ratelimit v0.1.1-0.20261026152606-b388a5327766
+	github.com/fsnotify/fsnotify v1.10.1
 	github.com/go-logr/logr v1.4.4
 	github.com/golang-jwt/jwt/v5 v5.3.1
 	github.com/google/cel-go v0.30.0
@@ -140,7 +141,6 @@ require (
 	github.com/evanphx/json-patch v5.9.11+incompatible // indirect
 	github.com/evanphx/json-patch/v5 v5.9.11 // indirect
 	github.com/felixge/httpsnoop v1.1.0 // indirect
-	github.com/fsnotify/fsnotify v1.10.1 // indirect
 	github.com/fxamacker/cbor/v2 v2.9.6 // indirect
 	github.com/go-jose/go-jose/v4 v4.1.6 // indirect
 	github.com/go-logr/stdr v1.2.2 // indirect

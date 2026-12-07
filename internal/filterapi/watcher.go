@@ -14,6 +14,8 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
+
 	"github.com/envoyproxy/ai-gateway/internal/version"
 )
 
@@ -27,32 +29,52 @@ type ConfigReceiver interface {
 }
 
 type bundleConfigWatcher struct {
-	lastMod    time.Time
-	path       string
-	rcv        ConfigReceiver
-	l          *slog.Logger
-	versionStr string
+	lastMod      time.Time
+	lastChecksum string
+	path         string
+	rcv          ConfigReceiver
+	l            *slog.Logger
+	versionStr   string
 }
 
 // StartConfigBundleWatcher starts a watcher for the sharded bundle directory.
 func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv ConfigReceiver, l *slog.Logger, tick time.Duration) error {
+	// Register before reading the initial bundle so a publication during startup is observed.
+	w, err := fsnotify.NewWatcher()
+	if err == nil {
+		if err = w.Add(bundlePath); err != nil {
+			_ = w.Close()
+			w = nil
+		}
+	}
+	if err != nil {
+		l.Warn("cannot watch config bundle directory; using polling", "path", bundlePath, "error", err)
+	}
 	cw := &bundleConfigWatcher{rcv: rcv, l: l, path: bundlePath, versionStr: version.Parse()}
 
 	if err := cw.loadConfig(ctx); err != nil {
-		// The initial load of the bundle may fail because of race condition
-		// when the bundle is being created. We will retry on the next tick.
+		// The bundle may still be in the middle of publication. Retry on the next event or tick.
 		if !errors.Is(err, ErrBundleChecksumMismatch) && !errors.Is(err, errBundlePartNotFound) {
+			if w != nil {
+				_ = w.Close()
+			}
 			return fmt.Errorf("failed to load initial bundled config: %w", err)
 		}
-		l.Warn("failed to load initial bundled config; will retry on next watch tick", slog.String("error", err.Error()))
+		l.Warn("failed to load initial bundled config; will retry", slog.String("error", err.Error()))
 	}
 
 	l.Info("start watching the config bundle", slog.String("path", bundlePath), slog.String("interval", tick.String()))
-	go cw.watch(ctx, tick)
+	go cw.watch(ctx, tick, w)
 	return nil
 }
 
-func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration) {
+func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration, w *fsnotify.Watcher) {
+	var events <-chan fsnotify.Event
+	var watchErrors <-chan error
+	if w != nil {
+		defer func() { _ = w.Close() }()
+		events, watchErrors = w.Events, w.Errors
+	}
 	ticker := time.NewTicker(tick)
 	defer ticker.Stop()
 	for {
@@ -60,13 +82,29 @@ func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration) {
 		case <-ctx.Done():
 			cw.l.Info("stop watching the config bundle", slog.String("path", cw.path))
 			return
-		case <-ticker.C:
-			perTickCtx, cancel := context.WithTimeout(ctx, tick)
-			if err := cw.loadConfig(perTickCtx); err != nil {
-				cw.l.Error("failed to update bundled config", slog.String("error", err.Error()))
+		case e, ok := <-events:
+			if !ok {
+				events = nil
+				continue
 			}
-			cancel()
+			// Kubernetes projected volumes publish a generation by replacing the ..data symlink.
+			name := filepath.Base(e.Name)
+			if (name != ConfigBundleIndexFileName && name != "..data") || e.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) == 0 {
+				continue
+			}
+		case err, ok := <-watchErrors:
+			if !ok {
+				watchErrors = nil
+				continue
+			}
+			cw.l.Warn("config bundle watch error; checking current bundle", "error", err)
+		case <-ticker.C:
 		}
+		loadCtx, cancel := context.WithTimeout(ctx, tick)
+		if err := cw.loadConfig(loadCtx); err != nil {
+			cw.l.Error("failed to update bundled config", slog.String("error", err.Error()))
+		}
+		cancel()
 	}
 }
 
@@ -99,7 +137,7 @@ func (cw *bundleConfigWatcher) loadConfig(ctx context.Context) error {
 			maxMod = partStat.ModTime()
 		}
 	}
-	if maxMod.Sub(cw.lastMod) <= 0 {
+	if !maxMod.After(cw.lastMod) && index.Checksum == cw.lastChecksum {
 		return nil
 	}
 
@@ -125,5 +163,6 @@ func (cw *bundleConfigWatcher) loadConfig(ctx context.Context) error {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
 	cw.lastMod = maxMod
+	cw.lastChecksum = index.Checksum
 	return nil
 }
