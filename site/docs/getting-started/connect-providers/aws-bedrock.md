@@ -11,6 +11,8 @@ import vars from '../../\_vars.json';
 
 This guide will help you configure Agent Router to work with AWS Bedrock's foundation models, including Llama, Anthropic Claude, and other models available on AWS Bedrock.
 
+On Bedrock's OpenAI-compatible Chat Completions and Responses endpoints, Agent Router caps function tool `maxLength` values at 1,000,000 when it replaces the request body. This applies to strict and non-strict tools. Use `AWSOpenAI` if an `OpenAI` passthrough route needs this behavior.
+
 ## Prerequisites
 
 - AWS credentials with access to Bedrock
