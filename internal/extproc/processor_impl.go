@@ -453,6 +453,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		if body := normalizeBedrockThinking(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
 			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
 		}
+		if body := normalizeBedrockToolSchemas(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
+			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
+		}
 	}
 
 	// x-ai-eg-upstream-host is an internal, controller-derived value consumed by backend auth handlers
