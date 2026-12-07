@@ -1101,7 +1101,7 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 	}
 
 	// cache_details carries the raw cache token counts, since a single cost value collapses the
-	// cache read and the per-TTL cache write tokens. Only values reported by the provider are emitted.
+	// cache read and the per-TTL cache write tokens. Only counts the translator set are emitted.
 	// A configured cost may already own this key; preserve its numeric value for downstream consumers.
 	if _, exists := metadata["cache_details"]; !exists {
 		if cacheDetails := buildCacheDetails(costs); cacheDetails != nil {
