@@ -35,6 +35,7 @@ func TestNormalizeBedrockToolSchemas(t *testing.T) {
         "refs":{"type":"array","prefixItems":[{"maxLength":1000001},{"maxLength":999999}]}
       },
       "$defs":{"upload":{"maxLength":5592408}},
+      "additionalProperties":false,
       "default":{"maxLength":14000000,"id":9007199254740993},
       "examples":[{"maxLength":14000000}]
     }},
@@ -51,6 +52,13 @@ func TestNormalizeBedrockToolSchemas(t *testing.T) {
 	).Replace(string(body))
 	require.Equal(t, want, string(normalized))
 	require.Nil(t, normalizeBedrockToolSchemas(normalized, "/openai/v1/responses"))
+}
+
+func TestNormalizeBedrockToolSchemasSkipsUnsupportedRequests(t *testing.T) {
+	const function = `{"type":"function","parameters":{"maxLength":1000001}}`
+	require.Nil(t, normalizeBedrockToolSchemas([]byte(`{"tools":[`+function+`]}`), "/openai/v1/embeddings"))
+	require.Nil(t, normalizeBedrockToolSchemas([]byte(`{"input":"Hi"}`), "/openai/v1/responses"))
+	require.Nil(t, normalizeBedrockToolSchemas([]byte(`{"tools":`+function+`}`), "/openai/v1/responses"))
 }
 
 func TestNormalizeEscapedBedrockBound(t *testing.T) {
