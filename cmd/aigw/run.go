@@ -88,6 +88,8 @@ type runCmdContext struct {
 	fileIDEncryptionIterations int
 	// fileIDEncryptionSeed is the Files/Batch API id encryption seed used when the environment does not set one.
 	fileIDEncryptionSeed string
+	// mcpSessionEncryptionSeed is the MCP session encryption seed used when the environment does not set one.
+	mcpSessionEncryptionSeed string
 }
 
 // run starts the AI Gateway locally for a given configuration.
@@ -195,6 +197,11 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if os.Getenv(fileIDEncryptionSeedEnvVar) == "" {
 		runCtx.fileIDEncryptionSeed = fileIDSeedForRun(filepath.Join(o.ConfigHome, fileIDEncryptionSeedFile), stderr)
 	}
+	// Likewise for the MCP session encryption seed: the extproc default is a well-known public value
+	// that lets anyone decrypt and forge MCP session ids.
+	if os.Getenv(mcpSessionEncryptionSeedEnvVar) == "" {
+		runCtx.mcpSessionEncryptionSeed = mcpSessionSeedForRun(filepath.Join(o.ConfigHome, mcpSessionEncryptionSeedFile), stderr)
+	}
 	fakeClient, extProxDone, listenerPort, err := runCtx.writeEnvoyResourcesAndRunExtProc(ctx, aiGatewayResourcesYaml)
 	if err != nil {
 		return fmt.Errorf("failed to write envoy resources and run extproc: %w", err)
@@ -205,7 +212,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	}
 
 	// Set up middleware with XDG directories and startup hook now that we know listenerPort
-	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerPort, stdout, stderr)
+	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr)
 	ctx = middleware.WithRunMiddleware(ctx, redirectEnvoyStdio)
 
 	lis, err := net.Listen("tcp", "localhost:1061")
@@ -222,6 +229,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	extSrv.SetStandaloneListenerAddress(c.ListenAddress)
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
 
@@ -271,13 +279,13 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware
 // that configures Envoy I/O, XDG directories, and sets up a startup hook to print the ready message.
-func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
+func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
 	// Define startup hook that will be called when Envoy admin is ready
 	startupHook := func(_ context.Context, adminClient admin.AdminClient, _ string) error {
 		// Print a status message without any timestamp formatting
 		startDuration := time.Since(start).Round(100 * time.Millisecond)
-		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://localhost:%d (admin http://localhost:%d) after %v\n",
-			listenerPort, adminClient.Port(), startDuration)
+		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://%s (admin http://localhost:%d) after %v\n",
+			net.JoinHostPort(host, strconv.Itoa(listenerPort)), adminClient.Port(), startDuration)
 		return nil
 	}
 
@@ -424,6 +432,9 @@ const (
 	fileIDEncryptionSeedFile = "file-id-encryption-seed"
 	// mcpSessionEncryptionSeedEnvVar sets the MCP session encryption seed for `aigw run`.
 	mcpSessionEncryptionSeedEnvVar = "AIGW_MCP_SESSION_ENCRYPTION_SEED"
+	// mcpSessionEncryptionSeedFile is where `aigw run` saves the random MCP session encryption seed
+	// it uses when the environment does not set one, in the config home.
+	mcpSessionEncryptionSeedFile = "mcp-session-encryption-seed"
 )
 
 // fileIDSeedForRun returns the Files/Batch API id encryption seed to use when the environment does
@@ -435,6 +446,21 @@ func fileIDSeedForRun(seedPath string, stderr io.Writer) string {
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "warning: failed to save the Files/Batch API id encryption seed (%v): "+
 			"file and batch ids will not be valid after a restart. Set %s to use a fixed seed.\n", err, fileIDEncryptionSeedEnvVar)
+	}
+	return seed
+}
+
+// mcpSessionSeedForRun returns the MCP session encryption seed to use when the environment does not
+// set one. It is read from seedPath; when missing or empty, a random seed is generated and saved
+// there, so session ids issued by one run can still be decrypted after a restart (the backend
+// sessions they refer to only survive if the backends keep them; stdio MCP servers do not). If the
+// seed cannot be saved, a warning is written to stderr and the generated seed is used for this run
+// only.
+func mcpSessionSeedForRun(seedPath string, stderr io.Writer) string {
+	seed, err := loadOrCreateSeed(seedPath)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "warning: failed to save the MCP session encryption seed (%v): "+
+			"MCP session ids will not be valid after a restart. Set %s to use a fixed seed.\n", err, mcpSessionEncryptionSeedEnvVar)
 	}
 	return seed
 }
@@ -491,7 +517,8 @@ func readSeed(path string) string {
 
 // setEncryptionSeeds puts the encryption seeds from the environment into the filter config. They are
 // delivered through the config bundle rather than as extproc arguments, so they never appear on a
-// process command line. When unset, the extproc falls back to its default seeds.
+// process command line. When neither the environment nor the saved seeds set them, the extproc falls
+// back to its default seeds.
 func (runCtx *runCmdContext) setEncryptionSeeds(filterCfg *filterapi.Config) {
 	seed := os.Getenv(fileIDEncryptionSeedEnvVar)
 	if seed == "" {
@@ -500,9 +527,13 @@ func (runCtx *runCmdContext) setEncryptionSeeds(filterCfg *filterapi.Config) {
 	if seed != "" {
 		filterCfg.FileIDEncryption = &filterapi.FileIDEncryption{Seed: seed, Iterations: runCtx.fileIDEncryptionIterations}
 	}
-	if seed := os.Getenv(mcpSessionEncryptionSeedEnvVar); seed != "" && filterCfg.MCPConfig != nil {
+	mcpSeed := os.Getenv(mcpSessionEncryptionSeedEnvVar)
+	if mcpSeed == "" {
+		mcpSeed = runCtx.mcpSessionEncryptionSeed
+	}
+	if mcpSeed != "" && filterCfg.MCPConfig != nil {
 		filterCfg.MCPConfig.SessionEncryption = &filterapi.MCPSessionEncryption{
-			Seed:       seed,
+			Seed:       mcpSeed,
 			Iterations: runCtx.mcpSessionEncryptionIterations,
 		}
 	}
@@ -686,4 +717,14 @@ func maybeResolveHome(p string) string {
 		return filepath.Join(home, p[2:])
 	}
 	return p
+}
+
+// listenerHost is the host to print in the gateway URL for the given listen address:
+// localhost for loopback and unspecified (all interfaces) addresses, the address itself otherwise.
+func listenerHost(listenAddress string) string {
+	ip := net.ParseIP(listenAddress)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return "localhost"
+	}
+	return listenAddress
 }

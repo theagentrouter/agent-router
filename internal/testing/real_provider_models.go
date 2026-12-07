@@ -54,7 +54,7 @@ const (
 	// Anthropic Messages API models.
 
 	// AnthropicModelName is the direct Anthropic API model.
-	AnthropicModelName = "claude-sonnet-4-5"
+	AnthropicModelName = "claude-sonnet-5-5"
 	// AWSBedrockAnthropicGlobalModelName is the Claude model served by AWS
 	// Bedrock via the global cross-region inference profile.
 	AWSBedrockAnthropicGlobalModelName = "global.anthropic.claude-sonnet-4-5-20250929-v1:0"
