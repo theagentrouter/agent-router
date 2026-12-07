@@ -52,6 +52,15 @@ extProc:
   logFormat: text
   # Enable redaction of sensitive information in debug logs (only takes effect when logLevel is "debug").
   enableRedaction: false
+  # Exempt requests from body redaction in debug logs (only takes effect when enableRedaction is true) when the
+  # request header named redactionExemptHeader exactly equals one of redactionExemptHeaderValues. Credential headers
+  # stay redacted. The header must be set by a trusted filter in front of the external processor that overwrites any
+  # client-supplied value; otherwise a client can choose to have its own request bodies logged.
+  # e.g:
+  # redactionExemptHeader: x-principal
+  # redactionExemptHeaderValues: ["svc-a", "svc-b"]
+  redactionExemptHeader: ""
+  redactionExemptHeaderValues: []
 
   ## @param extProc.extraEnvVars Array with extra environment variables to add to extProc containers
   ## e.g:

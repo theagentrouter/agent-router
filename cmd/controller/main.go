@@ -40,28 +40,32 @@ import (
 )
 
 type flags struct {
-	envoyGatewayNamespace          string
-	extProcLogLevel                string
-	extProcLogFormat               string
-	logFormat                      string
-	extProcEnableRedaction         bool
-	extProcImage                   string
-	extProcImagePullPolicy         corev1.PullPolicy
-	enableLeaderElection           bool
-	logLevel                       zapcore.Level
-	extensionServerPort            string
-	tlsCertDir                     string
-	tlsCertName                    string
-	tlsKeyName                     string
-	caBundleName                   string
-	requestHeaderAttributes        *string
-	spanRequestHeaderAttributes    *string
-	metricsRequestHeaderAttributes *string
-	logRequestHeaderAttributes     *string
-	endpointPrefixes               string
-	rootPrefix                     string
-	extProcExtraEnvVars            string
-	extProcImagePullSecrets        string
+	envoyGatewayNamespace  string
+	extProcLogLevel        string
+	extProcLogFormat       string
+	logFormat              string
+	extProcEnableRedaction bool
+	// extProcRedactionExemptHeader and extProcRedactionExemptHeaderValues are passed to the external processor as
+	// -redactionExemptHeader and -redactionExemptHeaderValues.
+	extProcRedactionExemptHeader       string
+	extProcRedactionExemptHeaderValues string
+	extProcImage                       string
+	extProcImagePullPolicy             corev1.PullPolicy
+	enableLeaderElection               bool
+	logLevel                           zapcore.Level
+	extensionServerPort                string
+	tlsCertDir                         string
+	tlsCertName                        string
+	tlsKeyName                         string
+	caBundleName                       string
+	requestHeaderAttributes            *string
+	spanRequestHeaderAttributes        *string
+	metricsRequestHeaderAttributes     *string
+	logRequestHeaderAttributes         *string
+	endpointPrefixes                   string
+	rootPrefix                         string
+	extProcExtraEnvVars                string
+	extProcImagePullSecrets            string
 	// webhookPort is the port for the mutating webhook server.
 	webhookPort int
 	// extProcMaxRecvMsgSize is the maximum message size in bytes that the gRPC server can receive.
@@ -174,6 +178,17 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcEnableRedaction",
 		false,
 		"Enable redaction of sensitive information in debug logs for the external processor.",
+	)
+	extProcRedactionExemptHeaderPtr := fs.String(
+		"extProcRedactionExemptHeader",
+		"",
+		"Request header that exempts a request from body redaction in the external processor's debug logs when its value is one of extProcRedactionExemptHeaderValues. "+
+			"Only takes effect with extProcEnableRedaction. The header must be set by a trusted filter in front of the external processor.",
+	)
+	extProcRedactionExemptHeaderValuesPtr := fs.String(
+		"extProcRedactionExemptHeaderValues",
+		"",
+		"Comma-separated values of extProcRedactionExemptHeader that exempt a request from body redaction in the external processor's debug logs.",
 	)
 	extProcImagePtr := fs.String(
 		"extProcImage",
@@ -370,6 +385,10 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		return nil, fmt.Errorf("external processor: %w", err)
 	}
 
+	if (*extProcRedactionExemptHeaderPtr == "") != (strings.Trim(*extProcRedactionExemptHeaderValuesPtr, ", ") == "") {
+		return nil, fmt.Errorf("extProcRedactionExemptHeader and extProcRedactionExemptHeaderValues must be set together")
+	}
+
 	extProcPullPolicy, err := parsePullPolicy(*extProcImagePullPolicyPtr)
 	if err != nil {
 		return nil, err
@@ -461,6 +480,8 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		extProcLogFormat:                       *extProcLogFormatPtr,
 		logFormat:                              *logFormatPtr,
 		extProcEnableRedaction:                 *extProcEnableRedactionPtr,
+		extProcRedactionExemptHeader:           *extProcRedactionExemptHeaderPtr,
+		extProcRedactionExemptHeaderValues:     *extProcRedactionExemptHeaderValuesPtr,
 		extProcImage:                           *extProcImagePtr,
 		extProcImagePullPolicy:                 extProcPullPolicy,
 		enableLeaderElection:                   *enableLeaderElectionPtr,
@@ -600,6 +621,8 @@ func main() {
 		ExtProcLogLevel:                        parsedFlags.extProcLogLevel,
 		ExtProcLogFormat:                       parsedFlags.extProcLogFormat,
 		ExtProcEnableRedaction:                 parsedFlags.extProcEnableRedaction,
+		ExtProcRedactionExemptHeader:           parsedFlags.extProcRedactionExemptHeader,
+		ExtProcRedactionExemptHeaderValues:     parsedFlags.extProcRedactionExemptHeaderValues,
 		EnableLeaderElection:                   parsedFlags.enableLeaderElection,
 		UDSPath:                                extProcUDSPath,
 		RequestHeaderAttributes:                parsedFlags.requestHeaderAttributes,

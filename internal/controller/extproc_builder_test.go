@@ -22,6 +22,7 @@ import (
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 // newTestBuilder returns an extProcBuilder with the standard test defaults. It is
@@ -86,7 +87,7 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	input := extProcContainerInput{}
 	baseHash := base.extProcContainerHash(input)
 	require.NotEmpty(t, baseHash)
-	require.Equal(t, 25, reflect.TypeOf(extProcBuilder{}).NumField(),
+	require.Equal(t, 27, reflect.TypeOf(extProcBuilder{}).NumField(),
 		"update drift coverage when extProcBuilder fields change")
 
 	// Helper: mutate a copy of the builder, recompute, expect a different hash.
@@ -126,6 +127,17 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	assertDrifts("enableRedaction", func() *extProcBuilder {
 		b := newTestBuilder()
 		b.enableRedaction = true
+		return b
+	}())
+	assertDrifts("redactionExemptHeader", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.redactionExemptHeader = "x-principal"
+		b.redactionExemptHeaderValues = "svc-a"
+		return b
+	}())
+	assertDrifts("redactionExemptHeaderValues", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.redactionExemptHeaderValues = "svc-b"
 		return b
 	}())
 	assertDrifts("maxRecvMsgSize", func() *extProcBuilder {
@@ -304,6 +316,30 @@ func TestBuildExtProcBaseArgs_LogFormat(t *testing.T) {
 		b.logFormat = internalapi.LogFormatJSON
 		args := b.buildExtProcBaseArgs(false)
 		require.Equal(t, []string{"-logFormat", internalapi.LogFormatJSON}, args[len(args)-2:])
+	})
+}
+
+func TestBuildExtProcBaseArgs_RedactionExemption(t *testing.T) {
+	t.Run("not passed when unset", func(t *testing.T) {
+		args := newTestBuilder().buildExtProcBaseArgs(false)
+		require.NotContains(t, args, "-redactionExemptHeader")
+		require.NotContains(t, args, "-redactionExemptHeaderValues")
+	})
+
+	t.Run("passed when set", func(t *testing.T) {
+		b := newTestBuilder()
+		b.redactionExemptHeader = "x-principal"
+		b.redactionExemptHeaderValues = "svc-a,svc-b"
+		args := b.buildExtProcBaseArgs(false)
+		require.Equal(t, []string{"-redactionExemptHeader", "x-principal", "-redactionExemptHeaderValues", "svc-a,svc-b"}, args[len(args)-4:])
+	})
+
+	// Deployments that do not use the exemption must keep the hash they had before these fields existed, so that a
+	// controller upgrade does not roll every gateway pod.
+	t.Run("omitted from the digest when unset", func(t *testing.T) {
+		marshaled, err := json.Marshal(extProcConfigDigest{})
+		require.NoError(t, err)
+		require.NotContains(t, string(marshaled), "RedactionExempt")
 	})
 }
 

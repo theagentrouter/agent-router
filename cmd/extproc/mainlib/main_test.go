@@ -276,6 +276,21 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-spanRequestHeaderAttributes", ":session.id"},
 				expectedError: "failed to parse tracing header mapping: empty header or attribute at position 1: \":session.id\"",
 			},
+			{
+				name:          "redaction exempt header without values",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-redactionExemptHeader", "x-principal"},
+				expectedError: "redactionExemptHeader and redactionExemptHeaderValues must be set together",
+			},
+			{
+				name:          "redaction exempt values without header",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-redactionExemptHeaderValues", "svc-a"},
+				expectedError: "redactionExemptHeader and redactionExemptHeaderValues must be set together",
+			},
+			{
+				name:          "redaction exempt header with only separators as values",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-redactionExemptHeader", "x-principal", "-redactionExemptHeaderValues", " , "},
+				expectedError: "redactionExemptHeader and redactionExemptHeaderValues must be set together",
+			},
 		}
 
 		for _, tt := range tests {
@@ -284,6 +299,16 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.EqualError(t, err, tt.expectedError)
 			})
 		}
+	})
+
+	t.Run("redaction exemption", func(t *testing.T) {
+		flags, err := parseAndValidateFlags([]string{
+			"-configBundlePath", "/path/to/config-bundle", "-enableRedaction",
+			"-redactionExemptHeader", "x-principal", "-redactionExemptHeaderValues", "svc-a, svc-b,,",
+		})
+		require.NoError(t, err)
+		require.Equal(t, "x-principal", flags.redactionExemptHeader)
+		require.Equal(t, []string{"svc-a", "svc-b"}, parseRedactionExemptHeaderValues(flags.redactionExemptHeaderValues))
 	})
 
 	t.Run("legacy config path is rejected", func(t *testing.T) {
