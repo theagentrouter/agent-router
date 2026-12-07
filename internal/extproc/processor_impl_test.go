@@ -2734,3 +2734,62 @@ func Test_createUserFacingErrorResponse(t *testing.T) {
 		})
 	}
 }
+
+func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody_SynthesizeDone(t *testing.T) {
+	const (
+		chunk1 = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n"
+		chunk2 = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"
+	)
+
+	t.Run("uncompressed stream without DONE appends sentinel on EndOfStream", func(t *testing.T) {
+		tr := translator.NewChatCompletionOpenAIToOpenAITranslator("v1", "")
+		_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}, false)
+		require.NoError(t, err)
+
+		mm := &mockMetrics{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:      tr,
+			metrics:         mm,
+			parent:          &chatCompletionProcessorRouterFilter{stream: true, config: &filterapi.RuntimeConfig{}},
+			responseHeaders: map[string]string{":status": "200", "content-type": "text/event-stream"},
+		}
+
+		res1, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1), EndOfStream: false})
+		require.NoError(t, err)
+		require.Nil(t, res1.GetResponseBody().GetResponse().GetBodyMutation())
+		mm.RequireRequestNotCompleted(t)
+
+		res2, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk2), EndOfStream: true})
+		require.NoError(t, err)
+		bodyMut := res2.GetResponseBody().GetResponse().GetBodyMutation()
+		require.NotNil(t, bodyMut)
+		require.Equal(t, chunk2+"data: [DONE]\n\n", string(bodyMut.GetBody()))
+		mm.RequireRequestSuccess(t)
+	})
+
+	t.Run("gzip compressed stream preserves content-encoding without uncompressed mutation", func(t *testing.T) {
+		tr := translator.NewChatCompletionOpenAIToOpenAITranslator("v1", "")
+		_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}, false)
+		require.NoError(t, err)
+
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		_, err = gz.Write([]byte(chunk1 + chunk2))
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		mm := &mockMetrics{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:       tr,
+			metrics:          mm,
+			parent:           &chatCompletionProcessorRouterFilter{stream: true, config: &filterapi.RuntimeConfig{}},
+			responseHeaders:  map[string]string{":status": "200", "content-type": "text/event-stream", "content-encoding": "gzip"},
+			responseEncoding: "gzip",
+		}
+
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: gzBuf.Bytes(), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, res.GetResponseBody().GetResponse().GetBodyMutation())
+		mm.RequireRequestSuccess(t)
+	})
+}
