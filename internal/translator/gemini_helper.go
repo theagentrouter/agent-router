@@ -33,6 +33,12 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
+
+	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+	gcpEndpointResourcePrefix = "endpoints/"
+	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
+	// resource, since an endpoint ID does not say which model it serves.
+	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -61,6 +67,15 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 	var systemInstruction *genai.Content
 	knownToolCalls := make(map[string]string)
 	var gcpParts []*genai.Part
+	// hasToolResult is true when gcpParts holds at least one functionResponse part.
+	hasToolResult := false
+	flushUserParts := func() {
+		if len(gcpParts) > 0 {
+			gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
+			gcpParts = nil
+		}
+		hasToolResult = false
+	}
 
 	for _, msgUnion := range messages {
 		switch {
@@ -95,6 +110,12 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 			if err != nil {
 				return nil, nil, fmt.Errorf("invalid user message: %w", err)
 			}
+			// Gemini rejects a user turn in which a functionResponse part is followed by other
+			// parts ("Requests ending with a model turn are not supported."), so tool results
+			// followed by a user message are sent as two consecutive user turns, keeping message order.
+			if hasToolResult && len(parts) > 0 {
+				flushUserParts()
+			}
 			gcpParts = append(gcpParts, parts...)
 		case msgUnion.OfTool != nil:
 			msg := msgUnion.OfTool
@@ -103,12 +124,10 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 				return nil, nil, fmt.Errorf("invalid tool message: %w", err)
 			}
 			gcpParts = append(gcpParts, part)
+			hasToolResult = true
 		case msgUnion.OfAssistant != nil:
 			// Flush any accumulated user/tool parts before assistant.
-			if len(gcpParts) > 0 {
-				gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
-				gcpParts = nil
-			}
+			flushUserParts()
 			msg := msgUnion.OfAssistant
 			assistantParts, toolCalls, err := assistantMsgToGeminiParts(msg)
 			if err != nil {
@@ -122,9 +141,7 @@ func openAIMessagesToGeminiContents(messages []openai.ChatCompletionMessageParam
 	}
 
 	// If there are any remaining parts after processing all messages, add them as user content.
-	if len(gcpParts) > 0 {
-		gcpContents = append(gcpContents, genai.Content{Role: genai.RoleUser, Parts: gcpParts})
-	}
+	flushUserParts()
 	return gcpContents, systemInstruction, nil
 }
 
@@ -646,7 +663,7 @@ func supportsMediumThinkingLevel(model internalapi.RequestModel) bool {
 
 // mapReasoningEffortToThinkingLevel converts OpenAI reasoning effort levels to Gemini thinking levels.
 // The mapping depends on the model type:
-// - "none" → ThinkingLevelMinimal (Gemini Flash only)
+// - "none" or "minimal" → ThinkingLevelMinimal (Gemini Flash only)
 // - "low" → ThinkingLevelLow
 // - "medium" → ThinkingLevelMedium, except ThinkingLevelHigh for Gemini 3 Pro and 3.1 Flash-Lite Image, which have no medium level
 // - "high" → ThinkingLevelHigh (every Gemini 3 model; it is the Pro default)
@@ -655,9 +672,9 @@ func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, mode
 	isFlash := isGeminiFlashModel(model)
 
 	switch reasonEffort {
-	case openai.ReasoningEffortNone:
+	case openai.ReasoningEffortNone, openai.ReasoningEffortMinimal:
 		if !isFlash {
-			return "", fmt.Errorf("%w: reasoning effort 'none' is only supported for Gemini Flash models", internalapi.ErrInvalidRequestBody)
+			return "", fmt.Errorf("%w: reasoning effort '%s' is only supported for Gemini Flash models", internalapi.ErrInvalidRequestBody, reasonEffort)
 		}
 		return genai.ThinkingLevelMinimal, nil
 	case openai.ReasoningEffortLow:
@@ -670,7 +687,7 @@ func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, mode
 	case openai.ReasoningEffortHigh:
 		return genai.ThinkingLevelHigh, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, low, medium, high)", internalapi.ErrInvalidRequestBody, reasonEffort)
+		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, minimal, low, medium, high)", internalapi.ErrInvalidRequestBody, reasonEffort)
 	}
 }
 
@@ -1096,12 +1113,32 @@ func buildGCPModelPathSuffix(publisher, model, gcpMethod string, queryParams ...
 	if err != nil {
 		return "", err
 	}
-	pathSuffix := fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod)
+	return withGCPQueryParams(fmt.Sprintf("publishers/%s/models/%s:%s", publisherSegment, modelSegment, gcpMethod), queryParams), nil
+}
 
+// buildGCPGeminiPathSuffix constructs the path suffix for a Gemini request model: the publisher path for a model name,
+// or the endpoint path for an endpoint resource ("endpoints/<id>"). queryParams have the same format as buildGCPModelPathSuffix.
+func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, queryParams ...string) (string, error) {
+	if !isGCPEndpointResource(model) {
+		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
+	}
+	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	if endpointID == "" {
+		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
+	}
+	// The endpoint ID is escaped as one path segment, like the publisher and the model of a publisher path.
+	endpointSegment, err := gcpPathSegment(endpointID)
+	if err != nil {
+		return "", err
+	}
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+}
+
+func withGCPQueryParams(pathSuffix string, queryParams []string) string {
 	if len(queryParams) > 0 {
 		pathSuffix += "?" + strings.Join(queryParams, "&")
 	}
-	return pathSuffix, nil
+	return pathSuffix
 }
 
 // gcpPathSegment escapes s as one path segment, with ':' escaped too so only the gateway's method follows a ':'.
@@ -1111,4 +1148,16 @@ func gcpPathSegment(s string) (string, error) {
 		return "", err
 	}
 	return strings.ReplaceAll(segment, ":", "%3A"), nil
+}
+
+func isGCPEndpointResource(model internalapi.RequestModel) bool {
+	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
+}
+
+// gcpFeatureModel returns the model name that decides which request features are enabled.
+func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
+	if isGCPEndpointResource(model) {
+		return gcpEndpointFeatureModel
+	}
+	return model
 }

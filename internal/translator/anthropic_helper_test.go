@@ -45,6 +45,29 @@ func TestHelperFunctions(t *testing.T) {
 	})
 }
 
+func TestBuildAnthropicParams_MaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		completion, legacy *int64
+		want               int64
+	}{
+		{"default", nil, nil, defaultAnthropicMaxTokens},
+		{"completion", ptr.To(int64(123)), nil, 123},
+		{"legacy", nil, ptr.To(int64(456)), 456},
+		{"precedence", ptr.To(int64(123)), ptr.To(int64(456)), 123},
+		{"explicit zero", ptr.To(int64(0)), nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{MaxCompletionTokens: tc.completion, MaxTokens: tc.legacy}
+			params, err := buildAnthropicParams(req, filterapi.APISchemaAWSAnthropic, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, params.MaxTokens)
+			require.Equal(t, tc.completion, req.MaxCompletionTokens)
+			require.Equal(t, tc.legacy, req.MaxTokens)
+		})
+	}
+}
+
 func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 	anthropicTestTool := []anthropic.ToolUnionParam{
 		{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
@@ -549,6 +572,11 @@ func TestFinishReasonTranslation(t *testing.T) {
 			name:                 "pause turn stop reason",
 			input:                anthropic.StopReasonPauseTurn,
 			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonPauseTurn,
+		},
+		{
+			name:                 "context window stop reason",
+			input:                anthropic.StopReasonModelContextWindowExceeded,
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
 		},
 		{
 			name:                 "refusal stop reason",
@@ -1396,7 +1424,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			name:      "structured output skipped on unsupported model",
+			name:      "structured output rejected on unsupported model",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-3-sonnet",
@@ -1417,7 +1445,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectSchema: false,
+			expectErr: true,
 		},
 		{
 			name:      "no response format",
@@ -1522,7 +1550,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 		{
 			// Mirror of the case above: the same GCP-only model must NOT enable
 			// structured output on the AWS Bedrock (InvokeModel) path.
-			name:      "structured output skipped on AWS for GCP-only model",
+			name:      "structured output rejected on AWS for GCP-only model",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-opus-4-8",
@@ -1543,7 +1571,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectSchema: false,
+			expectErr: true,
 		},
 	}
 
@@ -2094,33 +2122,18 @@ data:{"type":"message_stop"}
 	require.Equal(t, uint32(16), output)
 }
 
-// TestAnthropicStreamParser_ThinkingDelta asserts that extended thinking
-// content reaches the OpenAI stream. text_delta and thinking_delta are
-// separate variants of RawContentBlockDeltaUnion and carry their payload
-// in different fields, so reading .Text for both streams every thinking
-// token as an empty string.
-func TestAnthropicStreamParser_ThinkingDelta(t *testing.T) {
-	p := newAnthropicStreamParser("claude-sonnet-4-5")
-
-	const stream = `event: message_start
+// TestAnthropicStreamParser_Thinking asserts that extended thinking is kept out of
+// the answer: thinking_delta text reaches delta.reasoning_content, the signature from
+// signature_delta and the data of a redacted_thinking block reach delta.thinking_blocks,
+// and only text_delta reaches delta.content. The first chunk carries the assistant role
+// even though it is a reasoning chunk. See issue #3135.
+func TestAnthropicStreamParser_Thinking(t *testing.T) {
+	const (
+		messageStart = `event: message_start
 data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
 
-event: content_block_start
-data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
-
-event: content_block_delta
-data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
-
-event: content_block_stop
-data: {"type":"content_block_stop","index":0}
-
-event: content_block_start
+`
+		answer = `event: content_block_start
 data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
 
 event: content_block_delta
@@ -2136,16 +2149,64 @@ event: message_stop
 data: {"type":"message_stop"}
 
 `
+	)
+	tests := []struct {
+		name               string
+		thinking           string
+		wantReasoning      []string
+		wantThinkingBlocks []openai.ThinkingBlock
+	}{
+		{
+			name: "thinking with signature",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
 
-	_, body, _, _, err := p.Process(strings.NewReader(stream), true, nil)
-	require.NoError(t, err)
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
 
-	contents := streamedContent(t, body)
-	require.Equal(t, []string{
-		"Let me work through it. ",
-		"Two plus two is four.",
-		"4",
-	}, contents, "thinking content is dropped: every thinking_delta arrives as an empty string")
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantReasoning:      []string{"Let me work through it. ", "Two plus two is four."},
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "c2ln"}},
+		},
+		{
+			name: "redacted thinking",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ZW5jcnlwdGVk"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAnthropicStreamParser("claude-sonnet-4-5")
+			_, body, _, _, err := p.Process(strings.NewReader(messageStart+tc.thinking+answer), true, nil)
+			require.NoError(t, err)
+
+			require.Equal(t, []string{"4"}, streamedContent(t, body), "thinking must not leak into content")
+			require.Equal(t, tc.wantReasoning, streamedReasoning(t, body))
+			require.Equal(t, tc.wantThinkingBlocks, streamedThinkingBlocks(t, body))
+
+			deltas := streamedDeltas(t, body)
+			require.NotEmpty(t, deltas)
+			require.Equal(t, openai.ChatMessageRoleAssistant, deltas[0].Role, "first chunk carries the role")
+			for _, d := range deltas[1:] {
+				require.Empty(t, d.Role, "only the first chunk carries the role")
+			}
+		})
+	}
 }
 
 // TestAnthropicStreamParser_Refusal asserts that an Anthropic refusal maps to finish_reason content_filter and that the stop_details explanation and category reach the final OpenAI chunk only when present, so callers can tell refusal types apart without parsing the free-text explanation.
@@ -2208,6 +2269,17 @@ data: {"type":"message_stop"}
 	}
 }
 
+func TestMessageToChatCompletion_RefusalKeepsStopDetails(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Partial answer"}],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, ptr.To("This request was declined."), resp.Choices[0].Message.Refusal)
+	require.Equal(t, ptr.To("cyber"), resp.Choices[0].Message.RefusalCategory)
+	require.Equal(t, ptr.To("Partial answer"), resp.Choices[0].Message.Content)
+}
+
 func TestMessageToChatCompletion_Refusal(t *testing.T) {
 	var msg anthropic.Message
 	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
@@ -2233,11 +2305,11 @@ func TestMessageToChatCompletion_RefusalWithoutCategory(t *testing.T) {
 	require.Nil(t, resp.Choices[0].Message.RefusalCategory)
 }
 
-// streamedContent collects the non-empty delta.content values from an
-// OpenAI SSE stream, in order.
-func streamedContent(t *testing.T, body []byte) []string {
+// streamedDeltas returns the deltas of every choice in an OpenAI SSE stream that
+// carry assistant output, in order. Keep-alive chunks with empty deltas are skipped.
+func streamedDeltas(t *testing.T, body []byte) []*openai.ChatCompletionResponseChunkChoiceDelta {
 	t.Helper()
-	var out []string
+	var out []*openai.ChatCompletionResponseChunkChoiceDelta
 	for line := range strings.SplitSeq(string(body), "\n") {
 		payload, ok := strings.CutPrefix(line, "data: ")
 		if !ok || payload == "[DONE]" {
@@ -2246,10 +2318,47 @@ func streamedContent(t *testing.T, body []byte) []string {
 		var chunk openai.ChatCompletionResponseChunk
 		require.NoError(t, json.Unmarshal([]byte(payload), &chunk), "payload: %s", payload)
 		for _, c := range chunk.Choices {
-			if c.Delta != nil && c.Delta.Content != nil && *c.Delta.Content != "" {
-				out = append(out, *c.Delta.Content)
+			if c.Delta != nil && hasMessagePayload(c.Delta) {
+				out = append(out, c.Delta)
 			}
 		}
+	}
+	return out
+}
+
+// streamedContent collects the non-empty delta.content values from an
+// OpenAI SSE stream, in order.
+func streamedContent(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.Content != nil && *d.Content != "" {
+			out = append(out, *d.Content)
+		}
+	}
+	return out
+}
+
+// streamedReasoning collects the non-empty delta.reasoning_content values from an
+// OpenAI SSE stream, in order.
+func streamedReasoning(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.ReasoningContent != nil && d.ReasoningContent.Text != "" {
+			out = append(out, d.ReasoningContent.Text)
+		}
+	}
+	return out
+}
+
+// streamedThinkingBlocks collects the delta.thinking_blocks from an OpenAI SSE
+// stream, in order.
+func streamedThinkingBlocks(t *testing.T, body []byte) []openai.ThinkingBlock {
+	t.Helper()
+	var out []openai.ThinkingBlock
+	for _, d := range streamedDeltas(t, body) {
+		out = append(out, d.ThinkingBlocks...)
 	}
 	return out
 }
@@ -2337,7 +2446,7 @@ data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}
 		require.NotContains(t, string(body), "[DONE]")
 	})
 
-	t.Run("non-overload error is not serialized", func(t *testing.T) {
+	t.Run("non-overload error is serialized", func(t *testing.T) {
 		p := newAnthropicStreamParser("claude-sonnet-4-5")
 		const stream = `event: error
 data: {"type":"error","error":{"type":"api_error","message":"Upstream error"}}
@@ -2346,10 +2455,12 @@ data: {"type":"error","error":{"type":"api_error","message":"Upstream error"}}
 		_, body, _, _, err := p.Process(strings.NewReader(stream), false, nil)
 		var streamErr *StreamOverloadedError
 		require.NotErrorAs(t, err, &streamErr)
+		var responseErr *StreamResponseError
+		require.ErrorAs(t, err, &responseErr)
 		var anthropicErr *anthropicStreamError
 		require.ErrorAs(t, err, &anthropicErr)
 		require.Equal(t, "api_error", anthropicErr.Type)
-		require.Empty(t, body)
+		require.Equal(t, "data: {\"error\":{\"type\":\"api_error\",\"message\":\"Upstream error\"}}\n\n", string(body))
 	})
 }
 
