@@ -213,11 +213,12 @@ flowchart TB
     reach the route that serves its model, as HTTP requests do. How the generated rule achieves that is left to the
     implementation; configurations where it can't are refused.
 - **Loopback listener.** Outbound, the proxy goes back through Envoy, as the MCP Proxy does. A loopback listener carries
-  the route's rules, so Envoy still selects the backend (weights, priorities, retry on connect failure). The existing
-  upstream ExtProc on the backend cluster injects credentials from the `BackendSecurityPolicy` and rewrites the path for
-  the backend schema. The upstream connection gets Envoy's TLS, connection handling and observability. The listener is
-  pod-local, as the MCP backend listener is, so whatever else runs in the pod is trusted to the same degree as the
-  sidecar.
+  the route's rules, so Envoy still selects the backend (weights, priorities, retry on connect failure). The proxy must
+  learn which backend was selected before it admits or charges the first response, since quota is per backend; how that
+  information reaches it is left to the implementation. The existing upstream ExtProc on the backend cluster injects
+  credentials from the `BackendSecurityPolicy` and rewrites the path for the backend schema. The upstream connection
+  gets Envoy's TLS, connection handling and observability. The listener is pod-local, as the MCP backend listener is,
+  so whatever else runs in the pod is trusted to the same degree as the sidecar.
 
 ### Connection lifecycle
 
