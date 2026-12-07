@@ -18,6 +18,7 @@ import (
 	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	oteltrace "go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/metadata"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
@@ -709,4 +710,50 @@ func (testTranslationRecorder) RecordResponse(span oteltrace.Span, resp *openai.
 func (testTranslationRecorder) RecordResponseOnError(span oteltrace.Span, statusCode int, body []byte) {
 	span.SetAttributes(attribute.Int("statusCode", statusCode))
 	span.SetAttributes(attribute.String("errorBody", string(body)))
+}
+
+func TestRequestTracer_ParentFromGRPCMetadata(t *testing.T) {
+	const (
+		mdTraceID   = "0af7651916cd43dd8448eb211c80319c"
+		mdSpanID    = "b7ad6b7169203331"
+		hdrTraceID  = "11111111111111111111111111111111"
+		hdrSpanID   = "2222222222222222"
+		mdParent    = "00-" + mdTraceID + "-" + mdSpanID + "-01"
+		hdrParent   = "00-" + hdrTraceID + "-" + hdrSpanID + "-01"
+		mdUnsampled = "00-" + mdTraceID + "-" + mdSpanID + "-00"
+	)
+
+	tests := []struct {
+		name            string
+		md              string
+		headers         map[string]string
+		expectedTraceID string
+		expectedParent  string
+		expectRecorded  bool
+	}{
+		{name: "metadata only", md: mdParent, headers: map[string]string{}, expectedTraceID: mdTraceID, expectedParent: mdSpanID, expectRecorded: true},
+		{name: "headers win over metadata", md: mdParent, headers: map[string]string{"traceparent": hdrParent}, expectedTraceID: hdrTraceID, expectedParent: hdrSpanID, expectRecorded: true},
+		{name: "unsampled metadata is honored", md: mdUnsampled, headers: map[string]string{}},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			exporter := tracetest.NewInMemoryExporter()
+			tp := trace.NewTracerProvider(trace.WithSyncer(exporter))
+			tracer := chatCompletionTracerCtor(tp.Tracer("test"), autoprop.NewTextMapPropagator(), nil)
+
+			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("traceparent", tc.md))
+			span := tracer.StartSpanAndInjectHeaders(ctx, tc.headers, propagation.MapCarrier{}, req, []byte("{}"))
+			if !tc.expectRecorded {
+				require.Nil(t, span)
+				return
+			}
+			require.NotNil(t, span)
+			span.EndSpan()
+
+			spans := exporter.GetSpans()
+			require.Len(t, spans, 1)
+			require.Equal(t, tc.expectedTraceID, spans[0].SpanContext.TraceID().String())
+			require.Equal(t, tc.expectedParent, spans[0].Parent.SpanID().String())
+		})
+	}
 }
