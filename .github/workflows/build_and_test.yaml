@@ -276,8 +276,16 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
+          - name: v1.10.0 with MergeBackends
+            envoy_gateway_version: v1.10.0
+            merge_backends: "true"
           - name: v1.9.4
             envoy_gateway_version: v1.9.4
+          # Envoy Gateway's XDSNameSchemeV2 runtime flag renames the xDS listeners and routes the
+          # extension server patches; the tests must pass under it too.
+          - name: latest-xds-name-scheme-v2
+            envoy_gateway_version: v0.0.0-latest
+            xds_name_scheme_v2: true
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
@@ -295,6 +303,8 @@ jobs:
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
       - env:
           EG_VERSION: ${{ matrix.envoy_gateway_version }}
+          EG_MERGE_BACKENDS: ${{ matrix.merge_backends }}
+          E2E_XDS_NAME_SCHEME_V2: ${{ matrix.xds_name_scheme_v2 || false }}
           TEST_AWS_ACCESS_KEY_ID: ${{ secrets.AWS_BEDROCK_USER_AWS_ACCESS_KEY_ID }}
           TEST_AWS_SECRET_ACCESS_KEY: ${{ secrets.AWS_BEDROCK_USER_AWS_SECRET_ACCESS_KEY }}
           TEST_OPENAI_API_KEY: ${{ secrets.ENVOY_AI_GATEWAY_OPENAI_API_KEY }}
@@ -356,6 +366,11 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
+          # Envoy Gateway's XDSNameSchemeV2 runtime flag renames the xDS listeners and routes the
+          # extension server patches; the InferencePool listener patching must work under it too.
+          - name: latest-xds-name-scheme-v2
+            envoy_gateway_version: v0.0.0-latest
+            xds_name_scheme_v2: true
     steps:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v4
       - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v5
@@ -374,6 +389,7 @@ jobs:
       - run: make test-e2e-inference-extension
         env:
           EG_VERSION: ${{ matrix.envoy_gateway_version }}
+          E2E_XDS_NAME_SCHEME_V2: ${{ matrix.xds_name_scheme_v2 || false }}
       - name: Upload conformance test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
