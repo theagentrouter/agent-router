@@ -300,3 +300,13 @@ func TestConverseToAWSBedrock_ResponseError_IsPassthrough(t *testing.T) {
 	require.Nil(t, headers)
 	require.Nil(t, body)
 }
+
+func TestConverseToAWSBedrock_RequestBody_RejectsDotSegmentModel(t *testing.T) {
+	for _, override := range []string{".", ".."} {
+		t.Run(override, func(t *testing.T) {
+			tr := NewConverseToAWSBedrockTranslator(override)
+			_, _, err := tr.RequestBody([]byte(`{}`), &awsbedrock.ConverseRequest{ModelID: "m"}, false)
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+		})
+	}
+}

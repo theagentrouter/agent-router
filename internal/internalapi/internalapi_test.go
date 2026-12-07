@@ -428,4 +428,5 @@ func TestParseEndpointPrefixes_AWSBedrock(t *testing.T) {
 	t.Run("unknown key lists awsbedrock", func(t *testing.T) {
 		_, err := ParseEndpointPrefixes("nope:/x")
 		require.ErrorContains(t, err, "awsbedrock")
-	})}
+	})
+}

@@ -11,7 +11,6 @@ import (
 	"encoding/binary"
 	"fmt"
 	"io"
-	"net/url"
 	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
@@ -62,7 +61,11 @@ func (c *converseToAWSBedrockTranslator) RequestBody(raw []byte, body *awsbedroc
 	if c.stream {
 		action = "converse-stream"
 	}
-	path := fmt.Sprintf("/model/%s/%s", url.PathEscape(c.requestModel), action)
+	model, err := modelPathSegment(c.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
+	path := fmt.Sprintf("/model/%s/%s", model, action)
 	return []internalapi.Header{
 		{pathHeaderName, path},
 		{contentLengthHeaderName, strconv.Itoa(len(raw))},
