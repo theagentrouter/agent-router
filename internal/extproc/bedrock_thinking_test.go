@@ -19,6 +19,16 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
+//nolint:testifylint // Formatting and the original request bytes must be preserved.
+func TestNormalizeBedrockThinking(t *testing.T) {
+	const input = `{ "model": "alias", "thinking": { "type": "adaptive" }, "stream": false }`
+	const want = `{ "model": "alias", "thinking": {"type":"enabled"}, "stream": false }`
+	body := []byte(input)
+	require.Equal(t, []byte(want), normalizeBedrockThinking(body, "/openai/v1/chat/completions?x=1"))
+	require.Equal(t, []byte(input), body)
+	require.Nil(t, normalizeBedrockThinking(body, "/openai/v1/responses"))
+}
+
 func TestBedrockThinkingOnChatCompletions(t *testing.T) {
 	const (
 		adaptive   = `{"type":"adaptive","display":"summarized"}`

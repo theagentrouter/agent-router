@@ -447,10 +447,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	}
 
 	if u.bedrockOpenAI && wantBodyReplace {
-		body, mutationErr := normalizeBedrockThinking(bodyMutation.GetBody(), u.requestHeaders[":path"])
-		if mutationErr != nil {
-			u.logger.Warn("failed to normalize Bedrock thinking", "error", mutationErr)
-		} else if body != nil {
+		if body := normalizeBedrockThinking(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
 			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
 		}
 	}
