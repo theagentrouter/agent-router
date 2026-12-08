@@ -453,6 +453,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	// downstream client spoofed — so it never egresses to the upstream provider.
 	headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, internalapi.UpstreamHostHeader)
 
+	var authHeaders []internalapi.Header
 	if h := u.handler; h != nil {
 		var hdrs []internalapi.Header
 		hdrs, err = h.Do(ctx, u.requestHeaders, bodyMutation.GetBody())
@@ -462,6 +463,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 			}
 			return nil, fmt.Errorf("failed to do auth request: %w", err)
 		}
+		authHeaders = hdrs
 		for _, h := range hdrs {
 			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
 				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
@@ -470,12 +472,16 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}
 
-	// A header set by backend auth or a route mutation is the gateway's own value, so it is not removed.
+	// Client headers listed by the translator are dropped, including copies the header mutator restores
+	// on a retry. Only a value the gateway sets on purpose (backend auth, or the route's own set list)
+	// is kept.
 	if remover, ok := u.translator.(translator.RequestHeadersRemover); ok {
 		for _, name := range remover.RemovedRequestHeaders() {
-			if !mutationSetsHeader(headerMutation, name) {
-				headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, name)
+			if authSetsHeader(authHeaders, name) || u.headerMutator.SetsHeader(name) {
+				continue
 			}
+			headerMutation.SetHeaders = withoutSetHeader(headerMutation.SetHeaders, name)
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, name)
 		}
 	}
 

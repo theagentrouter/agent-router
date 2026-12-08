@@ -169,9 +169,21 @@ func (c *headerMutationCarrier) Keys() []string {
 	panic("unexpected as this carrier is write-only for injection")
 }
 
-func mutationSetsHeader(m *extprocv3.HeaderMutation, name string) bool {
-	for _, h := range m.GetSetHeaders() {
-		if strings.EqualFold(h.GetHeader().GetKey(), name) {
+// withoutSetHeader returns sets without the entries for name, compared case-insensitively.
+func withoutSetHeader(sets []*corev3.HeaderValueOption, name string) []*corev3.HeaderValueOption {
+	out := sets[:0]
+	for _, h := range sets {
+		if !strings.EqualFold(h.GetHeader().GetKey(), name) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// authSetsHeader reports whether backend auth returned a value for name, compared case-insensitively.
+func authSetsHeader(authHeaders []internalapi.Header, name string) bool {
+	for _, h := range authHeaders {
+		if strings.EqualFold(h.Key(), name) {
 			return true
 		}
 	}

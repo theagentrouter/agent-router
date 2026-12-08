@@ -2829,3 +2829,73 @@ func requireHeaderMutation(t *testing.T, hm *extprocv3.HeaderMutation, wantRemov
 		require.Equal(t, v, set[k])
 	}
 }
+
+// On a retry the client's own AWS session token must not reach the upstream, even though the
+// header mutator restores original client headers into the set list.
+func Test_upstreamProcessor_ProcessRequestHeaders_RetryDoesNotRestoreClientAWSToken(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	body := openai.ChatCompletionRequest{Model: "m"}
+	var tr translator.OpenAIChatCompletionTranslator = &mockRemovingTranslator{
+		mockTranslator: &mockTranslator{t: t, expRequestBody: &body, expForceRequestBodyMutation: true}, removed: removed,
+	}
+	p := &chatCompletionProcessorUpstreamFilter{
+		requestHeaders: map[string]string{},
+		metrics:        &mockMetrics{},
+		translator:     tr,
+		handler:        &mockBackendAuthHandlerHeaders{},
+		headerMutator: headermutator.NewHeaderMutator(nil, map[string]string{
+			"x-amz-security-token": "client-session-token",
+		}),
+		parent: &chatCompletionProcessorRouterFilter{
+			originalRequestBody:    &body,
+			originalRequestBodyRaw: []byte(`{"model":"m"}`),
+			logger:                 slog.New(slog.DiscardHandler),
+			config:                 &filterapi.RuntimeConfig{},
+			upstreamFilterCount:    2,
+		},
+	}
+	resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+	requireHeaderMutation(t, hm, []string{"x-amz-security-token"}, nil, nil)
+	for _, h := range hm.SetHeaders {
+		require.NotEqual(t, "x-amz-security-token", strings.ToLower(h.Header.Key), "client token restored on retry")
+	}
+}
+
+// A value the route sets explicitly is the gateway's own, so it stays even though the client header is dropped.
+func Test_upstreamProcessor_ProcessRequestHeaders_RouteSetTokenIsKept(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	body := openai.ChatCompletionRequest{Model: "m"}
+	var tr translator.OpenAIChatCompletionTranslator = &mockRemovingTranslator{
+		mockTranslator: &mockTranslator{t: t, expRequestBody: &body, expForceRequestBodyMutation: true}, removed: removed,
+	}
+	p := &chatCompletionProcessorUpstreamFilter{
+		requestHeaders: map[string]string{},
+		metrics:        &mockMetrics{},
+		translator:     tr,
+		handler:        &mockBackendAuthHandlerHeaders{},
+		headerMutator: headermutator.NewHeaderMutator(
+			&filterapi.HTTPHeaderMutation{Set: []filterapi.HTTPHeader{{Name: "x-amz-security-token", Value: "route-token"}}},
+			map[string]string{"x-amz-security-token": "client-session-token"},
+		),
+		parent: &chatCompletionProcessorRouterFilter{
+			originalRequestBody:    &body,
+			originalRequestBodyRaw: []byte(`{"model":"m"}`),
+			logger:                 slog.New(slog.DiscardHandler),
+			config:                 &filterapi.RuntimeConfig{},
+			upstreamFilterCount:    2,
+		},
+	}
+	resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+	set := map[string]string{}
+	for _, h := range hm.SetHeaders {
+		set[strings.ToLower(h.Header.Key)] = string(h.Header.RawValue)
+	}
+	require.Equal(t, "route-token", set["x-amz-security-token"])
+	for _, h := range hm.RemoveHeaders {
+		require.NotEqual(t, "x-amz-security-token", strings.ToLower(h))
+	}
+}
