@@ -1412,6 +1412,59 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		require.Equal(t, nestedJSON+"data: [DONE]\n\n", string(nbNested))
 	})
 
+	t.Run("preserves usage, model, and span telemetry for named SSE error events regardless of field order", func(t *testing.T) {
+		const errPayload = `{"error":{"message":"upstream failed"},"model":"gpt-4o-err","usage":{"prompt_tokens":10,"completion_tokens":5,"total_tokens":15}}`
+		multilineErr := "event: error\n" +
+			"data: {\n" +
+			"data:   \"error\": {\"message\": \"upstream failed\"},\n" +
+			"data:   \"model\": \"gpt-4o-err\",\n" +
+			"data:   \"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 5, \"total_tokens\": 15}\n" +
+			"data: }\n\n"
+
+		for _, tc := range []struct {
+			name  string
+			frame string
+		}{
+			{name: "event: error before single-line data", frame: "event: error\ndata: " + errPayload + "\n\n"},
+			{name: "event: error after single-line data", frame: "data: " + errPayload + "\nevent: error\n\n"},
+			{name: "event: error before multiline pretty-printed data", frame: multilineErr},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				s := &testotel.MockSpan{}
+				tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+				_, nb, usage, model, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+tc.frame), true, s)
+				require.NoError(t, err)
+				require.Nil(t, nb)
+				require.Equal(t, "gpt-4o-err", model)
+				require.Equal(t, tokenUsageFrom(10, -1, -1, 5, 15, -1), usage)
+				require.Len(t, s.RespChunks, 2)
+			})
+		}
+	})
+
+	t.Run("does not synthesize DONE when missing blank line joins two valid JSON data lines into one SSE event", func(t *testing.T) {
+		contentChunk := `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"hello"}}]}` + "\n"
+		terminalChunk := `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":7,"completion_tokens":3,"total_tokens":10}}` + "\n\n"
+
+		s := &testotel.MockSpan{}
+		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		_, nb, usage, model, err := tr.ResponseBody(nil, strings.NewReader(contentChunk+terminalChunk), true, s)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+		// Per-line telemetry is still preserved even though the joined SSE payload is malformed.
+		require.Equal(t, "gpt-4o", model)
+		require.Equal(t, tokenUsageFrom(7, -1, -1, 3, 10, -1), usage)
+		require.Len(t, s.RespChunks, 2)
+
+		// Also verify an error line joined with another JSON line in the same block sets streamSeenError.
+		trErr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		errLine := `data: {"error":{"message":"boom"}}` + "\n"
+		_, nbErr, _, _, err := trErr.ResponseBody(nil, strings.NewReader(contentChunk+errLine+"\n"), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbErr)
+		require.True(t, trErr.streamSeenError)
+	})
+
 	t.Run("ResponseHeaders resets streaming state across retries", func(t *testing.T) {
 		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
 		// First attempt ends with an error event (must suppress DONE).

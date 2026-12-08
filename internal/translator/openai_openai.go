@@ -376,13 +376,13 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 			o.markStreamEventOverflow()
 			continue
 		}
-		// Preserve immediate per-line usage/span extraction for single-line JSON chunks
-		// when no non-default event type is currently set (trade-off: if a trailing
-		// "event: custom" appears after data in the same block, choice/DONE tracking is
-		// still ignored at dispatch time). Skip standalone "{}" / non-object lines so
-		// pretty-printed multiline JSON fragments are parsed as one joined payload.
+		// Preserve immediate per-line usage/model/span extraction for single-line JSON
+		// chunks regardless of SSE event type so telemetry does not depend on event:/data:
+		// ordering (non-default events are still excluded from choice/DONE tracking at
+		// dispatch time). Skip standalone "{}" / non-object lines so pretty-printed
+		// multiline JSON fragments are parsed as one joined payload.
 		var parsedSummary *streamChunkSummary
-		if o.streamEventType == sseEventTypeDefault && len(trimmedData) > 2 && trimmedData[0] == '{' && !bytes.Equal(trimmedData, sseDoneMessage) {
+		if len(trimmedData) > 2 && trimmedData[0] == '{' && !bytes.Equal(trimmedData, sseDoneMessage) {
 			event := &openai.ChatCompletionResponseChunk{}
 			if err := json.Unmarshal(data, event); err == nil {
 				summary := summarizeStreamChunk(event, data)
@@ -447,15 +447,32 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 
 	if eventType == sseEventTypeError {
 		o.streamSeenError = true
+	}
+	if overflowed || dataCount == 0 {
 		return
 	}
-	if overflowed || eventType != sseEventTypeDefault || dataCount == 0 {
-		return
-	}
-	if len(parsedChunks) > 0 && len(parsedChunks) == nonEmptyLines {
-		for i := range parsedChunks {
-			o.applyStreamChunkSummary(parsedChunks[i])
+	if eventType != sseEventTypeDefault {
+		// Single-line JSON payloads were already recorded during line scanning; for
+		// multiline JSON on named events (e.g. "event: error" with pretty-printed
+		// error+usage), parse the joined payload for metrics without affecting DONE tracking.
+		if nonEmptyLines > 1 && len(dataLines) > 0 {
+			joined := bytes.Join(dataLines, []byte{'\n'})
+			event := &openai.ChatCompletionResponseChunk{}
+			if err := json.Unmarshal(joined, event); err == nil {
+				o.recordStreamChunkMetrics(event, span, tokenUsage)
+			}
 		}
+		return
+	}
+	// Fast path only when the event contains a single non-empty data line that already
+	// parsed as JSON (including >maxSSEEventBufferBytes single-line chunks that omitted
+	// raw buffering). Multi-data-line blocks must validate the newline-joined payload so
+	// missing blank lines between two JSON chunks do not synthesize [DONE].
+	if nonEmptyLines == 1 && len(parsedChunks) == 1 {
+		o.applyStreamChunkSummary(parsedChunks[0])
+		return
+	}
+	if nonEmptyLines == 0 {
 		return
 	}
 	joined := bytes.Join(dataLines, []byte{'\n'})
@@ -468,28 +485,14 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 		}
 		return
 	}
-	if len(trimmed) == 0 {
-		return
-	}
-	if len(parsedChunks) > 0 {
-		// First try parsing the joined multiline payload (e.g. pretty-printed JSON
-		// containing a standalone nested JSON object line) before treating it as malformed.
-		event := &openai.ChatCompletionResponseChunk{}
-		if err := json.Unmarshal(joined, event); err == nil {
-			o.applyStreamChunkSummary(summarizeStreamChunk(event, joined))
-			o.recordStreamChunkMetrics(event, span, tokenUsage)
-			return
-		}
-		// Mixed valid and malformed data lines in the same event block.
-		o.streamHasTrailingData = true
-		for i := range parsedChunks {
-			o.applyStreamChunkSummary(parsedChunks[i])
-		}
-		return
-	}
 	event := &openai.ChatCompletionResponseChunk{}
 	if err := json.Unmarshal(joined, event); err != nil {
 		o.streamHasTrailingData = true
+		for i := range parsedChunks {
+			if parsedChunks[i].hasError {
+				o.streamSeenError = true
+			}
+		}
 		return
 	}
 	o.applyStreamChunkSummary(summarizeStreamChunk(event, joined))
