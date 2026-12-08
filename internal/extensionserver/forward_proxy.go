@@ -13,6 +13,7 @@ import (
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
+	routev3 "github.com/envoyproxy/go-control-plane/envoy/config/route/v3"
 	http11proxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/http_11_proxy/v3"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
@@ -81,6 +82,29 @@ func (s *Server) resolveForwardProxyAddr(ctx context.Context, route *aigv1b1.AIG
 		}
 	}
 	return resolved, nil
+}
+
+// forwardProxyAddrForSnapshot returns the forward proxy "host:port" configured on the GatewayConfig of
+// the Gateway owning the xDS snapshot, or "" if none is configured.
+//
+// It is used for Envoy Gateway MergeBackends clusters, which cannot be combined with mergeGateways, so
+// the snapshot has a single Gateway; it does not handle mergeGateways. Neither of the following is
+// expected, and both log an error: when the Gateway cannot be told, "" is returned; when there are
+// several Gateways, the proxy of the first is returned.
+func (s *Server) forwardProxyAddrForSnapshot(ctx context.Context, routes []*routev3.RouteConfiguration) (string, error) {
+	gateways := gatewaysInSnapshot(routes)
+	if len(gateways) == 0 {
+		s.log.Error(nil, "cannot tell which Gateway this xDS snapshot belongs to; not applying the forward proxy to merged backend clusters")
+		return "", nil
+	}
+	// MergeBackends cannot be combined with mergeGateways, so the snapshot has a single Gateway.
+	// This relies on an Envoy Gateway restriction, so it is logged rather than assumed silently: if
+	// Envoy Gateway ever allows both, the first Gateway's proxy would apply to the others' routes too.
+	if len(gateways) > 1 {
+		s.log.Error(nil, "unexpected xDS snapshot of several Gateways with merged backend clusters; using the forward proxy of the first",
+			"gateways", gateways)
+	}
+	return s.forwardProxyAddrForGateway(ctx, gateways[0].Name, gateways[0].Namespace)
 }
 
 // forwardProxyAddrForGateway resolves the forward proxy address from the GatewayConfig referenced
