@@ -434,6 +434,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if wantBodyReplace {
 		// Apply body mutations from the route and also restore original body on retry.
 		bodyMutation = applyBodyMutation(u.bodyMutator, bodyMutation, u.parent.originalRequestBodyRaw, u.logger)
+		if mutatorHasMutations && bodyMutation != nil && len(bodyMutation.GetBody()) > 0 {
+			if observer, ok := u.translator.(translator.MutatedRequestBodyObserver); ok {
+				observer.ObserveMutatedRequestBody(bodyMutation.GetBody())
+			}
+		}
 	}
 
 	// Ensure bodyMutation is not nil for subsequent processing

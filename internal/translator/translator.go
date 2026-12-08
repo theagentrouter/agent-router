@@ -142,6 +142,13 @@ type HeaderValueFilterSetter interface {
 	SetHeaderValueFilter(name, mode string, values []string)
 }
 
+// MutatedRequestBodyObserver is an optional interface for translators that need
+// to reconcile request-derived state with the effective upstream request body
+// after route/backend HTTPBodyMutation is applied.
+type MutatedRequestBodyObserver interface {
+	ObserveMutatedRequestBody(body []byte)
+}
+
 // ResponseRedactor is an optional interface that translators can implement
 // to support response body redaction for debug logging.
 type ResponseRedactor interface {

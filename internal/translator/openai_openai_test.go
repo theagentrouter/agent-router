@@ -1465,6 +1465,55 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		require.True(t, trErr.streamSeenError)
 	})
 
+	t.Run("ObserveMutatedRequestBody reconciles effective n and fails closed on invalid mutation", func(t *testing.T) {
+		c0Finish := `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+		c1Finish := `data: {"id":"chatcmpl-1","choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+
+		// Raising n from omitted (1) to 2 via backend body mutation suppresses DONE until both choices finish.
+		trRaise := &openAIToOpenAITranslatorV1ChatCompletion{}
+		_, _, err := trRaise.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}, false)
+		require.NoError(t, err)
+		trRaise.ObserveMutatedRequestBody([]byte(`{"model":"gpt-4o","stream":true,"n":2}`))
+		_, nbPartial, _, _, err := trRaise.ResponseBody(nil, strings.NewReader(c0Finish), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbPartial)
+
+		_, err = trRaise.ResponseHeaders(nil)
+		require.NoError(t, err)
+		_, nbBoth, _, _, err := trRaise.ResponseBody(nil, strings.NewReader(c0Finish+c1Finish), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, c0Finish+c1Finish+"data: [DONE]\n\n", string(nbBoth))
+
+		// Lowering/removing n from 2 back to 1 allows single-choice completion to synthesize DONE.
+		trLower := &openAIToOpenAITranslatorV1ChatCompletion{}
+		_, _, err = trLower.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true, N: ptr.To(2)}, false)
+		require.NoError(t, err)
+		trLower.ObserveMutatedRequestBody([]byte(`{"model":"gpt-4o","stream":true}`))
+		_, nbSingle, _, _, err := trLower.ResponseBody(nil, strings.NewReader(c0Finish), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, c0Finish+"data: [DONE]\n\n", string(nbSingle))
+
+		// Non-integer n or stream:false in mutated body fails closed and suppresses DONE; retry RequestBody clears it.
+		for _, badBody := range []string{
+			`{"model":"gpt-4o","stream":true,"n":"2"}`,
+			`{"model":"gpt-4o","stream":false}`,
+		} {
+			trBad := &openAIToOpenAITranslatorV1ChatCompletion{}
+			_, _, err = trBad.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}, false)
+			require.NoError(t, err)
+			trBad.ObserveMutatedRequestBody([]byte(badBody))
+			_, nbBad, _, _, err := trBad.ResponseBody(nil, strings.NewReader(c0Finish), true, nil)
+			require.NoError(t, err)
+			require.Nil(t, nbBad)
+		}
+
+		// Non-streaming translator ignores ObserveMutatedRequestBody.
+		trNonStream := &openAIToOpenAITranslatorV1ChatCompletion{}
+		trNonStream.ObserveMutatedRequestBody([]byte(`{"stream":true,"n":2}`))
+		require.False(t, trNonStream.stream)
+		require.Zero(t, trNonStream.streamExpectedChoices)
+	})
+
 	t.Run("ResponseHeaders resets streaming state across retries", func(t *testing.T) {
 		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
 		// First attempt ends with an error event (must suppress DONE).

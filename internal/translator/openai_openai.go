@@ -57,6 +57,7 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 	requestModel          internalapi.RequestModel
 	stream                bool
 	streamExpectedChoices int
+	streamSuppressDone    bool
 	openaiStreamState
 	// The path of the chat completions endpoint to be used for the request. It is prefixed with the OpenAI path prefix.
 	path string
@@ -165,7 +166,36 @@ type streamChunkSummary struct {
 
 func (o *openAIToOpenAITranslatorV1ChatCompletion) setStreamRequestConfig(req *openai.ChatCompletionRequest) {
 	o.stream = req.Stream
+	o.streamSuppressDone = false
 	if req.Stream && req.N != nil && *req.N > 1 {
+		o.streamExpectedChoices = *req.N
+	} else {
+		o.streamExpectedChoices = 0
+	}
+}
+
+// ObserveMutatedRequestBody implements [MutatedRequestBodyObserver.ObserveMutatedRequestBody].
+// Reconciles stream completion expectations with the effective upstream request body
+// after route/backend HTTPBodyMutation is applied.
+func (o *openAIToOpenAITranslatorV1ChatCompletion) ObserveMutatedRequestBody(body []byte) {
+	if !o.stream || len(body) == 0 {
+		return
+	}
+	var req struct {
+		Stream *bool `json:"stream"`
+		N      *int  `json:"n"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		// Fail closed if the mutated body's choice count cannot be parsed.
+		o.streamSuppressDone = true
+		return
+	}
+	if req.Stream != nil && !*req.Stream {
+		o.streamSuppressDone = true
+		return
+	}
+	o.streamSuppressDone = false
+	if req.N != nil && *req.N > 1 {
 		o.streamExpectedChoices = *req.N
 	} else {
 		o.streamExpectedChoices = 0
@@ -582,7 +612,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) updateStreamLineEndings(buf [
 }
 
 func (o *openAIToOpenAITranslatorV1ChatCompletion) shouldSynthesizeStreamDone(respHeaders map[string]string) bool {
-	if o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || len(o.streamChoiceFinished) == 0 {
+	if o.streamSuppressDone || o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || len(o.streamChoiceFinished) == 0 {
 		return false
 	}
 	if o.streamExpectedChoices > 1 && len(o.streamChoiceFinished) < o.streamExpectedChoices {
