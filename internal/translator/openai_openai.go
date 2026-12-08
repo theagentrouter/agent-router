@@ -77,16 +77,21 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 	logger          *slog.Logger
 }
 
+func (o *openAIToOpenAITranslatorV1ChatCompletion) setStreamRequest(req *openai.ChatCompletionRequest) {
+	o.streamExpectedChoices = 0
+	if req.Stream {
+		o.stream = true
+		if req.N != nil && *req.N > 1 {
+			o.streamExpectedChoices = *req.N
+		}
+	}
+}
+
 // RequestBody implements [OpenAIChatCompletionTranslator.RequestBody].
 func (o *openAIToOpenAITranslatorV1ChatCompletion) RequestBody(original []byte, req *openai.ChatCompletionRequest, forceBodyMutation bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
-	if req.Stream {
-		o.stream = true
-		if req.N != nil && *req.N > 1 {
-			o.streamExpectedChoices = int(*req.N)
-		}
-	}
+	o.setStreamRequest(req)
 	// Store the request model to use as fallback for response model
 	o.requestModel = req.Model
 	if o.modelNameOverride != "" {
@@ -316,7 +321,6 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 		}
 		if len(event.Choices) == 0 && bytes.Contains(data, []byte(`"error"`)) && hasNonNullErrorField(data) {
 			o.streamSeenError = true
-			continue
 		}
 		for i := range event.Choices {
 			if o.streamChoiceFinished == nil {

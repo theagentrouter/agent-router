@@ -1100,14 +1100,20 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 	})
 
 	t.Run("does not synthesize DONE on stream error event or error+usage payload", func(t *testing.T) {
-		for _, errFrame := range []string{
-			"event: error\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n\n",
-			"data: {\"error\":{\"message\":\"upstream timeout\"},\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n",
+		for _, tc := range []struct {
+			frame string
+			total uint32
+		}{
+			{frame: "event: error\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n\n"},
+			{frame: "data: {\"error\":{\"message\":\"upstream timeout\"},\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n", total: 15},
 		} {
 			tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
-			_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+errFrame), true, nil)
+			_, nb, usage, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+tc.frame), true, nil)
 			require.NoError(t, err)
 			require.Nil(t, nb)
+			total, hasTotal := usage.TotalTokens()
+			require.Equal(t, tc.total != 0, hasTotal)
+			require.Equal(t, tc.total, total)
 		}
 	})
 

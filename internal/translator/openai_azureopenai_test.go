@@ -8,9 +8,11 @@ package translator
 import (
 	"bytes"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
@@ -51,6 +53,32 @@ func TestOpenAIToAzureOpenAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
 		require.Equal(t, pathHeaderName, hm[0].Key())
 		require.Equal(t, "/openai/deployments/"+modelName+"/chat/completions?api-version=some-version", hm[0].Value())
 	})
+}
+
+func TestOpenAIToAzureOpenAITranslatorV1ChatCompletion_ResponseBody_MultipleChoices(t *testing.T) {
+	first := `data: {"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"
+	second := `data: {"choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+	for _, tc := range []struct {
+		name string
+		body string
+		want []byte
+	}{
+		{name: "incomplete", body: first},
+		{name: "complete", body: first + second, want: []byte(first + second + "data: [DONE]\n\n")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := &openAIToAzureOpenAITranslatorV1ChatCompletion{apiVersion: "some-version"}
+			_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true, N: ptr.To(2)}, false)
+			require.NoError(t, err)
+			headers := map[string]string{"content-type": "text/event-stream"}
+			_, err = tr.ResponseHeaders(headers)
+			require.NoError(t, err)
+
+			_, body, _, _, err := tr.ResponseBody(headers, strings.NewReader(tc.body), true, nil)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, body)
+		})
+	}
 }
 
 func TestOpenAIToAzureOpenAITranslatorV1Responses_RequestBody(t *testing.T) {
