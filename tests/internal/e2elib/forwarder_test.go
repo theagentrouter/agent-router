@@ -7,6 +7,7 @@ package e2elib
 
 import (
 	"context"
+	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -16,8 +17,10 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // testPortForward implements portForward for testing.
@@ -90,7 +93,7 @@ func newTestPortForwarder(t *testing.T, podHandler http.HandlerFunc) PortForward
 	serviceURL, err := url.Parse(pod.URL)
 	require.NoError(t, err)
 
-	pf, err := newServicePortForwarder(t.Context(), func(_, _ string, _ int) portForward {
+	pf, err := newServicePortForwarder(t.Context(), http.DefaultClient, func(_, _ string, _ int) portForward {
 		return &testPortForward{
 			serviceURL: serviceURL,
 		}
@@ -178,7 +181,7 @@ func TestPortForwarder_Post(t *testing.T) {
 			failAttempts.Store(tc.tunnelFailures)
 
 			// Create port forwarder with test that can fail
-			pf, err := newServicePortForwarder(t.Context(), func(_, _ string, _ int) portForward {
+			pf, err := newServicePortForwarder(t.Context(), http.DefaultClient, func(_, _ string, _ int) portForward {
 				return &testPortForward{
 					serviceURL:   serviceURL,
 					startCount:   &startCount,
@@ -260,3 +263,47 @@ func TestPortForwarder_Address(t *testing.T) {
 	addr := pf.Address()
 	require.True(t, strings.HasPrefix(addr, "http://127.0.0.1:"))
 }
+
+func TestPortForwarder_ConcurrentPostDuringRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Fail the first POSTs with an empty 500, which Post treats as a stale forward.
+		var posts atomic.Int32
+		client := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && posts.Add(1) <= 3 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("success"))
+		})).Client()
+
+		var starts atomic.Int32
+		pf, err := newServicePortForwarder(t.Context(), client, func(_, _ string, _ int) portForward {
+			return fakePortForward{starts: &starts}
+		}, "test-ns", "test-sel", 8080)
+		require.NoError(t, err)
+		initial := pf.Address()
+
+		// Race Posts against the restarts they trigger.
+		var g errgroup.Group
+		for range 8 {
+			g.Go(func() error {
+				_ = pf.Address()
+				_, err := pf.Post(t.Context(), "/test", "body")
+				return err
+			})
+		}
+		require.NoError(t, g.Wait())
+		require.NotEqual(t, initial, pf.Address())
+	})
+}
+
+// fakePortForward reports a new address per start, as kubectl does when it picks its own port.
+type fakePortForward struct {
+	starts *atomic.Int32
+}
+
+func (f fakePortForward) start(context.Context) (string, error) {
+	return fmt.Sprintf("127.0.0.1:%d", 10000+f.starts.Add(1)), nil
+}
+
+func (fakePortForward) kill() {}

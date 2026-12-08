@@ -22,6 +22,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -772,7 +773,7 @@ func RequireWaitForPodReady(t *testing.T, namespace, selector string) {
 // RequireNewHTTPPortForwarder creates a new port forwarder for the given namespace and selector.
 // Returns a PortForwarder that automatically handles connection recovery during pod rolling updates.
 func RequireNewHTTPPortForwarder(t *testing.T, namespace string, selector string, servicePort int) PortForwarder {
-	f, err := newServicePortForwarder(t.Context(), newKubectlPortForward, namespace, selector, servicePort)
+	f, err := newServicePortForwarder(t.Context(), http.DefaultClient, newKubectlPortForward, namespace, selector, servicePort)
 	require.NoError(t, err)
 	return f
 }
@@ -790,20 +791,20 @@ type PortForwarder interface {
 }
 
 // newServicePortForwarder creates a new local port forwarder for the namespace and selector.
-func newServicePortForwarder(ctx context.Context, newPortForward newPortForwardFn, namespace, selector string, servicePort int) (PortForwarder, error) {
+func newServicePortForwarder(ctx context.Context, client *http.Client, newPortForward newPortForwardFn, namespace, selector string, servicePort int) (PortForwarder, error) {
 	pf := newPortForward(namespace, selector, servicePort)
 	addr, err := pf.start(ctx)
 	if err != nil {
 		return nil, err
 	}
 	f := &portForwarder{
-		localURL:       &url.URL{Scheme: "http", Host: addr},
-		portForward:    pf,
+		client:         client,
 		newPortForward: newPortForward,
 		namespace:      namespace,
 		selector:       selector,
 		servicePort:    servicePort,
 	}
+	f.forward.Store(&forward{url: &url.URL{Scheme: "http", Host: addr}, pf: pf})
 	if err = f.waitReady(ctx); err != nil {
 		pf.kill()
 		return nil, err
@@ -869,6 +870,7 @@ func (k *kubectlPortForward) start(ctx context.Context) (string, error) {
 		"-n", k.namespace, "--address", "127.0.0.1", "svc/"+serviceName,
 		fmt.Sprintf(":%d", k.servicePort),
 	)
+	cmd.Stdout = nil // StdoutPipe fails if Kubectl already set Stdout.
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return "", fmt.Errorf("port-forward stdout: %w", err)
@@ -910,10 +912,17 @@ func (k *kubectlPortForward) kill() {
 	}
 }
 
+// forward is a running port-forward and the local URL that reaches it.
+type forward struct {
+	url *url.URL
+	pf  portForward
+}
+
 // portForwarder implements PortForwarder.
 type portForwarder struct {
-	localURL       *url.URL
-	portForward    portForward
+	client *http.Client
+	// forward is replaced on restart while concurrent Post and Address calls read it.
+	forward        atomic.Pointer[forward]
 	newPortForward newPortForwardFn
 	namespace      string
 	selector       string
@@ -938,19 +947,19 @@ func poll(ctx context.Context, interval time.Duration, check func() error) error
 // restart creates a fresh port-forward so kubectl picks a new port.
 func (f *portForwarder) restart(ctx context.Context) error {
 	f.Kill()
-	f.portForward = f.newPortForward(f.namespace, f.selector, f.servicePort)
-	addr, err := f.portForward.start(ctx)
+	pf := f.newPortForward(f.namespace, f.selector, f.servicePort)
+	addr, err := pf.start(ctx)
 	if err != nil {
 		return err
 	}
-	f.localURL = &url.URL{Scheme: "http", Host: addr}
+	f.forward.Store(&forward{url: &url.URL{Scheme: "http", Host: addr}, pf: pf})
 	return f.waitReady(ctx)
 }
 
 // waitReady polls until port-forward is ready to accept HTTP traffic.
 func (f *portForwarder) waitReady(ctx context.Context) error {
-	client := &http.Client{Timeout: 500 * time.Millisecond}
-	req, err := http.NewRequestWithContext(ctx, "GET", f.localURL.String()+"/", nil)
+	client := &http.Client{Transport: f.client.Transport, Timeout: 500 * time.Millisecond}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, f.forward.Load().url.String()+"/", http.NoBody)
 	if err != nil {
 		return err
 	}
@@ -983,7 +992,7 @@ func (f *portForwarder) Post(ctx context.Context, path, body string) ([]byte, er
 	const maxRestarts = 5
 	restarts := 0
 	for {
-		addr := f.localURL.String() + path
+		addr := f.forward.Load().url.String() + path
 		if restarts > 0 {
 			time.Sleep(time.Duration(restarts*100) * time.Millisecond)
 		}
@@ -996,7 +1005,7 @@ func (f *portForwarder) Post(ctx context.Context, path, body string) ([]byte, er
 		var resp *http.Response
 		var respBody []byte
 		var doErr error
-		resp, doErr = http.DefaultClient.Do(req)
+		resp, doErr = f.client.Do(req)
 		isStale := isStaleConnectionError(doErr)
 		if doErr == nil {
 			respBody, err = io.ReadAll(resp.Body)
@@ -1040,12 +1049,12 @@ func (f *portForwarder) Post(ctx context.Context, path, body string) ([]byte, er
 
 // Kill stops the port forwarder.
 func (f *portForwarder) Kill() {
-	f.portForward.kill()
+	f.forward.Load().pf.kill()
 }
 
 // Address returns the address of the port forwarder.
 func (f *portForwarder) Address() string {
-	return f.localURL.String()
+	return f.forward.Load().url.String()
 }
 
 // isStaleConnectionError checks if an error indicates a stale port-forward connection.

@@ -88,6 +88,7 @@ func (e *TestEnvironment) ExtProcConfig() string {
 // without the extroc.
 func StartTestEnvironment(t testing.TB,
 	requireNewUpstream func(t testing.TB, out io.Writer, miscListeners map[string]net.Listener), miscPortDefauls map[string]int,
+	envoyMiscPorts []string,
 	extprocConfig string, extprocEnv []string, envoyConfig string, okToDumpLogOnFailure, extProcInProcess bool,
 	mcpWriteTimeout time.Duration, extprocArgs ...string,
 ) *TestEnvironment {
@@ -179,6 +180,7 @@ func StartTestEnvironment(t testing.TB,
 		env.extProcMCPPort,
 		miscListeners,
 		env.miscPortDefaults,
+		envoyMiscPorts,
 	)
 
 	// Note: Log dumping on failure is handled by DumpLogsOnFail if okToDumpLogOnFailure is true.
@@ -231,13 +233,15 @@ func (e *TestEnvironment) checkConnection(port int, name string) error {
 	return nil
 }
 
-// requireEnvoy starts Envoy with the given configuration and ports.
+// requireEnvoy starts Envoy with the given configuration and ports. It closes listenerLis,
+// adminLis and the envoyMiscPorts listeners just before starting, as Envoy binds those itself.
 func requireEnvoy(t testing.TB,
 	stdout, stderr io.Writer,
 	config string,
 	listenerLis, adminLis net.Listener,
 	extProcPort, extProcMCPPort int,
 	miscListeners map[string]net.Listener, miscPortDefaults map[string]int,
+	envoyMiscPorts []string,
 ) {
 	listenerPort := internaltesting.ListenerPort(listenerLis)
 	adminPort := internaltesting.ListenerPort(adminLis)
@@ -295,8 +299,8 @@ func requireEnvoy(t testing.TB,
 	cmd.Stderr = stderr
 	listenerLis.Close()
 	adminLis.Close()
-	for _, lis := range miscListeners {
-		lis.Close()
+	for _, name := range envoyMiscPorts {
+		miscListeners[name].Close()
 	}
 	require.NoError(t, cmd.Start())
 }

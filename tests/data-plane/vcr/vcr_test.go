@@ -27,7 +27,7 @@ var extprocConfig string
 
 func startTestEnvironment(t *testing.T, extprocEnv []string) *dataplaneenv.TestEnvironment {
 	return dataplaneenv.StartTestEnvironment(t,
-		requireUpstream, map[string]int{"upstream": 11434},
+		requireUpstream, map[string]int{"upstream": 11434}, nil,
 		extprocConfig, extprocEnv, envoyConfig, true, false, 120*time.Second,
 	)
 }

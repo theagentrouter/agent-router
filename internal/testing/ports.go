@@ -34,7 +34,7 @@ func RequireListeners(t testing.TB, count int) []net.Listener {
 // Unlike RequireListeners, it uses OS-assigned ephemeral ports (port 0).
 func RequireListener(t testing.TB) net.Listener {
 	t.Helper()
-	lis, err := net.Listen("tcp", ":0") // #nosec G102 — tests need all interfaces for Docker
+	lis, err := net.Listen("tcp", ":0") //nolint:gosec // G102: tests bind all interfaces for Docker.
 	require.NoError(t, err)
 	t.Cleanup(func() { lis.Close() })
 	return lis

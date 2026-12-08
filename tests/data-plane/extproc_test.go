@@ -220,7 +220,7 @@ func TestMain(m *testing.M) {
 
 func startTestEnvironment(t testing.TB, extprocConfig string, okToDumpLogOnFailure, extProcInProcess bool) *dataplaneenv.TestEnvironment {
 	return dataplaneenv.StartTestEnvironment(t,
-		requireUpstream, map[string]int{"upstream": 8080},
+		requireUpstream, map[string]int{"upstream": 8080}, nil,
 		extprocConfig, nil, envoyConfig, okToDumpLogOnFailure, extProcInProcess, 120*time.Second,
 	)
 }

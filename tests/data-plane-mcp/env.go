@@ -143,7 +143,7 @@ func requireNewMCPEnvWithExtProcEnv(t *testing.T, extraEnv []string, forceJSONRe
 				_ = srv1.Close()
 				_ = srv2.Close()
 			})
-		}, map[string]int{"ts1": 8080, "ts2": 8081, "special_listener": 9999},
+		}, map[string]int{"ts1": 8080, "ts2": 8081, "special_listener": 9999}, []string{"special_listener"},
 		string(config), append(collector.Env(), extraEnv...), envoyConfig, true, true,
 		writeTimeout, extprocArgs...,
 	)
@@ -468,7 +468,7 @@ func requireNewModernMCPEnv(t *testing.T, writeTimeout time.Duration, path strin
 				_ = srv1.Close()
 				_ = srv2.Close()
 			})
-		}, map[string]int{"ts1": 8080, "ts2": 8081, "special_listener": 9999},
+		}, map[string]int{"ts1": 8080, "ts2": 8081, "special_listener": 9999}, []string{"special_listener"},
 		string(config), collector.Env(), envoyConfig, true, true,
 		writeTimeout,
 	)
