@@ -5142,6 +5142,17 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 		Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 1, ReadyReplicas: 2},
 	}
 
+	// deletedPods returns the names of the pods the controller asked the clientset to delete.
+	deletedPods := func(kube *fake2.Clientset) []string {
+		var names []string
+		for _, a := range kube.Actions() {
+			if del, ok := a.(k8stesting.DeleteAction); ok && a.Matches("delete", "pods") {
+				names = append(names, del.GetName())
+			}
+		}
+		return names
+	}
+
 	for _, tc := range []struct {
 		name        string
 		pod         *corev1.Pod
@@ -5168,16 +5179,15 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 			require.NoError(t, err)
 
 			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*tc.pod},
-				nil, nil, "some-uuid", true, false, newImage, "")
+				[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
 			require.NoError(t, err)
+			// A deleted pod requeues from the stale-pod branch, a kept pod from the rollout branch.
+			require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
 
-			_, err = kube.CoreV1().Pods(egNamespace).Get(t.Context(), tc.pod.Name, metav1.GetOptions{})
 			if tc.wantDeleted {
-				require.True(t, apierrors.IsNotFound(err), "expected pod to be deleted, got %v", err)
-				require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+				require.Equal(t, []string{tc.pod.Name}, deletedPods(kube))
 			} else {
-				require.NoError(t, err)
-				require.Equal(t, ctrl.Result{}, result)
+				require.Empty(t, deletedPods(kube))
 			}
 		})
 	}
@@ -5190,5 +5200,7 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 			[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
 		require.NoError(t, err)
 		require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+		require.Equal(t, []string{"gone"}, deletedPods(kube))
 	})
 }

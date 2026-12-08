@@ -47,6 +47,9 @@ import (
 const (
 	// defaultOwnedBy is the default value for the ModelsOwnedBy field in the filter config.
 	defaultOwnedBy = "Envoy AI Gateway"
+	// rolloutRequeueAfter is how long the Gateway reconciler waits before it checks again
+	// on pods and workloads that are not there yet or are still rolling out.
+	rolloutRequeueAfter = 5 * time.Second
 )
 
 // NewGatewayController creates a new reconcile.TypedReconciler for gwapiv1.Gateway.
@@ -131,9 +134,8 @@ func (c *GatewayController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		//
 		// On standalone mode, we won't have these resources and code assume that the filter config Secret is created in the "empty" namespace,
 		// so we don't need to enter this branch.
-		const requeueAfter = 5 * time.Second
-		c.logger.Info("No pods, deployments or daemonsets found for the Gateway.", "namespace", gw.Namespace, "name", gw.Name, "requeueAfter", requeueAfter.String())
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		c.logger.Info("No pods, deployments or daemonsets found for the Gateway.", "namespace", gw.Namespace, "name", gw.Name, "requeueAfter", rolloutRequeueAfter.String())
+		return ctrl.Result{RequeueAfter: rolloutRequeueAfter}, nil
 	}
 
 	uid := c.uuidFn()
@@ -1522,15 +1524,13 @@ func (c *GatewayController) annotateGatewayPods(ctx context.Context,
 		return ctrl.Result{}, err
 	}
 	if deleted {
-		const requeueAfter = 5 * time.Second
-		c.logger.Info("deleted pods with a stale extproc image - requeueing", "requeueAfter", requeueAfter.String())
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		c.logger.Info("deleted pods with a stale extproc image - requeueing", "requeueAfter", rolloutRequeueAfter.String())
+		return ctrl.Result{RequeueAfter: rolloutRequeueAfter}, nil
 	}
 
 	if isRolloutInProgress(deployments, daemonSets) {
-		const requeueAfter = 5 * time.Second
-		c.logger.Info("rollout in progress - requeueing", "requeueAfter", requeueAfter.String())
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		c.logger.Info("rollout in progress - requeueing", "requeueAfter", rolloutRequeueAfter.String())
+		return ctrl.Result{RequeueAfter: rolloutRequeueAfter}, nil
 	}
 
 	seenWithSidecar := false
@@ -1623,9 +1623,8 @@ func (c *GatewayController) annotateGatewayPods(ctx context.Context,
 	// serves the webhook. This controller does not watch pods or workloads, so requeue to check them
 	// again; isRolloutInProgress keeps requeueing until the rollout finishes.
 	if needsBundleSlotsRollout && len(deployments)+len(daemonSets) > 0 {
-		const requeueAfter = 5 * time.Second
-		c.logger.Info("rolled out workloads for missing bundle slots - requeueing", "requeueAfter", requeueAfter.String())
-		return ctrl.Result{RequeueAfter: requeueAfter}, nil
+		c.logger.Info("rolled out workloads for missing bundle slots - requeueing", "requeueAfter", rolloutRequeueAfter.String())
+		return ctrl.Result{RequeueAfter: rolloutRequeueAfter}, nil
 	}
 	return ctrl.Result{}, nil
 }
