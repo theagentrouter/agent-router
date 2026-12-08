@@ -1000,12 +1000,12 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		require.Nil(t, nb)
 	})
 
-	t.Run("does not treat multi-line data event starting with DONE as pure DONE sentinel", func(t *testing.T) {
+	t.Run("does not treat multi-line non-JSON data event starting with DONE as clean completion", func(t *testing.T) {
 		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
 		input := toolCallStop + "data: [DONE]\ndata: extra\n\n"
 		_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(input), true, nil)
 		require.NoError(t, err)
-		require.Equal(t, input+"data: [DONE]\n\n", string(nb))
+		require.Nil(t, nb)
 	})
 
 	t.Run("does not treat custom SSE event carrying DONE as default DONE sentinel", func(t *testing.T) {
@@ -1106,6 +1106,8 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		}{
 			{frame: "event: error\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n\n"},
 			{frame: "data: {\"error\":{\"message\":\"upstream timeout\"},\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n", total: 15},
+			{frame: "data: {\"error\":{\"message\":\"upstream failed\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5,\"total_tokens\":15}}\n\n", total: 15},
+			{frame: "data: {\"error\":{\"message\":\"upstream failed\"},\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"error\"}]}\n\n"},
 		} {
 			tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
 			_, nb, usage, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+tc.frame), true, nil)
@@ -1131,16 +1133,311 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		}
 	})
 
+	t.Run("Azure OpenAI translator enforces N > 1 choice guard", func(t *testing.T) {
+		c0Finish := `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"
+		tr := NewChatCompletionOpenAIToAzureOpenAITranslator("2024-02-01", "")
+		_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true, N: ptr.To(2)}, false)
+		require.NoError(t, err)
+		_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(c0Finish), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+	})
+
+	t.Run("supports multiline SSE data JSON and ignores custom event finish_reason", func(t *testing.T) {
+		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		multiline := "data: {\"id\":\"chatcmpl-1\",\"model\":\"gpt-4o\",\"choices\":[\ndata: {\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n"
+		_, nb, _, model, err := tr.ResponseBody(nil, strings.NewReader(multiline), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "gpt-4o", model)
+		require.Equal(t, multiline+"data: [DONE]\n\n", string(nb))
+
+		// Custom event before or after data must not pollute choice completion state.
+		for _, customFrame := range []string{
+			"event: custom\n" + toolCallStop,
+			strings.TrimSuffix(toolCallStop, "\n") + "event: custom\n\n",
+		} {
+			trCustom := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+			_, nbCustom, _, _, customErr := trCustom.ResponseBody(nil, strings.NewReader(customFrame), true, nil)
+			require.NoError(t, customErr)
+			require.Nil(t, nbCustom)
+		}
+
+		// Same-event overwrite back to message preserves [DONE] detection without duplicating.
+		trOverwrite := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		inputOverwrite := toolCallStop + "data: [DONE]\nevent: custom\nevent: message\n\n"
+		_, nbOverwrite, _, _, err := trOverwrite.ResponseBody(nil, strings.NewReader(inputOverwrite), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbOverwrite)
+	})
+
+	t.Run("handles cross-chunk CRLF, dangling CR, pure CR, and split UTF-8 BOM", func(t *testing.T) {
+		// Cross-chunk CRLF split: chunk1 ends with \r, chunk2 starts with \n.
+		trSplitCRLF := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		chunk1 := strings.TrimSuffix(toolCallStop, "\n\n") + "\r"
+		_, nb1, _, _, err := trSplitCRLF.ResponseBody(nil, strings.NewReader(chunk1), false, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb1)
+		_, nb2, _, _, err := trSplitCRLF.ResponseBody(nil, strings.NewReader("\n"), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "\n\r\ndata: [DONE]\r\n\r\n", string(nb2))
+
+		// Trailing lone \r in CRLF stream completes the CRLF cleanly without malformed \r\r\n.
+		trDanglingCR := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		dangling := strings.TrimSuffix(toolCallStop, "\n\n") + "\r\n\r"
+		_, nbDangling, _, _, err := trDanglingCR.ResponseBody(nil, strings.NewReader(dangling), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, dangling+"\ndata: [DONE]\r\n\r\n", string(nbDangling))
+
+		// Pure CR line endings.
+		trCR := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		pureCR := strings.TrimSuffix(toolCallStop, "\n\n") + "\r\r"
+		_, nbCR, _, _, err := trCR.ResponseBody(nil, strings.NewReader(pureCR), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, pureCR+"data: [DONE]\r\r", string(nbCR))
+
+		// Leading UTF-8 BOM split across first two chunks.
+		trBOM := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		_, nbBOM1, _, _, err := trBOM.ResponseBody(nil, strings.NewReader("\xef\xbb"), false, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbBOM1)
+		_, nbBOM2, _, _, err := trBOM.ResponseBody(nil, strings.NewReader("\xbf"+toolCallStop), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "\xbf"+toolCallStop+"data: [DONE]\n\n", string(nbBOM2))
+	})
+
+	t.Run("suppresses DONE on finish_reason error, malformed trailing data, and truncated JSON, but allows null error", func(t *testing.T) {
+		// finish_reason: "error" suppresses DONE.
+		trFinishErr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		finishErrChunk := `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{},"finish_reason":"error"}]}` + "\n\n"
+		_, nb, _, _, err := trFinishErr.ResponseBody(nil, strings.NewReader(finishErrChunk), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+
+		// Malformed data line with newline after finish_reason suppresses DONE.
+		trMalformed := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		_, nb, _, _, err = trMalformed.ResponseBody(nil, strings.NewReader(toolCallStop+"data: upstream reset\n"), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+
+		// Truncated JSON at EOF suppresses DONE.
+		trTruncJSON := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		_, nb, _, _, err = trTruncJSON.ResponseBody(nil, strings.NewReader(toolCallStop+`data: {"choices":`), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+
+		// Explicit "error": null does not suppress DONE.
+		trNullErr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		nullErrChunk := `data: {"id":"chatcmpl-1","choices":[],"error":null}` + "\n\n"
+		_, nb, _, _, err = trNullErr.ResponseBody(nil, strings.NewReader(toolCallStop+nullErrChunk), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, toolCallStop+nullErrChunk+"data: [DONE]\n\n", string(nb))
+
+		// Literal "error" text inside delta.content does not trigger top-level error suppression.
+		trNestedErrText := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		nestedErrChunk := `data: {"id":"chatcmpl-1","choices":[{"index":0,"delta":{"content":"check \"error\" field"},"finish_reason":"stop"}]}` + "\n\n"
+		_, nb, _, _, err = trNestedErrText.ResponseBody(nil, strings.NewReader(nestedErrChunk), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, nestedErrChunk+"data: [DONE]\n\n", string(nb))
+	})
+
+	t.Run("handles multiline JSON with standalone empty object, SSE comments, identity encoding, and CRLF single dangling CR", func(t *testing.T) {
+		// Multiline pretty-printed JSON containing a standalone "{}" line.
+		trPretty := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		prettyJSON := "data: {\n" +
+			"data:   \"id\": \"chatcmpl-1\",\n" +
+			"data:   \"model\": \"gpt-4o\",\n" +
+			"data:   \"choices\": [{\n" +
+			"data:     \"index\": 0,\n" +
+			"data:     \"finish_reason\": \"tool_calls\",\n" +
+			"data:     \"delta\":\n" +
+			"data:     {}\n" +
+			"data:   }]\n" +
+			"data: }\n\n"
+		_, nbPretty, _, model, err := trPretty.ResponseBody(nil, strings.NewReader(prettyJSON), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "gpt-4o", model)
+		require.Equal(t, prettyJSON+"data: [DONE]\n\n", string(nbPretty))
+
+		// SSE comment heartbeat and Content-Encoding: Identity allow DONE synthesis.
+		trComment := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		hdrs := map[string]string{"Content-Encoding": "Identity", "Content-Type": "text/event-stream"}
+		withComment := ": keep-alive\n\n" + toolCallStop
+		_, nbComment, _, _, err := trComment.ResponseBody(hdrs, strings.NewReader(withComment), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, withComment+"data: [DONE]\n\n", string(nbComment))
+
+		// CRLF stream whose final chunk ends with a single dangling CR (trailingEOLCount == 1).
+		trSingleCR := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		firstCRLF := strings.ReplaceAll(toolCallDelta, "\n", "\r\n")
+		lastSingleCR := strings.TrimSuffix(toolCallStop, "\n\n") + "\r"
+		_, nbFirst, _, _, err := trSingleCR.ResponseBody(nil, strings.NewReader(firstCRLF), false, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbFirst)
+		_, nbLast, _, _, err := trSingleCR.ResponseBody(nil, strings.NewReader(lastSingleCR), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, lastSingleCR+"\n\r\ndata: [DONE]\r\n\r\n", string(nbLast))
+	})
+
+	t.Run("suppresses DONE on mixed valid+malformed data block and EOF unterminated control or bare data prefixes", func(t *testing.T) {
+		for _, tc := range []struct {
+			name  string
+			input string
+		}{
+			{
+				name:  "mixed valid and malformed data lines in same event block",
+				input: strings.TrimSuffix(toolCallStop, "\n") + "data: truncated\n\n",
+			},
+			{
+				name:  "unterminated bare data prefix at EOF",
+				input: toolCallStop + "data: ",
+			},
+			{
+				name:  "unterminated event field at EOF",
+				input: toolCallStop + "event: foo",
+			},
+			{
+				name:  "unterminated id field at EOF",
+				input: toolCallStop + "id: 42",
+			},
+			{
+				name:  "unterminated retry field at EOF",
+				input: toolCallStop + "retry: 1000",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+				_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(tc.input), true, nil)
+				require.NoError(t, err)
+				require.Nil(t, nb)
+			})
+		}
+	})
+
+	t.Run("bounds SSE event buffer memory on oversized events while allowing large valid single-line JSON chunks", func(t *testing.T) {
+		// Oversized unparseable event block (exceeds maxSSEEventBufferBytes) drops buffer and suppresses DONE.
+		trByteCap := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		oversizedLine := "data: " + strings.Repeat("x", maxSSEEventBufferBytes+16) + "\n\n"
+		_, nbByteCap, _, _, err := trByteCap.ResponseBody(nil, strings.NewReader(toolCallStop+oversizedLine), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbByteCap)
+		require.Empty(t, trByteCap.streamEventDataLines)
+		require.Zero(t, trByteCap.streamEventDataBytes)
+
+		// Oversized line count (exceeds maxSSEEventDataLines even with empty data: lines) drops buffer and suppresses DONE.
+		trLineCap := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		manyEmptyLines := strings.Repeat("data:\n", maxSSEEventDataLines+2) + "\n"
+		_, nbLineCap, _, _, err := trLineCap.ResponseBody(nil, strings.NewReader(toolCallStop+manyEmptyLines), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbLineCap)
+		require.Empty(t, trLineCap.streamEventDataLines)
+
+		// Large valid single-line JSON chunk (> maxSSEEventBufferBytes) does not overflow and still synthesizes DONE.
+		trLargeValid := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		largeArg := strings.Repeat("a", maxSSEEventBufferBytes+32)
+		largeChunk := `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"` + largeArg + `"},"finish_reason":"tool_calls"}]}` + "\n\n"
+		_, nbLarge, _, model, err := trLargeValid.ResponseBody(nil, strings.NewReader(largeChunk), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "gpt-4o", model)
+		require.Equal(t, largeChunk+"data: [DONE]\n\n", string(nbLarge))
+		require.Empty(t, trLargeValid.streamEventDataLines)
+	})
+
+	t.Run("large single-line JSON followed by any second data line in same block overflows and fails closed", func(t *testing.T) {
+		largeArg := strings.Repeat("a", maxSSEEventBufferBytes+32)
+		largeLine := `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"content":"` + largeArg + `"},"finish_reason":"tool_calls"}]}` + "\n"
+
+		for _, tc := range []struct {
+			name   string
+			second string
+		}{
+			{name: "followed by [DONE]", second: "data: [DONE]\n\n"},
+			{name: "followed by empty object", second: "data: {}\n\n"},
+			{name: "followed by null", second: "data: null\n\n"},
+			{name: "followed by second large JSON", second: largeLine + "\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+				_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+largeLine+tc.second), true, nil)
+				require.NoError(t, err)
+				require.Nil(t, nb)
+				require.Empty(t, tr.streamEventDataLines)
+				require.Empty(t, tr.streamEventParsedChunks)
+			})
+		}
+	})
+
+	t.Run("overflow short-circuits remaining block lines, resets on blank line, handles oversized event name, and covers multiline nested object fallback", func(t *testing.T) {
+		// Overflowed block short-circuits a subsequent valid JSON line in the same block (no usage/model update)
+		// and resets per-event overflow flag after the blank line while keeping DONE suppressed.
+		trOverflow := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		oversizedBlock := "data: " + strings.Repeat("x", maxSSEEventBufferBytes+16) + "\n" +
+			`data: {"id":"ignored","model":"should-not-record","usage":{"total_tokens":99}}` + "\n\n" +
+			toolCallStop
+		_, nbOverflow, usageOverflow, modelOverflow, err := trOverflow.ResponseBody(nil, strings.NewReader(oversizedBlock), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbOverflow)
+		require.Equal(t, "gpt-4o", modelOverflow)
+		require.Equal(t, tokenUsageFrom(-1, -1, -1, -1, -1, -1), usageOverflow)
+
+		// Oversized custom event name (with newline) uses O(1) enum and does not break subsequent clean completion.
+		trBigEvent := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		bigEvent := "event: " + strings.Repeat("e", maxSSEEventBufferBytes+16) + "\n\n" + toolCallStop
+		_, nbBigEvent, _, _, err := trBigEvent.ResponseBody(nil, strings.NewReader(bigEvent), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, bigEvent+"data: [DONE]\n\n", string(nbBigEvent))
+
+		// Unterminated oversized event name at EOF suppresses DONE.
+		trBigEventEOF := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		bigEventEOF := toolCallStop + "event: " + strings.Repeat("e", 1024)
+		_, nbBigEventEOF, _, _, err := trBigEventEOF.ResponseBody(nil, strings.NewReader(bigEventEOF), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbBigEventEOF)
+
+		// Multiline pretty-printed JSON containing a standalone non-empty JSON object line (len > 2)
+		// exercises the joined-payload fallback in dispatchSSEEvent.
+		trNested := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		nestedJSON := "data: {\n" +
+			"data:   \"id\": \"chatcmpl-1\",\n" +
+			"data:   \"model\": \"gpt-4o\",\n" +
+			"data:   \"choices\": [{\n" +
+			"data:     \"index\": 0,\n" +
+			"data:     \"finish_reason\": \"tool_calls\",\n" +
+			"data:     \"delta\":\n" +
+			"data:     {\"content\":\"hi\"}\n" +
+			"data:   }]\n" +
+			"data: }\n\n"
+		_, nbNested, _, modelNested, err := trNested.ResponseBody(nil, strings.NewReader(nestedJSON), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, "gpt-4o", modelNested)
+		require.Equal(t, nestedJSON+"data: [DONE]\n\n", string(nbNested))
+	})
+
 	t.Run("ResponseHeaders resets streaming state across retries", func(t *testing.T) {
 		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
-		_, _, _, _, err := tr.ResponseBody(nil, strings.NewReader("event: error\ndata: {\"error\":{\"message\":\"boom\"}}\n\n"), true, nil)
+		// First attempt ends with an error event (must suppress DONE).
+		_, nbErr, _, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+"event: error\ndata: {\"error\":{\"message\":\"boom\"}}\n\n"), true, nil)
 		require.NoError(t, err)
-		require.True(t, tr.streamSeenError)
+		require.Nil(t, nbErr)
 
-		_, err = tr.ResponseHeaders(map[string]string{"content-type": "text/event-stream; charset=utf-8"})
+		// Retry 1: ResponseHeaders resets error state so clean completion synthesizes DONE.
+		hdrs := map[string]string{"content-type": "text/event-stream; charset=utf-8"}
+		_, err = tr.ResponseHeaders(hdrs)
 		require.NoError(t, err)
-		_, nb, _, _, err := tr.ResponseBody(map[string]string{"content-type": "text/event-stream; charset=utf-8"}, strings.NewReader(toolCallStop), true, nil)
+		_, nb1, _, _, err := tr.ResponseBody(hdrs, strings.NewReader(toolCallStop), true, nil)
 		require.NoError(t, err)
-		require.Equal(t, toolCallStop+"data: [DONE]\n\n", string(nb))
+		require.Equal(t, toolCallStop+"data: [DONE]\n\n", string(nb1))
+
+		// Retry 2: after a stream that saw [DONE], ResponseHeaders resets seenDone state.
+		_, err = tr.ResponseHeaders(hdrs)
+		require.NoError(t, err)
+		_, nbSeenDone, _, _, err := tr.ResponseBody(hdrs, strings.NewReader(toolCallStop+"data: [DONE]\n\n"), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nbSeenDone)
+
+		_, err = tr.ResponseHeaders(hdrs)
+		require.NoError(t, err)
+		_, nb2, _, _, err := tr.ResponseBody(hdrs, strings.NewReader(toolCallStop), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, toolCallStop+"data: [DONE]\n\n", string(nb2))
 	})
 }

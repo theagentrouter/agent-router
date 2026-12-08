@@ -66,7 +66,7 @@ func (o *openAIToAzureOpenAITranslatorV1ChatCompletion) RequestBody(raw []byte, 
 		return nil, nil, err
 	}
 	newHeaders = []internalapi.Header{{pathHeaderName, fmt.Sprintf(pathTemplate, deployment, o.apiVersion)}}
-	o.setStreamRequest(req)
+	o.setStreamRequestConfig(req)
 
 	// Return the body when the caller must send a mutation, including on retries.
 	if forceBodyMutation {
