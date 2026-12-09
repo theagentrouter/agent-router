@@ -9,7 +9,7 @@ ARG VARIANT=static
 ARG COMMAND_NAME
 
 # Base image configuration
-ARG GOLANG_BASE_IMAGE=golang:1.26
+ARG GOLANG_BASE_IMAGE=golang:1.27
 ARG RUNTIME_BASE_IMAGE=gcr.io/distroless/${VARIANT}-debian12:nonroot
 
 # Pre-download Envoy for aigw using func-e. This reduces latency and avoids
@@ -47,6 +47,10 @@ USER nonroot:nonroot
 #   ~/.local/state/aigw/envoy-runs/0/   - XDG state (func-e stdout.log, stderr.log)
 #   /tmp/aigw-0/                        - XDG runtime (uds.sock, admin-address.txt)
 ENV AIGW_RUN_ID=0
+
+# Inside a container the gateway must listen on all interfaces to be reachable through published
+# ports. Outside containers "aigw run" listens on loopback only by default.
+ENV AIGW_LISTEN_ADDRESS=0.0.0.0
 
 # The healthcheck subcommand performs an HTTP GET to localhost:1064/healthlthy for "aigw run".
 # NOTE: This is only for aigw in practice since this is ignored by Kubernetes.

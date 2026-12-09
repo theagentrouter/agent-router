@@ -12,6 +12,49 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestOAuthProtectedResourceMetadataURL(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		resource string
+		want     string
+	}{
+		{
+			name:     "path component is appended after the well-known path",
+			resource: "https://api.example.com/mcp",
+			want:     "https://api.example.com/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:     "port is preserved in the authority",
+			resource: "https://api.example.com:8443/tenant/mcp",
+			want:     "https://api.example.com:8443/.well-known/oauth-protected-resource/tenant/mcp",
+		},
+		{
+			name:     "trailing slash is dropped",
+			resource: "https://api.example.com/mcp/",
+			want:     "https://api.example.com/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			name:     "no path component",
+			resource: "https://api.example.com",
+			want:     "https://api.example.com/.well-known/oauth-protected-resource",
+		},
+		{
+			name:     "root path",
+			resource: "http://api.example.com/",
+			want:     "http://api.example.com/.well-known/oauth-protected-resource",
+		},
+		{
+			name:     "no scheme",
+			resource: "api.example.com/mcp",
+			want:     "api.example.com/.well-known/oauth-protected-resource/mcp",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, OAuthProtectedResourceMetadataURL(tc.resource))
+		})
+	}
+}
+
 func TestParseEndpointPrefixes_Success(t *testing.T) {
 	in := "openai:/foo,cohere:/1/2/3,anthropic:/cat,typesafe:/ts"
 	ep, err := ParseEndpointPrefixes(in)
@@ -330,4 +373,37 @@ func TestAWSBedrockRegionFromHost(t *testing.T) {
 			assert.Equal(t, tc.want, AWSBedrockRegionFromHost(tc.host))
 		})
 	}
+}
+
+func TestMergedBackendNames(t *testing.T) {
+	encoded := EncodeMergedBackendNames(map[string]string{
+		"ns/openai/0":    "ns/openai/route/A/rule/0/ref/0",
+		"ns/anthropic/0": "ns/anthropic/route/A/rule/0/ref/1",
+		"bad;key":        "ignored",
+		"ns/bad":         "bad=value",
+		"":               "ignored",
+		"ns/empty":       "",
+	})
+	// Sorted by key, so the same index always encodes to the same string.
+	require.Equal(t, "ns/anthropic/0=ns/anthropic/route/A/rule/0/ref/1;ns/openai/0=ns/openai/route/A/rule/0/ref/0", encoded)
+
+	name, ok := LookupMergedBackendName(encoded, "ns/openai/0")
+	require.True(t, ok)
+	require.Equal(t, "ns/openai/route/A/rule/0/ref/0", name)
+	name, ok = LookupMergedBackendName(encoded, "ns/anthropic/0")
+	require.True(t, ok)
+	require.Equal(t, "ns/anthropic/route/A/rule/0/ref/1", name)
+
+	for _, tc := range []struct{ encoded, backend string }{
+		{encoded, "ns/missing/0"},
+		{encoded, "ns/openai"}, // An identifier without the port does not match one with it.
+		{encoded, ""},
+		{"", "ns/openai/0"},
+		{"ns/openai/0", "ns/openai/0"},
+		{"ns/openai/0=", "ns/openai/0"},
+	} {
+		_, ok = LookupMergedBackendName(tc.encoded, tc.backend)
+		require.False(t, ok, "%q in %q", tc.backend, tc.encoded)
+	}
+	require.Empty(t, EncodeMergedBackendNames(nil))
 }

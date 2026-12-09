@@ -153,8 +153,11 @@ func (s *session) lastEventID() string {
 		_, _ = b.WriteString(",")
 	}
 	lastEventID := b.String()[:b.Len()-1] // string the trailing ','.
-	if s.reqCtx != nil && s.reqCtx.sessionCrypto != nil {
-		encrypted, err := s.reqCtx.sessionCrypto.Encrypt(lastEventID)
+	if s.reqCtx == nil {
+		return lastEventID
+	}
+	if sessionCrypto := s.reqCtx.currentSessionCrypto(); sessionCrypto != nil {
+		encrypted, err := sessionCrypto.Encrypt(lastEventID)
 		if err != nil {
 			s.reqCtx.l.Error("failed to encrypt last event ID", slog.String("error", err.Error()))
 			return ""
@@ -296,7 +299,7 @@ func (s *session) sendToAllBackends(ctx context.Context, httpMethod string, requ
 // sendToBackendsFiltered sends an HTTP request to backends in this session that pass the given filter,
 // and returns a channel that streams the response events from those backends.
 // If filter is nil, all backends are included.
-func (s *session) sendToBackendsFiltered(ctx context.Context, httpMethod string, request *jsonrpc.Request, params mcpsdk.Params, span tracingapi.MCPSpan, filter func(*compositeSessionEntry) bool) <-chan *backendEvent {
+func (s *session) sendToBackendsFiltered(ctx context.Context, httpMethod string, request *jsonrpc.Request, params mcpsdk.Params, span tracingapi.MCPSpan, filter func(filterapi.MCPBackendName, *compositeSessionEntry) bool) <-chan *backendEvent {
 	var (
 		logger      = s.reqCtx.l
 		backendMsgs = make(chan *backendEvent, 200)
@@ -304,7 +307,7 @@ func (s *session) sendToBackendsFiltered(ctx context.Context, httpMethod string,
 	)
 
 	for backendName, cse := range s.perBackendSessions {
-		if filter != nil && !filter(cse) {
+		if filter != nil && !filter(backendName, cse) {
 			continue
 		}
 		wg.Add(1)

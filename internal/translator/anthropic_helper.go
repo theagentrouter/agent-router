@@ -9,9 +9,9 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
-	"net/url"
 	"strings"
 	"time"
 
@@ -19,8 +19,8 @@ import (
 	anthropicParam "github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	openAIconstant "github.com/openai/openai-go/shared/constant"
-	"k8s.io/utils/ptr"
 
+	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -84,22 +84,34 @@ func openAIToolParamsToAnthropicInputSchema(parameters any) (anthropic.ToolInput
 
 func anthropicToOpenAIFinishReason(stopReason anthropic.StopReason) (openai.ChatCompletionChoicesFinishReason, error) {
 	switch stopReason {
-	// The most common stop reason. Indicates Claude finished its response naturally.
-	// or Claude encountered one of your custom stop sequences.
-	// TODO: A better way to return pause_turn
-	// TODO: "pause_turn" Used with server tools like web search when Claude needs to pause a long-running operation.
-	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence, anthropic.StopReasonPauseTurn:
+	// The most common stop reason. Indicates Claude finished its response naturally, or Claude encountered one of your custom stop sequences.
+	case anthropic.StopReasonEndTurn, anthropic.StopReasonStopSequence:
 		return openai.ChatCompletionChoicesFinishReasonStop, nil
+	case anthropic.StopReasonPauseTurn: // Used with server tools like web search when Claude pauses a long-running turn; the caller can continue it.
+		return openai.ChatCompletionChoicesFinishReasonPauseTurn, nil
 	case anthropic.StopReasonMaxTokens: // Claude stopped because it reached the max_tokens limit specified in your request.
 		// TODO: do we want to return an error? see: https://docs.anthropic.com/en/docs/agents-and-tools/tool-use/implement-tool-use#handling-the-max-tokens-stop-reason
 		return openai.ChatCompletionChoicesFinishReasonLength, nil
 	case anthropic.StopReasonToolUse:
 		return openai.ChatCompletionChoicesFinishReasonToolCalls, nil
-	case anthropic.StopReasonRefusal:
+	case anthropic.StopReasonRefusal: // Anthropic's safety classifiers intervened; the response may be cut off.
 		return openai.ChatCompletionChoicesFinishReasonContentFilter, nil
+	case anthropic.StopReason(anthropicschema.StopReasonModelContextWindowExceeded):
+		return openai.ChatCompletionChoicesFinishReasonContextWindowExceeded, nil
 	default:
-		return "", fmt.Errorf("received invalid stop reason %v", stopReason)
+		return openai.ChatCompletionChoicesFinishReasonError, fmt.Errorf("received invalid stop reason %v", stopReason)
 	}
+}
+
+// refusalFields converts Anthropic's refusal stop_details into the OpenAI-format refusal and refusal_category fields. Anthropic sends null category and explanation when a refusal does not map to a named category; empty values are omitted, and finish_reason content_filter still signals the refusal.
+func refusalFields(explanation, category string) (refusal, refusalCategory *string) {
+	if explanation != "" {
+		refusal = &explanation
+	}
+	if category != "" {
+		refusalCategory = &category
+	}
+	return refusal, refusalCategory
 }
 
 // validateTemperatureForAnthropic checks if the temperature is within Anthropic's supported range (0.0 to 1.0).
@@ -620,6 +632,10 @@ func getThinkingConfigParamUnion(tu *openai.ThinkingUnion) *anthropic.ThinkingCo
 			Type:    constant.Adaptive(tu.OfAdaptive.Type),
 			Display: anthropic.ThinkingConfigAdaptiveDisplay(tu.OfAdaptive.Display),
 		}
+	case tu.OfBetweenTools != nil:
+		result.OfBetweenTools = &anthropic.ThinkingConfigBetweenToolsParam{
+			Type: constant.BetweenTools(tu.OfBetweenTools.Type),
+		}
 	}
 
 	return result
@@ -656,7 +672,7 @@ var awsOutputConfigModels = []string{
 // on GCP Vertex AI: Claude Fable 5, Claude Mythos 5, Claude Opus 5.5,
 // Claude Opus 5, Claude Opus 4.8, Claude Mythos Preview, Claude Opus 4.7,
 // Claude Opus 4.6, Claude Sonnet 5.5, Claude Sonnet 5, Claude Sonnet 4.6,
-// Claude Sonnet 4.5, Claude Opus 4.5, and Claude Haiku 4.5.
+// Claude Sonnet 4.5, Claude Opus 4.5, Claude Haiku 5.5, and Claude Haiku 4.5.
 var gcpOutputConfigModels = []string{
 	"opus-4-5",       // Claude Opus 4.5
 	"sonnet-4-5",     // Claude Sonnet 4.5
@@ -669,6 +685,7 @@ var gcpOutputConfigModels = []string{
 	"opus-5-5",       // Claude Opus 5.5
 	"sonnet-5",       // Claude Sonnet 5
 	"sonnet-5-5",     // Claude Sonnet 5.5
+	"haiku-5-5",      // Claude Haiku 5.5
 	"fable-5",        // Claude Fable 5
 	"mythos-5",       // Claude Mythos 5
 	"mythos-preview", // Claude Mythos Preview
@@ -689,7 +706,7 @@ func outputConfigAvailable(apiSchema filterapi.APISchemaName, model internalapi.
 // The effort parameter is supported by Claude Fable 5, Claude Mythos 5,
 // Claude Opus 5.5, Claude Opus 5, Claude Opus 4.8, Claude Mythos Preview,
 // Claude Opus 4.7, Claude Opus 4.6, Claude Sonnet 5.5, Claude Sonnet 5,
-// Claude Sonnet 4.6, and Claude Opus 4.5.
+// Claude Sonnet 4.6, Claude Haiku 5.5, and Claude Opus 4.5.
 // See: https://platform.claude.com/docs/en/build-with-claude/effort
 var effortModels = []string{
 	"opus-4-5",       // Claude Opus 4.5
@@ -701,6 +718,7 @@ var effortModels = []string{
 	"sonnet-4-6",     // Claude Sonnet 4.6
 	"sonnet-5",       // Claude Sonnet 5
 	"sonnet-5-5",     // Claude Sonnet 5.5
+	"haiku-5-5",      // Claude Haiku 5.5
 	"fable-5",        // Claude Fable 5
 	"mythos-5",       // Claude Mythos 5
 	"mythos-preview", // Claude Mythos Preview
@@ -729,6 +747,10 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 	}
 }
 
+// defaultAnthropicMaxTokens supplies the required Anthropic limit when OpenAI omits it.
+// https://docs.anthropic.com/en/api/messages
+const defaultAnthropicMaxTokens int64 = 4096
+
 // buildAnthropicParams is a helper function that translates an OpenAI request
 // into the parameter struct required by the Anthropic SDK.
 // The apiSchema parameter indicates the backend API schema (e.g., APISchemaAWSAnthropic,
@@ -736,8 +758,8 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema filterapi.APISchemaName, modelNameOverride internalapi.ModelNameOverride) (params *anthropic.MessageNewParams, err error) {
 	// 1. Handle simple parameters.
 	// max_tokens is required by the Anthropic API but optional in the OpenAI API.
-	// If not set, pass 0 and let the Anthropic API reject the request.
-	var maxTokensVal int64
+	// Use the same default for Chat Completions and Responses requests.
+	maxTokensVal := defaultAnthropicMaxTokens
 	if maxTokens := cmp.Or(openAIReq.MaxCompletionTokens, openAIReq.MaxTokens); maxTokens != nil {
 		maxTokensVal = *maxTokens
 	}
@@ -773,7 +795,10 @@ func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema fil
 	if modelNameOverride != "" {
 		featureCheckModel = modelNameOverride
 	}
-	if openAIReq.ResponseFormat != nil && openAIReq.ResponseFormat.OfJSONSchema != nil && outputConfigAvailable(apiSchema, featureCheckModel) {
+	if format := openAIReq.ResponseFormat; format != nil && (format.OfJSONObject != nil || (format.OfJSONSchema != nil && !outputConfigAvailable(apiSchema, featureCheckModel))) {
+		return nil, fmt.Errorf("%w: requested response format is not supported by Anthropic model %q on %s", internalapi.ErrInvalidRequestBody, featureCheckModel, apiSchema)
+	}
+	if openAIReq.ResponseFormat != nil && openAIReq.ResponseFormat.OfJSONSchema != nil {
 		// Validate that the OpenAI JSON schema is an object while retaining its
 		// original bytes. Anthropic's SDK sorts map keys when marshaling, which
 		// would otherwise change the property order seen by Claude.
@@ -854,7 +879,6 @@ func anthropicToolUseToOpenAICalls(block *anthropic.ContentBlockUnion) ([]openai
 var (
 	sseEventPrefixSpace = []byte("event: ")
 	sseEventPrefix      = []byte("event:")
-	emptyStrPtr         = ptr.To("")
 )
 
 // streamingToolCall holds the state for a single tool call that is being streamed.
@@ -867,15 +891,29 @@ type streamingToolCall struct {
 // anthropicStreamParser manages the stateful translation of an Anthropic SSE stream
 // to an OpenAI-compatible SSE stream.
 type anthropicStreamParser struct {
-	buffer          bytes.Buffer
-	activeMessageID string
-	activeToolCalls map[int64]*streamingToolCall
-	toolIndex       int64
-	tokenUsage      metrics.TokenUsage
-	stopReason      anthropic.StopReason
-	requestModel    internalapi.RequestModel
-	sentFirstChunk  bool
-	created         openai.JSONUNIXTime
+	buffer             bytes.Buffer
+	activeMessageID    string
+	activeToolCalls    map[int64]*streamingToolCall
+	toolIndex          int64
+	tokenUsage         metrics.TokenUsage
+	stopReason         anthropic.StopReason
+	refusalExplanation string
+	refusalCategory    string
+	requestModel       internalapi.RequestModel
+	sentFirstChunk     bool
+	created            openai.JSONUNIXTime
+}
+
+// overloadedErrorType is the error type of Anthropic's in-stream overload event. The gateway sends the same
+// type to clients, which match on it, so it must not change.
+const overloadedErrorType = "overloaded_error"
+
+// anthropicStreamError is the error of an Anthropic SSE error event.
+type anthropicStreamError anthropicschema.ErrorResponseMessage
+
+// Error implements error.
+func (e *anthropicStreamError) Error() string {
+	return fmt.Sprintf("anthropic stream error: %s - %s", e.Type, e.Message)
 }
 
 // newAnthropicStreamParser creates a new parser for a streaming request.
@@ -891,6 +929,16 @@ func newAnthropicStreamParser(requestModel string) *anthropicStreamParser {
 func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error {
 	chunk, err := p.parseAndHandleEvent(eventBlock)
 	if err != nil {
+		var streamErr *anthropicStreamError
+		if errors.As(err, &streamErr) {
+			if serializeErr := serializeOpenAIStreamError(streamErr, buf); serializeErr != nil {
+				return serializeErr
+			}
+			if streamErr.Type == overloadedErrorType {
+				return &StreamOverloadedError{Err: streamErr}
+			}
+			return &StreamResponseError{Err: streamErr}
+		}
 		return err
 	}
 	if chunk != nil {
@@ -899,6 +947,22 @@ func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error
 			return err
 		}
 	}
+	return nil
+}
+
+func serializeOpenAIStreamError(streamErr *anthropicStreamError, buf *[]byte) error {
+	errorBytes, err := json.Marshal(struct {
+		Error openai.ErrorType `json:"error"`
+	}{
+		Error: openai.ErrorType{Type: streamErr.Type, Message: streamErr.Message},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to marshal stream error: %w", err)
+	}
+
+	*buf = append(*buf, sseDataPrefixSpace...)
+	*buf = append(*buf, errorBytes...)
+	*buf = append(*buf, '\n', '\n')
 	return nil
 }
 
@@ -977,7 +1041,7 @@ func (p *anthropicStreamParser) Process(body io.Reader, endOfStream bool, span t
 	}
 
 	for {
-		eventBlock, remaining, found := bytes.Cut(p.buffer.Bytes(), []byte("\n\n"))
+		eventBlock, remaining, found := nextSSEEvent(p.buffer.Bytes())
 		if !found {
 			break
 		}
@@ -1171,16 +1235,17 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 			}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		}
-		if event.ContentBlock.Type == string(constant.ValueOf[constant.Thinking]()) {
-			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: emptyStrPtr}
+		if event.ContentBlock.Type == string(constant.ValueOf[constant.RedactedThinking]()) {
+			// A redacted_thinking block arrives whole in content_block_start (no deltas
+			// follow), so its encrypted data must be forwarded here or it is lost.
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{
+				ThinkingBlocks: []openai.ThinkingBlock{redactedThinkingBlock(event.ContentBlock.Data)},
+			}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		}
 
-		if event.ContentBlock.Type == string(constant.ValueOf[constant.RedactedThinking]()) {
-			// This is a latency-hiding event, ignore it.
-			return nil, nil
-		}
-
+		// A thinking block's text and signature arrive in later thinking_delta and
+		// signature_delta events, so its start, like a text block's, emits no chunk.
 		return nil, nil
 
 	case string(constant.ValueOf[constant.MessageDelta]()):
@@ -1215,6 +1280,10 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 		}
 		if event.Delta.StopReason != "" {
 			p.stopReason = event.Delta.StopReason
+			if event.Delta.StopReason == anthropic.StopReasonRefusal {
+				p.refusalExplanation = event.Delta.StopDetails.Explanation
+				p.refusalCategory = string(event.Delta.StopDetails.Category)
+			}
 		}
 		return nil, nil
 
@@ -1224,16 +1293,17 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 			return nil, fmt.Errorf("unmarshal content_block_delta: %w", err)
 		}
 		switch event.Delta.Type {
-		case string(constant.ValueOf[constant.TextDelta]()), string(constant.ValueOf[constant.ThinkingDelta]()):
-			// Treat thinking_delta just like a text_delta, but read the field
-			// that belongs to the variant: RawContentBlockDeltaUnion.Text is
-			// only populated for text_delta, and .Thinking only for
-			// thinking_delta.
-			text := event.Delta.Text
-			if event.Delta.Type == string(constant.ValueOf[constant.ThinkingDelta]()) {
-				text = event.Delta.Thinking
+		case string(constant.ValueOf[constant.TextDelta]()):
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: &event.Delta.Text}
+			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
+		case string(constant.ValueOf[constant.ThinkingDelta]()):
+			return p.constructOpenAIChatCompletionChunk(reasoningTextDelta(event.Delta.Thinking), ""), nil
+		case string(constant.ValueOf[constant.SignatureDelta]()):
+			// Anthropic sends a thinking block's signature in its own event after the
+			// thinking text; clients need it to continue a thinking + tool-use turn.
+			delta := openai.ChatCompletionResponseChunkChoiceDelta{
+				ThinkingBlocks: []openai.ThinkingBlock{thinkingSignatureBlock(event.Delta.Signature)},
 			}
-			delta := openai.ChatCompletionResponseChunkChoiceDelta{Content: &text}
 			return p.constructOpenAIChatCompletionChunk(&delta, ""), nil
 		case string(constant.ValueOf[constant.InputJSONDelta]()):
 			tool, ok := p.activeToolCalls[p.toolIndex]
@@ -1277,14 +1347,18 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 		if err != nil {
 			return nil, err
 		}
-		return p.constructOpenAIChatCompletionChunk(&openai.ChatCompletionResponseChunkChoiceDelta{}, finishReason), nil
+		delta := &openai.ChatCompletionResponseChunkChoiceDelta{}
+		if p.stopReason == anthropic.StopReasonRefusal {
+			delta.Refusal, delta.RefusalCategory = refusalFields(p.refusalExplanation, p.refusalCategory)
+		}
+		return p.constructOpenAIChatCompletionChunk(delta, finishReason), nil
 
 	case string(constant.ValueOf[constant.Error]()):
-		var errEvent anthropic.ErrorResponse
+		var errEvent anthropicschema.ErrorResponse
 		if err := json.Unmarshal(data, &errEvent); err != nil {
 			return nil, fmt.Errorf("unparsable error event: %s", string(data))
 		}
-		return nil, fmt.Errorf("anthropic stream error: %s - %s", errEvent.Error.Type, errEvent.Error.Message)
+		return nil, (*anthropicStreamError)(&errEvent.Error)
 
 	case "ping":
 		// Anthropic sends ping events periodically to keep the stream alive.
@@ -1302,8 +1376,7 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 func (p *anthropicStreamParser) constructOpenAIChatCompletionChunk(delta *openai.ChatCompletionResponseChunkChoiceDelta, finishReason openai.ChatCompletionChoicesFinishReason) *openai.ChatCompletionResponseChunk {
 	// Add the 'assistant' role to the very first chunk of the response.
 	if !p.sentFirstChunk {
-		// Only add the role if the delta actually contains content or a tool call.
-		if delta.Content != nil || len(delta.ToolCalls) > 0 {
+		if hasMessagePayload(delta) {
 			delta.Role = openai.ChatMessageRoleAssistant
 			p.sentFirstChunk = true
 		}
@@ -1374,6 +1447,9 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		Message:      openai.ChatCompletionResponseChoiceMessage{Role: role},
 		FinishReason: finishReason,
 	}
+	if anthropicResp.StopReason == anthropic.StopReasonRefusal {
+		choice.Message.Refusal, choice.Message.RefusalCategory = refusalFields(anthropicResp.StopDetails.Explanation, string(anthropicResp.StopDetails.Category))
+	}
 
 	for i := range anthropicResp.Content { // NOTE: Content structure is massive, do not range over values.
 		output := &anthropicResp.Content[i]
@@ -1417,6 +1493,10 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 			}
 		}
 	}
+	if anthropicResp.StopReason == anthropic.StopReasonRefusal && choice.Message.Refusal == nil {
+		choice.Message.Refusal = choice.Message.Content
+		choice.Message.Content = nil
+	}
 	openAIResp.Choices = append(openAIResp.Choices, choice)
 	return openAIResp, tokenUsage, nil
 }
@@ -1433,11 +1513,15 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 // ("anthropic.claude-...") has the segment at index 0 and is left as-is. The base
 // model ID is then URL-escaped so ARNs and special characters are safe in the path.
 // See: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CountTokens.html
-func awsAnthropicCountTokensPath(model string) string {
+func awsAnthropicCountTokensPath(model string) (string, error) {
 	if i := strings.Index(model, "anthropic."); i > 0 {
 		model = model[i:]
 	}
-	return fmt.Sprintf(awsBedrockCountTokensPathFormat, url.PathEscape(model))
+	segment, err := modelPathSegment(model)
+	if err != nil {
+		return "", err
+	}
+	return fmt.Sprintf(awsBedrockCountTokensPathFormat, segment), nil
 }
 
 // openAIToAnthropicCountTokensParams builds the Anthropic MessageCountTokensParams

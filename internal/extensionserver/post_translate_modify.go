@@ -34,7 +34,6 @@ import (
 	"google.golang.org/protobuf/types/known/wrapperspb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/controller-runtime/pkg/client"
-	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
@@ -113,22 +112,48 @@ func hasAIGatewayClusterName(cluster *clusterv3.Cluster) bool {
 func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostTranslateModifyRequest) (*egextension.PostTranslateModifyResponse, error) {
 	var extProcUDSExist bool
 
+	// Find the Envoy Gateway MergeBackends clusters that AIGatewayRoutes send to, and write the index
+	// their routes need, before the clusters are modified. Empty unless MergeBackends is enabled.
+	mergedClusters, err := s.resolveMergedBackendClusters(ctx, req.Clusters, req.Routes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve merged backend clusters: %w", err)
+	}
+
 	// Resolved once per snapshot: the namespaces are the Gateway's and apply to every AI cluster.
 	var metadataForwardingNamespaces []string
-	if slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
+	if len(mergedClusters) > 0 || slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
 		var nsErr error
 		if metadataForwardingNamespaces, nsErr = s.metadataForwardingNamespacesForSnapshot(ctx, req.Routes); nsErr != nil {
 			return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", nsErr)
 		}
 	}
 
+	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
+	var mergedClusterForwardProxyAddr string
+	if len(mergedClusters) > 0 {
+		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, req.Routes); err != nil {
+			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
+		}
+	}
+
 	// Process existing clusters - may add metadata or modify configurations.
 	for _, cluster := range req.Clusters {
-		if err := s.maybeModifyCluster(ctx, cluster, metadataForwardingNamespaces); err != nil {
+		if usage, ok := mergedClusters[cluster.Name]; ok {
+			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
+				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
+			}
+		} else if err = s.maybeModifyCluster(ctx, cluster, metadataForwardingNamespaces); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
 		}
 		extProcUDSExist = extProcUDSExist || cluster.Name == extProcUDSClusterName
 	}
+
+	// A rule weighted across several backendRefs, at least one of them an InferencePool, becomes a
+	// WeightedClusters route whose metadata names every pool of the rule. Make sure only the picked
+	// cluster's own endpoint picker runs. See setInferencePoolClusterWeightFilters.
+	// The share of an InferencePool without an endpoint picker fails as an invalid backendRef's.
+	failInferencePoolClustersWithoutEndpointPicker(req.Routes, req.Clusters)
+	setInferencePoolClusterWeightFilters(req.Routes, req.Clusters)
 
 	// Add external processor clusters for InferencePool backends.
 	// These clusters connect to the endpoint picker services (EPP) specified in InferencePool resources.
@@ -172,7 +197,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 			// https://github.com/envoyproxy/gateway/blob/932b8b155fa562ae917da19b497a4370733478f1/api/v1alpha1/timeout_types.go#L25
 			ConnectTimeout: &durationpb.Duration{Seconds: 10},
 			TypedExtensionProtocolOptions: map[string]*anypb.Any{
-				"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": poAny,
+				httpProtocolOptionsKey: poAny,
 			},
 			// Default is 32768 bytes == 32 KiB which seems small:
 			// https://github.com/envoyproxy/gateway/blob/932b8b155fa562ae917da19b497a4370733478f1/internal/xds/translator/cluster.go#L49
@@ -203,6 +228,12 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 			},
 		})
 		s.log.Info("Added extproc-uds cluster to the list of clusters")
+	}
+
+	// Restrict the aigw run Gateway listeners to the local machine. Done before the MCP backend
+	// listener is added; that one is internal and already bound to loopback.
+	if err = s.hardenStandaloneListeners(req.Listeners); err != nil {
+		return nil, fmt.Errorf("failed to restrict the stand-alone listeners: %w", err)
 	}
 
 	// Generate the resources needed to support MCP Gateway functionality.
@@ -252,17 +283,12 @@ func (s *Server) maybeSetStreamIdleTimeout(ctx context.Context, route *routev3.R
 		return nil
 	}
 
-	// Route name format: "httproute/<namespace>/<name>/rule/<index>/match/<...>".
-	parts := strings.Split(route.Name, "/")
-	if len(parts) < 5 || parts[0] != "httproute" || parts[3] != "rule" || parts[1] == "" || parts[2] == "" {
-		return nil
-	}
-	ruleIndex, err := strconv.Atoi(parts[4])
-	if err != nil {
+	key, ruleIndex, ok := parseHTTPRouteRuleFromRouteName(route.Name)
+	if !ok {
 		return nil
 	}
 
-	aigwRoute, err := s.retrieveAndCacheAIGatewayRoute(ctx, cache, client.ObjectKey{Namespace: parts[1], Name: parts[2]})
+	aigwRoute, err := retrieveAndCache(ctx, s.k8sClient, cache, "AIGatewayRoute", key)
 	if err != nil {
 		return err
 	}
@@ -289,177 +315,61 @@ func (s *Server) maybeSetStreamIdleTimeout(ctx context.Context, route *routev3.R
 	return nil
 }
 
-// retrieveAndCacheAIGatewayRoute returns the AIGatewayRoute for the key and saves the result.
-// If the route is not found it will be  cached as nil, so one translation pass hits the API server at most once per route.
-func (s *Server) retrieveAndCacheAIGatewayRoute(ctx context.Context, cache map[client.ObjectKey]*aigv1b1.AIGatewayRoute, key client.ObjectKey) (*aigv1b1.AIGatewayRoute, error) {
+// retrieveAndCache returns the object for the key and saves the result in cache. An object that
+// is not found is cached as nil, so one translation pass hits the API server at most once per
+// object. kind only names the object in errors.
+func retrieveAndCache[T any, PT interface {
+	*T
+	client.Object
+}](ctx context.Context, c client.Reader, cache map[client.ObjectKey]PT, kind string, key client.ObjectKey) (PT, error) {
 	if cached, ok := cache[key]; ok {
 		return cached, nil
 	}
-	var aigwRoute aigv1b1.AIGatewayRoute
-	if err := s.k8sClient.Get(ctx, key, &aigwRoute); err != nil {
+	obj := PT(new(T))
+	if err := c.Get(ctx, key, obj); err != nil {
 		if apierrors.IsNotFound(err) {
 			cache[key] = nil
 			return nil, nil
 		}
-		return nil, fmt.Errorf("failed to get AIGatewayRoute %s/%s: %w", key.Namespace, key.Name, err)
+		return nil, fmt.Errorf("failed to get %s %s/%s: %w", kind, key.Namespace, key.Name, err)
 	}
-	cache[key] = &aigwRoute
-	return &aigwRoute, nil
+	cache[key] = obj
+	return obj, nil
 }
 
-// maybeModifyCluster modifies clusters generated from AIGatewayRoute resources to add
-// necessary configurations for AI Gateway functionality. This function performs several key tasks:
+// applyLegacyBackendRefPriority sets the AIGatewayRoute backendRef priority on the translated endpoints.
 //
-//  1. Populates cluster endpoint metadata per backend - This is a workaround until
-//     https://github.com/envoyproxy/gateway/issues/5523 is resolved and endpoint-level metadata
-//     is supported in external processors.
+// Deprecated: the controller now expresses the priority as an Envoy Gateway backendPriority HTTPRouteFilter
+// on the generated HTTPRoute, so Envoy Gateway already sets the same value during translation and this is a
+// no-op for an up-to-date HTTPRoute. It is kept for one release only as an upgrade safety net: until the new
+// controller has re-reconciled every AIGatewayRoute (or while the previous controller still holds the
+// leader lease during a rolling upgrade), HTTPRoutes generated by the previous version carry no priority
+// filter, and without this their priorities would silently fall back to 0, breaking failover.
 //
-//  2. Inserts the upstream external processor filter for request/response processing.
-//     See: https://github.com/envoyproxy/gateway/issues/5881
-//
-// 3. Inserts the header mutation filter for dynamic header modifications.
-//
-// 4. Configures special handling for InferencePool clusters (ORIGINAL_DST type).
-//
-// The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
-// Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string) error {
-	clusterName, err := parseAIGatewayClusterName(cluster.Name)
-	if err != nil {
-		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
-		return nil
+// TODO: remove one release after the backendPriority HTTPRouteFilter migration ships, e.g. keep it in v1.4
+// (which introduces the migration) and remove it in v1.5. By then every HTTPRoute has been regenerated with
+// the priority filters.
+func (s *Server) applyLegacyBackendRefPriority(endpoints *endpointv3.LocalityLbEndpoints, priority *uint32, clusterName, backendName string) {
+	if priority == nil || *priority == 0 || endpoints.Priority == *priority {
+		return
 	}
-	httpRouteNamespace := clusterName.namespace
-	httpRouteName := clusterName.routeName
-	httpRouteRuleIndex := clusterName.ruleIndex
+	s.log.Info("legacy backendRef priority rewrite changed the priority set by Envoy Gateway; "+
+		"the HTTPRoute likely predates the backendPriority HTTPRouteFilter migration",
+		"cluster_name", clusterName, "backend", backendName,
+		"envoy_gateway_priority", endpoints.Priority, "priority", *priority)
+	endpoints.Priority = *priority
+}
 
-	// Check if this rule has InferencePool backends.
-	pool := getInferencePoolByMetadata(cluster.Metadata)
-	// Get the HTTPRoute object from the cluster name.
-	var aigwRoute aigv1b1.AIGatewayRoute
-	err = s.k8sClient.Get(ctx, client.ObjectKey{Namespace: httpRouteNamespace, Name: httpRouteName}, &aigwRoute)
-	if err != nil {
-		if apierrors.IsNotFound(err) {
-			s.log.Info("Skipping non-AIGatewayRoute HTTPRoute cluster modification",
-				"namespace", httpRouteNamespace, "name", httpRouteName)
-			return nil
-		}
-		s.log.Error(err, "failed to get AIGatewayRoute object",
-			"namespace", httpRouteNamespace, "name", httpRouteName)
-		return err
-	}
-
-	// Get the backend from the HTTPRoute object.
-	if httpRouteRuleIndex >= len(aigwRoute.Spec.Rules) {
-		s.log.Info("HTTPRoute rule index out of range",
-			"cluster_name", cluster.Name, "rule_index", httpRouteRuleIndex)
-		return nil
-	}
-	httpRouteRule := &aigwRoute.Spec.Rules[httpRouteRuleIndex]
-	if clusterName.backendRefIndex != noBackendRefIndex && clusterName.backendRefIndex >= len(httpRouteRule.BackendRefs) {
-		s.log.Info("HTTPRoute backend index out of range",
-			"cluster_name", cluster.Name, "backend_index", clusterName.backendRefIndex)
-		return nil
-	}
-
-	// Only process LoadAssignment for non-InferencePool backends.
-	if pool == nil {
-		switch {
-		case cluster.LoadAssignment == nil:
-			// LoadAssignment is nil when the cluster's endpoints are EDS-managed: delivered out of band
-			// (e.g. standalone mode), not inlined at translate time. There is no LbEndpoint here, so we
-			// only set the backend name on cluster-level metadata; the upstream ext_proc filter resolves
-			// the backend via XDSClusterMetadataBackendNamePath.
-			//
-			// TODO(aws-signing): no LbEndpoint to stamp here, so an AWS backend on an EDS cluster falls
-			// back to the region-based default signing host and a VPCE host is lost. See ai-gateway#902 / #950.
-			s.log.Info("LoadAssignment is nil, setting cluster-level metadata", "cluster_name", cluster.Name)
-			if len(httpRouteRule.BackendRefs) > 0 {
-				backendRefIndex := 0
-				if clusterName.backendRefIndex != noBackendRefIndex {
-					backendRefIndex = clusterName.backendRefIndex
-				}
-				backendRef := httpRouteRule.BackendRefs[backendRefIndex]
-				setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
-			}
-		case clusterName.backendRefIndex != noBackendRefIndex:
-			backendRef := httpRouteRule.BackendRefs[clusterName.backendRefIndex]
-			for _, endpoints := range cluster.LoadAssignment.Endpoints {
-				if backendRef.Priority != nil {
-					endpoints.Priority = *backendRef.Priority
-				}
-				for _, endpoint := range endpoints.LbEndpoints {
-					setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, clusterName.backendRefIndex)
-					stampUpstreamHostMetadata(endpoint)
-				}
-			}
-		default:
-			// Populate the metadata for each endpoint in the LoadAssignment.
-			var lbEndpointIndex int
-			for i, backendRef := range httpRouteRule.BackendRefs {
-				// The weight of 0 means this backend is disabled and is not included in the LoadAssignment by EG,
-				// so we skip it here.
-				if backendRef.Weight != nil && *backendRef.Weight == 0 {
-					continue
-				}
-				// httpRouteRule.BackendRefs comes from a fresh
-				// s.k8sClient.Get(&aigwRoute); cluster.LoadAssignment is
-				// whatever Envoy Gateway translated for this cluster. The two
-				// can be a revision apart, so the rule can carry more
-				// non-zero-weight BackendRefs than the cluster has endpoint
-				// groups (e.g. an AIGatewayRoute gained a BackendRef whose
-				// AIServiceBackend does not resolve yet, so the generated
-				// HTTPRoute - and the cluster - stay a revision behind).
-				// lbEndpointIndex only increases, so once it is out of range
-				// every remaining backendRef is too; stop rather than index out
-				// of bounds. The rule and backendRef indices are already
-				// guarded the same way earlier in this function. The unmatched
-				// backend(s) get their endpoint metadata stamped on a later
-				// reconcile once the counts agree.
-				if lbEndpointIndex >= len(cluster.LoadAssignment.Endpoints) {
-					s.log.Info("cluster LoadAssignment has fewer endpoint groups than non-zero-weight backendRefs",
-						"cluster_name", cluster.Name, "backend_index", i,
-						"load_assignment_endpoints", len(cluster.LoadAssignment.Endpoints))
-					break
-				}
-				endpoints := cluster.LoadAssignment.Endpoints[lbEndpointIndex]
-				lbEndpointIndex++
-				name := backendRef.Name
-				namespace := aigwRoute.Namespace
-				if backendRef.Priority != nil {
-					endpoints.Priority = *backendRef.Priority
-				}
-				for _, endpoint := range endpoints.LbEndpoints {
-					setEndpointMetadataBackendName(endpoint, namespace, name, aigwRoute.Name, httpRouteRuleIndex, i)
-					stampUpstreamHostMetadata(endpoint)
-				}
-			}
-		}
-	} else {
-		// we can only specify one backend in a rule for InferencePool.
-		backendRefIndex := 0
-		if clusterName.backendRefIndex != noBackendRefIndex {
-			backendRefIndex = clusterName.backendRefIndex
-		}
-		backendRef := httpRouteRule.BackendRefs[backendRefIndex]
-		setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
-	}
-
-	// Route upstream egress through a forward proxy when the owning Gateway's GatewayConfig
-	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
-	// excluded.
-	if pool == nil {
-		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute); err != nil {
-			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
-		}
-	}
-
+// insertUpstreamAIGatewayFilters inserts the AI Gateway upstream external processor and the header
+// mutation filter into the cluster's upstream HTTP filter chain. merged is true for an Envoy Gateway
+// MergeBackends cluster, whose external processor also requests the merged backend index.
+func (s *Server) insertUpstreamAIGatewayFilters(cluster *clusterv3.Cluster, metadataForwardingNamespaces []string, merged bool) error {
+	var err error
 	if cluster.TypedExtensionProtocolOptions == nil {
 		cluster.TypedExtensionProtocolOptions = make(map[string]*anypb.Any)
 	}
-	const httpProtocolOptions = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
 	var po *httpv3.HttpProtocolOptions
-	if raw, ok := cluster.TypedExtensionProtocolOptions[httpProtocolOptions]; ok {
+	if raw, ok := cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey]; ok {
 		po = &httpv3.HttpProtocolOptions{}
 		if err = raw.UnmarshalTo(po); err != nil {
 			s.log.Error(err, "failed to unmarshal HttpProtocolOptions", "cluster_name", cluster.Name)
@@ -495,6 +405,14 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 		internalapi.XDSClusterMetadataBackendNamePath,
 		internalapi.XDSUpstreamHostMetadataUpstreamHostPath,
 		internalapi.XDSRouteMetadataRouteNamePath,
+	}
+	if merged {
+		// A merged cluster is shared across routes, so the backend name comes from the route's index,
+		// selected by the Backend the cluster was merged from. See resolveMergedBackendClusters.
+		extProcConfig.RequestAttributes = append(extProcConfig.RequestAttributes,
+			internalapi.XDSClusterMetadataMergedBackendPath,
+			internalapi.XDSRouteMetadataMergedBackendNamesPath,
+		)
 	}
 	extProcConfig.ProcessingMode = &extprocv3.ProcessingMode{
 		RequestHeaderMode: extprocv3.ProcessingMode_SEND,
@@ -576,8 +494,154 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 		s.log.Error(err, "failed to marshal HttpProtocolOptions to Any", "cluster_name", cluster.Name)
 		return fmt.Errorf("failed to marshal HttpProtocolOptions to Any: %w", err)
 	}
-	cluster.TypedExtensionProtocolOptions[httpProtocolOptions] = poAny
+	cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey] = poAny
 	return nil
+}
+
+// maybeModifyCluster modifies clusters generated from AIGatewayRoute resources to add
+// necessary configurations for AI Gateway functionality. This function performs several key tasks:
+//
+//  1. Populates cluster endpoint metadata per backend - This is a workaround until
+//     https://github.com/envoyproxy/gateway/issues/5523 is resolved and endpoint-level metadata
+//     is supported in external processors.
+//
+//  2. Inserts the upstream external processor filter for request/response processing.
+//     See: https://github.com/envoyproxy/gateway/issues/5881
+//
+// 3. Inserts the header mutation filter for dynamic header modifications.
+//
+// 4. Configures special handling for InferencePool clusters (ORIGINAL_DST type).
+//
+// The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
+// Only clusters with names matching the AIGatewayRoute pattern are modified.
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string) error {
+	clusterName, err := parseAIGatewayClusterName(cluster.Name)
+	if err != nil {
+		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
+		return nil
+	}
+	httpRouteNamespace := clusterName.namespace
+	httpRouteName := clusterName.routeName
+	httpRouteRuleIndex := clusterName.ruleIndex
+
+	// Get the HTTPRoute object from the cluster name.
+	var aigwRoute aigv1b1.AIGatewayRoute
+	err = s.k8sClient.Get(ctx, client.ObjectKey{Namespace: httpRouteNamespace, Name: httpRouteName}, &aigwRoute)
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			s.log.Info("Skipping non-AIGatewayRoute HTTPRoute cluster modification",
+				"namespace", httpRouteNamespace, "name", httpRouteName)
+			return nil
+		}
+		s.log.Error(err, "failed to get AIGatewayRoute object",
+			"namespace", httpRouteNamespace, "name", httpRouteName)
+		return err
+	}
+
+	// Get the backend from the HTTPRoute object.
+	if httpRouteRuleIndex >= len(aigwRoute.Spec.Rules) {
+		s.log.Info("HTTPRoute rule index out of range",
+			"cluster_name", cluster.Name, "rule_index", httpRouteRuleIndex)
+		return nil
+	}
+	httpRouteRule := &aigwRoute.Spec.Rules[httpRouteRuleIndex]
+	if clusterName.backendRefIndex != noBackendRefIndex && clusterName.backendRefIndex >= len(httpRouteRule.BackendRefs) {
+		s.log.Info("HTTPRoute backend index out of range",
+			"cluster_name", cluster.Name, "backend_index", clusterName.backendRefIndex)
+		return nil
+	}
+
+	// Only process LoadAssignment for non-InferencePool backends.
+	// Check if this rule has InferencePool backends.
+	pools := getInferencePoolsByMetadata(cluster.Metadata)
+	if len(pools) == 0 {
+		switch {
+		case cluster.LoadAssignment == nil:
+			// LoadAssignment is nil when the cluster's endpoints are EDS-managed: delivered out of band
+			// (e.g. standalone mode), not inlined at translate time. There is no LbEndpoint here, so we
+			// only set the backend name on cluster-level metadata; the upstream ext_proc filter resolves
+			// the backend via XDSClusterMetadataBackendNamePath.
+			//
+			// TODO(aws-signing): no LbEndpoint to stamp here, so an AWS backend on an EDS cluster falls
+			// back to the region-based default signing host and a VPCE host is lost. See ai-gateway#902 / #950.
+			s.log.Info("LoadAssignment is nil, setting cluster-level metadata", "cluster_name", cluster.Name)
+			if len(httpRouteRule.BackendRefs) > 0 {
+				backendRefIndex := 0
+				if clusterName.backendRefIndex != noBackendRefIndex {
+					backendRefIndex = clusterName.backendRefIndex
+				}
+				backendRef := httpRouteRule.BackendRefs[backendRefIndex]
+				setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
+			}
+		case clusterName.backendRefIndex != noBackendRefIndex:
+			backendRef := httpRouteRule.BackendRefs[clusterName.backendRefIndex]
+			for _, endpoints := range cluster.LoadAssignment.Endpoints {
+				s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, backendRef.Name)
+				for _, endpoint := range endpoints.LbEndpoints {
+					setEndpointMetadataBackendName(endpoint, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, clusterName.backendRefIndex)
+					stampUpstreamHostMetadata(endpoint)
+				}
+			}
+		default:
+			// Populate the metadata for each endpoint in the LoadAssignment.
+			var lbEndpointIndex int
+			for i, backendRef := range httpRouteRule.BackendRefs {
+				// The weight of 0 means this backend is disabled and is not included in the LoadAssignment by EG,
+				// so we skip it here.
+				if backendRef.Weight != nil && *backendRef.Weight == 0 {
+					continue
+				}
+				// httpRouteRule.BackendRefs comes from a fresh
+				// s.k8sClient.Get(&aigwRoute); cluster.LoadAssignment is
+				// whatever Envoy Gateway translated for this cluster. The two
+				// can be a revision apart, so the rule can carry more
+				// non-zero-weight BackendRefs than the cluster has endpoint
+				// groups (e.g. an AIGatewayRoute gained a BackendRef whose
+				// AIServiceBackend does not resolve yet, so the generated
+				// HTTPRoute - and the cluster - stay a revision behind).
+				// lbEndpointIndex only increases, so once it is out of range
+				// every remaining backendRef is too; stop rather than index out
+				// of bounds. The rule and backendRef indices are already
+				// guarded the same way earlier in this function. The unmatched
+				// backend(s) get their endpoint metadata stamped on a later
+				// reconcile once the counts agree.
+				if lbEndpointIndex >= len(cluster.LoadAssignment.Endpoints) {
+					s.log.Info("cluster LoadAssignment has fewer endpoint groups than non-zero-weight backendRefs",
+						"cluster_name", cluster.Name, "backend_index", i,
+						"load_assignment_endpoints", len(cluster.LoadAssignment.Endpoints))
+					break
+				}
+				endpoints := cluster.LoadAssignment.Endpoints[lbEndpointIndex]
+				lbEndpointIndex++
+				name := backendRef.Name
+				namespace := aigwRoute.Namespace
+				s.applyLegacyBackendRefPriority(endpoints, backendRef.Priority, cluster.Name, name)
+				for _, endpoint := range endpoints.LbEndpoints {
+					setEndpointMetadataBackendName(endpoint, namespace, name, aigwRoute.Name, httpRouteRuleIndex, i)
+					stampUpstreamHostMetadata(endpoint)
+				}
+			}
+		}
+	} else {
+		// we can only specify one backend in a rule for InferencePool.
+		backendRefIndex := 0
+		if clusterName.backendRefIndex != noBackendRefIndex {
+			backendRefIndex = clusterName.backendRefIndex
+		}
+		backendRef := httpRouteRule.BackendRefs[backendRefIndex]
+		setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
+	}
+
+	// Route upstream egress through a forward proxy when the owning Gateway's GatewayConfig
+	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
+	// excluded.
+	if len(pools) == 0 {
+		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute); err != nil {
+			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
+		}
+	}
+
+	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
 }
 
 // metadataForwardingNamespacesForSnapshot returns the untyped dynamic metadata namespaces Envoy
@@ -669,198 +733,18 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 	return &gatewayConfig, nil
 }
 
-// maybeModifyListenerAndRoutes modifies listeners and routes to support InferencePool backends.
-// This function performs the following operations:
-// 1. Identifies listeners and routes that use InferencePool backends
-// 2. Adds endpoint picker (EPP) external processor filters to relevant listeners
-// 3. Configures per-route filters to disable EPP processing for non-InferencePool routes
-// This ensures that only routes targeting InferencePool backends go through the endpoint picker.
-func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration) error {
-	listenerNameToRouteNames := make(map[string][]string)
-	listenerNameToListener := make(map[string]*listenerv3.Listener)
-	for _, listener := range listeners {
-		// Skips two special listeners used for stats and readiness probes created by Envoy Gateway.
-		// https://github.com/envoyproxy/gateway/blob/e7c0e3430f20fd104454dc62f51b5352cde3b26a/internal/xds/bootstrap/bootstrap.yaml.tpl#L89
-		// https://github.com/envoyproxy/gateway/blob/e7c0e3430f20fd104454dc62f51b5352cde3b26a/internal/xds/translator/listener_ready.go#L76
-		//
-		// This assumes that EG keeps the same naming convention, but even if not, the latest EG e2e test will catch any issue.
-		//
-		// The "normal" user-created listeners will have "${gateway obj namespace}-${gateway obj name}-..." format.
-		if strings.HasPrefix(listener.Name, "envoy-gateway-proxy-stats-") || strings.HasPrefix(listener.Name, "envoy-gateway-proxy-ready-") {
-			continue
-		}
-		listenerNameToRouteNames[listener.Name] = findListenerRouteConfigs(listener)
-		listenerNameToListener[listener.Name] = listener
+// parseHTTPRouteRuleFromRouteName extracts the owning HTTPRoute and rule index from a route name
+// generated by Envoy Gateway, formatted as "httproute/<namespace>/<name>/rule/<index>/match/<...>".
+func parseHTTPRouteRuleFromRouteName(name string) (key client.ObjectKey, ruleIndex int, ok bool) {
+	parts := strings.Split(name, "/")
+	if len(parts) < 5 || parts[0] != "httproute" || parts[3] != "rule" || parts[1] == "" || parts[2] == "" {
+		return client.ObjectKey{}, 0, false
 	}
-
-	// inferencePoolRoutes builds a matrix of route configs and the inference pools they use.
-	routeNameToRoute := make(map[string]*routev3.RouteConfiguration)
-	routeNameToVHRouteNameToInferencePool := make(map[string]map[string]*gwaiev1.InferencePool)
-	for _, routeCfg := range routes {
-		routeNameToRoute[routeCfg.Name] = routeCfg
-		for _, vh := range routeCfg.VirtualHosts {
-			for _, route := range vh.Routes {
-				if pool := getInferencePoolByMetadata(route.Metadata); pool != nil {
-					if routeNameToVHRouteNameToInferencePool[routeCfg.Name] == nil {
-						routeNameToVHRouteNameToInferencePool[routeCfg.Name] = make(map[string]*gwaiev1.InferencePool)
-					}
-					routeNameToVHRouteNameToInferencePool[routeCfg.Name][route.Name] = pool
-				}
-			}
-		}
+	ruleIndex, err := strconv.Atoi(parts[4])
+	if err != nil || ruleIndex < 0 {
+		return client.ObjectKey{}, 0, false
 	}
-
-	// listenerToInferencePools builds a matrix of listeners and the inference pools they use.
-	listenerToInferencePools := make(map[string][]*gwaiev1.InferencePool)
-	for listener, routeCfgNames := range listenerNameToRouteNames {
-		for _, name := range routeCfgNames {
-			if routeNameToRoute[name] == nil {
-				continue
-			}
-			if routeNameToVHRouteNameToInferencePool[name] == nil {
-				continue
-			}
-			for _, pool := range routeNameToVHRouteNameToInferencePool[name] {
-				if listenerToInferencePools[listener] == nil {
-					listenerToInferencePools[listener] = make([]*gwaiev1.InferencePool, 0)
-				}
-				listenerToInferencePools[listener] = append(listenerToInferencePools[listener], pool)
-			}
-		}
-	}
-
-	// patch the listeners, the route configs and the virtual hosts with inference pool filters.
-	for listener, pools := range listenerToInferencePools {
-		s.log.Info("patching listener with inference pool filters", "listener", listener)
-		s.patchListenerWithInferencePoolFilters(listenerNameToListener[listener], pools)
-		routeCfgNames := listenerNameToRouteNames[listener]
-		for _, routeCfgName := range routeCfgNames {
-			routeCfg := routeNameToRoute[routeCfgName]
-			if routeCfg == nil {
-				continue
-			}
-			for _, vh := range routeCfg.VirtualHosts {
-				s.log.Info("patching virtual host with inference pool filters", "listener", listener, "virtual_host", vh.Name)
-				if err := s.patchVirtualHostWithInferencePool(vh, pools); err != nil {
-					return fmt.Errorf("failed to patch virtual host %s in route config %s: %w", vh.Name, routeCfg.Name, err)
-				}
-			}
-		}
-	}
-
-	for _, ln := range listeners {
-		var enabled bool
-		for _, name := range listenerNameToRouteNames[ln.Name] {
-			routeCfg := routeNameToRoute[name]
-			if routeCfg == nil {
-				s.log.Info("skipping patching of non-existent route config", "route_config", name)
-				continue
-			}
-			_enabled, err := s.enableRouterLevelAIGatewayExtProcOnRoute(routeCfg)
-			if err != nil {
-				return fmt.Errorf("failed to enable router level AI Gateway extproc on route config %s: %w", name, err)
-			}
-			enabled = enabled || _enabled
-		}
-		if enabled {
-			s.log.Info("inserting AI Gateway extproc filter into listener", "listener", ln.Name)
-			if err := s.insertRouterLevelAIGatewayExtProc(ln); err != nil {
-				return fmt.Errorf("failed to insert AI Gateway extproc filter into listener %s: %w", ln.Name, err)
-			}
-		}
-	}
-	return nil
-}
-
-// patchListenerWithInferencePoolFilters adds the necessary HTTP filters to the listener to support InferencePool backends.
-func (s *Server) patchListenerWithInferencePoolFilters(listener *listenerv3.Listener, inferencePools []*gwaiev1.InferencePool) {
-	// First, get the filter chains from the listener.
-	filterChains := listener.GetFilterChains()
-	defaultFC := listener.DefaultFilterChain
-	if defaultFC != nil {
-		filterChains = append(filterChains, defaultFC)
-	}
-	// Go over all of the chains, and add the endpoint picker external processor filters.
-	for _, currChain := range filterChains {
-		httpConManager, hcmIndex, err := findHCM(currChain)
-		if err != nil {
-			s.log.Error(err, "failed to find an HCM in the current chain")
-			continue
-		}
-		var poolFilters []*httpconnectionmanagerv3.HttpFilter
-		for _, pool := range inferencePools {
-			_, baIndex, searchErr := searchInferencePoolInFilterChain(pool, httpConManager.HttpFilters)
-			if searchErr != nil {
-				s.log.Error(searchErr, "failed to find an inference pool ext proc filter")
-				continue
-			}
-			if baIndex == -1 {
-				s.log.Info("adding inference pool ext proc filter", "pool", pool.Name)
-				var eppExtProc *httpconnectionmanagerv3.HttpFilter
-				eppExtProc, err = buildInferencePoolHTTPFilter(pool)
-				if err != nil {
-					s.log.Error(err, "failed to build inference pool ext proc filter", "pool", pool.Name)
-					continue
-				}
-				poolFilters = append(poolFilters, eppExtProc)
-			}
-		}
-		if len(poolFilters) != 0 {
-			length := len(httpConManager.HttpFilters)
-			router := httpConManager.HttpFilters[length-1]
-			httpConManager.HttpFilters = httpConManager.HttpFilters[:length-1]
-			httpConManager.HttpFilters = append(httpConManager.HttpFilters, poolFilters...)
-			httpConManager.HttpFilters = append(httpConManager.HttpFilters, router)
-		}
-
-		// Write the updated HCM back to the filter chain.
-		hcmAny, err := toAny(httpConManager)
-		if err != nil {
-			s.log.Error(err, "failed to marshal updated HCM to Any")
-			continue
-		}
-		currChain.Filters[hcmIndex].ConfigType = &listenerv3.Filter_TypedConfig{TypedConfig: hcmAny}
-	}
-}
-
-// patchVirtualHostWithInferencePool adds the necessary per-route configuration to disable.
-func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, inferencePools []*gwaiev1.InferencePool) error {
-	inferenceMatrix := make(map[string]*gwaiev1.InferencePool)
-	for _, pool := range inferencePools {
-		inferenceMatrix[httpFilterNameForInferencePool(pool)] = pool
-	}
-	for _, route := range vh.Routes {
-		override := &extprocv3.ExtProcPerRoute{
-			Override: &extprocv3.ExtProcPerRoute_Disabled{
-				Disabled: true,
-			},
-		}
-		overrideAny, err := toAny(override)
-		if err != nil {
-			return fmt.Errorf("failed to marshal ExtProcPerRoute to Any: %w", err)
-		}
-		inferencePool := getInferencePoolByMetadata(route.Metadata)
-		if inferencePool == nil {
-			for key, pool := range inferenceMatrix {
-				s.log.Info("disabling inference pool filter", "route", route.Name, "filter", key, "pool", pool.Name)
-				if route.TypedPerFilterConfig == nil {
-					route.TypedPerFilterConfig = make(map[string]*anypb.Any)
-				}
-				route.TypedPerFilterConfig[key] = overrideAny
-			}
-		} else {
-			for key, pool := range inferenceMatrix {
-				if key != httpFilterNameForInferencePool(inferencePool) {
-					s.log.Info("disabling inference pool filter", "route", route.Name, "filter", key, "pool", pool.Name)
-					if route.TypedPerFilterConfig == nil {
-						route.TypedPerFilterConfig = make(map[string]*anypb.Any)
-					}
-					route.TypedPerFilterConfig[key] = overrideAny
-				}
-			}
-		}
-	}
-	return nil
+	return client.ObjectKey{Namespace: parts[1], Name: parts[2]}, ruleIndex, true
 }
 
 // enableRouterLevelAIGatewayExtProcOnRoute checks if the extproc filter should be enabled for routes
@@ -1141,7 +1025,7 @@ func ensureRouteInternalMetadata(route *routev3.Route) *structpb.Struct {
 
 // setClusterMetadataBackendName sets the backend name on cluster-level metadata.
 // This is used when endpoint-level metadata is unavailable (e.g. LoadAssignment is nil)
-// or for InferencePool backends where cluster-level metadata is preferred.
+// or for AIGatewayRoute InferencePool backends where cluster-level metadata is preferred.
 func setClusterMetadataBackendName(cluster *clusterv3.Cluster, namespace, name, routeName string, routeRuleIndex, refIndex int) {
 	if cluster.Metadata == nil {
 		cluster.Metadata = &corev3.Metadata{}

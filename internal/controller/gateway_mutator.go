@@ -149,7 +149,7 @@ func (g *gatewayMutator) listMCPRoutesForGateway(ctx context.Context, gatewayNam
 
 func listAIGatewayRoutesForGateway(ctx context.Context, cacheReader client.Reader, noCacheReader client.Reader, gatewayName, gatewayNamespace string) (aigv1b1.AIGatewayRouteList, error) {
 	var routes aigv1b1.AIGatewayRouteList
-	key := fmt.Sprintf("%s.%s", gatewayName, gatewayNamespace)
+	key := namespacedNameIndexKey(gatewayName, gatewayNamespace)
 	cacheErr := cacheReader.List(ctx, &routes, client.MatchingFields{
 		k8sClientIndexAIGatewayRouteToAttachedGateway: key,
 	})
@@ -170,7 +170,7 @@ func listAIGatewayRoutesForGateway(ctx context.Context, cacheReader client.Reade
 
 func listMCPRoutesForGateway(ctx context.Context, cacheReader client.Reader, noCacheReader client.Reader, gatewayName, gatewayNamespace string) (aigv1b1.MCPRouteList, error) {
 	var routes aigv1b1.MCPRouteList
-	key := fmt.Sprintf("%s.%s", gatewayName, gatewayNamespace)
+	key := namespacedNameIndexKey(gatewayName, gatewayNamespace)
 	cacheErr := cacheReader.List(ctx, &routes, client.MatchingFields{
 		k8sClientIndexMCPRouteToAttachedGateway: key,
 	})
@@ -292,8 +292,16 @@ func (g *gatewayMutator) mutatePod(ctx context.Context, pod *corev1.Pod, gateway
 			},
 		},
 	}
+	// A pod's slot count is fixed at admission; pods with too few are rolled by
+	// checkPodHasBundleSlots. Project at least as many slots as the index lists: when the slot
+	// count is lowered below the parts the config needs, the write is refused and the index keeps
+	// listing the previous, larger set of parts.
+	slots := g.filterConfigBundleMaxSlots()
+	if index, indexErr := filterConfigBundleIndexFromSecret(bundleConfigIndexSecret); indexErr == nil {
+		slots = max(slots, len(index.Parts))
+	}
 	optional := true
-	for i := range maxFilterConfigBundleSlots {
+	for i := range slots {
 		projections = append(projections, corev1.VolumeProjection{
 			Secret: &corev1.SecretProjection{
 				LocalObjectReference: corev1.LocalObjectReference{

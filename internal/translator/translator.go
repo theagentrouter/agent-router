@@ -33,9 +33,8 @@ const (
 	awsBedrockBackendError  = "AWSBedrockBackendError"
 
 	// Count-tokens route paths per backend.
-	anthropicCountTokensPath        = "/v1/messages/count_tokens" // #nosec G101 -- Native Anthropic Messages count_tokens path, not a credential.
-	awsBedrockCountTokensPathFormat = "/model/%s/count-tokens"    // #nosec G101 -- AWS Bedrock CountTokens path format (modelId placeholder), not a credential.
-	gcpCountTokensModel             = "count-tokens"              // GCP Vertex AI virtual model for count-tokens.
+	awsBedrockCountTokensPathFormat = "/model/%s/count-tokens" // #nosec G101 -- AWS Bedrock CountTokens path format (modelId placeholder), not a credential.
+	gcpCountTokensModel             = "count-tokens"           // GCP Vertex AI virtual model for count-tokens.
 )
 
 // Translator translates the request and response messages between the client
@@ -80,6 +79,43 @@ type Translator[ReqT any, SpanT any] interface {
 		mutatedBody []byte,
 		err error,
 	)
+}
+
+// StreamResponseError carries a translated upstream error event that must be sent before ending the stream.
+type StreamResponseError struct {
+	Err error
+}
+
+func (e *StreamResponseError) Error() string {
+	if e.Err == nil {
+		return "upstream failed mid-stream"
+	}
+	return "upstream failed mid-stream: " + e.Err.Error()
+}
+
+func (e *StreamResponseError) Unwrap() error {
+	return e.Err
+}
+
+// StreamOverloadedError signals that the upstream reported an overload in the
+// middle of a streaming response. When returning it, ResponseBody must also
+// return a non-empty body containing the translated error event. The response
+// processor sends that body downstream and discards any later upstream chunks.
+type StreamOverloadedError struct {
+	Err error
+}
+
+// Error implements error.
+func (e *StreamOverloadedError) Error() string {
+	if e.Err == nil {
+		return "upstream overloaded mid-stream"
+	}
+	return "upstream overloaded mid-stream: " + e.Err.Error()
+}
+
+// Unwrap returns the translator-specific cause.
+func (e *StreamOverloadedError) Unwrap() error {
+	return e.Err
 }
 
 // ContentTypeSetter is an optional interface that translators can implement
@@ -145,6 +181,8 @@ type (
 	OpenAIImageGenerationTranslator = Translator[openai.ImageGenerationRequest, tracingapi.ImageGenerationSpan]
 	// OpenAIResponsesTranslator translates the OpenAI's /responses endpoint.
 	OpenAIResponsesTranslator = Translator[openai.ResponseRequest, tracingapi.ResponsesSpan]
+	// OpenAIDecisionsTranslator translates the OpenAI /v1/decisions endpoint.
+	OpenAIDecisionsTranslator = Translator[openai.DecisionRequest, tracingapi.DecisionsSpan]
 	// OpenAISpeechTranslator translates the OpenAI's /v1/audio/speech endpoint.
 	OpenAISpeechTranslator = Translator[openai.SpeechRequest, tracingapi.SpeechSpan]
 	// OpenAIAudioTranscriptionTranslator translates the OpenAI's /v1/audio/transcriptions endpoint.

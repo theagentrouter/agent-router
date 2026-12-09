@@ -112,7 +112,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
                 {
                     "name": "get_weather",
                     "description": "Get the current weather in a given location",
-                    "parameters": {
+                    "parametersJsonSchema": {
                         "type": "object",
                         "properties": {
                             "location": {
@@ -158,7 +158,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
                 {
                     "name": "test_function",
                     "description": "A test function",
-                    "parameters": {
+                    "parametersJsonSchema": {
                         "type": "object",
                         "properties": {
                             "param1": {
@@ -198,7 +198,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
                 {
                     "name": "test_function",
                     "description": "A test function",
-                    "parameters": {
+                    "parametersJsonSchema": {
                         "type": "object",
                         "properties": {
                             "param1": {
@@ -270,7 +270,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
         {
           "name": "test_function",
           "description": "A test function",
-          "parameters": {
+          "parametersJsonSchema": {
             "type": "object",
             "properties": {
               "param1": {
@@ -313,7 +313,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
         {
           "name": "test_function",
           "description": "A test function",
-          "parameters": {
+          "parametersJsonSchema": {
             "type": "object",
             "properties": {
               "param1": {
@@ -2740,5 +2740,126 @@ func TestGCPVertexAIRedactBody(t *testing.T) {
 		// Verify original is completely unchanged
 		require.Equal(t, originalContentCopy, *resp.Choices[0].Message.Content)
 		require.NotContains(t, *resp.Choices[0].Message.Content, "[REDACTED")
+	})
+}
+
+func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody_NullBody(t *testing.T) {
+	// genai's GenerateContentResponse.UnmarshalJSON dereferences a nil pointer when it is given
+	// a JSON null, so a null body or stream event must be handled before decoding.
+	t.Run("non-streaming", func(t *testing.T) {
+		translator := &openAIToGCPVertexAITranslatorV1ChatCompletion{requestModel: "gemini-2.5-flash"}
+		var err error
+		require.NotPanics(t, func() {
+			_, _, _, _, err = translator.ResponseBody(map[string]string{"content-type": "application/json"}, strings.NewReader("null"), true, nil)
+		})
+		require.NoError(t, err)
+	})
+	t.Run("streaming", func(t *testing.T) {
+		translator := &openAIToGCPVertexAITranslatorV1ChatCompletion{stream: true}
+		body := "data: null\n\n" +
+			`data: {"candidates":[{"content":{"parts":[{"text":"Hi"}],"role":"model"},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":3,"candidatesTokenCount":1,"totalTokenCount":4}}` + "\n\n"
+		var tokenUsage metrics.TokenUsage
+		var err error
+		require.NotPanics(t, func() {
+			_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(body), true, nil)
+		})
+		require.NoError(t, err)
+		// The usage of the valid event that follows the null one is still counted.
+		require.Equal(t, tokenUsageFrom(3, 0, -1, 1, 4, 0), tokenUsage)
+	})
+}
+
+func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody_EndpointResource(t *testing.T) {
+	const reqJSON = `{
+  "model": "client-model",
+  "stream": %t,
+  "reasoning_effort": "high",
+  "messages": [{"role": "user", "content": "ping"}],
+  "response_format": {
+    "type": "json_schema",
+    "json_schema": {"name": "out", "schema": {"type": "object", "properties": {"answer": {"type": "string"}}, "additionalProperties": false}}
+  },
+  "tools": [{
+    "type": "function",
+    "function": {"name": "lookup", "parameters": {"type": "object", "properties": {"q": {"type": "string"}}, "additionalProperties": false}}
+  }]
+}`
+
+	tests := []struct {
+		name         string
+		model        string
+		stream       bool
+		wantPath     string
+		wantThinking bool
+	}{
+		{
+			name:         "endpoint resource",
+			model:        "endpoints/1234567890",
+			wantPath:     "endpoints/1234567890:generateContent",
+			wantThinking: true,
+		},
+		{
+			name:         "endpoint resource streaming",
+			model:        "endpoints/1234567890",
+			stream:       true,
+			wantPath:     "endpoints/1234567890:streamGenerateContent?alt=sse",
+			wantThinking: true,
+		},
+		{
+			name:         "publisher model keeps the publisher path",
+			model:        "gemini-3.5-flash",
+			wantPath:     "publishers/google/models/gemini-3.5-flash:generateContent",
+			wantThinking: true,
+		},
+		{
+			name:         "publisher model without feature support is unchanged",
+			model:        "gemini-1.5-pro",
+			wantPath:     "publishers/google/models/gemini-1.5-pro:generateContent",
+			wantThinking: false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal([]byte(strings.Replace(reqJSON, "%t", strconv.FormatBool(tc.stream), 1)), &req))
+
+			headers, body, err := NewChatCompletionOpenAIToGCPVertexAITranslator(tc.model).RequestBody(nil, &req, false)
+			require.NoError(t, err)
+
+			var gotPath string
+			for _, h := range headers {
+				if h.Key() == pathHeaderName {
+					gotPath = h.Value()
+				}
+			}
+			require.Equal(t, tc.wantPath, gotPath)
+
+			var got struct {
+				GenerationConfig map[string]any `json:"generationConfig"`
+				Tools            []struct {
+					FunctionDeclarations []map[string]any `json:"functionDeclarations"`
+				} `json:"tools"`
+			}
+			require.NoError(t, json.Unmarshal(body, &got))
+
+			// JSON schema fields are sent for every model; only thinking depends on the feature model.
+			_, hasJSONSchema := got.GenerationConfig["responseJsonSchema"]
+			require.True(t, hasJSONSchema)
+			_, hasThinking := got.GenerationConfig["thinkingConfig"]
+			require.Equal(t, tc.wantThinking, hasThinking)
+			_, hasToolJSONSchema := got.Tools[0].FunctionDeclarations[0]["parametersJsonSchema"]
+			require.True(t, hasToolJSONSchema)
+		})
+	}
+
+	t.Run("missing endpoint ID", func(t *testing.T) {
+		_, _, err := NewChatCompletionOpenAIToGCPVertexAITranslator("endpoints/").RequestBody(nil, &openai.ChatCompletionRequest{
+			Model: "client-model",
+			Messages: []openai.ChatCompletionMessageParamUnion{
+				{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "ping"}}},
+			},
+		}, false)
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 }
