@@ -271,13 +271,23 @@ func (ChatCompletionsEndpointSpec) RedactSensitiveInfoFromRequest(req *openai.Ch
 // ParseBody implements [EndpointSpec.ParseBody].
 func (CompletionsEndpointSpec) ParseBody(
 	body []byte,
-	_ bool,
+	costConfigured bool,
 ) (internalapi.OriginalModel, *openai.CompletionRequest, bool, []byte, error) {
 	var openAIReq openai.CompletionRequest
 	if err := json.Unmarshal(body, &openAIReq); err != nil {
 		return "", nil, false, nil, fmt.Errorf("%w: failed to parse JSON for /v1/completions: %w", internalapi.ErrMalformedRequest, err)
 	}
-	return openAIReq.Model, &openAIReq, openAIReq.Stream, nil, nil
+	var mutatedBody []byte
+	if openAIReq.Stream && costConfigured && (openAIReq.StreamOptions == nil || !openAIReq.StreamOptions.IncludeUsage) {
+		// Same as /v1/chat/completions: without the usage chunk every token cost evaluates to 0.
+		openAIReq.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
+		var err error
+		mutatedBody, err = forceStreamOptionsIncludeUsage(body)
+		if err != nil {
+			return "", nil, false, nil, fmt.Errorf("%w: failed to set stream_options.include_usage", internalapi.ErrMalformedRequest)
+		}
+	}
+	return openAIReq.Model, &openAIReq, openAIReq.Stream, mutatedBody, nil
 }
 
 // ParseMultipartBody implements [Spec.ParseMultipartBody].
@@ -434,15 +444,62 @@ func (ResponsesEndpointSpec) ParseMultipartBody([]byte, string, bool) (internala
 	return "", nil, false, nil, errMultipartNotSupported
 }
 
+var nativeResponsesTranslators = map[filterapi.APISchemaName]struct {
+	native func(string, string) translator.OpenAIResponsesTranslator
+	chat   func(string, string) translator.OpenAIResponsesTranslator
+}{
+	filterapi.APISchemaOpenAI: {
+		native: translator.NewResponsesOpenAIToOpenAITranslator,
+		chat:   translator.NewResponsesOpenAIToChatCompletionTranslator,
+	},
+	filterapi.APISchemaAWSOpenAI: {
+		native: translator.NewResponsesOpenAIToAWSOpenAITranslator,
+		chat: func(prefix, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAWSOpenAITranslator(prefix, model))
+		},
+	},
+	filterapi.APISchemaAzureOpenAI: {
+		native: translator.NewResponsesOpenAIToAzureOpenAITranslator,
+		chat: func(version, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAzureOpenAITranslator(version, model))
+		},
+	},
+}
+
 // GetTranslator implements [EndpointSpec.GetTranslator].
 func (ResponsesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, modelNameOverride string) (translator.OpenAIResponsesTranslator, error) {
+	factories, native := nativeResponsesTranslators[schema.Name]
+	if mode := schema.ResponsesTranslation; mode != "" {
+		if mode != "Responses" && mode != "ChatCompletions" {
+			return nil, fmt.Errorf("%w: unsupported responsesTranslation: %s", internalapi.ErrInvalidRequestBody, mode)
+		}
+		if !native {
+			return nil, fmt.Errorf("%w: responsesTranslation cannot select the backend API for %s; leave it unset to use the schema's default translation", internalapi.ErrInvalidRequestBody, schema.Name)
+		}
+	}
+	if native {
+		version := schema.OpenAIPrefix()
+		if schema.Name == filterapi.APISchemaAzureOpenAI {
+			version = schema.Version
+		}
+		if schema.ResponsesTranslation == "ChatCompletions" {
+			return factories.chat(version, modelNameOverride), nil
+		}
+		return factories.native(version, modelNameOverride), nil
+	}
 	switch schema.Name {
-	case filterapi.APISchemaOpenAI:
-		return translator.NewResponsesOpenAIToOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaAWSOpenAI:
-		return translator.NewResponsesOpenAIToAWSOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaAzureOpenAI:
-		return translator.NewResponsesOpenAIToAzureOpenAITranslator(schema.Version, modelNameOverride), nil
+	case filterapi.APISchemaAWSAnthropic:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToAWSAnthropicTranslator(schema.Version, modelNameOverride),
+		), nil
+	case filterapi.APISchemaGCPVertexAI:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToGCPVertexAITranslator(modelNameOverride),
+		), nil
+	case filterapi.APISchemaGCPAnthropic:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToGCPAnthropicTranslator(schema.Version, modelNameOverride),
+		), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported API schema: backend=%s", internalapi.ErrInvalidRequestBody, schema)
 	}
@@ -756,7 +813,7 @@ func (MessagesCountTokensEndpointSpec) GetTranslator(schema filterapi.VersionedA
 	case filterapi.APISchemaAWSAnthropic, filterapi.APISchemaAWSBedrock:
 		return translator.NewCountTokensToAWSAnthropicTranslator(schema.Version, modelNameOverride), nil
 	case filterapi.APISchemaAnthropic:
-		return translator.NewCountTokensToAnthropicTranslator(modelNameOverride), nil
+		return translator.NewCountTokensToAnthropicTranslator(schema.AnthropicPrefix(), modelNameOverride), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported API schema for /v1/messages/count_tokens: backend=%s", internalapi.ErrInvalidRequestBody, schema)
 	}
@@ -991,10 +1048,10 @@ func redactUserMessage(msg openai.ChatCompletionMessageParamUnion) openai.ChatCo
 func redactAssistantMessage(msg openai.ChatCompletionMessageParamUnion) openai.ChatCompletionMessageParamUnion {
 	redactedMsg := *msg.OfAssistant
 	redactedMsg.Content = redactStringOrAssistantRoleContentUnion(msg.OfAssistant.Content)
-	redactedMsg.ReasoningContent = redaction.RedactString(msg.OfAssistant.ReasoningContent)
 	// Name identifies the participant; Refusal is model-generated text, redacted like refusal content parts.
 	redactedMsg.Name = redaction.RedactString(msg.OfAssistant.Name)
 	redactedMsg.Refusal = redaction.RedactString(msg.OfAssistant.Refusal)
+	redactedMsg.ReasoningContent = redaction.RedactString(msg.OfAssistant.ReasoningContent)
 	// Redact tool call arguments (may contain data derived from user messages).
 	// Function name is kept — it is the tool API name, not user data.
 	if len(msg.OfAssistant.ToolCalls) > 0 {

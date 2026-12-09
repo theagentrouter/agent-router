@@ -22,6 +22,8 @@ import (
 
 func Test_doMain(t *testing.T) {
 	internaltesting.ClearTestEnv(t)
+	// Don't pick up a config.yaml saved in the real config home.
+	t.Setenv("AIGW_CONFIG_HOME", t.TempDir())
 	tests := []struct {
 		name         string
 		args         []string
@@ -62,6 +64,19 @@ Commands:
 
   download-envoy [flags]
     Download Envoy binary for the Envoy Gateway default version.
+
+  claude [<args> ...] [flags]
+    Run Claude Code through Agent Router, starting it in the background if
+    needed.
+
+  codex [<args> ...] [flags]
+    Run Codex through Agent Router, starting it in the background if needed.
+
+  status [flags]
+    Show the Agent Router started by "aigw claude" or "aigw codex".
+
+  stop [flags]
+    Stop the Agent Router started by "aigw claude" or "aigw codex".
 
 Run "aigw <command> --help" for more information on a command.
 `,
@@ -141,6 +156,13 @@ Flags:
                               and /health endpoints).
       --mcp-config=STRING     Path to MCP servers configuration file.
       --mcp-json=STRING       JSON string of MCP servers configuration.
+      --listen-address="127.0.0.1"
+                              IP address the gateway listens on. Defaults to
+                              loopback, so only this machine can use the gateway
+                              and the credentials it holds. Use 0.0.0.0 to
+                              accept connections from other machines or from
+                              outside a container (e.g. Docker port publishing)
+                              ($AIGW_LISTEN_ADDRESS).
       --run-id=STRING         Run identifier for this invocation. Defaults to
                               timestamp-based ID or $AIGW_RUN_ID. Use '0' for
                               Docker/Kubernetes ($AIGW_RUN_ID).
@@ -152,6 +174,33 @@ Flags:
                               encryption key derivation.
 `,
 			expPanicCode: ptr.To(0),
+		},
+		{
+			name: "run listens on loopback by default",
+			args: []string{"run"},
+			env:  map[string]string{"OPENAI_API_KEY": "dummy-key"},
+			rf: func(_ context.Context, c *cmdRun, _ *runOpts, _, _ io.Writer) error {
+				require.Equal(t, "127.0.0.1", c.ListenAddress)
+				return nil
+			},
+		},
+		{
+			name: "run listen address from flag",
+			args: []string{"run", "--listen-address", "0.0.0.0"},
+			env:  map[string]string{"OPENAI_API_KEY": "dummy-key"},
+			rf: func(_ context.Context, c *cmdRun, _ *runOpts, _, _ io.Writer) error {
+				require.Equal(t, "0.0.0.0", c.ListenAddress)
+				return nil
+			},
+		},
+		{
+			name: "run listen address from env",
+			args: []string{"run"},
+			env:  map[string]string{"OPENAI_API_KEY": "dummy-key", "AIGW_LISTEN_ADDRESS": "::1"},
+			rf: func(_ context.Context, c *cmdRun, _ *runOpts, _, _ io.Writer) error {
+				require.Equal(t, "::1", c.ListenAddress)
+				return nil
+			},
 		},
 		{
 			name: "run with path",
@@ -409,7 +458,7 @@ func TestCmdRun_Validate(t *testing.T) {
 			name:          "no config and no env vars",
 			path:          "",
 			envVars:       map[string]string{},
-			expectedError: "you must supply at least OPENAI_API_KEY, AZURE_OPENAI_API_KEY, ANTHROPIC_API_KEY, or a config file path",
+			expectedError: errNoConfig.Error(),
 		},
 		{
 			name:    "config path provided",
@@ -484,6 +533,31 @@ func TestCmdRun_Validate(t *testing.T) {
 				require.Equal(t, tt.path, cmd.runOpts.configPath)
 				require.Equal(t, "test-run-id", cmd.runOpts.runID)
 			}
+		})
+	}
+}
+
+func TestCmdRun_ValidateListenAddress(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	for _, tt := range []struct {
+		address, expected, expectedError string
+	}{
+		{address: "", expected: "127.0.0.1"},
+		{address: "127.0.0.1", expected: "127.0.0.1"},
+		{address: "::1", expected: "::1"},
+		{address: "0.0.0.0", expected: "0.0.0.0"},
+		{address: "localhost", expectedError: `invalid listen-address "localhost": must be an IP address`},
+		{address: "1.2.3.4:1975", expectedError: `invalid listen-address "1.2.3.4:1975": must be an IP address`},
+	} {
+		t.Run(tt.address, func(t *testing.T) {
+			cmd := cmdRun{ListenAddress: tt.address, RunID: "test-run-id", dirs: newTempDirectories(t)}
+			err := cmd.Validate()
+			if tt.expectedError != "" {
+				require.EqualError(t, err, tt.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tt.expected, cmd.ListenAddress)
 		})
 	}
 }

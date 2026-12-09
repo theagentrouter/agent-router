@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"sort"
 	"strings"
 	"sync"
 	"testing"
@@ -409,6 +410,13 @@ func EnvoyGatewayVersion() string {
 	return cmp.Or(os.Getenv("EG_VERSION"), EnvoyGatewayLatestVersion)
 }
 
+// XDSNameSchemeV2 reports whether the e2e suite installs Envoy Gateway with its XDSNameSchemeV2
+// runtime flag (E2E_XDS_NAME_SCHEME_V2=true), which renames the xDS listeners and routes the
+// extension server patches.
+func XDSNameSchemeV2() bool {
+	return os.Getenv("E2E_XDS_NAME_SCHEME_V2") == "true"
+}
+
 // EnvoyGatewaySupportsLimitFromMetadata reports whether the installed Envoy Gateway has
 // BackendTrafficPolicy limit.fromMetadata (envoyproxy/gateway#9216), which only landed on main.
 //
@@ -416,6 +424,24 @@ func EnvoyGatewayVersion() string {
 // EG release includes envoyproxy/gateway#9216, otherwise it will keep skipping on that release.
 func EnvoyGatewaySupportsLimitFromMetadata() bool {
 	return EnvoyGatewayVersion() == EnvoyGatewayLatestVersion
+}
+
+// envoyGatewayBackendPriorityVersion is the first Envoy Gateway release with
+// HTTPRouteFilter.spec.backendPriority (envoyproxy/gateway#10027, #10248).
+const envoyGatewayBackendPriorityVersion = "v1.10.0"
+
+// EnvoyGatewaySupportsBackendPriority reports whether the installed Envoy Gateway supports the
+// backendPriority HTTPRouteFilter, which the controller uses to set AIGatewayRouteRuleBackendRef.priority:
+// the main build, or v1.10.0 and later.
+//
+// On older releases, backendRef priorities do not fail over. The CRD prunes the unknown backendPriority
+// field, and since any backendRef filter makes Envoy Gateway build one cluster per backendRef of the rule,
+// the backendRefs end up behind weighted_clusters, where a per-cluster priority has no effect.
+// Such releases are below the minimum Envoy Gateway version the controller supports.
+func EnvoyGatewaySupportsBackendPriority() bool {
+	v := EnvoyGatewayVersion()
+	return v == EnvoyGatewayLatestVersion ||
+		semver.Compare(v, envoyGatewayBackendPriorityVersion) >= 0
 }
 
 // envoyGatewayMultipleInferencePoolsPerRuleVersion is the first Envoy Gateway release that builds
@@ -430,6 +456,64 @@ func EnvoyGatewaySupportsMultipleInferencePoolsPerRule() bool {
 	v := EnvoyGatewayVersion()
 	return v == EnvoyGatewayLatestVersion ||
 		semver.Compare(v, envoyGatewayMultipleInferencePoolsPerRuleVersion) >= 0
+}
+
+// EnvoyGatewayMergeBackends reports whether the e2e suite enables Envoy Gateway MergeBackends
+// (EG_MERGE_BACKENDS=true). It is enabled in the Envoy Gateway default EnvoyProxy spec, so it
+// applies to every Gateway in the suite.
+func EnvoyGatewayMergeBackends() bool {
+	return os.Getenv("EG_MERGE_BACKENDS") == "true"
+}
+
+// SkipIfMergeBackends skips the test when MergeBackends is enabled, for a feature that does not
+// support it yet.
+func SkipIfMergeBackends(t *testing.T) {
+	t.Helper()
+	if EnvoyGatewayMergeBackends() {
+		t.Skip("not supported with Envoy Gateway MergeBackends yet")
+	}
+}
+
+// EnvoyClusterNames returns the names of the clusters in the Envoy of the first Gateway pod that
+// matches selector. It reads them from the cluster stats on the pod's Prometheus port through the
+// API server, so it needs no port-forward.
+func EnvoyClusterNames(ctx context.Context, selector string) ([]string, error) {
+	cmd := Kubectl(ctx, "get", "pods", "-n", EnvoyGatewayNamespace, "--selector="+selector,
+		"-o", "jsonpath={.items[0].metadata.name}")
+	cmd.Stdout = nil
+	pod, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the Gateway pod for selector %q: %w", selector, err)
+	}
+	if len(pod) == 0 {
+		return nil, fmt.Errorf("no Gateway pod for selector %q", selector)
+	}
+
+	cmd = Kubectl(ctx, "get", "--raw",
+		fmt.Sprintf("/api/v1/namespaces/%s/pods/%s:19001/proxy/stats/prometheus", EnvoyGatewayNamespace, pod))
+	cmd.Stdout = nil
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get the stats of pod %s: %w", pod, err)
+	}
+
+	const label = `envoy_cluster_name="`
+	names := map[string]struct{}{}
+	for _, line := range strings.Split(string(out), "\n") {
+		_, rest, ok := strings.Cut(line, label)
+		if !ok {
+			continue
+		}
+		if name, _, ok := strings.Cut(rest, `"`); ok {
+			names[name] = struct{}{}
+		}
+	}
+	ret := make([]string, 0, len(names))
+	for name := range names {
+		ret = append(ret, name)
+	}
+	sort.Strings(ret)
+	return ret, nil
 }
 
 // initEnvoyGateway initializes the Envoy Gateway in the kind cluster following the quickstart guide:
@@ -454,6 +538,14 @@ func initEnvoyGateway(ctx context.Context, namespace string, inferenceExtension 
 	}
 	if inferenceExtension {
 		helmArgs = append(helmArgs, "-f", "../../examples/inference-pool/envoy-gateway-values-addon.yaml")
+	}
+	if EnvoyGatewayMergeBackends() {
+		initLog("\tEnabling MergeBackends in the default EnvoyProxy spec")
+		helmArgs = append(helmArgs, "--set-json", `config.envoyGateway.envoyProxy={"mergeBackends":{}}`)
+	}
+	if XDSNameSchemeV2() {
+		initLog("\tEnabling the XDSNameSchemeV2 runtime flag")
+		helmArgs = append(helmArgs, "--set", "config.envoyGateway.runtimeFlags.enabled={XDSNameSchemeV2}")
 	}
 	helm := testsinternal.GoToolCmdContext(ctx, "helm", helmArgs...)
 	helm.Stdout = os.Stdout
