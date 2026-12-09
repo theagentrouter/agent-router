@@ -329,6 +329,10 @@ curl -F "model=whisper-1" \
 - Azure OpenAI with an API version that supports Responses, such as `2025-04-01-preview`
 - Any OpenAI-compatible provider (Groq, Together AI, Mistral, Tetrate Agent Router Service, etc.)
 
+Responses requests can also use AWS-hosted Claude (`AWSAnthropic`), Vertex AI Gemini (`GCPVertexAI`), and Vertex AI Claude (`GCPAnthropic`) through their Chat Completions translators.
+
+For `OpenAI`, `AWSOpenAI`, and `AzureOpenAI` backends without a native Responses API, opt in with `schema.responsesTranslation: ChatCompletions`. See [Responses Through Chat Completions](./connect-providers.md#responses-through-chat-completions) for configuration and limitations. Bridged backends do not support all native Responses features listed above.
+
 **Example:**
 
 ```bash
@@ -355,24 +359,26 @@ curl -H "Content-Type: application/json" \
 
 **Endpoint:** `POST /v1/decisions`
 
-**Status:** ✅ Supported for OpenAI backends (beta)
+**Status:** ✅ Supported for OpenAI and Azure OpenAI backends
 
-**Description:** Evaluate shared text or image evidence against typed questions and return probabilities, fixed choices, or rubric scores. The request and response use the native OpenAI Decisions API format. OpenAI offers this API as a beta, so its request and response formats may change.
+**Description:** Evaluate shared text or image evidence against typed questions and return probabilities, fixed choices, or rubric scores. The request and response use the native OpenAI Decisions API format.
 
 **Features:**
 
 - ✅ `predicate`, `choice`, and `score` questions, including multiple independent questions in one request
 - ✅ `refusal` answers when the model declines an individual question
-- ✅ Text input and user messages containing text and inline base64 images
+- ✅ Question `instructions` as a string or as an array of `input_text` and `input_image` parts, to give each question its own images
+- ✅ Text input and user messages containing text, JSON, and images as inline base64 data URLs or public HTTP or HTTPS URLs
 - ✅ Model selection via request body or `x-ai-eg-model` header
 - ✅ Model name virtualization, provider fallback, and load balancing
 - ✅ Token usage and model metadata from the upstream response
 - ❌ Streaming (not documented by the OpenAI Decisions API)
-- ❌ Hosted image URLs and file IDs (not supported by the OpenAI Decisions API)
+- ❌ `file_id` inputs (not supported by the OpenAI Decisions API)
 
 **Supported Providers:**
 
 - OpenAI
+- Azure OpenAI, through the v1 API at `/openai/v1/decisions` without an `api-version` query parameter. Set `model` (or `modelNameOverride`) to the name of your `gpt-6-luna` deployment. For region availability, see the [Azure OpenAI Decisions API guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions).
 
 **Example:**
 
@@ -685,6 +691,48 @@ curl "$GATEWAY_URL/v1/files?model=gpt-4o-mini&limit=20"
 
 See the [Files API](./files-api.md) guide for full usage, configuration, and caveats.
 
+### Batches
+
+**Endpoints:**
+
+- `POST /v1/batches` (create)
+- `GET /v1/batches` (list)
+- `GET /v1/batches/{batch_id}` (retrieve)
+- `POST /v1/batches/{batch_id}/cancel` (cancel)
+
+**Status:** ✅ Supported (OpenAI schema only)
+
+**Description:** Create and manage asynchronous batch jobs. A batch is routed to the backend that
+holds its input file; batch output and error files are downloadable via the Files API.
+
+**Features:**
+
+- ✅ Backend-sticky routing via gateway-issued, encrypted batch ids
+- ✅ No `model` needed on create: the backend is taken from the gateway `input_file_id`
+- ✅ List pagination (`?model=` on the first page; `after` cursors are gateway-issued ids)
+- ✅ Output and error file ids are gateway file ids, downloadable via `/v1/files/{id}/content`
+- ⚠️ Exactly **one backend per route rule** — rules with multiple `backendRefs` are rejected, so
+  provider fallback and load balancing are not supported for Batches
+- ❌ Token usage of batch work is not metered
+
+**Supported Providers:**
+
+- OpenAI
+- Any OpenAI-compatible provider that supports the Batch API
+
+Non-OpenAI backend schemas are not supported and the request fails with an error.
+
+Batch ids use the same encryption seed as file ids; see the warning in [Files](#files).
+
+**Example:**
+
+```bash
+curl $GATEWAY_URL/v1/batches -H "Content-Type: application/json" \
+  -d '{"input_file_id":"file-<gateway-id>","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+```
+
+See the [Batch API](./batch-api.md) guide for full usage and caveats.
+
 ## Provider-Endpoint Compatibility Table
 
 The following table summarizes which providers support which endpoints:
@@ -702,6 +750,7 @@ The following table summarizes which providers support which endpoints:
 | [Mistral](https://docs.mistral.ai/api/)                                                               |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [DeepInfra](https://deepinfra.com/docs/inference)                                                     |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [DeepSeek](https://api-docs.deepseek.com/)                                                            |        ⚠️        |     ⚠️      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [FlexAI](https://docs.flex.ai/inference-api/overview)                                                 |        ⚠️        |     ⚠️      |     ⚠️     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ⚠️   | Via OpenAI-compatible API; also serves `/v1/audio/transcriptions` and `/v1/audio/speech`                             |
 | [Heabsy](https://api.heabsy.com/docs)                                                                 |        ⚠️        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [Hunyuan](https://cloud.tencent.com/document/product/1729/111007)                                     |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [Tencent LLM Knowledge Engine](https://www.tencentcloud.com/document/product/1255/70381)              |        ⚠️        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |

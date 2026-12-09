@@ -61,13 +61,18 @@ func (o *openAIToAzureOpenAITranslatorV1ChatCompletion) RequestBody(raw []byte, 
 	// Azure OpenAI uses a {deployment-id} that may match the deployed model's name.
 	// We use the routed model as the deployment, stored in the path.
 	pathTemplate := "/openai/deployments/%s/chat/completions?api-version=%s"
-	newHeaders = []internalapi.Header{{pathHeaderName, fmt.Sprintf(pathTemplate, modelName, o.apiVersion)}}
+	deployment, err := modelPathSegment(modelName)
+	if err != nil {
+		return nil, nil, err
+	}
+	newHeaders = []internalapi.Header{{pathHeaderName, fmt.Sprintf(pathTemplate, deployment, o.apiVersion)}}
 	if req.Stream {
 		o.stream = true
 	}
 
-	// On retry, the path might have changed to a different provider. So, this will ensure that the path is always set to OpenAI.
+	// Return the body when the caller must send a mutation, including on retries.
 	if forceBodyMutation {
+		newBody = raw
 		newHeaders = append(newHeaders, internalapi.Header{contentLengthHeaderName, strconv.Itoa(len(raw))})
 	}
 	return

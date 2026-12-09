@@ -15,6 +15,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
@@ -25,6 +26,9 @@ type (
 	// This implements [filterapi.ConfigReceiver] to gets the up-to-date configuration.
 	ProxyConfig struct {
 		*mcpProxyConfig
+		// configLoaded is set once mcpProxyConfig holds the first loaded config. Requests check it before they use
+		// the config, which is loaded on the config watcher's goroutine.
+		configLoaded       atomic.Bool
 		toolChangeSignaler changeSignaler // signals tool changes to active sessions.
 		l                  *slog.Logger
 		// sessionCrypto is the session crypto configured at startup (from command line flags). It is
@@ -53,7 +57,13 @@ type (
 		// above, but is evaluated once per candidate backend in newSession() instead of
 		// per JSON-RPC method call.
 		backendSelector *compiledAuthorization
-		forwardHeaders  []string
+		// prm is the OAuth protected resource metadata served for this route, if any.
+		// The resource identifier is derived per request rather than stored here; see
+		// resourceIdentifier in oauth.go.
+		// Deliberately not compared by sameTools (it isn't a tool change); LoadConfig builds new route
+		// objects and swaps in the new config every time.
+		prm            *filterapi.MCPRouteOAuthProtectedResourceMetadata
+		forwardHeaders []string
 		// routePrefixMode is the route-level fallback when a backend has no per-backend PrefixMode set.
 		routePrefixMode filterapi.PrefixMode
 
@@ -289,6 +299,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 			promptSelectors: make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
 			authorization:   compiledAuth,
 			backendSelector: compiledBackendSel,
+			prm:             route.ProtectedResourceMetadata,
 			forwardHeaders:  route.ForwardHeaders,
 			routePrefixMode: route.PrefixMode,
 		}
@@ -353,6 +364,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 
 	toolsChanged := !p.sameTools(newConfig)
 	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
+	p.configLoaded.Store(true)
 	if toolsChanged {
 		p.toolChangeSignaler.Signal()
 	}

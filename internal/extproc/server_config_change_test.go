@@ -24,15 +24,30 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 // The tests in this file change the configuration under a running server, as a route change on a live gateway does:
 // Envoy gets the new route from Envoy Gateway, while this filter reads the new filter config from the mounted bundle
 // on its own schedule. For a few seconds the two can disagree on the backend names.
 
-const configChangeTestPath = "/v1/chat/completions"
+const (
+	configChangeTestPath  = "/v1/chat/completions"
+	configChangeTestRoute = "default/chat"
+	// configChangeTestCosts prices the requests on the test route by their total tokens.
+	configChangeTestCosts = "llmRequestCosts:\n- metadataKey: tokens\n  routeName: " + configChangeTestRoute + "\n  type: TotalToken\n"
+	// configChangeTestRequestBody is a streamed request that does not ask for usage.
+	configChangeTestRequestBody = `{"model":"some-model","stream":true,"messages":[{"role":"user","content":"hi"}]}`
+	// configChangeTestRequestBodyWithUsage is configChangeTestRequestBody changed to ask for usage.
+	configChangeTestRequestBodyWithUsage = `{"model":"some-model","stream":true,"messages":[{"role":"user","content":"hi"}],"stream_options":{"include_usage":true}}`
+	// configChangeTestResponseBody is a streamed response whose last chunk has the usage, 7 tokens in total.
+	configChangeTestResponseBody = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n" +
+		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n" +
+		"data: [DONE]\n\n"
+)
 
 var (
 	configChangeTestBackend0 = internalapi.PerRouteRuleRefBackendName("default", "chat", "chat", 0, 0)
@@ -82,10 +97,17 @@ func (s *configChangeTestStream) Send(resp *extprocv3.ProcessingResponse) error 
 // modification time of its files to mtime.
 func writeConfigChangeTestBundle(t *testing.T, dir string, mtime time.Time, backends ...string) {
 	t.Helper()
+	writeConfigChangeTestBundleWithCosts(t, dir, mtime, "", backends...)
+}
+
+// writeConfigChangeTestBundleWithCosts is writeConfigChangeTestBundle for a config that also has costs, its request
+// cost lists in YAML.
+func writeConfigChangeTestBundleWithCosts(t *testing.T, dir string, mtime time.Time, costs string, backends ...string) {
+	t.Helper()
 	var cfg strings.Builder
-	cfg.WriteString("version: dev\nbackends:\n")
+	cfg.WriteString("version: dev\n" + costs + "backends:\n")
 	for _, b := range backends {
-		cfg.WriteString("- name: " + b + "\n")
+		cfg.WriteString("- name: " + b + "\n  schema:\n    name: OpenAI\n")
 	}
 	raw := []byte(cfg.String())
 	part := filepath.Join(dir, "parts", "000")
@@ -130,6 +152,7 @@ func configChangeTestUpstreamRequest(backend string) *extprocv3.ProcessingReques
 	return &extprocv3.ProcessingRequest{
 		Attributes: map[string]*structpb.Struct{"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
 			internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue(backend),
+			internalapi.XDSRouteMetadataRouteNamePath:          structpb.NewStringValue(configChangeTestRoute),
 		}}},
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{
 			Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
@@ -173,6 +196,77 @@ func TestServer_requestForBackendNotInConfig(t *testing.T) {
 	require.Equal(t, typev3.StatusCode_ServiceUnavailable, ir.GetStatus().GetCode())
 	require.Equal(t, uint32(codes.Unavailable), ir.GetGrpcStatus().GetStatus())
 	require.Empty(t, upstream.backend)
+}
+
+// requestWithConfigChange sends a streamed chat completion request through the router filter of a server whose
+// config has costsBefore. Envoy then routes it to a backend that only the bundle on disk has, which has costsAfter.
+// It returns the upstream filter's answer to the request headers and the metadata the response body was priced with.
+func requestWithConfigChange(t *testing.T, costsBefore, costsAfter string) (*extprocv3.CommonResponse, *structpb.Struct) {
+	t.Helper()
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s, err := NewServer(logger, false)
+	require.NoError(t, err)
+	s.Register(configChangeTestPath, NewFactory(&mockMetricsFactory{}, tracingapi.NoopChatCompletionTracer{},
+		endpointspec.ChatCompletionsEndpointSpec{}))
+	writeConfigChangeTestBundleWithCosts(t, dir, time.Now(), costsBefore, configChangeTestBackend0)
+	require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), dir, s, logger, time.Hour))
+
+	router, err := s.processorForPath(map[string]string{":path": configChangeTestPath}, false, logger)
+	require.NoError(t, err)
+	_, err = router.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: []byte(configChangeTestRequestBody), EndOfStream: true})
+	require.NoError(t, err)
+	s.routerProcessorsPerReqID["req-1"] = router
+
+	writeConfigChangeTestBundleWithCosts(t, dir, time.Now().Add(time.Minute), costsAfter,
+		configChangeTestBackend0, configChangeTestBackend1)
+	stream := &configChangeTestStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{
+		configChangeTestUpstreamRequest(configChangeTestBackend1),
+	}}
+	require.NoError(t, s.Process(stream))
+	require.Len(t, stream.sent, 1)
+
+	_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", Value: "200"}}})
+	require.NoError(t, err)
+	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(configChangeTestResponseBody), EndOfStream: true})
+	require.NoError(t, err)
+	return stream.sent[0].GetRequestHeaders().GetResponse(), resp.GetDynamicMetadata()
+}
+
+// configChangeTestTokens returns the cost the test route's request costs put in metadata.
+func configChangeTestTokens(t *testing.T, metadata *structpb.Struct) float64 {
+	t.Helper()
+	tokens, ok := metadata.GetFields()[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().GetFields()["tokens"]
+	require.True(t, ok, "metadata: %v", metadata)
+	return tokens.GetNumberValue()
+}
+
+// The config that adds the backend also prices the route. The router filter read the request with the config before
+// it, which has no request costs, so the streamed request did not ask for usage. The rest of the request uses the new
+// config: the request sent upstream asks for usage, and the response is priced with the new costs.
+func TestServer_requestForBackendAddedWithNewRequestCosts(t *testing.T) {
+	upstream, metadata := requestWithConfigChange(t, "", configChangeTestCosts)
+	require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, upstream.GetStatus())
+	require.JSONEq(t, configChangeTestRequestBodyWithUsage, string(upstream.GetBodyMutation().GetBody()))
+	require.Equal(t, 7.0, configChangeTestTokens(t, metadata))
+}
+
+// The same change when the config the router filter read the request with prices the route the same way: the request
+// goes on as the router filter read it.
+func TestServer_requestForBackendAddedWithSameRequestCosts(t *testing.T) {
+	upstream, metadata := requestWithConfigChange(t, configChangeTestCosts, configChangeTestCosts)
+	require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, upstream.GetStatus())
+	require.JSONEq(t, configChangeTestRequestBodyWithUsage, string(upstream.GetBodyMutation().GetBody()))
+	require.Equal(t, 7.0, configChangeTestTokens(t, metadata))
+}
+
+// The config that adds the backend no longer prices requests: the request goes upstream as the client sent it, and
+// the response is not priced.
+func TestServer_requestForBackendAddedWithoutRequestCosts(t *testing.T) {
+	upstream, metadata := requestWithConfigChange(t, configChangeTestCosts, "")
+	require.Equal(t, extprocv3.CommonResponse_CONTINUE, upstream.GetStatus())
+	require.Nil(t, upstream.GetBodyMutation())
+	require.Nil(t, metadata)
 }
 
 // The watcher replaces the config while requests read it. Run with -race.

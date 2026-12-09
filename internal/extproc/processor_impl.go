@@ -21,6 +21,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/google/cel-go/cel"
+	"golang.org/x/net/http/httpguts"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
@@ -94,6 +95,9 @@ type (
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
+		// receivedRequestBody is the request body as the router filter received it. originalRequestBodyRaw is this
+		// body, or a copy changed to ask for usage.
+		receivedRequestBody []byte
 		// tracer is the tracer used for requests.
 		tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT]
 		// span is the tracing span for this request, created in ProcessRequestBody.
@@ -169,6 +173,52 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 	}
 }
 
+// useRuntimeConfig implements [runtimeConfigUser]. config is the configuration the request's backend is in. When it
+// differs from this processor's on whether requests are priced, the body is parsed again, so that a streamed request
+// asks for usage exactly when config prices it. The response is priced with config's costs.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) useRuntimeConfig(config *filterapi.RuntimeConfig) error {
+	if config == r.config {
+		return nil
+	}
+	if r.receivedRequestBody != nil && hasRequestCosts(config) != hasRequestCosts(r.config) {
+		_, body, _, mutatedOriginalBody, err := r.parseRequestBody(hasRequestCosts(config))
+		if err != nil {
+			return fmt.Errorf("failed to parse the request body again: %w", err)
+		}
+		r.setRequestBody(body, mutatedOriginalBody)
+	}
+	r.config = config
+	return nil
+}
+
+// parseRequestBody parses the request body as the router filter received it. When costConfigured is true, a
+// streamed request that does not ask for usage comes back with a copy of the body changed to ask for it.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) parseRequestBody(costConfigured bool) (
+	internalapi.OriginalModel, *ReqT, bool, []byte, error,
+) {
+	contentType := r.requestHeaders["content-type"]
+	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+		return r.eh.ParseMultipartBody(r.receivedRequestBody, contentType, costConfigured)
+	}
+	return r.eh.ParseBody(r.receivedRequestBody, costConfigured)
+}
+
+// setRequestBody keeps the parsed request and the body the upstream filter sends: the received one, or the copy
+// changed to ask for usage, which the upstream filter then always sends.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) setRequestBody(body *ReqT, mutatedOriginalBody []byte) {
+	r.originalRequestBody = body
+	r.originalRequestBodyRaw = r.receivedRequestBody
+	r.forceBodyMutation = mutatedOriginalBody != nil
+	if mutatedOriginalBody != nil {
+		r.originalRequestBodyRaw = mutatedOriginalBody
+	}
+}
+
+// hasRequestCosts reports whether config prices requests, in which case streamed requests have to ask for usage.
+func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
+	return len(config.RequestCosts) > 0 || len(config.GlobalRequestCosts) > 0
+}
+
 // ProcessResponseHeaders implements [Processor.ProcessResponseHeaders].
 func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessResponseHeaders(ctx context.Context, headerMap *corev3.HeaderMap) (*extprocv3.ProcessingResponse, error) {
 	// If the request failed to route and/or immediate response was returned before the upstream filter was set,
@@ -193,9 +243,29 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespons
 
 // formatUserFacingErrorJSON formats a user-facing error as a JSON response body.
 // Returns JSON in format: {"type":"error","error":{"type":"<errorType>","code":"<statusCode>","message":"<message>"}}
+// The values are JSON-encoded, so messages that quote user input (e.g. a malformed parameter) stay valid JSON.
 func formatUserFacingErrorJSON(errorType string, statusCode int, message string) []byte {
-	return fmt.Appendf(nil, `{"type":"error","error":{"type":"%s","code":"%d","message":"%s"}}`,
-		errorType, statusCode, message)
+	// Marshalling a struct of plain strings cannot fail.
+	body, _ := json.Marshal(userFacingError{
+		Type: "error",
+		Error: userFacingErrorDetail{
+			Type:    errorType,
+			Code:    strconv.Itoa(statusCode),
+			Message: message,
+		},
+	})
+	return body
+}
+
+type userFacingError struct {
+	Type  string                `json:"type"`
+	Error userFacingErrorDetail `json:"error"`
+}
+
+type userFacingErrorDetail struct {
+	Type    string `json:"type"`
+	Code    string `json:"code"`
+	Message string `json:"message"`
 }
 
 // respondLocally answers the request from the gateway itself instead of dispatching it upstream.
@@ -241,13 +311,8 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
-	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
-	contentType := r.requestHeaders["content-type"]
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseMultipartBody(rawBody.Body, contentType, costConfigured)
-	} else {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseBody(rawBody.Body, costConfigured)
-	}
+	r.receivedRequestBody = rawBody.Body
+	originalModel, body, stream, mutatedOriginalBody, err = r.parseRequestBody(hasRequestCosts(r.config))
 	if err != nil {
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			// return to user as 400 -  e.g., "malformed request: failed to parse JSON for /v1/chat/completions"
@@ -259,6 +324,13 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 	// The decoded model aliases the request body; clone it so the header map, metrics, and
 	// other consumers that outlive the request don't retain the body.
 	originalModel = strings.Clone(originalModel)
+	// Control characters are not valid in the header value. httpguts applies the same rule as
+	// Envoy's codec, so SP and HTAB stay valid and only controls and DEL are refused.
+	if !httpguts.ValidHeaderFieldValue(originalModel) {
+		r.logger.Error("rejecting model name due to invalid characters")
+		return createUserFacingErrorResponse(400, "BadRequest",
+			"malformed request: model name contains invalid characters"), nil
+	}
 
 	// Use the request-scoped logger from context if available, otherwise fall back to processor logger
 	logger := loggerFromContext(ctx)
@@ -279,12 +351,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		}
 	}
 
-	if mutatedOriginalBody != nil {
-		r.originalRequestBodyRaw = mutatedOriginalBody
-		r.forceBodyMutation = true
-	} else {
-		r.originalRequestBodyRaw = rawBody.Body
-	}
+	r.setRequestBody(body, mutatedOriginalBody)
 
 	r.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = originalModel
 
@@ -296,7 +363,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		Header:       &corev3.HeaderValue{Key: internalapi.ModelNameHeaderKeyDefault, RawValue: []byte(originalModel)},
 	})
 	originalPath := r.requestHeaders[":path"]
-	// These original-path headers are owned by extproc, so set them unconditionally.
+	// This original-path header is owned by extproc, so set it unconditionally.
 	// A client-supplied or pre-existing value must not shadow the gateway's own value,
 	// as downstream logic (e.g. processor lookup on retry) keys off it.
 	r.requestHeaders[originalPathHeader] = originalPath
@@ -305,13 +372,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 		Header:       &corev3.HeaderValue{Key: originalPathHeader, RawValue: []byte(originalPath)},
 	})
-	r.requestHeaders[internalapi.EnvoyOriginalPathHeader] = originalPath
-	additionalHeaders = append(additionalHeaders, &corev3.HeaderValueOption{
-		AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
-		Header:       &corev3.HeaderValue{Key: internalapi.EnvoyOriginalPathHeader, RawValue: []byte(originalPath)},
-	})
 	r.originalModel = originalModel
-	r.originalRequestBody = body
 	r.stream = stream
 
 	// Tracing may need to inject headers, so create a header mutation here.
@@ -622,9 +683,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	newHeaders, newBody, tokenUsage, responseModel, err := u.translator.ResponseBody(u.responseHeaders, decodingResult.reader, body.EndOfStream, u.parent.span)
 	if err != nil {
 		var streamErr *translator.StreamOverloadedError
-		if u.parent.stream && errors.As(err, &streamErr) && len(newBody) > 0 {
+		var responseErr *translator.StreamResponseError
+		if u.parent.stream && (errors.As(err, &streamErr) || errors.As(err, &responseErr)) && len(newBody) > 0 {
 			if u.logger != nil {
-				u.logger.Warn("upstream returned an overload error in the response stream")
+				u.logger.Warn("upstream returned an error in the response stream")
 			}
 			u.responseStreamTerminated = true
 			recordRequestCompletionErr = true
