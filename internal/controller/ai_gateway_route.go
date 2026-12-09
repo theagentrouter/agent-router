@@ -669,10 +669,12 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 			Name:  gwapiv1.ObjectName(getHostRewriteFilterName(aiGatewayRoute.Name)),
 		},
 	}}
-	quotaBackends, quotaErr := c.quotaTargetedBackends(ctx, aiGatewayRoute)
+	// Fetched once, so that keeping rules out of MergeBackends and the hash below agree.
+	quotaPolicies, quotaErr := c.fetchEffectiveQuotaPoliciesForRoute(ctx, aiGatewayRoute)
 	if quotaErr != nil {
-		return quotaErr
+		return fmt.Errorf("failed to fetch effective QuotaPolicies for route %s/%s: %w", aiGatewayRoute.Namespace, aiGatewayRoute.Name, quotaErr)
 	}
+	quotaBackends := quotaTargetedBackends(quotaPolicies)
 	rules := make([]gwapiv1.HTTPRouteRule, 0, len(aiGatewayRoute.Spec.Rules)+1) // +1 for the default rule.
 	var errs []error
 	for i := range aiGatewayRoute.Spec.Rules {
@@ -820,9 +822,9 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 	// HACK: Stamp a hash of the QuotaPolicies affecting this route's backends so that a QuotaPolicy
 	// change (which Envoy Gateway does not watch) actually mutates the HTTPRoute, forcing Envoy Gateway
 	// to re-translate and re-run PostTranslateModify. See httpRouteQuotaPolicyHashAnnotationKey.
-	quotaHash, err := c.computeQuotaPolicyHash(ctx, aiGatewayRoute)
+	quotaHash, err := hashQuotaPolicies(quotaPolicies)
 	if err != nil {
-		return fmt.Errorf("failed to compute QuotaPolicy hash: %w", err)
+		return fmt.Errorf("failed to compute QuotaPolicy hash for route %s/%s: %w", aiGatewayRoute.Namespace, aiGatewayRoute.Name, err)
 	}
 	if quotaHash == "" {
 		delete(dst.Annotations, httpRouteQuotaPolicyHashAnnotationKey)
@@ -928,36 +930,16 @@ func (c *AIGatewayRouteController) updateAIGatewayRouteStatus(ctx context.Contex
 	}
 }
 
-// computeQuotaPolicyHash returns a stable hash of the effective QuotaPolicies
-// that target AIServiceBackends referenced by this route. The hash is added to
-// the generated HTTPRoute so QuotaPolicy changes force Envoy Gateway to
-// reconcile the route.
-func (c *AIGatewayRouteController) computeQuotaPolicyHash(ctx context.Context, route *aigv1b1.AIGatewayRoute) (string, error) {
-	policies, err := c.fetchEffectiveQuotaPoliciesForRoute(ctx, route)
-	if err != nil {
-		return "", fmt.Errorf("failed to fetch effective QuotaPolicies for route %s/%s: %w", route.Namespace, route.Name, err)
-	}
-	hash, err := hashQuotaPolicies(policies)
-	if err != nil {
-		return "", fmt.Errorf("failed to compute QuotaPolicy hash for route %s/%s: %w", route.Namespace, route.Name, err)
-	}
-	return hash, nil
-}
-
-// quotaTargetedBackends returns the "namespace/name" keys of the AIServiceBackends referenced by the route
-// that an effective QuotaPolicy targets.
-func (c *AIGatewayRouteController) quotaTargetedBackends(ctx context.Context, route *aigv1b1.AIGatewayRoute) (map[string]struct{}, error) {
-	policies, err := c.fetchEffectiveQuotaPoliciesForRoute(ctx, route)
-	if err != nil {
-		return nil, fmt.Errorf("failed to fetch effective QuotaPolicies for route %s/%s: %w", route.Namespace, route.Name, err)
-	}
+// quotaTargetedBackends returns the "namespace/name" keys of the AIServiceBackends that the effective
+// QuotaPolicies of a route target.
+func quotaTargetedBackends(policies []*aigv1a1.QuotaPolicy) map[string]struct{} {
 	backends := make(map[string]struct{})
 	for _, policy := range policies {
 		for _, target := range policy.Spec.TargetRefs {
 			backends[NamespacedNameKey(TargetNamespace(target, policy.Namespace), string(target.Name))] = struct{}{}
 		}
 	}
-	return backends, nil
+	return backends
 }
 
 // fetchEffectiveQuotaPoliciesForRoute returns the non-deleting QuotaPolicies

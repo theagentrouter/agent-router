@@ -1330,11 +1330,21 @@ func newQuotaPolicy(name, namespace string, limit uint, targets ...string) *aigv
 	}
 }
 
-func Test_computeQuotaPolicyHash(t *testing.T) {
+func Test_newHTTPRoute_quotaPolicyHash(t *testing.T) {
 	const ns = "default"
 	newController := func(client client.Client) *AIGatewayRouteController {
+		require.NoError(t, client.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "apple", Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend"}},
+		}))
 		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
 		return NewAIGatewayRouteController(client, fake2.NewClientset(), logr.Discard(), eventCh.Ch, "/")
+	}
+	// quotaPolicyHash returns the QuotaPolicy hash annotation that newHTTPRoute stamps on the HTTPRoute.
+	quotaPolicyHash := func(c *AIGatewayRouteController, route *aigv1b1.AIGatewayRoute) (string, error) {
+		var httpRoute gwapiv1.HTTPRoute
+		err := c.newHTTPRoute(t.Context(), &httpRoute, route)
+		return httpRoute.Annotations[httpRouteQuotaPolicyHashAnnotationKey], err
 	}
 	newRoute := func() *aigv1b1.AIGatewayRoute {
 		return &aigv1b1.AIGatewayRoute{
@@ -1350,7 +1360,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 	t.Run("no policy returns empty hash", func(t *testing.T) {
 		fakeClient := requireNewFakeClientWithIndexes(t)
 		c := newController(fakeClient)
-		hash, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Empty(t, hash)
 	})
@@ -1360,12 +1370,12 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp", ns, 100, "apple")))
 
-		hash1, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash1, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEmpty(t, hash1)
 
 		// Deterministic: computing again yields the same hash.
-		hash2, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash2, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Equal(t, hash1, hash2)
 	})
@@ -1375,7 +1385,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		qp := newQuotaPolicy("qp", ns, 100, "apple")
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		// Bump only the limit value (no structural change).
@@ -1383,7 +1393,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		qp.Spec.ServiceQuota.Quota.Limit = 200
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "a limit-value change must change the hash")
 	})
@@ -1393,7 +1403,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		qp := newQuotaPolicy("qp", ns, 100, "apple")
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		// Add a per-model quota (structural change).
@@ -1404,7 +1414,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		}}
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "a structural change must change the hash")
 	})
@@ -1426,14 +1436,14 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 			},
 		}}
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(qp), qp))
 		qp.Spec.PerModelQuotas[0].Quota.DefaultBucket.FromMetadata.Key = "other_limit"
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "changing only fromMetadata.key must change the hash")
 	})
@@ -1448,7 +1458,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
 
 		// While live, the policy contributes to a non-empty hash.
-		live, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		live, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEmpty(t, live)
 
@@ -1459,7 +1469,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		require.False(t, terminating.DeletionTimestamp.IsZero(), "policy should be terminating, not removed")
 
 		// A terminating policy must be treated as already-absent, yielding an empty hash.
-		got, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		got, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Empty(t, got, "a terminating QuotaPolicy must be excluded from the hash")
 	})
@@ -1470,9 +1480,9 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		// Two policies target the same backend; the hash must be stable regardless of listing order.
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp-b", ns, 200, "apple")))
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp-a", ns, 100, "apple")))
-		hash1, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash1, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
-		hash2, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash2, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Equal(t, hash1, hash2)
 		require.NotEmpty(t, hash1)
@@ -1493,7 +1503,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 				},
 			},
 		}
-		hash, err := c.computeQuotaPolicyHash(t.Context(), route)
+		hash, err := quotaPolicyHash(c, route)
 		require.NoError(t, err)
 		require.Empty(t, hash)
 	})
