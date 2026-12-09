@@ -465,15 +465,6 @@ func EnvoyGatewayMergeBackends() bool {
 	return os.Getenv("EG_MERGE_BACKENDS") == "true"
 }
 
-// SkipIfMergeBackends skips the test when MergeBackends is enabled, for a feature that does not
-// support it yet.
-func SkipIfMergeBackends(t *testing.T) {
-	t.Helper()
-	if EnvoyGatewayMergeBackends() {
-		t.Skip("not supported with Envoy Gateway MergeBackends yet")
-	}
-}
-
 // EnvoyClusterNames returns the names of the clusters in the Envoy of the first Gateway pod that
 // matches selector. It reads them from the cluster stats on the pod's Prometheus port through the
 // API server, so it needs no port-forward.

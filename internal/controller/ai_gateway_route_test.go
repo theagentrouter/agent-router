@@ -1842,7 +1842,7 @@ func Test_aiGatewayRouteToBackendPriorityIndexFunc(t *testing.T) {
 	}
 }
 
-func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *testing.T) {
+func TestAIGatewayRouteController_keepRuleOutOfMergeBackends(t *testing.T) {
 	backendRef := func(name string, port int32, ns *string) gwapiv1.HTTPBackendRef {
 		ref := gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{
 			Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io")),
@@ -1870,20 +1870,20 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 	t.Run("repeated backend gets the priority 0 filter on every backendRef", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil), backendRef("openai", 0, ptr.To("ns"))}
 		refs[1].Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Equal(t, zero, refs[0].Filters)
 		require.Equal(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}, refs[1].Filters, "an existing priority filter is kept")
 		require.Equal(t, zero, refs[2].Filters)
 	})
 	t.Run("distinct backends are left alone", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Empty(t, refs[0].Filters)
 		require.Empty(t, refs[1].Filters)
 	})
 	t.Run("same backend on different ports or namespaces is not a repeat", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 443, nil), backendRef("openai", 8443, nil), backendRef("openai", 443, ptr.To("other"))}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		for _, r := range refs {
 			require.Empty(t, r.Filters)
 		}
@@ -1904,7 +1904,7 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 			"repeated InferencePool": {pool, pool, backendRef("openai", 0, nil)},
 			"repeated Service":       {service, service},
 		} {
-			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false), name)
 			for _, r := range refs {
 				require.Empty(t, r.Filters, name)
 			}
@@ -1912,7 +1912,7 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 
 		// A repeated Backend next to an InferencePool: only the Backend refs get the filter.
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), pool, backendRef("openai", 0, nil)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Equal(t, zero, refs[0].Filters)
 		require.Empty(t, refs[1].Filters)
 		require.Equal(t, zero, refs[2].Filters)
@@ -1922,12 +1922,84 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 			"the repeated backend is the fallback": {backendRef("standby", 0, nil), backendRef("standby", 0, nil), backendRef("openai", 0, nil)},
 			"another backend is the fallback":      {backendRef("openai", 0, nil), backendRef("openai", 0, nil), backendRef("standby", 0, nil)},
 		} {
-			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false), name)
 			for _, r := range refs {
 				require.Empty(t, r.Filters, name)
 			}
 		}
 	})
+	t.Run("a rule with a quota backend and another backendRef gets the priority 0 filter", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		require.Equal(t, zero, refs[0].Filters)
+		require.Equal(t, zero, refs[1].Filters)
+	})
+	t.Run("a rule with a quota backend and nowhere to fail over to is left alone", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		require.Empty(t, refs[0].Filters)
+	})
+	t.Run("a rule with a quota backend and a fallback backend is left alone", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("standby", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		for _, r := range refs {
+			require.Empty(t, r.Filters)
+		}
+	})
+}
+
+// TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackend covers rules that reference an
+// AIServiceBackend targeted by a QuotaPolicy: one that can fail over to another backendRef is kept out of
+// MergeBackends, and is let back in when the QuotaPolicy is deleted.
+func TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackend(t *testing.T) {
+	const ns, backendNS = "ns1", "backend-ns"
+	s, fakeClient := newBackendPriorityTestController(t)
+	createAIServiceBackends(t, fakeClient, ns, "quota", "other", "third")
+	createAIServiceBackends(t, fakeClient, backendNS, "other")
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1b1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-routes", Namespace: backendNS},
+		Spec: gwapiv1b1.ReferenceGrantSpec{
+			From: []gwapiv1b1.ReferenceGrantFrom{{Group: "aigateway.envoyproxy.io", Kind: "AIGatewayRoute", Namespace: ns}},
+			To:   []gwapiv1b1.ReferenceGrantTo{{Group: "aigateway.envoyproxy.io", Kind: "AIServiceBackend"}},
+		},
+	}))
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "quota"}, {Name: "other"}}},
+			// Neither backend is targeted: the targeted "other" is in another namespace.
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "other"}, {Name: "third"}}},
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "other", Namespace: ptr.To(gwapiv1.Namespace(backendNS))}, {Name: "third"},
+			}},
+		}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+	qp := newQuotaPolicy("qp", ns, 100, "quota")
+	require.NoError(t, fakeClient.Create(t.Context(), qp))
+	remoteQP := newQuotaPolicy("qp", backendNS, 100, "other")
+	require.NoError(t, fakeClient.Create(t.Context(), remoteQP))
+
+	requireFilters := func(t *testing.T, want ...[]gwapiv1.HTTPRouteFilter) {
+		t.Helper()
+		require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+		var hr gwapiv1.HTTPRoute
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+		for i, w := range want {
+			for _, br := range hr.Spec.Rules[i].BackendRefs {
+				require.Equal(t, w, br.Filters, "rule %d backendRef %s", i, br.Name)
+			}
+		}
+	}
+	zero := []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}
+	requireFilters(t, zero, nil, zero)
+	var f egv1a1.HTTPRouteFilter
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: getBackendPriorityFilterName(0), Namespace: ns}, &f))
+
+	// Without the QuotaPolicies, the rules can be merged again.
+	require.NoError(t, fakeClient.Delete(t.Context(), qp))
+	require.NoError(t, fakeClient.Delete(t.Context(), remoteQP))
+	requireFilters(t, nil, nil, nil)
 }
 
 func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackend(t *testing.T) {

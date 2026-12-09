@@ -38,7 +38,6 @@ import (
 //	backend-failover-b  priority 1  quota 10 tokens/h (model quota-failover-b)
 //	backend-failover-c  priority 2  NO quota          (model quota-failover-c)
 func Test_Examples_BackendQuotaFailover(t *testing.T) {
-	e2elib.SkipIfMergeBackends(t)
 	// Quota failover depends on the envoy.load_balancing_policies.host_allowlist LB policy
 	// (envoyproxy/envoy#47805). This test's EnvoyProxy pins an Envoy image that includes it,
 	// but that bleeding-edge data plane is only safe to pair with the latest Envoy Gateway

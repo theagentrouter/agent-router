@@ -28,7 +28,6 @@ import (
 //  1. Without a ReferenceGrant the policy is NotAccepted and quota is not enforced.
 //  2. With a ReferenceGrant the policy is Accepted and per-model quota is enforced.
 func Test_Examples_BackendQuotaCrossNamespace(t *testing.T) {
-	e2elib.SkipIfMergeBackends(t)
 	const (
 		redisManifest        = "../../examples/token_ratelimit/redis.yaml"
 		rateLimitManifest    = "testdata/ai_gateway_ratelimit.yaml"

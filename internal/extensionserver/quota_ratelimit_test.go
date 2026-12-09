@@ -6,12 +6,9 @@
 package extensionserver
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
-	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -32,6 +29,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
@@ -1995,327 +1993,186 @@ func newTestServerWithRoute(t *testing.T, route *aigv1b1.AIGatewayRoute, policie
 	return s
 }
 
-func TestBackendKeysForCluster(t *testing.T) {
-	route := &aigv1b1.AIGatewayRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
-		Spec: aigv1b1.AIGatewayRouteSpec{
-			Rules: []aigv1b1.AIGatewayRouteRule{
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-a"},
-						{Name: "backend-b"},
-					},
-				},
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-c"},
-					},
-				},
-			},
-		},
-	}
-	s := newTestServerWithRoute(t, route)
-
-	t.Run("valid cluster name returns backend keys", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "httproute/default/myroute/rule/0")
-		require.Equal(t, []string{"default/backend-a", "default/backend-b"}, keys)
-	})
-
-	t.Run("second rule index", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "httproute/default/myroute/rule/1")
-		require.Equal(t, []string{"default/backend-c"}, keys)
-	})
-
-	t.Run("wrong number of parts returns nil", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "too/few/parts")
-		require.Nil(t, keys)
-	})
-
-	t.Run("not starting with httproute returns nil", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "tcproute/default/myroute/rule/0")
-		require.Nil(t, keys)
-	})
-
-	t.Run("non-numeric rule index returns nil", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "httproute/default/myroute/rule/abc")
-		require.Nil(t, keys)
-	})
-
-	t.Run("route not found returns nil", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "httproute/default/nonexistent/rule/0")
-		require.Nil(t, keys)
-	})
-
-	t.Run("rule index out of bounds returns nil", func(t *testing.T) {
-		keys := s.backendKeysForCluster(context.Background(), "httproute/default/myroute/rule/99")
-		require.Nil(t, keys)
-	})
-}
-
-func TestClusterHasQuotaBackend(t *testing.T) {
-	route := &aigv1b1.AIGatewayRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
-		Spec: aigv1b1.AIGatewayRouteSpec{
-			Rules: []aigv1b1.AIGatewayRouteRule{
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-a"},
-						{Name: "backend-b"},
-					},
-				},
-			},
-		},
-	}
-	s := newTestServerWithRoute(t, route)
-
-	quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{
-		"default/backend-a": {{Spec: aigv1a1.QuotaPolicySpec{}}},
-	}
-
-	t.Run("cluster with matching backend returns true", func(t *testing.T) {
-		result := s.clusterHasQuotaBackend(context.Background(), "httproute/default/myroute/rule/0", quotaBackendPolicies)
-		require.True(t, result)
-	})
-
-	t.Run("cluster with no matching backend returns false", func(t *testing.T) {
-		noMatchPolicies := map[string][]aigv1a1.QuotaPolicy{
-			"default/backend-x": {{Spec: aigv1a1.QuotaPolicySpec{}}},
-		}
-		result := s.clusterHasQuotaBackend(context.Background(), "httproute/default/myroute/rule/0", noMatchPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("invalid cluster name returns false", func(t *testing.T) {
-		result := s.clusterHasQuotaBackend(context.Background(), "invalid", quotaBackendPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("nonexistent route returns false", func(t *testing.T) {
-		result := s.clusterHasQuotaBackend(context.Background(), "httproute/default/missing/rule/0", quotaBackendPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("rule index out of bounds returns false", func(t *testing.T) {
-		result := s.clusterHasQuotaBackend(context.Background(), "httproute/default/myroute/rule/5", quotaBackendPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("non-numeric rule index returns false", func(t *testing.T) {
-		result := s.clusterHasQuotaBackend(context.Background(), "httproute/default/myroute/rule/bad", quotaBackendPolicies)
-		require.False(t, result)
-	})
-}
-
-func TestRouteHasQuotaBackend(t *testing.T) {
+func TestResolveRouteRule(t *testing.T) {
 	aigwRoute := &aigv1b1.AIGatewayRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
 		Spec: aigv1b1.AIGatewayRouteSpec{
 			Rules: []aigv1b1.AIGatewayRouteRule{
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-a"},
-					},
-				},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}, {Name: "backend-b"}}},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-c"}}},
 			},
 		},
 	}
 	s := newTestServerWithRoute(t, aigwRoute)
 
-	quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{
-		"default/backend-a": {{Spec: aigv1a1.QuotaPolicySpec{}}},
+	for _, tc := range []struct {
+		name      string
+		routeName string
+		expected  []string
+	}{
+		{name: "first rule", routeName: "httproute/default/myroute/rule/0/match/0/*", expected: []string{"backend-a", "backend-b"}},
+		{name: "second rule", routeName: "httproute/default/myroute/rule/1/match/0/*", expected: []string{"backend-c"}},
+		{name: "not an HTTPRoute route", routeName: "tcproute/default/myroute/rule/0/match/0/*"},
+		{name: "non-numeric rule index", routeName: "httproute/default/myroute/rule/abc/match/0/*"},
+		{name: "route not found", routeName: "httproute/default/nonexistent/rule/0/match/0/*"},
+		{name: "rule index out of bounds", routeName: "httproute/default/myroute/rule/99/match/0/*"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rule := s.resolveRouteRule(t.Context(), &routev3.Route{Name: tc.routeName})
+			if tc.expected == nil {
+				require.Nil(t, rule)
+				return
+			}
+			require.NotNil(t, rule)
+			require.Equal(t, "default", rule.namespace)
+			var names []string
+			for _, br := range rule.rule.BackendRefs {
+				names = append(names, br.Name)
+			}
+			require.Equal(t, tc.expected, names)
+		})
 	}
-
-	t.Run("nil route action returns false", func(t *testing.T) {
-		route := &routev3.Route{Name: "test"}
-		result := s.routeHasQuotaBackend(context.Background(), route, quotaBackendPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("single cluster with quota backend returns true", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_Cluster{
-						Cluster: "httproute/default/myroute/rule/0",
-					},
-				},
-			},
-		}
-		result := s.routeHasQuotaBackend(context.Background(), route, quotaBackendPolicies)
-		require.True(t, result)
-	})
-
-	t.Run("single cluster without quota backend returns false", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_Cluster{
-						Cluster: "httproute/default/nonexistent/rule/0",
-					},
-				},
-			},
-		}
-		result := s.routeHasQuotaBackend(context.Background(), route, quotaBackendPolicies)
-		require.False(t, result)
-	})
-
-	t.Run("weighted clusters with one matching returns true", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_WeightedClusters{
-						WeightedClusters: &routev3.WeightedCluster{
-							Clusters: []*routev3.WeightedCluster_ClusterWeight{
-								{Name: "httproute/default/nonexistent/rule/0"},
-								{Name: "httproute/default/myroute/rule/0"},
-							},
-						},
-					},
-				},
-			},
-		}
-		result := s.routeHasQuotaBackend(context.Background(), route, quotaBackendPolicies)
-		require.True(t, result)
-	})
-
-	t.Run("weighted clusters with none matching returns false", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_WeightedClusters{
-						WeightedClusters: &routev3.WeightedCluster{
-							Clusters: []*routev3.WeightedCluster_ClusterWeight{
-								{Name: "httproute/default/nonexistent/rule/0"},
-							},
-						},
-					},
-				},
-			},
-		}
-		result := s.routeHasQuotaBackend(context.Background(), route, quotaBackendPolicies)
-		require.False(t, result)
-	})
 }
 
-func TestPoliciesForRoute(t *testing.T) {
+func TestResolveClusterRule(t *testing.T) {
 	aigwRoute := &aigv1b1.AIGatewayRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
 		Spec: aigv1b1.AIGatewayRouteSpec{
 			Rules: []aigv1b1.AIGatewayRouteRule{
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-a"},
-					},
-				},
-				{
-					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-						{Name: "backend-b"},
-					},
-				},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}}},
 			},
 		},
 	}
 	s := newTestServerWithRoute(t, aigwRoute)
 
+	rule := s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0")
+	require.NotNil(t, rule)
+	require.Equal(t, "backend-a", rule.rule.BackendRefs[0].Name)
+
+	for _, clusterName := range []string{
+		"too/few/parts",
+		"tcproute/default/myroute/rule/0",
+		"httproute/default/myroute/notrule/0",
+		"httproute/default/myroute/rule/abc",
+		"httproute/default/myroute/rule/-1",
+		"httproute/default/nonexistent/rule/0",
+		"httproute/default/myroute/rule/99",
+		// A cluster merged by Envoy Gateway MergeBackends does not belong to a rule.
+		"backend/default/backend-a/0",
+		"backend/default/backend-a/0/http",
+	} {
+		t.Run(clusterName, func(t *testing.T) {
+			require.Nil(t, s.resolveClusterRule(t.Context(), clusterName))
+		})
+	}
+}
+
+func TestRuleHasQuotaBackend(t *testing.T) {
+	rule := &aiGatewayRouteRule{namespace: "default", rule: &aigv1b1.AIGatewayRouteRule{
+		BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+			{Name: "backend-a"},
+			{Name: "backend-b", Namespace: ptr.To(gwapiv1.Namespace("other"))},
+		},
+	}}
+
+	require.True(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"default/backend-a": {{}}}))
+	require.True(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"other/backend-b": {{}}}))
+	require.False(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"default/backend-b": {{}}}))
+	require.False(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"default/backend-x": {{}}}))
+}
+
+func TestPoliciesForRule(t *testing.T) {
 	policyA := aigv1a1.QuotaPolicy{
-		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-a")},
-		Spec:       aigv1a1.QuotaPolicySpec{},
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-a"), Namespace: "default"},
+		Spec: aigv1a1.QuotaPolicySpec{TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{
+			{Name: "backend-a"},
+		}},
 	}
 	policyB := aigv1a1.QuotaPolicy{
-		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-b")},
-		Spec:       aigv1a1.QuotaPolicySpec{},
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-b"), Namespace: "default"},
+		Spec: aigv1a1.QuotaPolicySpec{TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{
+			{Name: "backend-b"},
+		}},
 	}
-	quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{
-		"default/backend-a": {policyA},
-		"default/backend-b": {policyB},
+	// policyShared targets backend-a, backend-b and backend-x, which no rule below references.
+	policyShared := aigv1a1.QuotaPolicy{
+		ObjectMeta: metav1.ObjectMeta{UID: types.UID("uid-shared"), Namespace: "default"},
+		Spec: aigv1a1.QuotaPolicySpec{TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{
+			{Name: "backend-a"}, {Name: "backend-x"}, {Name: "backend-b"},
+		}},
+	}
+	ruleOf := func(backends ...string) *aiGatewayRouteRule {
+		r := &aigv1b1.AIGatewayRouteRule{}
+		for _, b := range backends {
+			r.BackendRefs = append(r.BackendRefs, aigv1b1.AIGatewayRouteRuleBackendRef{Name: b})
+		}
+		return &aiGatewayRouteRule{namespace: "default", rule: r}
+	}
+	targetNames := func(p aigv1a1.QuotaPolicy) []string {
+		var names []string
+		for _, target := range p.Spec.TargetRefs {
+			names = append(names, string(target.Name))
+		}
+		return names
 	}
 
-	t.Run("nil route action returns nil", func(t *testing.T) {
-		route := &routev3.Route{Name: "test"}
-		result := s.policiesForRoute(context.Background(), route, quotaBackendPolicies)
-		require.Nil(t, result)
-	})
-
-	t.Run("single cluster collects policies", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_Cluster{
-						Cluster: "httproute/default/myroute/rule/0",
-					},
-				},
-			},
-		}
-		result := s.policiesForRoute(context.Background(), route, quotaBackendPolicies)
-		require.Len(t, result, 1)
-		require.Equal(t, types.UID("uid-a"), result[0].UID)
-	})
-
-	t.Run("weighted clusters collect policies from all clusters", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_WeightedClusters{
-						WeightedClusters: &routev3.WeightedCluster{
-							Clusters: []*routev3.WeightedCluster_ClusterWeight{
-								{Name: "httproute/default/myroute/rule/0"},
-								{Name: "httproute/default/myroute/rule/1"},
-							},
-						},
-					},
-				},
-			},
-		}
-		result := s.policiesForRoute(context.Background(), route, quotaBackendPolicies)
+	t.Run("collects the policies of every backendRef", func(t *testing.T) {
+		result := policiesForRule(ruleOf("backend-a", "backend-b"), map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {policyA},
+			"default/backend-b": {policyB},
+		})
 		require.Len(t, result, 2)
+		require.Equal(t, types.UID("uid-a"), result[0].UID)
+		require.Equal(t, types.UID("uid-b"), result[1].UID)
 	})
 
 	t.Run("deduplicates policies with same UID", func(t *testing.T) {
-		// Both backends reference the same policy.
-		sharedPolicies := map[string][]aigv1a1.QuotaPolicy{
-			"default/backend-a": {policyA},
-			"default/backend-b": {policyA},
-		}
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_WeightedClusters{
-						WeightedClusters: &routev3.WeightedCluster{
-							Clusters: []*routev3.WeightedCluster_ClusterWeight{
-								{Name: "httproute/default/myroute/rule/0"},
-								{Name: "httproute/default/myroute/rule/1"},
-							},
-						},
-					},
-				},
-			},
-		}
-		result := s.policiesForRoute(context.Background(), route, sharedPolicies)
+		result := policiesForRule(ruleOf("backend-a", "backend-b"), map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {policyShared},
+			"default/backend-b": {policyShared},
+		})
 		require.Len(t, result, 1)
-		require.Equal(t, types.UID("uid-a"), result[0].UID)
+		require.Equal(t, []string{"backend-a", "backend-b"}, targetNames(result[0]))
 	})
 
-	t.Run("cluster with no matching policies returns empty", func(t *testing.T) {
-		route := &routev3.Route{
-			Name: "test",
-			Action: &routev3.Route_Route{
-				Route: &routev3.RouteAction{
-					ClusterSpecifier: &routev3.RouteAction_Cluster{
-						Cluster: "httproute/default/nonexistent/rule/0",
-					},
-				},
-			},
+	t.Run("keeps only the targets the rule references", func(t *testing.T) {
+		quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {policyShared},
+			"default/backend-b": {policyShared},
+			"default/backend-x": {policyShared},
 		}
-		result := s.policiesForRoute(context.Background(), route, quotaBackendPolicies)
-		require.Empty(t, result)
+		result := policiesForRule(ruleOf("backend-a"), quotaBackendPolicies)
+		require.Len(t, result, 1)
+		require.Equal(t, []string{"backend-a"}, targetNames(result[0]))
+		// The policy in the map is left as is, for the other routes.
+		require.Len(t, quotaBackendPolicies["default/backend-a"][0].Spec.TargetRefs, 3)
 	})
+
+	t.Run("no matching policies returns empty", func(t *testing.T) {
+		require.Empty(t, policiesForRule(ruleOf("backend-c"), map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {policyA},
+		}))
+	})
+}
+
+func TestRouteModelInfoForRule(t *testing.T) {
+	require.Nil(t, routeModelInfoForRule(&aiGatewayRouteRule{namespace: "default", rule: &aigv1b1.AIGatewayRouteRule{
+		BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}},
+	}}))
+
+	info := routeModelInfoForRule(&aiGatewayRouteRule{namespace: "default", rule: &aigv1b1.AIGatewayRouteRule{
+		BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+			{Name: "backend-a", ModelNameOverride: "m1"},
+			{Name: "backend-a", ModelNameOverride: "m2"},
+			{Name: "backend-a", ModelNameOverride: "m1"},
+			{Name: "backend-b"},
+			{Name: "backend-c", Namespace: ptr.To(gwapiv1.Namespace("other")), ModelNameOverride: "m3"},
+		},
+	}})
+	require.Equal(t, map[string][]string{
+		"default/backend-a": {"m1", "m2"},
+		"other/backend-c":   {"m3"},
+	}, info.backendModels)
 }
 
 func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
@@ -2360,7 +2217,7 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name:     "test-route",
+							Name:     "httproute/default/gpt-4/rule/0/match/0/*",
 							Metadata: aiGatewayRouteMetadata(t),
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
@@ -2388,7 +2245,7 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name: "non-aigw-route",
+							Name: "httproute/default/gpt-4/rule/0/match/0/*",
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
 									ClusterSpecifier: &routev3.RouteAction_Cluster{
@@ -2437,7 +2294,7 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name:     "no-quota-route",
+							Name:     "httproute/default/nonexistent/rule/0/match/0/*",
 							Metadata: aiGatewayRouteMetadata(t),
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
@@ -2464,7 +2321,7 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name:     "route-1",
+							Name:     "httproute/default/gpt-4/rule/0/match/0/*",
 							Metadata: aiGatewayRouteMetadata(t),
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
@@ -2479,7 +2336,7 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name:     "route-2",
+							Name:     "httproute/default/gpt-4/rule/0/match/1/*",
 							Metadata: aiGatewayRouteMetadata(t),
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
@@ -2570,8 +2427,8 @@ func TestPatchRoutesWithQuotaRateLimits_MarshalErrorContinues(t *testing.T) {
 	routeConfig := &routev3.RouteConfiguration{
 		VirtualHosts: []*routev3.VirtualHost{{
 			Routes: []*routev3.Route{
-				route("bad-route", "httproute/default/gpt-4/rule/0"),
-				route("ok-route", "httproute/default/gpt-4/rule/1"),
+				route("httproute/default/gpt-4/rule/0/match/0/*", "httproute/default/gpt-4/rule/0"),
+				route("httproute/default/gpt-4/rule/1/match/0/*", "httproute/default/gpt-4/rule/1"),
 			},
 		}},
 	}
@@ -2681,7 +2538,7 @@ func TestMaybeInjectQuotaRateLimiting(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name:     "test-route",
+							Name:     "httproute/default/gpt-4/rule/0/match/0/*",
 							Metadata: aiGatewayRouteMetadata(t),
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
@@ -2750,7 +2607,7 @@ func TestMaybeInjectQuotaRateLimiting(t *testing.T) {
 				{
 					Routes: []*routev3.Route{
 						{
-							Name: "no-quota-route",
+							Name: "httproute/other/otherroute/rule/0/match/0/*",
 							Action: &routev3.Route_Route{
 								Route: &routev3.RouteAction{
 									ClusterSpecifier: &routev3.RouteAction_Cluster{
@@ -3155,34 +3012,112 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 	})
 }
 
-func TestLogQuotaNotEnforcedOnMergedClusters(t *testing.T) {
-	const merged = "backend/default/backend-a/0"
-	route := &aigv1b1.AIGatewayRoute{
+// TestMaybeInjectQuotaRateLimiting_MergedClusters covers routes that send to clusters merged by Envoy
+// Gateway MergeBackends: quota is resolved from the route, and only per-rule clusters are wrapped in
+// host_allowlist.
+func TestMaybeInjectQuotaRateLimiting_MergedClusters(t *testing.T) {
+	const (
+		mergedA    = "backend/default/backend-a/0"
+		mergedC    = "backend/default/backend-c/0/http"
+		perRule1   = "httproute/default/gpt-4/rule/1"
+		rcName     = "test-route-config"
+		routeRule0 = "httproute/default/gpt-4/rule/0/match/0/*"
+		routeRule1 = "httproute/default/gpt-4/rule/1/match/0/*"
+		routeRule2 = "httproute/default/gpt-4/rule/2/match/0/*"
+	)
+	aigwRoute := &aigv1b1.AIGatewayRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "gpt-4", Namespace: "default"},
 		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
-			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}}},
-			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-b"}}},
+			// A single backendRef with a quota, merged.
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a", ModelNameOverride: "m-a"}}},
+			// A failover rule, kept out of merging by the controller.
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "backend-a", ModelNameOverride: "m-a"},
+				{Name: "backend-b", ModelNameOverride: "m-b"},
+			}},
+			// No quota, merged.
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-c"}}},
 		}},
 	}
-	s := newTestServerWithRoute(t, route)
-	var buf bytes.Buffer
-	s.log = logr.FromSlogHandler(slog.NewTextHandler(&buf, nil))
-	quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{"default/backend-a": {{}}}
+	// The policy also targets backend-x, which no rule references.
+	qp := aigv1a1.QuotaPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "qp", Namespace: "default", UID: "uid-qp"},
+		Spec: aigv1a1.QuotaPolicySpec{
+			TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{Name: "backend-a"}, {Name: "backend-x"}},
+			PerModelQuotas: []aigv1a1.PerModelQuota{{
+				ModelName: ptr.To("m-a"),
+				Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+			}},
+		},
+	}
+	s := newTestServerWithRoute(t, aigwRoute, qp)
 
-	s.logQuotaNotEnforcedOnMergedClusters(t.Context(), routeConfigOf(
-		// Rule 0 targets a quota backend on a merged cluster through two Envoy routes, logged once.
-		aiRoute("httproute/default/gpt-4/rule/0/match/0/*", merged),
-		aiRoute("httproute/default/gpt-4/rule/0/match/1/*", merged),
-		// Rule 1 references no quota backend.
-		aiRoute("httproute/default/gpt-4/rule/1/match/0/*", "backend/default/backend-b/0"),
-		// A per-rule cluster is where quota is enforced.
-		aiRoute("httproute/default/gpt-4/rule/0/match/2/*", "httproute/default/gpt-4/rule/0"),
-		// A route AI Gateway does not own.
-		withClusters(&routev3.Route{Name: "httproute/default/plain/rule/0/match/0/*"}, merged),
-	), quotaBackendPolicies)
+	clusters := []*clusterv3.Cluster{
+		testCluster(mergedA),
+		{Name: perRule1, LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+			lbEndpointGroup(perRule1, 0), lbEndpointGroup(perRule1, 1),
+		}}},
+		testCluster(mergedC),
+	}
+	routeConfigs := routeConfigOf(
+		aiRoute(routeRule0, mergedA),
+		aiRoute(routeRule1, perRule1),
+		aiRoute(routeRule2, mergedC),
+		// A route AI Gateway does not own, sharing the merged cluster.
+		withClusters(&routev3.Route{Name: "httproute/default/plain/rule/0/match/0/*"}, mergedA),
+	)
+	routeConfigs[0].Name = rcName
+	hcm := &httpconnectionmanagerv3.HttpConnectionManager{
+		RouteSpecifier: &httpconnectionmanagerv3.HttpConnectionManager_Rds{
+			Rds: &httpconnectionmanagerv3.Rds{RouteConfigName: rcName},
+		},
+		HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: wellknown.Router}},
+	}
+	ln := &listenerv3.Listener{Name: "listener", FilterChains: []*listenerv3.FilterChain{{
+		Filters: []*listenerv3.Filter{{
+			Name:       wellknown.HTTPConnectionManager,
+			ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
+		}},
+	}}}
 
-	require.Equal(t, 1, strings.Count(buf.String(), "QuotaPolicy not supported"), buf.String())
-	require.Contains(t, buf.String(), "route=default/gpt-4 rule=0")
-	require.Contains(t, buf.String(), "default/backend-a")
-	require.Contains(t, buf.String(), merged)
+	clusters, err := s.maybeInjectQuotaRateLimiting(t.Context(), clusters, []*listenerv3.Listener{ln}, routeConfigs)
+	require.NoError(t, err)
+
+	// requestTimeBackends returns the backend descriptor values of the request-time rate limits of the route.
+	requestTimeBackends := func(t *testing.T, route *routev3.Route) []string {
+		t.Helper()
+		require.Contains(t, route.TypedPerFilterConfig, quotaRateLimitFilterName)
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		var backends []string
+		for _, rl := range perRoute.RateLimits {
+			if !rl.ApplyOnStreamDone {
+				backends = append(backends, rl.Actions[0].GetGenericKey().GetDescriptorValue())
+			}
+		}
+		return backends
+	}
+	routes := routeConfigs[0].VirtualHosts[0].Routes
+	// The route on the merged cluster is limited, and only for the backend its rule references.
+	require.Equal(t, []string{"default/backend-a"}, requestTimeBackends(t, routes[0]))
+	require.Equal(t, []string{"default/backend-a"}, requestTimeBackends(t, routes[1]))
+	require.NotContains(t, routes[2].TypedPerFilterConfig, quotaRateLimitFilterName)
+	require.NotContains(t, routes[3].TypedPerFilterConfig, quotaRateLimitFilterName)
+
+	updatedHCM, _, err := findHCM(ln.FilterChains[0])
+	require.NoError(t, err)
+	require.Equal(t, quotaRateLimitFilterName, updatedHCM.HttpFilters[0].Name)
+
+	// Only the per-rule cluster is wrapped in host_allowlist. The endpoints of the merged clusters are shared
+	// across routes, so they are left as they are.
+	byName := make(map[string]*clusterv3.Cluster)
+	for _, c := range clusters {
+		byName[c.Name] = c
+	}
+	require.Contains(t, byName, quotaRateLimitClusterName)
+	require.True(t, clusterWrappedInHostAllowlist(byName[perRule1]))
+	for _, name := range []string{mergedA, mergedC} {
+		require.False(t, clusterWrappedInHostAllowlist(byName[name]), name)
+		require.Nil(t, byName[name].LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata, name)
+	}
 }

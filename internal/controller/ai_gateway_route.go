@@ -344,7 +344,7 @@ func (c *AIGatewayRouteController) deleteUnusedBackendPriorityHTTPRouteFilters(c
 }
 
 // backendFallbackChangedPredicate passes the Envoy Gateway Backend events that can change whether
-// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a filter: a Backend created or deleted, or its
+// keepRuleOutOfMergeBackends attaches a filter: a Backend created or deleted, or its
 // spec.fallback changed.
 func backendFallbackChangedPredicate() predicate.Predicate {
 	return predicate.Funcs{
@@ -363,7 +363,8 @@ func isFallbackBackendObject(obj client.Object) bool {
 }
 
 // backendToAIGatewayRoutes maps an Envoy Gateway Backend to the AIGatewayRoutes that reference it through
-// an AIServiceBackend and have a rule with more than one backendRef, the only ones in which it can repeat.
+// an AIServiceBackend and have a rule with more than one backendRef, the only ones that can be kept out of
+// MergeBackends.
 func (c *AIGatewayRouteController) backendToAIGatewayRoutes(ctx context.Context, obj client.Object) []reconcile.Request {
 	var aiServiceBackends aigv1b1.AIServiceBackendList
 	if err := c.client.List(ctx, &aiServiceBackends, client.MatchingFields{
@@ -415,53 +416,24 @@ func hasRuleWithSeveralBackendRefs(route *aigv1b1.AIGatewayRoute) bool {
 	return false
 }
 
-// keepRuleOutOfMergeBackendsIfBackendRepeats attaches a backendPriority filter to every Envoy Gateway
-// Backend backendRef of a rule in which two backendRefs reference the same Backend and port, unless one is
-// already attached. Envoy Gateway keeps such a rule out of MergeBackends.
+// keepRuleOutOfMergeBackends attaches a priority 0 backendPriority filter to every Envoy Gateway Backend
+// backendRef without a filter, so that Envoy Gateway keeps the rule out of MergeBackends and gives it one
+// cluster, as without MergeBackends. This is done for a rule with two or more Backend backendRefs when:
 //
-// Only Backend refs are considered, since an AIServiceBackend can only reference a Backend. Other refs,
-// such as InferencePools, are extension backends that Envoy Gateway never merges, and the priority index
-// (aiGatewayRouteToBackendPriorityIndexFunc) does not count them, so a filter attached for them would be
-// garbage collected while the HTTPRoute still references it.
+//   - two reference the same Backend and port: they would share one merged cluster, and the upstream
+//     external processor could not tell which one was picked.
+//   - one references an AIServiceBackend targeted by a QuotaPolicy: quota failover relies on the
+//     host_allowlist policy, which only picks another host of the same cluster.
 //
-// Under MergeBackends, both backendRefs would share one cluster, and Envoy Gateway would route to it
-// through two weighted cluster entries with the same cluster name. Nothing in the request would then
-// tell the upstream external processor which of the two was picked, and they can carry different
-// settings, for example a different modelNameOverride or a different BackendSecurityPolicy. Kept out
-// of merging, the rule gets one cluster in which each backendRef has its own endpoints, as without
-// MergeBackends.
+// Only Backend refs get the filter: other refs, such as InferencePools, are never merged, and the priority
+// index (aiGatewayRouteToBackendPriorityIndexFunc) does not count them.
 //
-// Priority 0 does not change the locality priority, which defaults to 0, but it overrides the lower
-// priority that Envoy Gateway gives a Backend with spec.fallback. So no filter is attached to a rule that
-// references a fallback Backend: Envoy Gateway already keeps the whole rule out of merging, and the
-// filter would make the fallback Backend take traffic alongside the others. With that, the filter does not
-// change how traffic is routed when MergeBackends is off. The controller watches Backends, so this is
-// redone when a Backend is created or deleted or its spec.fallback changes (see backendToAIGatewayRoutes).
-func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ctx context.Context, backendRefs []gwapiv1.HTTPBackendRef, routeNamespace string) error {
-	type backendKey struct {
-		kind, namespace, name string
-		port                  gwapiv1.PortNumber
-	}
-	seen := make(map[backendKey]struct{}, len(backendRefs))
-	repeats := false
-	for i := range backendRefs {
-		ref := &backendRefs[i].BackendObjectReference
-		if !isEnvoyGatewayBackendRef(ref) {
-			continue
-		}
-		key := backendKey{
-			kind:      string(ptr.Deref(ref.Kind, "Service")),
-			namespace: string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(routeNamespace))),
-			name:      string(ref.Name),
-			port:      ptr.Deref(ref.Port, 0),
-		}
-		if _, ok := seen[key]; ok {
-			repeats = true
-			break
-		}
-		seen[key] = struct{}{}
-	}
-	if !repeats {
+// No filter is attached to a rule that references a fallback Backend: Envoy Gateway already keeps it out of
+// merging, and priority 0 would override the fallback's lower priority. So the filter does not change
+// routing when MergeBackends is off. Changes to Backends (backendToAIGatewayRoutes) and QuotaPolicies
+// re-run this.
+func (c *AIGatewayRouteController) keepRuleOutOfMergeBackends(ctx context.Context, backendRefs []gwapiv1.HTTPBackendRef, routeNamespace string, hasQuotaBackend bool) error {
+	if !ruleNeedsOwnCluster(backendRefs, routeNamespace, hasQuotaBackend) {
 		return nil
 	}
 	for i := range backendRefs {
@@ -479,6 +451,33 @@ func (c *AIGatewayRouteController) keepRuleOutOfMergeBackendsIfBackendRepeats(ct
 		}
 	}
 	return nil
+}
+
+// ruleNeedsOwnCluster reports whether a rule with the backendRefs has to keep its own cluster under Envoy
+// Gateway MergeBackends.
+func ruleNeedsOwnCluster(backendRefs []gwapiv1.HTTPBackendRef, routeNamespace string, hasQuotaBackend bool) bool {
+	type backendKey struct {
+		kind, namespace, name string
+		port                  gwapiv1.PortNumber
+	}
+	seen := make(map[backendKey]struct{}, len(backendRefs))
+	for i := range backendRefs {
+		ref := &backendRefs[i].BackendObjectReference
+		if !isEnvoyGatewayBackendRef(ref) {
+			continue
+		}
+		key := backendKey{
+			kind:      string(ptr.Deref(ref.Kind, "Service")),
+			namespace: string(ptr.Deref(ref.Namespace, gwapiv1.Namespace(routeNamespace))),
+			name:      string(ref.Name),
+			port:      ptr.Deref(ref.Port, 0),
+		}
+		if _, ok := seen[key]; ok {
+			return true
+		}
+		seen[key] = struct{}{}
+	}
+	return hasQuotaBackend && len(seen) > 1
 }
 
 // isEnvoyGatewayBackendRef reports whether ref references an Envoy Gateway Backend.
@@ -670,11 +669,16 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 			Name:  gwapiv1.ObjectName(getHostRewriteFilterName(aiGatewayRoute.Name)),
 		},
 	}}
+	quotaBackends, quotaErr := c.quotaTargetedBackends(ctx, aiGatewayRoute)
+	if quotaErr != nil {
+		return quotaErr
+	}
 	rules := make([]gwapiv1.HTTPRouteRule, 0, len(aiGatewayRoute.Spec.Rules)+1) // +1 for the default rule.
 	var errs []error
 	for i := range aiGatewayRoute.Spec.Rules {
 		rule := &aiGatewayRoute.Spec.Rules[i]
 		var backendRefs []gwapiv1.HTTPBackendRef
+		hasQuotaBackend := false
 		for j := range rule.BackendRefs {
 			br := &rule.BackendRefs[j]
 			backendNamespace := br.GetNamespace(aiGatewayRoute.Namespace)
@@ -749,9 +753,12 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 					httpBackendRef.Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(int32(p))}
 				}
 				backendRefs = append(backendRefs, httpBackendRef)
+				if _, ok := quotaBackends[NamespacedNameKey(backendNamespace, br.Name)]; ok {
+					hasQuotaBackend = true
+				}
 			}
 		}
-		if err := c.keepRuleOutOfMergeBackendsIfBackendRepeats(ctx, backendRefs, aiGatewayRoute.Namespace); err != nil {
+		if err := c.keepRuleOutOfMergeBackends(ctx, backendRefs, aiGatewayRoute.Namespace, hasQuotaBackend); err != nil {
 			errs = append(errs, err)
 		}
 		var matches []gwapiv1.HTTPRouteMatch
@@ -935,6 +942,22 @@ func (c *AIGatewayRouteController) computeQuotaPolicyHash(ctx context.Context, r
 		return "", fmt.Errorf("failed to compute QuotaPolicy hash for route %s/%s: %w", route.Namespace, route.Name, err)
 	}
 	return hash, nil
+}
+
+// quotaTargetedBackends returns the "namespace/name" keys of the AIServiceBackends referenced by the route
+// that an effective QuotaPolicy targets.
+func (c *AIGatewayRouteController) quotaTargetedBackends(ctx context.Context, route *aigv1b1.AIGatewayRoute) (map[string]struct{}, error) {
+	policies, err := c.fetchEffectiveQuotaPoliciesForRoute(ctx, route)
+	if err != nil {
+		return nil, fmt.Errorf("failed to fetch effective QuotaPolicies for route %s/%s: %w", route.Namespace, route.Name, err)
+	}
+	backends := make(map[string]struct{})
+	for _, policy := range policies {
+		for _, target := range policy.Spec.TargetRefs {
+			backends[NamespacedNameKey(TargetNamespace(target, policy.Namespace), string(target.Name))] = struct{}{}
+		}
+	}
+	return backends, nil
 }
 
 // fetchEffectiveQuotaPoliciesForRoute returns the non-deleting QuotaPolicies
