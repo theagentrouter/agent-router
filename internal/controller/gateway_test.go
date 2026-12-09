@@ -5204,3 +5204,58 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 		require.Equal(t, []string{"gone"}, deletedPods(kube))
 	})
 }
+
+func TestGatewayController_reconcileFilterConfigSecret_SecretReadsDoNotGrowWithBackendRefs(t *testing.T) {
+	const (
+		ns        = "ns"
+		numRoutes = 20
+	)
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	kube := fake2.NewClientset()
+	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: ns},
+		Spec: aigv1b1.AIServiceBackendSpec{
+			BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend", Namespace: ptr.To[gwapiv1.Namespace](ns)},
+		},
+	}))
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.BackendSecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bsp", Namespace: ns},
+		Spec: aigv1b1.BackendSecurityPolicySpec{
+			Type:   aigv1b1.BackendSecurityPolicyTypeAPIKey,
+			APIKey: &aigv1b1.BackendSecurityPolicyAPIKey{SecretRef: &gwapiv1.SecretObjectReference{Name: "api-key"}},
+			TargetRefs: []gwapiv1a2.LocalPolicyTargetReference{{
+				Kind: "AIServiceBackend", Group: "aigateway.envoyproxy.io", Name: "backend",
+			}},
+		},
+	}))
+	_, err := kube.CoreV1().Secrets(ns).Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "api-key", Namespace: ns},
+		Data:       map[string][]byte{"apiKey": []byte("dummy")},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	var gets int
+	kube.PrependReactor("get", "secrets", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.(k8stesting.GetAction).GetName() == "api-key" {
+			gets++
+		}
+		return false, nil, nil
+	})
+
+	routes := make([]aigv1b1.AIGatewayRoute, numRoutes)
+	for i := range routes {
+		routes[i] = aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("route-%d", i), Namespace: ns},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Rules: []aigv1b1.AIGatewayRouteRule{{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend"}}}},
+			},
+		}
+	}
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", ns, "some-namespace", routes, nil, "foouuid", nil, nil)
+	require.NoError(t, err)
+	require.True(t, effective)
+	require.Equal(t, 1, gets, "the Secret must be read once per reconcile, not once per backendRef")
+}
