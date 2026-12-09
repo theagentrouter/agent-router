@@ -44,6 +44,9 @@ type sseEventParser struct {
 	r       io.Reader
 	readBuf [4096]byte
 	buf     []byte
+	// prevReadEndedWithCR is set when the last read ended with a CR, which was normalized to a LF.
+	// A LF at the start of the next read completes that CRLF and must not add another line break.
+	prevReadEndedWithCR bool
 }
 
 func newSSEEventParser(r io.Reader, backend filterapi.MCPBackendName) sseEventParser {
@@ -86,8 +89,12 @@ func (s *sseEventParser) next() (*sseEvent, error) {
 		// Read a new chunk
 		n, err := s.r.Read(s.readBuf[:])
 		if n > 0 {
-			normalized := normalizeNewlines(s.readBuf[:n])
-			s.buf = append(s.buf, normalized...)
+			chunk := s.readBuf[:n]
+			if s.prevReadEndedWithCR && chunk[0] == '\n' {
+				chunk = chunk[1:]
+			}
+			s.prevReadEndedWithCR = s.readBuf[n-1] == '\r'
+			s.buf = append(s.buf, normalizeNewlines(chunk)...)
 			continue
 		}
 

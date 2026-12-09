@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http/httptest"
 	"testing"
+	"testing/iotest"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/stretchr/testify/require"
@@ -292,6 +293,40 @@ func TestSSEEventParser_PartialReads(t *testing.T) {
 			require.Equal(t, "message", ev.event)
 			require.Equal(t, "99", ev.id)
 			require.Len(t, ev.messages, 1)
+		})
+	}
+}
+
+func TestSSEEventParser_LineEndingsSplitAcrossReads(t *testing.T) {
+	encoded := mustEncode(t, &jsonrpc.Request{Method: "stream"})
+	withLF := bytes.Join([][]byte{
+		[]byte("event: message\nid: 1\ndata: "), encoded, []byte("\n\n"),
+		[]byte("event: message\nid: 2\ndata: "), encoded, []byte("\n\n"),
+	}, nil)
+
+	tests := []struct {
+		name string
+		sep  []byte
+	}{
+		{"CRLF", sseCRLF},
+		{"CR", sseCR},
+		{"LF", sseLF},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := bytes.ReplaceAll(withLF, sseLF, tt.sep)
+			// Reading one byte at a time splits every CRLF across two reads.
+			p := newSSEEventParser(iotest.OneByteReader(bytes.NewReader(raw)), "mybackend")
+			for _, wantID := range []string{"1", "2"} {
+				ev, err := p.next()
+				require.NoError(t, err)
+				require.Equal(t, "message", ev.event)
+				require.Equal(t, wantID, ev.id)
+				require.Len(t, ev.messages, 1)
+			}
+			_, err := p.next()
+			require.ErrorIs(t, err, io.EOF)
 		})
 	}
 }
