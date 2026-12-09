@@ -466,8 +466,10 @@ are refused too. Unknown fields pass, as noted above.
   `BackendSecurityPolicy` therefore connects without credentials.
 - **Upstream handshake.** The proxy builds the upstream handshake itself: path and query come from the authorized
   model and the backend's schema, never copied from the client. So a client can't smuggle a second `model`, a
-  `call_id` or an `intent` past the checks. It passes through only what the protocol needs, such as the negotiated
-  subprotocol and beta opt-ins.
+  `call_id` or an `intent` past the checks. It passes through only what the protocol needs to the provider, such as the
+  negotiated subprotocol and beta opt-ins. The request to the loopback listener must also carry whatever the route's
+  rules match on (routing headers that aren't credentials, or an internal rule-selection context), so that the same
+  rule is selected as for HTTP; that context is removed before the request reaches the provider.
 - **Identity lifetime.** Authentication happens once, at the handshake, and holds for the session, which
   `maxSessionDuration` bounds. Token expiry, revocation and policy changes take effect on the next connection. Closing
   sessions when the client's token expires is possible later work.
