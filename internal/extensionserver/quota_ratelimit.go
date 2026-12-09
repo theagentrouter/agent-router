@@ -390,6 +390,19 @@ func (r *aiGatewayRouteRule) backendKey(br *aigv1b1.AIGatewayRouteRuleBackendRef
 	return controller.NamespacedNameKey(br.GetNamespace(r.namespace), br.Name)
 }
 
+// aiServiceBackendKeys returns the backendKey of every backendRef of the rule that references an
+// AIServiceBackend. InferencePool references are skipped: QuotaPolicy only targets AIServiceBackends, and
+// an InferencePool can have the same name as one.
+func (r *aiGatewayRouteRule) aiServiceBackendKeys() []string {
+	keys := make([]string, 0, len(r.rule.BackendRefs))
+	for i := range r.rule.BackendRefs {
+		if br := &r.rule.BackendRefs[i]; !br.IsInferencePool() {
+			keys = append(keys, r.backendKey(br))
+		}
+	}
+	return keys
+}
+
 // resolveRouteRule fetches the AIGatewayRoute rule that an Envoy route was generated from.
 func (s *Server) resolveRouteRule(ctx context.Context, route *routev3.Route) *aiGatewayRouteRule {
 	key, ruleIndex, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
@@ -430,8 +443,8 @@ func (s *Server) getAIGatewayRouteRule(ctx context.Context, key client.ObjectKey
 
 // ruleHasQuotaBackend reports whether any AIServiceBackend referenced by the rule has a QuotaPolicy.
 func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) bool {
-	for i := range r.rule.BackendRefs {
-		if _, ok := quotaBackendPolicies[r.backendKey(&r.rule.BackendRefs[i])]; ok {
+	for _, key := range r.aiServiceBackendKeys() {
+		if _, ok := quotaBackendPolicies[key]; ok {
 			return true
 		}
 	}
@@ -528,14 +541,15 @@ func backendRefHasQuotaForModel(backendRef *aigv1b1.AIGatewayRouteRuleBackendRef
 // policiesForRule returns the deduplicated QuotaPolicies that target the AIServiceBackends referenced by
 // the rule, each keeping only the targetRefs that the rule references.
 func policiesForRule(r *aiGatewayRouteRule, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) []aigv1a1.QuotaPolicy {
-	referenced := make(map[string]struct{}, len(r.rule.BackendRefs))
-	for i := range r.rule.BackendRefs {
-		referenced[r.backendKey(&r.rule.BackendRefs[i])] = struct{}{}
+	keys := r.aiServiceBackendKeys()
+	referenced := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		referenced[key] = struct{}{}
 	}
 	seen := make(map[string]struct{})
 	var result []aigv1a1.QuotaPolicy
-	for i := range r.rule.BackendRefs {
-		policies := quotaBackendPolicies[r.backendKey(&r.rule.BackendRefs[i])]
+	for _, key := range keys {
+		policies := quotaBackendPolicies[key]
 		for j := range policies {
 			uid := string(policies[j].UID)
 			if _, dup := seen[uid]; dup {

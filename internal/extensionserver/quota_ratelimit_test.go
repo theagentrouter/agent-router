@@ -2079,6 +2079,14 @@ func TestRuleHasQuotaBackend(t *testing.T) {
 	require.True(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"other/backend-b": {{}}}))
 	require.False(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"default/backend-b": {{}}}))
 	require.False(t, ruleHasQuotaBackend(rule, map[string][]aigv1a1.QuotaPolicy{"default/backend-x": {{}}}))
+
+	// An InferencePool with the name of an AIServiceBackend that has a QuotaPolicy is not that backend.
+	pool := &aiGatewayRouteRule{namespace: "default", rule: &aigv1b1.AIGatewayRouteRule{
+		BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+			{Name: "backend-a", Group: ptr.To("inference.networking.k8s.io"), Kind: ptr.To("InferencePool")},
+		},
+	}}
+	require.False(t, ruleHasQuotaBackend(pool, map[string][]aigv1a1.QuotaPolicy{"default/backend-a": {{}}}))
 }
 
 func TestPoliciesForRule(t *testing.T) {
@@ -2150,6 +2158,17 @@ func TestPoliciesForRule(t *testing.T) {
 
 	t.Run("no matching policies returns empty", func(t *testing.T) {
 		require.Empty(t, policiesForRule(ruleOf("backend-c"), map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {policyA},
+		}))
+	})
+
+	t.Run("an InferencePool with the name of a targeted backend gets no policy", func(t *testing.T) {
+		rule := &aiGatewayRouteRule{namespace: "default", rule: &aigv1b1.AIGatewayRouteRule{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "backend-a", Group: ptr.To("inference.networking.k8s.io"), Kind: ptr.To("InferencePool")},
+			},
+		}}
+		require.Empty(t, policiesForRule(rule, map[string][]aigv1a1.QuotaPolicy{
 			"default/backend-a": {policyA},
 		}))
 	})
