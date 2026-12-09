@@ -320,7 +320,7 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 		}, streamDoneKeys)
 	})
 
-	t.Run("dynamic and static models share one stream-done entry", func(t *testing.T) {
+	t.Run("dynamic and static models get separate stream-done entries", func(t *testing.T) {
 		dynamicPolicy := newTestQuotaPolicyWithMetadata(
 			"dynamic-policy",
 			"dynamic-policy",
@@ -351,16 +351,40 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 
 		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
-		// Each model gets a request-time descriptor. The shared stream-done
-		// action uses the dynamic override; static-model requests have no such
-		// metadata and therefore use their static RLS baseline.
-		require.Len(t, perRoute.RateLimits, 3)
+		require.Len(t, perRoute.RateLimits, 4)
 		require.Equal(t, "dynamic-model", perRoute.RateLimits[0].Actions[1].GetGenericKey().DescriptorValue)
 		require.Equal(t, "static-model", perRoute.RateLimits[1].Actions[1].GetGenericKey().DescriptorValue)
 		require.True(t, perRoute.RateLimits[2].ApplyOnStreamDone)
 		override := perRoute.RateLimits[2].Limit.GetDynamicMetadata()
 		require.NotNil(t, override)
 		require.Equal(t, "total_limit", override.MetadataKey.Path[0].GetKey())
+		require.True(t, perRoute.RateLimits[3].ApplyOnStreamDone)
+		require.Nil(t, perRoute.RateLimits[3].Limit)
+	})
+
+	t.Run("stream-done actions are scoped to their own model override", func(t *testing.T) {
+		policies := []aigv1a1.QuotaPolicy{
+			newTestQuotaPolicyWithMetadata("policy-a", "policy-a", "model-a", "envoy.filters.http.ext_authz", "limit_a", 1000),
+			newTestQuotaPolicyWithMetadata("policy-b", "policy-b", "model-b", "envoy.filters.http.ext_authz", "limit_b", 500),
+		}
+		route := &routev3.Route{Name: "test-route"}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, policies, nil))
+
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+
+		limitByModelMarker := make(map[string]string)
+		for _, rateLimit := range perRoute.RateLimits {
+			if !rateLimit.ApplyOnStreamDone {
+				continue
+			}
+			marker := rateLimit.Actions[1].GetMetadata().MetadataKey.Path[0].GetKey()
+			limitByModelMarker[marker] = rateLimit.Limit.GetDynamicMetadata().MetadataKey.Path[0].GetKey()
+		}
+		require.Equal(t, map[string]string{
+			internalapi.QuotaModelMarkerKey("model-a"): "limit_a",
+			internalapi.QuotaModelMarkerKey("model-b"): "limit_b",
+		}, limitByModelMarker)
 	})
 
 	t.Run("promotes static stream-done actions to dynamic overrides", func(t *testing.T) {

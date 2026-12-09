@@ -53,6 +53,7 @@ const (
 	// policy matches against the rate limit service's model_name_override descriptor in the
 	// passedBackends candidate list for quota-aware routing.
 	InternalMetadataModelNameOverrideKey = "model_name_override"
+	QuotaModelMarkerKeyPrefix            = "quota_model_"
 	// UpstreamHostHeader carries the upstream host resolved at config time from the upstream ext_proc
 	// filter to backend auth handlers. The AWS handler derives its SigV4 signing region from this host,
 	// so there is no separate region header.
@@ -597,3 +598,7 @@ type ResponseModel = string
 // Aliased from aigv1b1.AIGatewayFilterMetadataNamespace to avoid making ExtProc directly depend
 // on the control plane API which is not a concern of ExtProc.
 const AIGatewayFilterMetadataNamespace = aigv1b1.AIGatewayFilterMetadataNamespace
+
+func QuotaModelMarkerKey(model string) string {
+	return QuotaModelMarkerKeyPrefix + model
+}

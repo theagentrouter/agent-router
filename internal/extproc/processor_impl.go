@@ -1075,6 +1075,9 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 	}
 
 	metadata["model_name_override"] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: actualModel}}
+	if actualModel != "" {
+		metadata[internalapi.QuotaModelMarkerKey(actualModel)] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: actualModel}}
+	}
 
 	if backendName != "" {
 		// backend_name itself is emitted by buildBackendDynamicMetadata in the request
