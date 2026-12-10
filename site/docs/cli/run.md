@@ -365,6 +365,9 @@ focused on retrieval and semantic analysis.
   - `OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT`: Capture message content
     when `gen_ai` is selected (default: `false`). The GenAI conventions treat
     content as opt-in, unlike OpenInference.
+  - `OTEL_INSTRUMENTATION_GENAI_CAPTURE_REASONING`: Also capture the text of
+    reasoning parts (default: `false`). Has no effect unless message content
+    capture is enabled.
   - This also selects the vocabulary for MCP spans: the default keeps the
     gateway-specific `mcp.*` attributes, `gen_ai` opts into the OpenTelemetry MCP
     conventions.

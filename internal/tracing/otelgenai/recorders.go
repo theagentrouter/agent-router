@@ -92,7 +92,7 @@ func (r *recorder[ReqT, RespT, ChunkT]) RecordRequest(span trace.Span, req *ReqT
 	}
 	if r.config.CaptureMessageContent {
 		if r.inputMessages != nil {
-			attrs = append(attrs, messagesAttr(InputMessages, r.inputMessages(req))...)
+			attrs = append(attrs, messagesAttr(InputMessages, r.config.withoutReasoning(r.inputMessages(req)))...)
 		}
 		if r.systemInstructions != nil {
 			attrs = append(attrs, partsAttr(SystemInstructions, r.systemInstructions(req))...)
@@ -111,7 +111,7 @@ func (r *recorder[ReqT, RespT, ChunkT]) RecordResponse(span trace.Span, resp *Re
 		attrs = r.responseAttrs(resp)
 	}
 	if r.config.CaptureMessageContent && r.outputMessages != nil {
-		attrs = append(attrs, messagesAttr(OutputMessages, r.outputMessages(resp))...)
+		attrs = append(attrs, messagesAttr(OutputMessages, r.config.withoutReasoning(r.outputMessages(resp)))...)
 	}
 	if len(attrs) > 0 {
 		span.SetAttributes(attrs...)
@@ -137,7 +137,7 @@ func (r *recorder[ReqT, RespT, ChunkT]) RecordResponseChunks(span trace.Span, ch
 		attrs = r.chunkAttrs(chunks)
 	}
 	if r.config.CaptureMessageContent && r.chunkMessages != nil {
-		attrs = append(attrs, messagesAttr(OutputMessages, r.chunkMessages(chunks))...)
+		attrs = append(attrs, messagesAttr(OutputMessages, r.config.withoutReasoning(r.chunkMessages(chunks)))...)
 	}
 	if len(attrs) > 0 {
 		span.SetAttributes(attrs...)

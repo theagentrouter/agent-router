@@ -163,6 +163,12 @@ extProc:
 Token counts and sampling parameters are recorded either way, since the
 conventions treat those as metadata rather than content.
 
+Reasoning parts (Anthropic thinking blocks, `reasoning_content` and Responses
+API reasoning items) are recorded by type only unless
+`OTEL_INSTRUMENTATION_GENAI_CAPTURE_REASONING` is also set to `true`, in which
+case they carry the reasoning text as `{"type":"reasoning","content":"..."}`.
+Redacted or encrypted reasoning is always recorded by type only.
+
 Message content is currently mapped for chat completions and Anthropic
 messages. Other endpoints record operation, model, usage and sampling
 parameters. Several — image generation, speech, transcription, translation and

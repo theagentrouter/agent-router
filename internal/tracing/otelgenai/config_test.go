@@ -19,6 +19,34 @@ import (
 func TestNewConfig_defaultsToNoContent(t *testing.T) {
 	require.False(t, NewConfig().CaptureMessageContent)
 	require.False(t, NewConfig().CapturesMessages())
+	require.False(t, NewConfig().CaptureReasoning)
+}
+
+func TestNewConfigFromEnv_captureReasoning(t *testing.T) {
+	tests := []struct {
+		name     string
+		set      bool
+		value    string
+		expected bool
+	}{
+		{name: "unset does not capture", set: false, expected: false},
+		{name: "true captures", set: true, value: "true", expected: true},
+		{name: "false does not capture", set: true, value: "false", expected: false},
+		{name: "typo does not capture", set: true, value: "yes", expected: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			internaltesting.ClearTestEnv(t)
+			if tc.set {
+				t.Setenv(EnvCaptureReasoning, tc.value)
+			}
+			cfg := NewConfigFromEnv()
+			require.Equal(t, tc.expected, cfg.CaptureReasoning)
+			// The reasoning switch must not enable content capture on its own.
+			require.False(t, cfg.CaptureMessageContent)
+		})
+	}
 }
 
 func TestNewConfigFromEnv(t *testing.T) {

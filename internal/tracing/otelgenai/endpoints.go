@@ -105,6 +105,8 @@ func chatCompletionChunkAttrs(chunks []*openai.ChatCompletionResponseChunk) []at
 func chatCompletionChunkMessages(chunks []*openai.ChatCompletionResponseChunk) []message {
 	type accumulator struct {
 		role         string
+		reasoning    string
+		redacted     []messagePart
 		text         string
 		finishReason string
 		toolCalls    map[int64]*messagePart
@@ -134,6 +136,10 @@ func chatCompletionChunkMessages(chunks []*openai.ChatCompletionResponseChunk) [
 			if choice.Delta.Role != "" {
 				acc.role = choice.Delta.Role
 			}
+			if choice.Delta.ReasoningContent != nil {
+				acc.reasoning += choice.Delta.ReasoningContent.Text
+			}
+			acc.redacted = append(acc.redacted, redactedThinkingParts(choice.Delta.ThinkingBlocks)...)
 			if choice.Delta.Content != nil {
 				acc.text += *choice.Delta.Content
 			}
@@ -166,6 +172,10 @@ func chatCompletionChunkMessages(chunks []*openai.ChatCompletionResponseChunk) [
 	for _, idx := range order {
 		acc := byChoice[idx]
 		m := message{Role: acc.role, FinishReason: acc.finishReason}
+		if acc.reasoning != "" {
+			m.Parts = append(m.Parts, messagePart{Type: partTypeReasoning, Content: acc.reasoning})
+		}
+		m.Parts = append(m.Parts, acc.redacted...)
 		m.Parts = append(m.Parts, textPart(acc.text)...)
 		for _, j := range acc.toolOrder {
 			m.Parts = append(m.Parts, *acc.toolCalls[j])

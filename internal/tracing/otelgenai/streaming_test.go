@@ -202,6 +202,77 @@ func TestChatCompletionChunkMessages_multipleChoices(t *testing.T) {
 	require.Equal(t, "first", msgs[1].Parts[0].Content)
 }
 
+// TestChatStreamingMatchesUnary_reasoning pins that reasoning deltas fold into
+// the same parts the unary mapping produces.
+func TestChatStreamingMatchesUnary_reasoning(t *testing.T) {
+	r := NewChatCompletionRecorder(&Config{CaptureMessageContent: true, CaptureReasoning: true})
+
+	unary := &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
+		FinishReason: "stop",
+		Message: openai.ChatCompletionResponseChoiceMessage{
+			Role:             openai.ChatMessageRoleAssistant,
+			Content:          ptr("42"),
+			ReasoningContent: &openai.ReasoningContentUnion{Value: "let me think"},
+			ThinkingBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "let me think", Signature: "sig"},
+				{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"},
+			},
+		},
+	}}}
+	streamed := []*openai.ChatCompletionResponseChunk{
+		{Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			Role:             openai.ChatMessageRoleAssistant,
+			ReasoningContent: &openai.StreamReasoningContent{Text: "let me "},
+		}}}},
+		{Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			ReasoningContent: &openai.StreamReasoningContent{Text: "think"},
+		}}}},
+		{Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			ThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "sig"}},
+		}}}},
+		{Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			ThinkingBlocks: []openai.ThinkingBlock{{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"}},
+		}}}},
+		{Choices: []openai.ChatCompletionResponseChunkChoice{{
+			Delta:        &openai.ChatCompletionResponseChunkChoiceDelta{Content: ptr("42")},
+			FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+		}}},
+	}
+
+	unarySpan := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+		r.RecordResponse(span, unary)
+		return false
+	})
+	streamSpan := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+		r.RecordResponseChunks(span, streamed)
+		return false
+	})
+
+	v, ok := attrValue(streamSpan.Attributes, OutputMessages)
+	require.True(t, ok)
+	require.JSONEq(t, `[{"role":"assistant","parts":[{"type":"reasoning","content":"let me think"},`+
+		`{"type":"reasoning"},{"type":"text","content":"42"}],"finish_reason":"stop"}]`, v)
+	testotel.RequireAttributesEqual(t, unarySpan.Attributes, streamSpan.Attributes)
+}
+
+// TestChatCompletionRecorder_reasoningCaptureStreaming pins that the streaming
+// path honours the reasoning switch like the unary one.
+func TestChatCompletionRecorder_reasoningCaptureStreaming(t *testing.T) {
+	r := NewChatCompletionRecorder(&Config{CaptureMessageContent: true})
+	span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+		r.RecordResponseChunks(span, []*openai.ChatCompletionResponseChunk{
+			{Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+				ReasoningContent: &openai.StreamReasoningContent{Text: "SECRET-REASONING"},
+				Content:          ptr("42"),
+			}}}},
+		})
+		return false
+	})
+	v, ok := attrValue(span.Attributes, OutputMessages)
+	require.True(t, ok)
+	require.JSONEq(t, `[{"role":"assistant","parts":[{"type":"reasoning"},{"type":"text","content":"42"}]}]`, v)
+}
+
 // TestAnthropicStreamingMatchesUnary pins the same property for Anthropic,
 // which reaches it by folding chunks back into a MessagesResponse.
 func TestAnthropicStreamingMatchesUnary(t *testing.T) {

@@ -6,6 +6,8 @@
 package otelgenai
 
 import (
+	"strings"
+
 	"go.opentelemetry.io/otel/attribute"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
@@ -118,10 +120,13 @@ func anthropicContentParts(content *anthropicschema.MessageContent) []messagePar
 			})
 		case block.ToolResult != nil:
 			parts = append(parts, messagePart{
-				Type: partTypeToolCallResponse,
-				ID:   block.ToolResult.ToolUseID,
+				Type:    partTypeToolCallResponse,
+				ID:      block.ToolResult.ToolUseID,
+				Content: anthropicToolResultText(block.ToolResult.Content),
 			})
 		case block.Thinking != nil:
+			parts = append(parts, messagePart{Type: partTypeReasoning, Content: block.Thinking.Thinking})
+		case block.RedactedThinking != nil:
 			parts = append(parts, messagePart{Type: partTypeReasoning})
 		case block.Image != nil:
 			parts = append(parts, messagePart{Type: partTypeImage})
@@ -150,6 +155,8 @@ func anthropicOutputMessages(resp *anthropicschema.MessagesResponse) []message {
 				Arguments: marshalToolInput(block.Tool.Input),
 			})
 		case block.Thinking != nil:
+			m.Parts = append(m.Parts, messagePart{Type: partTypeReasoning, Content: block.Thinking.Thinking})
+		case block.RedactedThinking != nil:
 			m.Parts = append(m.Parts, messagePart{Type: partTypeReasoning})
 		}
 	}
@@ -157,6 +164,24 @@ func anthropicOutputMessages(resp *anthropicschema.MessagesResponse) []message {
 		return nil
 	}
 	return []message{m}
+}
+
+// anthropicToolResultText joins the text of a tool result. Non-text blocks
+// such as images are dropped, as elsewhere.
+func anthropicToolResultText(content *anthropicschema.ToolResultContent) string {
+	if content == nil {
+		return ""
+	}
+	if content.Text != "" {
+		return content.Text
+	}
+	texts := make([]string, 0, len(content.Array))
+	for i := range content.Array {
+		if t := content.Array[i].Text; t != nil && t.Text != "" {
+			texts = append(texts, t.Text)
+		}
+	}
+	return strings.Join(texts, "\n")
 }
 
 // marshalToolInput renders tool arguments as JSON text, matching the string

@@ -6,6 +6,8 @@
 package otelgenai
 
 import (
+	"strings"
+
 	"go.opentelemetry.io/otel/attribute"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -57,8 +59,8 @@ func responsesSystemInstructions(req *openai.ResponseRequest) []messagePart {
 // responsesOutputMessages converts the output items into convention messages.
 //
 // Output items are already a typed union, so each maps to a part by kind.
-// Reasoning items are recorded by type only, matching how Anthropic thinking
-// blocks are handled.
+// Reasoning items carry their text, or the summary when the provider returns
+// none, matching how Anthropic thinking blocks are handled.
 func responsesOutputMessages(resp *openai.Response) []message {
 	m := message{Role: "assistant"}
 	for i := range resp.Output {
@@ -78,7 +80,7 @@ func responsesOutputMessages(resp *openai.Response) []message {
 				Arguments: call.Arguments,
 			})
 		case item.OfReasoning != nil:
-			m.Parts = append(m.Parts, messagePart{Type: partTypeReasoning})
+			m.Parts = append(m.Parts, messagePart{Type: partTypeReasoning, Content: responsesReasoningText(item.OfReasoning)})
 		case item.OfImageGenerationCall != nil:
 			m.Parts = append(m.Parts, messagePart{Type: partTypeImage})
 		}
@@ -100,4 +102,21 @@ func responsesContentParts(content *openai.ResponseOutputMessageContentUnion) []
 		}
 	}
 	return parts
+}
+
+func responsesReasoningText(item *openai.ResponseReasoningItem) string {
+	texts := make([]string, 0, len(item.Content))
+	for i := range item.Content {
+		if t := item.Content[i].Text; t != "" {
+			texts = append(texts, t)
+		}
+	}
+	if len(texts) == 0 {
+		for i := range item.Summary {
+			if t := item.Summary[i].Text; t != "" {
+				texts = append(texts, t)
+			}
+		}
+	}
+	return strings.Join(texts, "\n")
 }

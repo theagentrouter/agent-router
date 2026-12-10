@@ -12,6 +12,9 @@ import (
 // EnvCaptureMessageContent is the environment variable for Config.CaptureMessageContent.
 const EnvCaptureMessageContent = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT"
 
+// EnvCaptureReasoning is the environment variable for Config.CaptureReasoning.
+const EnvCaptureReasoning = "OTEL_INSTRUMENTATION_GENAI_CAPTURE_REASONING"
+
 // The GenAI semantic conventions classify message content as opt-in, because it
 // routinely contains sensitive data. This inverts the OpenInference default,
 // which captures content unless told otherwise.
@@ -28,6 +31,10 @@ type Config struct {
 	// CaptureMessageContent enables InputMessages, OutputMessages,
 	// SystemInstructions and ToolDefinitions.
 	CaptureMessageContent bool
+	// CaptureReasoning additionally records the text of reasoning parts, which
+	// are otherwise recorded by type only. It has no effect unless
+	// CaptureMessageContent is set.
+	CaptureReasoning bool
 }
 
 // NewConfig creates a Config with default values.
@@ -40,6 +47,7 @@ func NewConfig() *Config {
 func NewConfigFromEnv() *Config {
 	return &Config{
 		CaptureMessageContent: tracingenv.GetBoolEnv(EnvCaptureMessageContent, defaultCaptureMessageContent),
+		CaptureReasoning:      tracingenv.GetBoolEnv(EnvCaptureReasoning, false),
 	}
 }
 
@@ -48,4 +56,20 @@ func NewConfigFromEnv() *Config {
 // conventions answer the span-limit question the same way.
 func (c *Config) CapturesMessages() bool {
 	return c.CaptureMessageContent
+}
+
+// withoutReasoning blanks reasoning content in place unless CaptureReasoning is
+// set, so mappers can stay unaware of the setting.
+func (c *Config) withoutReasoning(msgs []message) []message {
+	if c.CaptureReasoning {
+		return msgs
+	}
+	for i := range msgs {
+		for j := range msgs[i].Parts {
+			if msgs[i].Parts[j].Type == partTypeReasoning {
+				msgs[i].Parts[j].Content = ""
+			}
+		}
+	}
+	return msgs
 }

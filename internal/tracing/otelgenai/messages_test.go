@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 	oteltrace "go.opentelemetry.io/otel/trace"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
 )
@@ -140,6 +141,51 @@ func TestChatOutputMessages(t *testing.T) {
 			}}},
 			expected: `[{"role":"assistant","parts":[{"type":"tool_call","id":"call_1","name":"get_weather",` +
 				`"arguments":"{\"city\":\"Berlin\"}"}],"finish_reason":"tool_calls"}]`,
+		},
+		{
+			// Translators duplicate the text into thinking_blocks next to the
+			// signature, so it must not be recorded twice.
+			name: "string reasoning content precedes text",
+			resp: &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
+				Message: openai.ChatCompletionResponseChoiceMessage{
+					Role:             openai.ChatMessageRoleAssistant,
+					Content:          ptr("42"),
+					ReasoningContent: &openai.ReasoningContentUnion{Value: "think"},
+					ThinkingBlocks:   []openai.ThinkingBlock{{Type: "thinking", Thinking: "think", Signature: "sig"}},
+				},
+			}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"think"},{"type":"text","content":"42"}]}]`,
+		},
+		{
+			name: "structured reasoning content",
+			resp: &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
+				Message: openai.ChatCompletionResponseChoiceMessage{
+					Role: openai.ChatMessageRoleAssistant,
+					ReasoningContent: &openai.ReasoningContentUnion{Value: &openai.ReasoningContent{
+						ReasoningContent: &awsbedrock.ReasoningContentBlock{
+							ReasoningText: &awsbedrock.ReasoningTextBlock{Text: "think", Signature: "sig"},
+						},
+					}},
+				},
+			}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"think"}]}]`,
+		},
+		{
+			name: "redacted reasoning records type only",
+			resp: &openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
+				Message: openai.ChatCompletionResponseChoiceMessage{
+					Role: openai.ChatMessageRoleAssistant,
+					ReasoningContent: &openai.ReasoningContentUnion{Value: &openai.ReasoningContent{
+						ReasoningContent: &awsbedrock.ReasoningContentBlock{RedactedContent: []byte("encrypted")},
+					}},
+				},
+			}, {
+				Message: openai.ChatCompletionResponseChoiceMessage{
+					Role:           openai.ChatMessageRoleAssistant,
+					ThinkingBlocks: []openai.ThinkingBlock{{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"}},
+				},
+			}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning"}]},{"role":"assistant","parts":[{"type":"reasoning"}]}]`,
 		},
 	}
 
@@ -371,6 +417,19 @@ func TestChatInputMessages_assistantParts(t *testing.T) {
 			expected: `[{"role":"assistant","parts":[{"type":"tool_call","name":"get_weather","arguments":"{}"}]}]`,
 		},
 		{
+			name: "thinking blocks precede content",
+			msg: &openai.ChatCompletionAssistantMessageParam{
+				Role:    openai.ChatMessageRoleAssistant,
+				Content: openai.StringOrAssistantRoleContentUnion{Value: "42"},
+				ThinkingBlocks: []openai.ThinkingBlock{
+					{Type: "thinking", Thinking: "think", Signature: "sig"},
+					{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"},
+				},
+			},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"think"},` +
+				`{"type":"reasoning"},{"type":"text","content":"42"}]}]`,
+		},
+		{
 			name: "no content and no tool calls yields no parts",
 			msg: &openai.ChatCompletionAssistantMessageParam{
 				Role: openai.ChatMessageRoleAssistant,
@@ -468,10 +527,15 @@ func TestChatCompletionRecorder_messageCountBoundaries(t *testing.T) {
 }
 
 func hasAttr(attrs []attribute.KeyValue, key string) bool {
+	_, ok := attrValue(attrs, key)
+	return ok
+}
+
+func attrValue(attrs []attribute.KeyValue, key string) (string, bool) {
 	for _, a := range attrs {
 		if string(a.Key) == key {
-			return true
+			return a.Value.AsString(), true
 		}
 	}
-	return false
+	return "", false
 }

@@ -188,9 +188,9 @@ func TestAnthropicInputMessages(t *testing.T) {
 			expected: `[{"role":"assistant","parts":[{"type":"tool_call","id":"toolu_1","name":"ping"}]}]`,
 		},
 		{
-			// Reasoning content is recorded by type only: it is model-internal
-			// and often large.
-			name: "thinking block records type without content",
+			// Whether the text reaches the span is decided by the recorder; see
+			// TestMessageRecorder_reasoningCapture.
+			name: "thinking block records content",
 			req: &anthropicschema.MessagesRequest{
 				Messages: []anthropicschema.MessageParam{{
 					Role: "assistant",
@@ -201,7 +201,73 @@ func TestAnthropicInputMessages(t *testing.T) {
 					},
 				}},
 			},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"secret reasoning"}]}]`,
+		},
+		{
+			name: "redacted thinking block records type only",
+			req: &anthropicschema.MessagesRequest{
+				Messages: []anthropicschema.MessageParam{{
+					Role: "assistant",
+					Content: anthropicschema.MessageContent{
+						Array: []anthropicschema.ContentBlockParam{{
+							RedactedThinking: &anthropicschema.RedactedThinkingBlockParam{Data: "encrypted"},
+						}},
+					},
+				}},
+			},
 			expected: `[{"role":"assistant","parts":[{"type":"reasoning"}]}]`,
+		},
+		{
+			name: "tool result string content",
+			req: &anthropicschema.MessagesRequest{
+				Messages: []anthropicschema.MessageParam{{
+					Role: "user",
+					Content: anthropicschema.MessageContent{
+						Array: []anthropicschema.ContentBlockParam{{
+							ToolResult: &anthropicschema.ToolResultBlockParam{
+								ToolUseID: "toolu_1",
+								Content:   &anthropicschema.ToolResultContent{Text: "sunny"},
+							},
+						}},
+					},
+				}},
+			},
+			expected: `[{"role":"user","parts":[{"type":"tool_call_response","id":"toolu_1","content":"sunny"}]}]`,
+		},
+		{
+			name: "tool result block content joins text and drops images",
+			req: &anthropicschema.MessagesRequest{
+				Messages: []anthropicschema.MessageParam{{
+					Role: "user",
+					Content: anthropicschema.MessageContent{
+						Array: []anthropicschema.ContentBlockParam{{
+							ToolResult: &anthropicschema.ToolResultBlockParam{
+								ToolUseID: "toolu_1",
+								Content: &anthropicschema.ToolResultContent{Array: []anthropicschema.ToolResultContentItem{
+									{Text: &anthropicschema.TextBlockParam{Text: "line one"}},
+									{Image: &anthropicschema.ImageBlockParam{Type: "image"}},
+									{Text: &anthropicschema.TextBlockParam{Text: "line two"}},
+								}},
+							},
+						}},
+					},
+				}},
+			},
+			expected: `[{"role":"user","parts":[{"type":"tool_call_response","id":"toolu_1","content":"line one\nline two"}]}]`,
+		},
+		{
+			name: "tool result without content records id only",
+			req: &anthropicschema.MessagesRequest{
+				Messages: []anthropicschema.MessageParam{{
+					Role: "user",
+					Content: anthropicschema.MessageContent{
+						Array: []anthropicschema.ContentBlockParam{{
+							ToolResult: &anthropicschema.ToolResultBlockParam{ToolUseID: "toolu_1"},
+						}},
+					},
+				}},
+			},
+			expected: `[{"role":"user","parts":[{"type":"tool_call_response","id":"toolu_1"}]}]`,
 		},
 	}
 
@@ -294,8 +360,13 @@ func TestAnthropicOutputMessages_blocks(t *testing.T) {
 				`"name":"get_weather","arguments":"{\"city\":\"Berlin\"}"}]}]`,
 		},
 		{
-			name:     "thinking block records type without content",
+			name:     "thinking block records content",
 			content:  []anthropicschema.MessagesContentBlock{{Thinking: &anthropicschema.ThinkingBlock{Thinking: "secret reasoning"}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"secret reasoning"}]}]`,
+		},
+		{
+			name:     "redacted thinking block records type only",
+			content:  []anthropicschema.MessagesContentBlock{{RedactedThinking: &anthropicschema.RedactedThinkingBlock{Data: "encrypted"}}},
 			expected: `[{"role":"assistant","parts":[{"type":"reasoning"}]}]`,
 		},
 	}
@@ -343,6 +414,63 @@ func TestMessageRecorder_contentCapture(t *testing.T) {
 				for _, attr := range span.Attributes {
 					require.NotContains(t, attr.Value.AsString(), secret, "attribute %s", attr.Key)
 				}
+			}
+		})
+	}
+}
+
+// TestMessageRecorder_reasoningCapture pins that reasoning text needs both
+// switches, while the rest of the content follows CaptureMessageContent alone.
+func TestMessageRecorder_reasoningCapture(t *testing.T) {
+	const reasoning = "SECRET-REASONING"
+	thinking := anthropicschema.ContentBlockParam{Thinking: &anthropicschema.ThinkingBlockParam{Thinking: reasoning}}
+	req := &anthropicschema.MessagesRequest{
+		Model: "claude-sonnet-5",
+		Messages: []anthropicschema.MessageParam{{
+			Role:    "assistant",
+			Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{thinking}},
+		}},
+	}
+	resp := &anthropicschema.MessagesResponse{
+		Role:    "assistant",
+		Content: []anthropicschema.MessagesContentBlock{{Thinking: &anthropicschema.ThinkingBlock{Thinking: reasoning}}},
+	}
+
+	tests := []struct {
+		name     string
+		config   Config
+		expected string
+	}{
+		{name: "both off", config: Config{}, expected: ""},
+		{name: "reasoning alone has no effect", config: Config{CaptureReasoning: true}, expected: ""},
+		{
+			name:     "content only records type",
+			config:   Config{CaptureMessageContent: true},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning"}]}]`,
+		},
+		{
+			name:     "both record text",
+			config:   Config{CaptureMessageContent: true, CaptureReasoning: true},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"SECRET-REASONING"}]}]`,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := NewMessageRecorder(&tc.config)
+			span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+				r.RecordRequest(span, req, nil)
+				r.RecordResponse(span, resp)
+				return false
+			})
+			for _, key := range []string{InputMessages, OutputMessages} {
+				v, ok := attrValue(span.Attributes, key)
+				if tc.expected == "" {
+					require.False(t, ok, key)
+					continue
+				}
+				require.True(t, ok, key)
+				require.JSONEq(t, tc.expected, v)
 			}
 		})
 	}

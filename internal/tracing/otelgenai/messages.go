@@ -23,9 +23,10 @@ const (
 	partTypeText             = "text"
 	partTypeToolCall         = "tool_call"
 	partTypeToolCallResponse = "tool_call_response"
-	// Non-text modalities and reasoning blocks are recorded by type with no
-	// content, so the shape of the conversation stays visible without embedding
-	// binary payloads or reasoning traces in a span attribute.
+	// Non-text modalities are recorded by type with no content, so the shape of
+	// the conversation stays visible without embedding binary payloads in a
+	// span attribute. Reasoning carries its text only when
+	// Config.CaptureReasoning is set; redacted reasoning never does.
 	partTypeImage     = "image"
 	partTypeAudio     = "audio"
 	partTypeReasoning = "reasoning"
@@ -35,7 +36,8 @@ const (
 // discriminated by Type; unused ones are omitted.
 type messagePart struct {
 	Type string `json:"type"`
-	// Content holds the text for text parts and the result for tool responses.
+	// Content holds the text for text and reasoning parts and the result for
+	// tool responses.
 	Content string `json:"content,omitempty"`
 	// ID identifies a tool call or the call a response belongs to.
 	ID string `json:"id,omitempty"`
@@ -162,7 +164,7 @@ func textParts(content any) []messagePart {
 }
 
 func assistantParts(msg *openai.ChatCompletionAssistantMessageParam) []messagePart {
-	var parts []messagePart
+	parts := thinkingBlockParts(msg.ThinkingBlocks)
 	switch c := msg.Content.Value.(type) {
 	case string:
 		parts = append(parts, textPart(c)...)
@@ -197,6 +199,7 @@ func chatOutputMessages(resp *openai.ChatCompletionResponse) []message {
 			Role:         choice.Message.Role,
 			FinishReason: string(choice.FinishReason),
 		}
+		m.Parts = append(m.Parts, reasoningParts(&choice.Message)...)
 		if choice.Message.Content != nil && *choice.Message.Content != "" {
 			m.Parts = append(m.Parts, messagePart{Type: partTypeText, Content: *choice.Message.Content})
 		}
@@ -215,6 +218,57 @@ func chatOutputMessages(resp *openai.ChatCompletionResponse) []message {
 		msgs = append(msgs, m)
 	}
 	return msgs
+}
+
+// thinkingBlockParts maps the thinking_blocks extension. Redacted blocks are
+// encrypted, so they are recorded by type only.
+func thinkingBlockParts(blocks []openai.ThinkingBlock) []messagePart {
+	var parts []messagePart
+	for i := range blocks {
+		switch blocks[i].Type {
+		case "thinking":
+			if blocks[i].Thinking != "" {
+				parts = append(parts, messagePart{Type: partTypeReasoning, Content: blocks[i].Thinking})
+			}
+		case "redacted_thinking":
+			parts = append(parts, messagePart{Type: partTypeReasoning})
+		}
+	}
+	return parts
+}
+
+// reasoningParts maps a response's reasoning. Translators put the text in
+// reasoning_content and duplicate it in thinking_blocks alongside signatures,
+// so text is read from the former and only redacted blocks from the latter.
+func reasoningParts(msg *openai.ChatCompletionResponseChoiceMessage) []messagePart {
+	var parts []messagePart
+	if msg.ReasoningContent != nil {
+		switch v := msg.ReasoningContent.Value.(type) {
+		case string:
+			if v != "" {
+				parts = append(parts, messagePart{Type: partTypeReasoning, Content: v})
+			}
+		case *openai.ReasoningContent:
+			if v != nil && v.ReasoningContent != nil {
+				if rt := v.ReasoningContent.ReasoningText; rt != nil && rt.Text != "" {
+					parts = append(parts, messagePart{Type: partTypeReasoning, Content: rt.Text})
+				} else if v.ReasoningContent.RedactedContent != nil {
+					parts = append(parts, messagePart{Type: partTypeReasoning})
+				}
+			}
+		}
+	}
+	return append(parts, redactedThinkingParts(msg.ThinkingBlocks)...)
+}
+
+func redactedThinkingParts(blocks []openai.ThinkingBlock) []messagePart {
+	var parts []messagePart
+	for i := range blocks {
+		if blocks[i].Type == "redacted_thinking" {
+			parts = append(parts, messagePart{Type: partTypeReasoning})
+		}
+	}
+	return parts
 }
 
 func textPart(s string) []messagePart {

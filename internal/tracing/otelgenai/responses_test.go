@@ -157,11 +157,30 @@ func TestResponsesOutputMessages(t *testing.T) {
 			expected: `[{"role":"assistant","parts":[{"type":"text","content":"hi there"}]}]`,
 		},
 		{
-			name: "reasoning recorded by type only",
+			name: "reasoning without text records type only",
 			resp: &openai.Response{Output: []openai.ResponseOutputItemUnion{{
-				OfReasoning: &openai.ResponseReasoningItem{},
+				OfReasoning: &openai.ResponseReasoningItem{EncryptedContent: "encrypted"},
 			}}},
 			expected: `[{"role":"assistant","parts":[{"type":"reasoning"}]}]`,
+		},
+		{
+			name: "reasoning text preferred over summary",
+			resp: &openai.Response{Output: []openai.ResponseOutputItemUnion{{
+				OfReasoning: &openai.ResponseReasoningItem{
+					Summary: []openai.ResponseReasoningItemSummaryParam{{Text: "summary"}},
+					Content: []openai.ResponseReasoningItemContentParam{{Text: "step one"}, {Text: "step two"}},
+				},
+			}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"step one\nstep two"}]}]`,
+		},
+		{
+			name: "reasoning summary when no text",
+			resp: &openai.Response{Output: []openai.ResponseOutputItemUnion{{
+				OfReasoning: &openai.ResponseReasoningItem{
+					Summary: []openai.ResponseReasoningItemSummaryParam{{Text: "summary"}},
+				},
+			}}},
+			expected: `[{"role":"assistant","parts":[{"type":"reasoning","content":"summary"}]}]`,
 		},
 	}
 
