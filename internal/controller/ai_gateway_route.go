@@ -423,7 +423,9 @@ func hasRuleWithSeveralBackendRefs(route *aigv1b1.AIGatewayRoute) bool {
 //   - two reference the same Backend and port: they would share one merged cluster, and the upstream
 //     external processor could not tell which one was picked.
 //   - one references an AIServiceBackend targeted by a QuotaPolicy: quota failover relies on the
-//     host_allowlist policy, which only picks another host of the same cluster.
+//     host_allowlist policy, which only picks another host of the same cluster. An InferencePool ref does
+//     not count as a backendRef to fail over to: it has its own cluster even without MergeBackends, so
+//     host_allowlist never failed over to it.
 //
 // Only Backend refs get the filter: other refs, such as InferencePools, are never merged, and the priority
 // index (aiGatewayRouteToBackendPriorityIndexFunc) does not count them.
