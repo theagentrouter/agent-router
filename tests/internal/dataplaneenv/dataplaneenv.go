@@ -355,11 +355,11 @@ func requireExtProc(t testing.TB, out io.Writer, config string, env []string, ex
 			}
 		}()
 	} else {
+		binary, err := extprocBin()
+		require.NoError(t, err)
 		extProcLis.Close()
 		adminLis.Close()
 		mcpLis.Close()
-		binary, err := extprocBin()
-		require.NoError(t, err)
 		cmd := exec.CommandContext(t.Context(), binary)
 		cmd.Args = append(cmd.Args, args...)
 		cmd.Env = append(os.Environ(), env...)

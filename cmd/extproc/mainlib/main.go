@@ -275,19 +275,18 @@ func mainImpl(ctx context.Context, args []string, stderr io.Writer, lis Listener
 		slog.String("configBundlePath", flags.configBundlePath),
 	)
 
-	network, address := listenAddress(flags.extProcAddr)
 	extProcLis := lis.ExtProc
 	if extProcLis == nil {
+		network, address := listenAddress(flags.extProcAddr)
 		extProcLis, err = listen(ctx, "external processor", network, address)
 		if err != nil {
 			return err
 		}
-	}
-	if network == "unix" {
-		// Change the permission of the UDS to 0775 so that the envoy process (the same group) can access it.
-		err = os.Chmod(address, 0o775)
-		if err != nil {
-			return fmt.Errorf("failed to change UDS permission: %w", err)
+		if network == "unix" {
+			err = os.Chmod(address, 0o775)
+			if err != nil {
+				return fmt.Errorf("failed to change UDS permission: %w", err)
+			}
 		}
 	}
 
@@ -307,13 +306,14 @@ func mainImpl(ctx context.Context, args []string, stderr io.Writer, lis Listener
 			return err
 		}
 		if mcpNetwork == "unix" {
-			// Change the permission of the UDS to 0775 so that the envoy process (the same group) can access it.
 			err = os.Chmod(mcpAddress, 0o775)
 			if err != nil {
 				return fmt.Errorf("failed to change UDS permission: %w", err)
 			}
 		}
-		l.Info("MCP proxy is enabled", "address", flags.mcpAddr)
+	}
+	if mcpLis != nil {
+		l.Info("MCP proxy is enabled", "address", mcpLis.Addr())
 	}
 
 	spanRequestHeaderAttributes, metricsRequestHeaderAttributes, logRequestHeaderAttributes, err := requestheaderattrs.ResolveAll(
