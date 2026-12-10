@@ -909,6 +909,7 @@ func (k *kubectlPortForward) kill() {
 	defer k.cmdMu.Unlock()
 	if k.cmd != nil && k.cmd.Process != nil {
 		_ = k.cmd.Process.Kill()
+		_ = k.cmd.Wait()
 	}
 }
 
