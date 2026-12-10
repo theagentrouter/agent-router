@@ -121,6 +121,13 @@ func prefixForKind(kind string) (string, error) {
 	}
 }
 
+// ValidModel reports whether model can be recorded in a gateway id. The model is stored in a
+// separator-delimited payload, so it must not contain the separator. Callers that take a model
+// from a client should check it before acting on the request, since [Codec.Encode] rejects it.
+func ValidModel(model string) bool {
+	return !strings.Contains(model, payloadSeparator)
+}
+
 // Encode implements [Codec.Encode].
 func (c *codec) Encode(b *BackendID) (string, error) {
 	prefix, err := prefixForKind(b.Kind)
@@ -130,7 +137,7 @@ func (c *codec) Encode(b *BackendID) (string, error) {
 	if b.Namespace == "" || b.Name == "" || b.NativeID == "" {
 		return "", errors.New("idcodec: namespace, name, and nativeID are required")
 	}
-	if strings.Contains(b.Model, payloadSeparator) {
+	if !ValidModel(b.Model) {
 		return "", fmt.Errorf("idcodec: model must not contain %q", payloadSeparator)
 	}
 	// payload: kind|namespace/name|model|nativeID. Decode uses SplitN so a native id that itself
