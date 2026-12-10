@@ -6,6 +6,8 @@
 package extensionserver
 
 import (
+	"context"
+	"errors"
 	"net/http"
 	"testing"
 
@@ -25,9 +27,42 @@ import (
 	"google.golang.org/protobuf/testing/protocmp"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/controller"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
+
+// createMCPMainHTTPRoute creates the MCPRoute and the main HTTPRoute the MCPRoute controller generates
+// for it, controlled by the MCPRoute, and returns the HTTPRoute's key.
+//
+// The fake client does not assign UIDs, so one is set here: the ownership check compares them.
+func createMCPMainHTTPRoute(t *testing.T, c client.Client, namespace, mcpRouteName string) client.ObjectKey {
+	t.Helper()
+	mcpRoute := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: mcpRouteName, Namespace: namespace, UID: types.UID("uid-" + namespace + "-" + mcpRouteName),
+	}}
+	require.NoError(t, c.Create(t.Context(), mcpRoute))
+	httpRoute := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: internalapi.MCPMainHTTPRoutePrefix + mcpRouteName, Namespace: namespace,
+		OwnerReferences: []metav1.OwnerReference{mcpRouteControllerRef(mcpRoute)},
+	}}
+	require.NoError(t, c.Create(t.Context(), httpRoute))
+	return client.ObjectKeyFromObject(httpRoute)
+}
+
+// mcpRouteControllerRef is the controller owner reference the MCPRoute controller sets on the
+// HTTPRoutes it generates.
+func mcpRouteControllerRef(mcpRoute *aigv1b1.MCPRoute) metav1.OwnerReference {
+	return *metav1.NewControllerRef(mcpRoute, aigv1b1.SchemeGroupVersion.WithKind("MCPRoute"))
+}
 
 func TestServer_createBackendListener(t *testing.T) {
 	tests := []struct {
@@ -231,7 +266,9 @@ func TestServer_modifyMCPGatewayGeneratedCluster(t *testing.T) {
 		mcpRule1    = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo-bar/rule/1"
 		mcpRule2    = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo-bar/rule/2"
 		perBackend0 = "httproute/default/" + internalapi.MCPPerBackendRefHTTPRoutePrefix + "foo-bar/rule/0"
+		impostor0   = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "impostor/rule/0"
 	)
+	mainRoutes := sets.New(client.ObjectKey{Namespace: "default", Name: internalapi.MCPMainHTTPRoutePrefix + "foo-bar"})
 
 	tests := []struct {
 		name             string
@@ -262,6 +299,13 @@ func TestServer_modifyMCPGatewayGeneratedCluster(t *testing.T) {
 			name:             "leaves per-backend clusters alone",
 			clusters:         []*clusterv3.Cluster{{Name: perBackend0}},
 			expectedClusters: []*clusterv3.Cluster{{Name: perBackend0}},
+		},
+		{
+			// A name with the prefix does not make a main route: only the resolved main routes,
+			// which their MCPRoute controls, are pointed at the proxy.
+			name:             "leaves a route only named like a main route alone",
+			clusters:         []*clusterv3.Cluster{{Name: impostor0}},
+			expectedClusters: []*clusterv3.Cluster{{Name: impostor0}},
 		},
 		{
 			// The prefix has to start the name segment. A user-named HTTPRoute that merely
@@ -316,7 +360,7 @@ func TestServer_modifyMCPGatewayGeneratedCluster(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := &Server{log: testr.New(t)}
-			s.modifyMCPGatewayGeneratedCluster(tt.clusters)
+			s.modifyMCPGatewayGeneratedCluster(tt.clusters, mainRoutes)
 
 			require.Len(t, tt.clusters, len(tt.expectedClusters))
 			for i, expectedCluster := range tt.expectedClusters {
@@ -355,6 +399,23 @@ func TestServer_isMCPBackendHTTPFilter(t *testing.T) {
 
 func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 	emptyConfig := &anypb.Any{TypeUrl: "type.googleapis.com/google.protobuf.Empty"}
+	const (
+		mainRule0 = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0/match/0/*"
+		mainRule1 = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/1/match/0/*"
+		// Named like a main route, but not one of the resolved main routes.
+		impostorRule0 = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "impostor/rule/0/match/0/*"
+		impostorRule1 = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "impostor/rule/1/match/0/*"
+		// Only contains the prefix.
+		containsRule1 = "httproute/default/x-" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/1/match/0/*"
+	)
+	mainRoutes := sets.New(client.ObjectKey{Namespace: "default", Name: internalapi.MCPMainHTTPRoutePrefix + "foo"})
+	allAuthn := func() map[string]*anypb.Any {
+		return map[string]*anypb.Any{
+			filterNameJWTAuthn:   emptyConfig,
+			filterNameAPIKeyAuth: emptyConfig,
+			filterNameExtAuth:    emptyConfig,
+		}
+	}
 
 	tests := []struct {
 		name           string
@@ -370,7 +431,7 @@ func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 							Name: "vh",
 							Routes: []*routev3.Route{
 								{
-									Name: internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0",
+									Name: mainRule0,
 									TypedPerFilterConfig: map[string]*anypb.Any{
 										filterNameJWTAuthn:   emptyConfig,
 										filterNameAPIKeyAuth: emptyConfig,
@@ -378,7 +439,7 @@ func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 									},
 								},
 								{
-									Name: internalapi.MCPMainHTTPRoutePrefix + "foo/rule/1",
+									Name: mainRule1,
 									TypedPerFilterConfig: map[string]*anypb.Any{
 										filterNameJWTAuthn:   emptyConfig,
 										filterNameAPIKeyAuth: emptyConfig,
@@ -398,7 +459,7 @@ func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 							Name: "vh",
 							Routes: []*routev3.Route{
 								{
-									Name: internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0",
+									Name: mainRule0,
 									TypedPerFilterConfig: map[string]*anypb.Any{
 										filterNameJWTAuthn:   emptyConfig,
 										filterNameAPIKeyAuth: emptyConfig,
@@ -427,7 +488,7 @@ func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 									},
 								},
 								{
-									Name: internalapi.MCPMainHTTPRoutePrefix + "foo/rule/1",
+									Name: mainRule1,
 									TypedPerFilterConfig: map[string]*anypb.Any{
 										"other-filter": emptyConfig,
 									},
@@ -438,12 +499,27 @@ func TestServer_maybeUpdateMCPRoutes(t *testing.T) {
 				},
 			},
 		},
+		{
+			// A route a tenant named like a main route keeps its authn filters and gets no trusted
+			// headers.
+			name: "leaves routes that are not main routes alone",
+			routes: routeConfigOf(
+				&routev3.Route{Name: impostorRule0, TypedPerFilterConfig: allAuthn()},
+				&routev3.Route{Name: impostorRule1, TypedPerFilterConfig: allAuthn()},
+				&routev3.Route{Name: containsRule1, TypedPerFilterConfig: allAuthn()},
+			),
+			expectedRoutes: routeConfigOf(
+				&routev3.Route{Name: impostorRule0, TypedPerFilterConfig: allAuthn()},
+				&routev3.Route{Name: impostorRule1, TypedPerFilterConfig: allAuthn()},
+				&routev3.Route{Name: containsRule1, TypedPerFilterConfig: allAuthn()},
+			),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			s := &Server{log: testr.New(t)}
-			s.maybeUpdateMCPRoutes(tt.routes)
+			s.maybeUpdateMCPRoutes(tt.routes, mainRoutes)
 			require.Empty(t, cmp.Diff(tt.expectedRoutes, tt.routes, protocmp.Transform()))
 		})
 	}
@@ -646,6 +722,10 @@ func TestServer_maybeGenerateResourcesForMCPGateway(t *testing.T) {
 											Route: &routev3.RouteAction{ClusterSpecifier: &routev3.RouteAction_Cluster{}},
 										},
 									},
+									// The main route sending to the per-rule cluster below.
+									withClusters(&routev3.Route{
+										Name: "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo-bar/rule/0/match/0/*",
+									}, "httproute/default/"+internalapi.MCPMainHTTPRoutePrefix+"foo-bar/rule/0"),
 								},
 							},
 						},
@@ -674,8 +754,10 @@ func TestServer_maybeGenerateResourcesForMCPGateway(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			s := &Server{log: testr.New(t)}
-			err := s.maybeGenerateResourcesForMCPGateway(tt.req)
+			c := newFakeClient()
+			createMCPMainHTTPRoute(t, c, "default", "foo-bar")
+			s := &Server{log: testr.New(t), k8sClient: c}
+			err := s.maybeGenerateResourcesForMCPGateway(t.Context(), tt.req)
 			if tt.expectedError {
 				require.Error(t, err)
 			} else {
@@ -703,6 +785,8 @@ func TestServer_rejectForeignRoutesOnMergedMCPProxyClusters(t *testing.T) {
 	prefixedNamespace := withClusters(&routev3.Route{Name: "httproute/" + internalapi.MCPMainHTTPRoutePrefix + "ns/evil/rule/0/match/0/*"}, proxyCluster)
 	// Not a route name generated from an HTTPRoute rule.
 	malformed := withClusters(&routev3.Route{Name: internalapi.MCPMainHTTPRoutePrefix + "foo"}, proxyCluster)
+	// Named like a main route, but not one of the resolved main routes.
+	impostor := withClusters(&routev3.Route{Name: "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "impostor/rule/0/match/0/*"}, proxyCluster)
 	direct := &routev3.Route{Name: "httproute/default/redirect/rule/0/match/0/*", Action: &routev3.Route_DirectResponse{
 		DirectResponse: &routev3.DirectResponseAction{Status: http.StatusOK},
 	}}
@@ -711,7 +795,8 @@ func TestServer_rejectForeignRoutesOnMergedMCPProxyClusters(t *testing.T) {
 	s.rejectForeignRoutesOnMergedMCPProxyClusters(
 		[]*clusterv3.Cluster{{Name: proxyCluster}, {Name: otherMerged}, {Name: perRule}},
 		routeConfigOf(mainRule0, mainRule1, foreign, foreignWeighted, foreignOtherMerged, foreignPerRule,
-			prefixedNamespace, malformed, direct),
+			prefixedNamespace, malformed, impostor, direct),
+		sets.New(client.ObjectKey{Namespace: "default", Name: internalapi.MCPMainHTTPRoutePrefix + "foo"}),
 	)
 
 	rejected := func(r *routev3.Route) bool {
@@ -727,7 +812,89 @@ func TestServer_rejectForeignRoutesOnMergedMCPProxyClusters(t *testing.T) {
 	require.False(t, rejected(foreignPerRule))
 	require.True(t, rejected(prefixedNamespace))
 	require.True(t, rejected(malformed))
+	require.True(t, rejected(impostor), "a name with the prefix does not make a main route")
 	require.Equal(t, uint32(http.StatusOK), direct.GetDirectResponse().GetStatus())
+}
+
+func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
+	const ns = "ns"
+	mainName := func(mcpRouteName string) string { return internalapi.MCPMainHTTPRoutePrefix + mcpRouteName }
+	ruleName := func(name string) string { return "httproute/" + ns + "/" + name + "/rule/0/match/0/*" }
+
+	c := newFakeClient()
+	owned := createMCPMainHTTPRoute(t, c, ns, "owned")
+	// Named in no route of the snapshot.
+	createMCPMainHTTPRoute(t, c, ns, "not-in-snapshot")
+
+	other := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: ns, UID: "uid-other"}}
+	require.NoError(t, c.Create(t.Context(), other))
+	stale := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "stale", Namespace: ns, UID: "uid-stale-current"}}
+	require.NoError(t, c.Create(t.Context(), stale))
+	staleRef := mcpRouteControllerRef(stale)
+	staleRef.UID = "uid-stale-previous"
+	notControllerRef := mcpRouteControllerRef(other)
+	notControllerRef.Controller = nil
+	notControllerRef.Name = "not-controller"
+	require.NoError(t, c.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "not-controller", Namespace: ns, UID: "uid-other"}}))
+	missingRef := mcpRouteControllerRef(other)
+	missingRef.Name = "missing"
+
+	for name, owners := range map[string][]metav1.OwnerReference{
+		// Created by a tenant, with no owner.
+		mainName("unowned"): nil,
+		// Controlled by an MCPRoute other than the one it is named after.
+		mainName("named-after-another"): {mcpRouteControllerRef(other)},
+		// Controlled by an MCPRoute that was deleted and recreated under the same name.
+		mainName("stale"): {staleRef},
+		// Owned, but not controlled, by its MCPRoute.
+		mainName("not-controller"): {notControllerRef},
+		// Controlled by an MCPRoute that does not exist.
+		mainName("missing"): {missingRef},
+	} {
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+			Name: name, Namespace: ns, OwnerReferences: owners,
+		}}))
+	}
+
+	s := &Server{log: testr.New(t), k8sClient: c}
+	got := s.resolveMCPMainHTTPRoutes(t.Context(),
+		routeConfigOf(
+			&routev3.Route{Name: ruleName(owned.Name)},
+			&routev3.Route{Name: ruleName(mainName("unowned"))},
+			&routev3.Route{Name: ruleName(mainName("named-after-another"))},
+			&routev3.Route{Name: ruleName(mainName("stale"))},
+			&routev3.Route{Name: ruleName(mainName("not-controller"))},
+			&routev3.Route{Name: ruleName(mainName("missing"))},
+			// No HTTPRoute of this name exists.
+			&routev3.Route{Name: ruleName(mainName("absent"))},
+			// The prefix alone names no MCPRoute.
+			&routev3.Route{Name: ruleName(internalapi.MCPMainHTTPRoutePrefix)},
+		),
+	)
+	require.Equal(t, sets.New(owned), got)
+}
+
+// TestServer_resolveMCPMainHTTPRoutes_getError checks that a failed lookup leaves the route out
+// without failing the snapshot.
+func TestServer_resolveMCPMainHTTPRoutes_getError(t *testing.T) {
+	base := newFakeClient()
+	owned := createMCPMainHTTPRoute(t, base, "ns", "owned")
+	broken := createMCPMainHTTPRoute(t, base, "broken", "owned")
+	c := fake.NewClientBuilder().WithScheme(controller.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if key.Namespace == broken.Namespace {
+				return errors.New("unknown namespace for the cache")
+			}
+			return base.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+
+	s := &Server{log: testr.New(t), k8sClient: c}
+	got := s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
+		&routev3.Route{Name: "httproute/ns/" + owned.Name + "/rule/0/match/0/*"},
+		&routev3.Route{Name: "httproute/broken/" + broken.Name + "/rule/0/match/0/*"},
+	))
+	require.Equal(t, sets.New(owned), got)
 }
 
 // TestPostTranslateModify_MergedMCPProxyCluster covers a snapshot with both an AIGatewayRoute and a
@@ -736,16 +903,22 @@ func TestServer_rejectForeignRoutesOnMergedMCPProxyClusters(t *testing.T) {
 // AI Gateway did not generate for MCP and that shares the proxy cluster is rejected.
 func TestPostTranslateModify_MergedMCPProxyCluster(t *testing.T) {
 	s := newMergedBackendsTestServer(t)
+	createMCPMainHTTPRoute(t, s.k8sClient, "ns", "foo")
+	// An HTTPRoute a tenant named like the main route of an MCPRoute that does not exist.
+	require.NoError(t, s.k8sClient.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: internalapi.MCPMainHTTPRoutePrefix + "impostor", Namespace: "ns",
+	}}))
 	aiMerged := testCluster("backend/ns/openai/0")
 	proxy := testCluster("backend/ns/" + internalapi.MCPProxyBackendName + "/9856/http")
 	routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", aiMerged.Name)
 	mcpMain := withClusters(&routev3.Route{Name: "httproute/ns/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0/match/0/*"}, proxy.Name)
 	foreign := withClusters(&routev3.Route{Name: "httproute/ns/evil/rule/0/match/0/*"}, proxy.Name)
+	impostor := withClusters(&routev3.Route{Name: "httproute/ns/" + internalapi.MCPMainHTTPRoutePrefix + "impostor/rule/0/match/0/*"}, proxy.Name)
 
 	req := &egextension.PostTranslateModifyRequest{
 		Listeners: []*listenerv3.Listener{{Name: "listener"}},
 		Clusters:  []*clusterv3.Cluster{aiMerged, proxy},
-		Routes:    routeConfigOf(routeB, mcpMain, foreign),
+		Routes:    routeConfigOf(routeB, mcpMain, foreign, impostor),
 	}
 	resp, err := s.PostTranslateModify(t.Context(), req)
 	require.NoError(t, err)
@@ -773,6 +946,8 @@ func TestPostTranslateModify_MergedMCPProxyCluster(t *testing.T) {
 	require.Equal(t, proxy.Name, mcpMain.GetRoute().GetCluster())
 	require.Nil(t, foreign.GetRoute())
 	require.Equal(t, uint32(http.StatusInternalServerError), foreign.GetDirectResponse().GetStatus())
+	require.Nil(t, impostor.GetRoute())
+	require.Equal(t, uint32(http.StatusInternalServerError), impostor.GetDirectResponse().GetStatus())
 }
 
 // TestServer_createBackendListener_headerToMetadataRules pins the header_to_metadata rules the MCP
