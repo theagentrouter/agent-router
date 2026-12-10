@@ -397,7 +397,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 		}
 
 		if endOfStream {
-			newBody = append(newBody, sseDoneFullLine...)
+			newBody = append(newBody, sseDoneEvent...)
 		}
 		return
 	}

@@ -33,7 +33,7 @@ var (
 	sseDataPrefixSpace = []byte("data: ")
 	sseDataPrefix      = []byte("data:")
 	sseDoneMessage     = []byte("[DONE]")
-	sseDoneFullLine    = append(append(sseDataPrefixSpace, sseDoneMessage...), '\n')
+	sseDoneEvent       = append(append(sseDataPrefixSpace, sseDoneMessage...), '\n', '\n')
 )
 
 // cutSSEFieldPrefix strips an SSE field-name prefix such as "data:" from a line,

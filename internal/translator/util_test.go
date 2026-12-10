@@ -136,3 +136,12 @@ func TestNextSSEEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestSSEDoneEventIsComplete(t *testing.T) {
+	// SSE clients dispatch an event only after the blank line that ends it, so a
+	// [DONE] without one is dropped when the stream closes.
+	event, remaining, ok := nextSSEEvent(sseDoneEvent)
+	require.True(t, ok)
+	require.Equal(t, "data: [DONE]", string(event))
+	require.Empty(t, remaining)
+}
