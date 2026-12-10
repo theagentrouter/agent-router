@@ -584,7 +584,8 @@ type routeModelInfo struct {
 }
 
 // routeModelInfoForRule returns the model information of the AIGatewayRoute rule an Envoy route was
-// generated from, or nil when none of its backendRefs has a ModelNameOverride.
+// generated from, or nil when none of its AIServiceBackend backendRefs has a ModelNameOverride.
+// InferencePool references are skipped for the same reason as in aiServiceBackendKeys.
 func routeModelInfoForRule(r *aiGatewayRouteRule) *routeModelInfo {
 	info := &routeModelInfo{
 		backendModels: make(map[string][]string),
@@ -592,7 +593,7 @@ func routeModelInfoForRule(r *aiGatewayRouteRule) *routeModelInfo {
 	seen := make(map[string]map[string]bool)
 	for i := range r.rule.BackendRefs {
 		br := &r.rule.BackendRefs[i]
-		if br.ModelNameOverride == "" {
+		if br.IsInferencePool() || br.ModelNameOverride == "" {
 			continue
 		}
 		key := r.backendKey(br)

@@ -2188,6 +2188,8 @@ func TestRouteModelInfoForRule(t *testing.T) {
 			{Name: "backend-a", ModelNameOverride: "m1"},
 			{Name: "backend-b"},
 			{Name: "backend-c", Namespace: ptr.To(gwapiv1.Namespace("other")), ModelNameOverride: "m3"},
+			// An InferencePool with the name of an AIServiceBackend is not that backend.
+			{Name: "backend-b", Group: ptr.To("inference.networking.k8s.io"), Kind: ptr.To("InferencePool"), ModelNameOverride: "m4"},
 		},
 	}})
 	require.Equal(t, map[string][]string{
