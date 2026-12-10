@@ -218,13 +218,16 @@ func Test_selectModelsForHost(t *testing.T) {
 			want: wildcardComModels,
 		},
 		{
-			// Per Gateway API spec, "*.bentoml.com" matches exactly one label, so a
-			// multi-label subdomain ("foo.api.bentoml.com") must NOT match it. "*.com"
-			// likewise must not match it. With no wildcard matching, we fall back to
-			// the unscoped models.
-			name: "wildcard does not match multi-label subdomain",
+			// Per Gateway API spec, "*.bentoml.com" is a suffix match, so it also
+			// matches a multi-label subdomain, the same as the HTTPRoute does.
+			name: "wildcard matches multi-label subdomain",
 			host: "foo.api.bentoml.com",
-			want: unscopedModels,
+			want: wildcardBentomlModels,
+		},
+		{
+			name: "multi-label subdomain matches the shorter wildcard",
+			host: "foo.api.example.com",
+			want: wildcardComModels,
 		},
 		{
 			name: "unmatched host falls back to unscoped models",
