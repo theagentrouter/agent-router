@@ -1681,11 +1681,17 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 		require.NoError(t, route3.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
 
-		// claude-sonnet-4-6 with bucket rules: 2 targets × (1 bucket + 1 default) = 4 req-time
-		// claude-haiku-4-5 simple: 2 targets × 1 = 2 req-time
-		// stream-done: 1 sonnet rule (deduped across targets) + 1 sonnet default + 1 haiku simple = 3
-		// Total: 6 + 3 = 9
-		require.Len(t, perRoute.RateLimits, 9)
+		// Each target gets request-time entries only for the model the route sends to it.
+		// claude-sonnet-4-6 with bucket rules: bedrock-backend × (1 bucket + 1 default) = 2 req-time
+		// claude-haiku-4-5 simple: bedrock-backend-haiku × 1 = 1 req-time
+		// stream-done: 1 sonnet rule + 1 sonnet default + 1 haiku simple = 3
+		// Total: 3 + 3 = 6
+		require.Len(t, perRoute.RateLimits, 6)
+		require.Equal(t, []string{
+			"gateway/bedrock-backend claude-sonnet-4-6",
+			"gateway/bedrock-backend claude-sonnet-4-6",
+			"gateway/bedrock-backend-haiku claude-haiku-4-5",
+		}, requestTimeDescriptorPairs(perRoute))
 
 		// Verify sonnet bucket rule uses policy model name (not ModelNameOverride).
 		sonnetBucketReqTime := perRoute.RateLimits[0]
@@ -1693,17 +1699,99 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 			sonnetBucketReqTime.Actions[2].GetHeaderValueMatch().DescriptorKey)
 
 		// Stream-done entries use policy model name consistently with request-time.
-		sonnetRuleSD := perRoute.RateLimits[6]
+		sonnetRuleSD := perRoute.RateLimits[3]
 		require.True(t, sonnetRuleSD.ApplyOnStreamDone)
 		sdHvm := sonnetRuleSD.Actions[2].GetHeaderValueMatch()
 		require.NotNil(t, sdHvm)
 		require.Equal(t, translator.BucketRuleDescriptorKey(0, 0, "x-tier", "premium"), sdHvm.DescriptorKey)
 
-		sonnetDefaultSD := perRoute.RateLimits[7]
+		sonnetDefaultSD := perRoute.RateLimits[4]
 		require.True(t, sonnetDefaultSD.ApplyOnStreamDone)
 		sdGk := sonnetDefaultSD.Actions[2].GetGenericKey()
 		require.NotNil(t, sdGk)
 		require.Equal(t, translator.DefaultBucketDescriptorKey(1), sdGk.DescriptorKey)
+	})
+}
+
+// requestTimeDescriptorPairs returns "<backend_name> <model_name_override>" for each request-time
+// entry of perRoute, in order. Stream-done entries read both values from dynamic metadata and are
+// skipped.
+func requestTimeDescriptorPairs(perRoute *ratelimitfilterv3.RateLimitPerRoute) []string {
+	var pairs []string
+	for _, rl := range perRoute.RateLimits {
+		if rl.ApplyOnStreamDone {
+			continue
+		}
+		pairs = append(pairs, rl.Actions[0].GetGenericKey().DescriptorValue+" "+rl.Actions[1].GetGenericKey().DescriptorValue)
+	}
+	return pairs
+}
+
+func TestEnableQuotaRateLimitOnRoute_OnlyRouteTargets(t *testing.T) {
+	// The policy targets backend-a and backend-b with a quota for gpt-4o.
+	sharedPolicy := func(quota aigv1a1.QuotaDefinition) []aigv1a1.QuotaPolicy {
+		return []aigv1a1.QuotaPolicy{{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default"},
+			Spec: aigv1a1.QuotaPolicySpec{
+				TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{
+					{Name: "backend-a"},
+					{Name: "backend-b"},
+				},
+				PerModelQuotas: []aigv1a1.PerModelQuota{{ModelName: ptr.To("gpt-4o"), Quota: quota}},
+			},
+		}}
+	}
+	defaultBucket := aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}}
+	// The route sends gpt-4o to backend-a and to backend-c, a fallback without a quota.
+	// backend-b is not on the route.
+	modelInfo := &routeModelInfo{backendModels: map[string][]string{
+		"default/backend-a": {"gpt-4o"},
+		"default/backend-c": {"gpt-4o"},
+	}}
+
+	t.Run("default bucket skips a target the route does not reference", func(t *testing.T) {
+		route := &routev3.Route{Name: "test-route"}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, sharedPolicy(defaultBucket), modelInfo))
+
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		require.Equal(t, []string{"default/backend-a gpt-4o"}, requestTimeDescriptorPairs(perRoute))
+		// 1 request-time + 1 stream-done.
+		require.Len(t, perRoute.RateLimits, 2)
+	})
+
+	t.Run("bucket rules skip a target the route does not reference", func(t *testing.T) {
+		route := &routev3.Route{Name: "test-route"}
+		policies := sharedPolicy(aigv1a1.QuotaDefinition{
+			BucketRules:   []aigv1a1.QuotaRule{{Quota: aigv1a1.QuotaValue{Limit: 1000, Duration: "1m"}}},
+			DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"},
+		})
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, policies, modelInfo))
+
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		// One bucket rule entry and one default bucket entry, both for backend-a.
+		require.Equal(t, []string{"default/backend-a gpt-4o", "default/backend-a gpt-4o"}, requestTimeDescriptorPairs(perRoute))
+	})
+
+	t.Run("target on the route with another model gets no descriptor for this model", func(t *testing.T) {
+		route := &routev3.Route{Name: "test-route"}
+		otherModelInfo := &routeModelInfo{backendModels: map[string][]string{
+			"default/backend-a": {"gpt-4o"},
+			"default/backend-b": {"gpt-4o-mini"},
+		}}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, sharedPolicy(defaultBucket), otherModelInfo))
+
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		require.Equal(t, []string{"default/backend-a gpt-4o"}, requestTimeDescriptorPairs(perRoute))
+	})
+
+	t.Run("no target on the route serves the model", func(t *testing.T) {
+		route := &routev3.Route{Name: "test-route"}
+		fallbackOnly := &routeModelInfo{backendModels: map[string][]string{"default/backend-c": {"gpt-4o"}}}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, sharedPolicy(defaultBucket), fallbackOnly))
+		require.Nil(t, route.TypedPerFilterConfig)
 	})
 }
 
@@ -2498,6 +2586,60 @@ func TestPatchRoutesWithQuotaRateLimits(t *testing.T) {
 
 		require.Contains(t, routeConfig.VirtualHosts[0].Routes[0].TypedPerFilterConfig, quotaRateLimitFilterName)
 		require.Contains(t, routeConfig.VirtualHosts[1].Routes[0].TypedPerFilterConfig, quotaRateLimitFilterName)
+	})
+
+	t.Run("shared policy adds descriptors only for its targets on the route", func(t *testing.T) {
+		// The rule sends gpt-4-turbo to quota backend-a and to backend-c, a fallback without a quota.
+		// The policy also targets backend-b, which this route does not reference.
+		fallbackRoute := &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "gpt-4-fallback", Namespace: "default"},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Rules: []aigv1b1.AIGatewayRouteRule{{
+					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+						{Name: "backend-a", ModelNameOverride: "gpt-4-turbo"},
+						{Name: "backend-c", ModelNameOverride: "gpt-4-turbo"},
+					},
+				}},
+			},
+		}
+		fallbackServer := newTestServerWithRoute(t, fallbackRoute)
+		sharedPolicy := aigv1a1.QuotaPolicy{
+			ObjectMeta: metav1.ObjectMeta{Namespace: "default", UID: "shared-policy"},
+			Spec: aigv1a1.QuotaPolicySpec{
+				TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{Name: "backend-a"}, {Name: "backend-b"}},
+				PerModelQuotas: []aigv1a1.PerModelQuota{{
+					ModelName: ptr.To("gpt-4-turbo"),
+					Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+				}},
+			},
+		}
+		sharedPolicies := map[string][]aigv1a1.QuotaPolicy{
+			"default/backend-a": {sharedPolicy},
+			"default/backend-b": {sharedPolicy},
+		}
+		routeConfig := &routev3.RouteConfiguration{
+			VirtualHosts: []*routev3.VirtualHost{{
+				Routes: []*routev3.Route{{
+					Name:     "fallback-route",
+					Metadata: aiGatewayRouteMetadata(t),
+					Action: &routev3.Route_Route{
+						Route: &routev3.RouteAction{
+							ClusterSpecifier: &routev3.RouteAction_Cluster{
+								Cluster: "httproute/default/gpt-4-fallback/rule/0",
+							},
+						},
+					},
+				}},
+			}},
+		}
+
+		require.True(t, fallbackServer.patchRoutesWithQuotaRateLimits(context.Background(), routeConfig, sharedPolicies))
+
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, routeConfig.VirtualHosts[0].Routes[0].TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		require.Equal(t, []string{"default/backend-a gpt-4-turbo"}, requestTimeDescriptorPairs(perRoute))
+		// 1 request-time + 1 stream-done.
+		require.Len(t, perRoute.RateLimits, 2)
 	})
 }
 
