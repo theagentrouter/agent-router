@@ -6,6 +6,7 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
@@ -444,6 +445,7 @@ func redactImageFromResponseRequestParameters(requestJSON []byte, hideInputImage
 	modifiedJSON := make([]byte, len(requestJSON))
 	// deep copy to avoid mutating original body
 	copy(modifiedJSON, requestJSON)
+	originalLen := len(modifiedJSON)
 
 	for _, partArray := range partArrays {
 		items := gjson.GetBytes(requestJSON, partArray.itemsPath)
@@ -496,6 +498,14 @@ func redactImageFromResponseRequestParameters(requestJSON []byte, hideInputImage
 			itemIdx++
 			return true
 		})
+	}
+
+	// Redaction shrinks the buffer in place, so modifiedJSON may still hold an
+	// allocation as large as the original body (e.g. after stripping a multi-MB
+	// base64 image). Compact it before callers retain a StringView of it, or the
+	// span attribute would pin the whole scratch buffer until export.
+	if len(modifiedJSON) < originalLen {
+		modifiedJSON = bytes.Clone(modifiedJSON)
 	}
 
 	return modifiedJSON, nil

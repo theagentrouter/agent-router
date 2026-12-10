@@ -224,7 +224,7 @@ func TestBodyMutator_Mutate_DoesNotMutateInput(t *testing.T) {
 			mutatedBody, err := mutator.Mutate(requestBody)
 			require.NoError(t, err)
 			require.Equal(t, []byte(tc.want), mutatedBody)
-			require.Equal(t, []byte(original), requestBody, "Mutate must not modify the caller's buffer")
+			require.True(t, bytes.Equal([]byte(original), requestBody), "Mutate must not modify the caller's buffer")
 		})
 	}
 }
