@@ -2012,6 +2012,56 @@ func TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackend(t *testing.T) 
 	requireFilters(t, nil, nil, nil)
 }
 
+// TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackendFallbackChange covers a Backend that becomes a
+// fallback after a rule with a quota backend got the priority 0 filter: the reconcile the Backend watch
+// triggers takes the filter off, and puts it back when the Backend stops being a fallback.
+func TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackendFallbackChange(t *testing.T) {
+	const ns = "ns1"
+	s, fakeClient := newBackendPriorityTestController(t)
+	createAIServiceBackends(t, fakeClient, ns, "quota", "standby")
+	require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp", ns, 100, "quota")))
+	// The standby Backend does not exist yet when the route is first reconciled.
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "quota"}, {Name: "standby"}},
+		}}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+
+	requireFilters := func(t *testing.T, want []gwapiv1.HTTPRouteFilter) {
+		t.Helper()
+		var hr gwapiv1.HTTPRoute
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+		for _, br := range hr.Spec.Rules[0].BackendRefs {
+			require.Equal(t, want, br.Filters, br.Name)
+		}
+	}
+	reconcileOnBackendEvent := func(t *testing.T, backend *egv1a1.Backend) {
+		t.Helper()
+		reqs := s.backendToAIGatewayRoutes(t.Context(), backend)
+		require.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ns, Name: "route"}}}, reqs)
+		require.NoError(t, fakeClient.Get(t.Context(), reqs[0].NamespacedName, route))
+		require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	}
+
+	require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
+
+	standby := &egv1a1.Backend{
+		ObjectMeta: metav1.ObjectMeta{Name: "standby-backend", Namespace: ns},
+		Spec:       egv1a1.BackendSpec{Fallback: ptr.To(true)},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, nil)
+
+	standby.Spec.Fallback = nil
+	require.NoError(t, fakeClient.Update(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
+}
+
 func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackend(t *testing.T) {
 	const ns = "ns1"
 	s, fakeClient := newBackendPriorityTestController(t)

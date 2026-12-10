@@ -9,9 +9,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
+	egextension "github.com/envoyproxy/gateway/proto/extension"
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
@@ -3102,24 +3104,10 @@ func TestMaybeInjectQuotaRateLimiting_MergedClusters(t *testing.T) {
 	clusters, err := s.maybeInjectQuotaRateLimiting(t.Context(), clusters, []*listenerv3.Listener{ln}, routeConfigs)
 	require.NoError(t, err)
 
-	// requestTimeBackends returns the backend descriptor values of the request-time rate limits of the route.
-	requestTimeBackends := func(t *testing.T, route *routev3.Route) []string {
-		t.Helper()
-		require.Contains(t, route.TypedPerFilterConfig, quotaRateLimitFilterName)
-		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
-		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
-		var backends []string
-		for _, rl := range perRoute.RateLimits {
-			if !rl.ApplyOnStreamDone {
-				backends = append(backends, rl.Actions[0].GetGenericKey().GetDescriptorValue())
-			}
-		}
-		return backends
-	}
 	routes := routeConfigs[0].VirtualHosts[0].Routes
 	// The route on the merged cluster is limited, and only for the backend its rule references.
-	require.Equal(t, []string{"default/backend-a"}, requestTimeBackends(t, routes[0]))
-	require.Equal(t, []string{"default/backend-a"}, requestTimeBackends(t, routes[1]))
+	require.Equal(t, []string{"default/backend-a m-a"}, requestTimeDescriptors(t, routes[0]))
+	require.Equal(t, []string{"default/backend-a m-a"}, requestTimeDescriptors(t, routes[1]))
 	require.NotContains(t, routes[2].TypedPerFilterConfig, quotaRateLimitFilterName)
 	require.NotContains(t, routes[3].TypedPerFilterConfig, quotaRateLimitFilterName)
 
@@ -3139,4 +3127,123 @@ func TestMaybeInjectQuotaRateLimiting_MergedClusters(t *testing.T) {
 		require.False(t, clusterWrappedInHostAllowlist(byName[name]), name)
 		require.Nil(t, byName[name].LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata, name)
 	}
+}
+
+// requestTimeDescriptors returns the "backend model" values of the request-time quota rate limits of the
+// route.
+func requestTimeDescriptors(t *testing.T, route *routev3.Route) []string {
+	t.Helper()
+	require.Contains(t, route.TypedPerFilterConfig, quotaRateLimitFilterName)
+	perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+	require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+	var descriptors []string
+	for _, rl := range perRoute.RateLimits {
+		if !rl.ApplyOnStreamDone {
+			descriptors = append(descriptors,
+				rl.Actions[0].GetGenericKey().GetDescriptorValue()+" "+rl.Actions[1].GetGenericKey().GetDescriptorValue())
+		}
+	}
+	return descriptors
+}
+
+// TestPostTranslateModify_QuotaOnMergedClusters runs the whole PostTranslateModify, so that the quota rate
+// limiting is checked together with the handling of the merged clusters it runs after.
+func TestPostTranslateModify_QuotaOnMergedClusters(t *testing.T) {
+	const (
+		ns     = "ns"
+		merged = "backend/ns/openai/0"
+		rcName = "route-config"
+	)
+	c := newFakeClient()
+	// key-a and key-b are two AIServiceBackends, say with different credentials, for the same Backend.
+	for _, name := range []string{"key-a", "key-b"} {
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+				Name:  "openai",
+				Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io")),
+				Kind:  ptr.To(gwapiv1.Kind("Backend")),
+			}},
+		}))
+	}
+	for name, refs := range map[string][]aigv1b1.AIGatewayRouteRuleBackendRef{
+		// r1 and r2 send to the same merged cluster through different AIServiceBackends.
+		"r1": {{Name: "key-a", ModelNameOverride: "m1"}},
+		"r2": {{Name: "key-b", ModelNameOverride: "m2"}},
+	} {
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns},
+			Spec:       aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{BackendRefs: refs}}},
+		}))
+	}
+	quotaPolicy := func(name, target, model string, extraTargets ...string) *aigv1a1.QuotaPolicy {
+		targets := []gwapiv1a2.NamespacedPolicyTargetReference{{Name: gwapiv1.ObjectName(target)}}
+		for _, t := range extraTargets {
+			targets = append(targets, gwapiv1a2.NamespacedPolicyTargetReference{Name: gwapiv1.ObjectName(t)})
+		}
+		return &aigv1a1.QuotaPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: ns, UID: types.UID("uid-" + name)},
+			Spec: aigv1a1.QuotaPolicySpec{
+				TargetRefs: targets,
+				PerModelQuotas: []aigv1a1.PerModelQuota{{
+					ModelName: ptr.To(model),
+					Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+				}},
+			},
+		}
+	}
+	// qp-a also targets backend-x, which no route references.
+	require.NoError(t, c.Create(t.Context(), quotaPolicy("qp-a", "key-a", "m1", "backend-x")))
+	require.NoError(t, c.Create(t.Context(), quotaPolicy("qp-b", "key-b", "m2")))
+	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+
+	mergedCluster := testCluster(merged)
+	r1 := aiRoute("httproute/ns/r1/rule/0/match/0/*", merged)
+	r2 := aiRoute("httproute/ns/r2/rule/0/match/0/*", merged)
+	// A route AI Gateway does not own, sharing the merged cluster.
+	plain := withClusters(&routev3.Route{Name: "httproute/ns/plain/rule/0/match/0/*"}, merged)
+	routeConfigs := routeConfigOf(r1, r2, plain)
+	routeConfigs[0].Name = rcName
+	hcm := &httpconnectionmanagerv3.HttpConnectionManager{
+		RouteSpecifier: &httpconnectionmanagerv3.HttpConnectionManager_Rds{
+			Rds: &httpconnectionmanagerv3.Rds{RouteConfigName: rcName},
+		},
+		HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: wellknown.Router}},
+	}
+	ln := &listenerv3.Listener{Name: "listener", FilterChains: []*listenerv3.FilterChain{{
+		Filters: []*listenerv3.Filter{{
+			Name:       wellknown.HTTPConnectionManager,
+			ConfigType: &listenerv3.Filter_TypedConfig{TypedConfig: mustToAny(t, hcm)},
+		}},
+	}}}
+
+	_, err = s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
+		Clusters:  []*clusterv3.Cluster{mergedCluster},
+		Listeners: []*listenerv3.Listener{ln},
+		Routes:    routeConfigs,
+	})
+	require.NoError(t, err)
+
+	// Each route sharing the merged cluster is limited for its own backend and model only, and keeps the
+	// index the external processor resolves its backend from.
+	require.Equal(t, []string{"ns/key-a m1"}, requestTimeDescriptors(t, r1))
+	require.Equal(t, "ns/openai/0=ns/key-a/route/r1/rule/0/ref/0", mergedBackendNamesOf(r1))
+	require.Equal(t, []string{"ns/key-b m2"}, requestTimeDescriptors(t, r2))
+	require.Equal(t, "ns/openai/0=ns/key-b/route/r2/rule/0/ref/0", mergedBackendNamesOf(r2))
+	require.NotContains(t, plain.TypedPerFilterConfig, quotaRateLimitFilterName)
+
+	updatedHCM, _, err := findHCM(ln.FilterChains[0])
+	require.NoError(t, err)
+	require.True(t, slices.ContainsFunc(updatedHCM.HttpFilters, func(f *httpconnectionmanagerv3.HttpFilter) bool {
+		return f.Name == quotaRateLimitFilterName
+	}))
+
+	// The merged cluster keeps the upstream filters, and is not wrapped in host_allowlist: its shared
+	// endpoints carry no backend for it to match.
+	require.NotEmpty(t, upstreamExtProcRequestAttributes(t, mergedCluster))
+	require.False(t, clusterWrappedInHostAllowlist(mergedCluster))
+	endpointMetadata := mergedCluster.LoadAssignment.Endpoints[0].LbEndpoints[0].GetMetadata().
+		GetFilterMetadata()[internalapi.InternalEndpointMetadataNamespace]
+	require.NotContains(t, endpointMetadata.GetFields(), internalapi.InternalMetadataShortBackendNameKey)
 }
