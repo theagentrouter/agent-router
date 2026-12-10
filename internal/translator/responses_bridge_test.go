@@ -398,7 +398,7 @@ func TestResponsesBridge_CodexToolTurn(t *testing.T) {
 		"tools":[
 			{"type":"custom","name":"apply_patch","description":"Apply a patch",
 			 "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}},
-			{"type":"namespace","name":"workspace","tools":[
+			{"type":"namespace","name":"workspace","description":"Workspace tools","tools":[
 				{"type":"function","name":"read_file","parameters":{"type":"object"}}
 			]}
 		]
@@ -417,10 +417,13 @@ func TestResponsesBridge_CodexToolTurn(t *testing.T) {
 	require.Equal(t, "apply_patch", chat.Tools[0].Function.Name)
 	require.Contains(t, chat.Tools[0].Function.Description, "start: /.+/")
 	require.Equal(t, "workspace__read_file", chat.Tools[1].Function.Name)
+	require.Contains(t, chat.Tools[1].Function.Description, "Workspace tools")
 
 	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_patch","function":{"arguments":"{\"input\":"}}]}}]}
 
-data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"\"patch text\\n\"}"}},{"index":1,"id":"call_read","function":{"name":"workspace__read_file","arguments":"{}"}}]}}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_read","function":{"name":"workspace__read_file","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"\"patch text\\n\"}"}}]}}]}
 
 data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
 
@@ -432,15 +435,25 @@ data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_toke
 	require.NoError(t, err)
 	require.Contains(t, string(body), "event: response.custom_tool_call_input.done")
 	require.NotContains(t, string(body), `"delta":"{\"input\":`)
+	var added []int64
+	for _, event := range span.events {
+		if item := event.OfResponseOutputItemAdded; item != nil {
+			added = append(added, item.OutputIndex)
+		}
+		if args := event.OfResponseFunctionCallArgumentsDelta; args != nil {
+			require.Less(t, args.OutputIndex, int64(len(added)))
+		}
+	}
+	require.Equal(t, []int64{0, 1}, added)
 	completed := span.events[len(span.events)-1].OfResponseCompleted
 	require.NotNil(t, completed)
 	require.NotNil(t, completed.Response.Usage)
 	require.Equal(t, int64(11), completed.Response.Usage.TotalTokens)
 	output := completed.Response.Output
 	require.Len(t, output, 2)
-	require.Equal(t, &openai.ResponseCustomToolCall{ID: "call_patch", CallID: "call_patch", Name: "apply_patch", Input: "patch text\n", Type: "custom_tool_call"}, output[0].OfCustomToolCall)
-	require.Equal(t, "workspace", output[1].OfFunctionCall.Namespace)
-	require.Equal(t, "read_file", output[1].OfFunctionCall.Name)
+	require.Equal(t, &openai.ResponseCustomToolCall{ID: "call_patch", CallID: "call_patch", Name: "apply_patch", Input: "patch text\n", Type: "custom_tool_call"}, output[1].OfCustomToolCall)
+	require.Equal(t, "workspace", output[0].OfFunctionCall.Namespace)
+	require.Equal(t, "read_file", output[0].OfFunctionCall.Name)
 
 	var replay []openai.ResponseInputItemUnionParam
 	items, err := json.Marshal(output)
@@ -457,8 +470,8 @@ data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_toke
 	requireJSONFields(t, `{"messages":[
 		{"role":"user","content":"Use a tool"},
 		{"role":"assistant","content":null,"tool_calls":[
-			{"id":"call_patch","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"patch text\\n\"}"}},
-			{"id":"call_read","type":"function","function":{"name":"workspace__read_file","arguments":"{}"}}
+			{"id":"call_read","type":"function","function":{"name":"workspace__read_file","arguments":"{}"}},
+			{"id":"call_patch","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"patch text\\n\"}"}}
 		]},
 		{"role":"tool","tool_call_id":"call_patch","content":"patch result"},
 		{"role":"tool","tool_call_id":"call_read","content":"file result"}
@@ -500,7 +513,7 @@ func TestResponsesBridge_IncompleteCustomToolIsNotEmitted(t *testing.T) {
 	tr := newResponsesChatCompletionTestTranslator()
 	_, _, err := tr.RequestBody(nil, &req, false)
 	require.NoError(t, err)
-	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform","arguments":"{\"input\":"}}]}}]}
+	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform","arguments":"{\"input\":"}},{"index":1,"id":"call_2","function":{"arguments":"{"}}]}}]}
 
 data: {"choices":[{"delta":{"content":"Partial text"},"finish_reason":"length"}]}
 
@@ -537,6 +550,67 @@ data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_toke
 	require.Equal(t, "max_output_tokens", resp.IncompleteDetails.Reason)
 	require.Len(t, resp.Output, 1)
 	require.NotNil(t, resp.Output[0].OfOutputMessage)
+}
+
+func TestResponsesBridge_InvalidToolRequests(t *testing.T) {
+	for _, tc := range []struct{ name, request, want string }{
+		{"duplicate functions", `{"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"lookup"}]}`, `duplicate translated tool name "lookup"`},
+		{"duplicate custom tool", `{"tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"lookup"}]}`, `duplicate translated tool name "lookup"`},
+		{"unnamed custom tool", `{"tools":[{"type":"custom"}]}`, "a custom tool must have a name"},
+		{"unnamed namespace", `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"lookup"}]}]}`, "a namespace must have a name"},
+		{"long translated name", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup_workspace_customer_invoices_by_billing_account_region"}]}]}`, "exceeds 64 characters"},
+		{"non-object parameters", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":[]}]}]}`, `parameters for tool "workspace__lookup" must be an object`},
+		{"deep namespace schema", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":` + strings.Repeat(`{"items":`, 101) + `{}` + strings.Repeat(`}`, 101) + `}]}]}`, "invalid function parameters"},
+		{"image tool output", `{"input":[{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"https://example.com/image.png","detail":"auto"}]}]}`, "only text custom tool outputs are supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.request), &req))
+			_, _, err := newResponsesChatCompletionTestTranslator().RequestBody(nil, &req, false)
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestResponsesBridge_CustomToolInputRequiredForAnthropic(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		inner OpenAIChatCompletionTranslator
+	}{
+		{"AWSAnthropic", NewChatCompletionOpenAIToAWSAnthropicTranslator("", "")},
+		{"GCPAnthropic", NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"claude-sonnet-4-6","input":"Hi","tools":[{"type":"custom","name":"freeform"}]}`), &req))
+			tr := NewResponsesViaChatCompletionTranslator(tc.inner)
+			_, body, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			requireJSONFields(t, `{"tools":[{"name":"freeform","description":"","strict":true,"input_schema":{"type":"object","required":["input"],"properties":{"input":{"type":"string"}},"additionalProperties":false}}]}`, body)
+		})
+	}
+}
+
+func TestResponsesBridge_InvalidStreamedTools(t *testing.T) {
+	for _, tc := range []struct{ name, chunks, want string }{
+		{"missing name", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, "missing tool name"},
+		{"changed name", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform"}}]}}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"other","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, `tool name changed from "freeform" to "other"`},
+		{"invalid custom input", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, "arguments must contain a string input"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"}]}`), &req))
+			tr := newResponsesChatCompletionTestTranslator()
+			_, _, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(tc.chunks+"\n\n"), true, nil)
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, string(body), "event: response.custom_tool_call_input.done")
+			require.NotContains(t, string(body), "event: response.completed")
+		})
+	}
 }
 
 func TestResponsesBridge_SkipsUnsupportedHistory(t *testing.T) {

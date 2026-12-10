@@ -457,6 +457,9 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		}
 		for _, tc := range delta.ToolCalls {
 			output = c.appendToolCallDelta(output, &tc)
+			if c.err != nil {
+				return output
+			}
 		}
 	}
 
@@ -477,11 +480,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []byte, tc *openai.ChatCompletionChunkChoiceDeltaToolCall) []byte {
 	state := c.toolCalls[tc.Index]
 	if state == nil {
-		state = &streamingToolCallState{
-			outputIndex: c.itemCount,
-			itemID:      cmp.Or(ptr.Deref(tc.ID, ""), fmt.Sprintf("fc_%d", tc.Index)),
-		}
-		c.itemCount++
+		state = &streamingToolCallState{itemID: cmp.Or(ptr.Deref(tc.ID, ""), fmt.Sprintf("fc_%d", tc.Index))}
 		c.toolCalls[tc.Index] = state
 	}
 	if len(c.translatedTools) > 0 && state.added && tc.Function.Name != "" && tc.Function.Name != state.name {
@@ -497,6 +496,8 @@ func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []
 		if state.name == "" && len(c.translatedTools) > 0 {
 			return output
 		}
+		state.outputIndex = c.itemCount
+		c.itemCount++
 		item := c.restoreToolCall(state, "in_progress", "")
 		output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 			Item: item, OutputIndex: state.outputIndex, SequenceNumber: c.nextSeq(), Type: "response.output_item.added",
@@ -934,10 +935,8 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 
 		case item.OfCustomToolCall != nil:
 			fc := item.OfCustomToolCall
-			arguments, err := json.Marshal(customChatToolArguments{Input: &fc.Input})
-			if err != nil {
-				return nil, fmt.Errorf("marshal custom tool arguments: %w", err)
-			}
+			// This wrapper only contains a string, which always has a JSON encoding.
+			arguments, _ := json.Marshal(customChatToolArguments{Input: &fc.Input})
 			messages = appendToolCallAsAssistantMessage(messages, openai.ChatCompletionMessageToolCallParam{
 				ID: ptr.To(fc.CallID), Type: openai.ChatCompletionMessageToolCallTypeFunction,
 				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: fc.Name, Arguments: string(arguments)},
@@ -1262,7 +1261,7 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 		newBody = append(newBody, t.streamConverter.processLine(line)...)
 	}
 	t.tokenUsage.Override(tokenUsage)
-	if endOfStream {
+	if endOfStream && t.streamConverter.err == nil {
 		if len(t.buffered) > 0 {
 			newBody = append(newBody, t.streamConverter.processLine(t.buffered)...)
 			t.buffered = nil

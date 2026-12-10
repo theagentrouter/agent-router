@@ -66,7 +66,7 @@ func (translated responsesChatTools) convert(tools []openai.ResponseToolUnion) (
 				Parameters: map[string]any{
 					"type":                 "object",
 					"properties":           map[string]any{"input": map[string]any{"type": "string"}},
-					"required":             []string{"input"},
+					"required":             []any{"input"},
 					"additionalProperties": false,
 				},
 			}
