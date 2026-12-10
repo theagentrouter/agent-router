@@ -663,7 +663,7 @@ func TestBatches_Upstream_EmitsAccessLogMetadata(t *testing.T) {
 			common := response.GetRequestHeaders().GetResponse()
 			if tc.replaceBody {
 				require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, common.GetStatus())
-				require.Equal(t, float64(len(common.GetBodyMutation().GetBody())), metadata.Fields["content_length"].GetNumberValue())
+				require.Equal(t, strconv.Itoa(len(common.GetBodyMutation().GetBody())), metadata.Fields["content_length"].GetStringValue())
 			} else {
 				require.Equal(t, extprocv3.CommonResponse_CONTINUE, common.GetStatus())
 				require.Nil(t, common.GetBodyMutation())
