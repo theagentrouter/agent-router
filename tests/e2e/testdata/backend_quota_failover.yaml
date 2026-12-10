@@ -21,6 +21,12 @@
 #     selection. The non-quota backend-c is therefore never reached. (This is
 #     the current behavior: there is no failover to a non-quota backend once all
 #     quota-backed targets are exhausted.)
+#
+# A second rule pairs backend-failover-a with backend-failover-standby, whose
+# Backend is a fallback one (it serves through backend-failover-c). The test only
+# checks that, with Envoy Gateway MergeBackends, the rule keeps its own cluster:
+# the controller leaves it to Envoy Gateway, which never merges a rule that
+# references a fallback Backend, to keep host_allowlist failover working there.
 
 apiVersion: gateway.networking.k8s.io/v1
 kind: GatewayClass
@@ -86,6 +92,16 @@ spec:
         - name: backend-failover-c
           modelNameOverride: quota-failover-c
           priority: 2
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: quota-failover-fallback-model
+      backendRefs:
+        - name: backend-failover-a
+          modelNameOverride: quota-failover-a
+        - name: backend-failover-standby
+          modelNameOverride: quota-failover-c
   llmRequestCosts:
     - metadataKey: llm_input_token
       type: InputToken
@@ -133,6 +149,19 @@ spec:
     kind: Backend
     group: gateway.envoyproxy.io
 ---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: backend-failover-standby
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: backend-failover-standby
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: Backend
 metadata:
@@ -161,6 +190,18 @@ metadata:
   name: backend-failover-c
   namespace: default
 spec:
+  endpoints:
+    - fqdn:
+        hostname: backend-failover-c.default.svc.cluster.local
+        port: 80
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: backend-failover-standby
+  namespace: default
+spec:
+  fallback: true
   endpoints:
     - fqdn:
         hostname: backend-failover-c.default.svc.cluster.local
