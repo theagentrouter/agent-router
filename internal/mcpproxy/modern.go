@@ -384,7 +384,7 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		return handlerResult{}, errors.New("failed to discover any backend")
 	}
 	merged := mergeDiscoverResults(m.l, results)
-	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(selectedBackends)), instructions)
+	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(results)), instructions)
 	writeJSONRPCResult(w, req.ID, merged)
 	return handlerResult{}, nil
 }

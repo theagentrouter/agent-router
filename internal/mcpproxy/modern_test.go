@@ -359,8 +359,8 @@ func TestHandleServerDiscover_MergesBackendInstructions(t *testing.T) {
 }
 
 func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
-	respFn := func(_, _ string) any {
-		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}}
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}, Instructions: "Use " + backend + "."}
 	}
 	server := httptest.NewServer(modernBackendHandler(t, nil, map[string]bool{"backend1": true}, respFn))
 	defer server.Close()
@@ -374,6 +374,11 @@ func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rr.Code)
+
+	// The preamble counts only the backends that responded, matching the legacy path.
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 1 backends\n\n[backend2]\nUse backend2.", instructions)
 }
 
 func TestHandleServerDiscover_AllBackendsFail(t *testing.T) {
