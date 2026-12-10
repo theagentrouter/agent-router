@@ -122,8 +122,9 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	if mcpRouteName == "" {
 		return false
 	}
+	mcpRouteKey := client.ObjectKey{Namespace: key.Namespace, Name: mcpRouteName}
 	var httpRoute gwapiv1.HTTPRoute
-	if err := s.k8sClient.Get(ctx, key, &httpRoute); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix", "httproute", key)
 		}
@@ -136,18 +137,54 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 		return false
 	}
 	var mcpRoute aigv1b1.MCPRoute
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Namespace: key.Namespace, Name: mcpRouteName}, &mcpRoute); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after", "httproute", key, "mcpRoute", mcpRouteName)
 		}
 		return false
 	}
-	if mcpRoute.UID != owner.UID {
+	if mcpRoute.UID != owner.UID && !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey) {
 		s.log.Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName, "ownerUID", owner.UID, "mcpRouteUID", mcpRoute.UID)
 		return false
 	}
 	return true
+}
+
+// getWithAPIReaderFallback gets the object from the cache, and from the API server if the cache does
+// not have it: Envoy Gateway can translate a newly generated HTTPRoute before the cache sees it, and
+// no later translation is guaranteed to fix a route left out then.
+func (s *Server) getWithAPIReaderFallback(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+	err := s.k8sClient.Get(ctx, key, obj)
+	if apierrors.IsNotFound(err) && s.apiReader != nil {
+		return s.apiReader.Get(ctx, key, obj)
+	}
+	return err
+}
+
+// isControlledByMCPRouteFromAPIReader reads the HTTPRoute and the MCPRoute from the API server and reports
+// whether the MCPRoute controls the HTTPRoute. A UID mismatch in the cache can be the cache lagging
+// behind on either object, such as right after the MCPRoute was recreated.
+func (s *Server) isControlledByMCPRouteFromAPIReader(ctx context.Context, httpRouteKey, mcpRouteKey client.ObjectKey) bool {
+	if s.apiReader == nil {
+		return false
+	}
+	var httpRoute gwapiv1.HTTPRoute
+	if err := s.apiReader.Get(ctx, httpRouteKey, &httpRoute); err != nil {
+		if !apierrors.IsNotFound(err) {
+			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix from the API server", "httproute", httpRouteKey)
+		}
+		return false
+	}
+	var mcpRoute aigv1b1.MCPRoute
+	if err := s.apiReader.Get(ctx, mcpRouteKey, &mcpRoute); err != nil {
+		if !apierrors.IsNotFound(err) {
+			s.log.Error(err, "failed to get the MCPRoute from the API server", "httproute", httpRouteKey, "mcpRoute", mcpRouteKey.Name)
+		}
+		return false
+	}
+	owner := metav1.GetControllerOf(&httpRoute)
+	return owner != nil && owner.Kind == "MCPRoute" && owner.Name == mcpRouteKey.Name && owner.UID == mcpRoute.UID
 }
 
 // isMCPMainHTTPRouteRule reports whether the Envoy route or per-rule cluster name was generated from

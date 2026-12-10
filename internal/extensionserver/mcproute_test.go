@@ -897,6 +897,53 @@ func TestServer_resolveMCPMainHTTPRoutes_getError(t *testing.T) {
 	require.Equal(t, sets.New(owned), got)
 }
 
+// TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback checks that a route the cache is behind on is
+// confirmed from the API server instead of being left out.
+func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
+	const ns = "ns"
+	cache, apiServer := newFakeClient(), newFakeClient()
+
+	// Generated just now: the API server has the HTTPRoute, the cache does not yet.
+	newHTTPRoute := createMCPMainHTTPRoute(t, apiServer, ns, "new-httproute")
+	require.NoError(t, cache.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: "new-httproute", Namespace: ns, UID: "uid-ns-new-httproute",
+	}}))
+
+	// The MCPRoute was just recreated: the cache still has the previous one.
+	recreated := createMCPMainHTTPRoute(t, apiServer, ns, "recreated")
+	var current aigv1b1.MCPRoute
+	require.NoError(t, apiServer.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "recreated"}, &current))
+	require.NoError(t, cache.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: "recreated", Namespace: ns, UID: "uid-previous",
+	}}))
+	require.NoError(t, cache.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: recreated.Name, Namespace: ns, OwnerReferences: []metav1.OwnerReference{mcpRouteControllerRef(&current)},
+	}}))
+
+	// Controlled by an MCPRoute that the API server does not have either.
+	missing := client.ObjectKey{Namespace: ns, Name: internalapi.MCPMainHTTPRoutePrefix + "missing"}
+	for _, c := range []client.Client{cache, apiServer} {
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+			Name: missing.Name, Namespace: ns, OwnerReferences: []metav1.OwnerReference{mcpRouteControllerRef(&aigv1b1.MCPRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "missing", Namespace: ns, UID: "uid-missing"},
+			})},
+		}}))
+	}
+
+	routes := routeConfigOf(
+		&routev3.Route{Name: "httproute/" + ns + "/" + newHTTPRoute.Name + "/rule/0/match/0/*"},
+		&routev3.Route{Name: "httproute/" + ns + "/" + recreated.Name + "/rule/0/match/0/*"},
+		&routev3.Route{Name: "httproute/" + ns + "/" + missing.Name + "/rule/0/match/0/*"},
+	)
+
+	s := &Server{log: testr.New(t), k8sClient: cache, apiReader: apiServer}
+	require.Equal(t, sets.New(newHTTPRoute, recreated), s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+
+	// Without an apiReader, only the cache is read.
+	s = &Server{log: testr.New(t), k8sClient: cache}
+	require.Empty(t, s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+}
+
 // TestPostTranslateModify_MergedMCPProxyCluster covers a snapshot with both an AIGatewayRoute and a
 // main MCP HTTPRoute on merged clusters. The merged MCP proxy cluster is not taken for an AI cluster:
 // it gets no upstream AI Gateway filters and ends up pointed at the in-process proxy. A route that
