@@ -18,6 +18,7 @@ import (
 	"os"
 	"os/exec"
 	"path"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -731,9 +732,11 @@ func RequireWaitForGatewayPodReady(t *testing.T, selector string) {
 	RequireWaitForGatewayPodReadyWithNamespace(t, EnvoyGatewayNamespace, selector)
 }
 
+// RequireWaitForGatewayPodReadyWithNamespace waits for one pod listing in which every gateway pod is Ready, has extproc
+// and is not terminating. A pod admitted before the filter config existed has no extproc and answers AI routes with 500.
 func RequireWaitForGatewayPodReadyWithNamespace(t *testing.T, namespace, selector string) {
-	requireWaitForGatewayPod(t, namespace, selector)
-	RequireWaitForPodReady(t, namespace, selector)
+	waitUntilKubectl(t, 5*time.Minute, 1*time.Second, gatewayPodsReady,
+		"get", "pod", "-n", namespace, "--selector="+selector, "-o", gatewayPodsJSONPath)
 }
 
 // RequireGatewayListenerAddressViaMetalLB gets the external IP address of the Gateway via MetalLB.
@@ -748,16 +751,35 @@ func RequireGatewayListenerAddressViaMetalLB(t *testing.T, namespace, name strin
 	return
 }
 
-// requireWaitForGatewayPod waits for the Envoy Gateway pod containing the
-// extproc container.
-func requireWaitForGatewayPod(t *testing.T, namespace, selector string) {
-	waitUntilKubectl(t, 2*time.Minute, 1*time.Second, func(output string) error {
-		if !strings.Contains(output, "ai-gateway-extproc") {
-			return fmt.Errorf("container not found, output: %s", output)
+const extProcContainerName = "ai-gateway-extproc"
+
+// gatewayPodsJSONPath prints one "name<TAB>deletionTimestamp<TAB>Ready status<TAB>container names" line per pod.
+const gatewayPodsJSONPath = `jsonpath={range .items[*]}{.metadata.name}{"\t"}{.metadata.deletionTimestamp}{"\t"}` +
+	`{.status.conditions[?(@.type=="Ready")].status}{"\t"}` +
+	`{.spec.initContainers[*].name} {.spec.containers[*].name}{"\n"}{end}`
+
+func gatewayPodsReady(output string) error {
+	output = strings.TrimSpace(output)
+	if output == "" {
+		return errors.New("no gateway pod found")
+	}
+	for _, line := range strings.Split(output, "\n") {
+		fields := strings.Split(line, "\t")
+		if len(fields) != 4 {
+			return fmt.Errorf("unexpected pod listing %q", line)
 		}
-		return nil
-	}, "get", "pod", "-n", namespace,
-		"--selector="+selector, "-o", "jsonpath='{.items[0].spec.initContainers[*].name} {.items[0].spec.containers[*].name}'")
+		name, deletionTimestamp, ready, containers := fields[0], fields[1], fields[2], fields[3]
+		if deletionTimestamp != "" {
+			return fmt.Errorf("pod %s is terminating", name)
+		}
+		if !slices.Contains(strings.Fields(containers), extProcContainerName) {
+			return fmt.Errorf("pod %s has no %s container: %s", name, extProcContainerName, containers)
+		}
+		if ready != "True" {
+			return fmt.Errorf("pod %s is not Ready", name)
+		}
+	}
+	return nil
 }
 
 // RequireWaitForPodReady waits for the pod with the given selector to be ready.
