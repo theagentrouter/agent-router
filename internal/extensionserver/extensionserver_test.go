@@ -7,6 +7,7 @@ package extensionserver
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -757,6 +758,200 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 			internalapi.PerRouteRuleRefBackendName("ns", "primary", "myroute", 0, 0))
 		require.Contains(t, cluster.TypedExtensionProtocolOptions, "envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
 	})
+}
+
+func TestMaybeModifyClusterEndpointGroupBackendRefByLocality(t *testing.T) {
+	const clusterName = "httproute/ns/myroute/rule/0"
+
+	// endpointGroup is a LocalityLbEndpoints as Envoy Gateway translates it for the HTTPRoute
+	// backendRef at httpRouteBackendRefIndex, pointing at the named Backend.
+	endpointGroup := func(httpRouteBackendRefIndex int, backend string) *endpointv3.LocalityLbEndpoints {
+		return &endpointv3.LocalityLbEndpoints{
+			Locality: &corev3.Locality{Region: fmt.Sprintf("%s/backend/%d", clusterName, httpRouteBackendRefIndex)},
+			Metadata: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{
+				"envoy-gateway": {Fields: map[string]*structpb.Value{
+					"resources": structpb.NewListValue(&structpb.ListValue{Values: []*structpb.Value{
+						structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{
+							"kind":      structpb.NewStringValue("Backend"),
+							"name":      structpb.NewStringValue(backend),
+							"namespace": structpb.NewStringValue("ns"),
+						}}),
+					}}),
+				}},
+			}},
+			LbEndpoints: []*endpointv3.LbEndpoint{{}},
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		// backendRefs are the AIGatewayRoute rule's backendRefs as the extension server reads them.
+		backendRefs []aigv1b1.AIGatewayRouteRuleBackendRef
+		// aiServiceBackends exist in the cluster, each in the route's namespace unless namespaceOf names
+		// another, and referencing the Backend of the same name in the route's namespace unless backendOf
+		// names another one.
+		aiServiceBackends []string
+		namespaceOf       map[string]string
+		backendOf         map[string]string
+		endpointGroups    []*endpointv3.LocalityLbEndpoints
+		expected          []string
+	}{
+		{
+			// The HTTPRoute Envoy Gateway translated still has "us" at weight 0, so its endpoints are
+			// absent. Matching by position would give the "vertex" endpoints the "us" backend name.
+			name: "backendRef has weight 0 in the translated HTTPRoute only",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "eu", Weight: ptr.To[int32](25)},
+				{Name: "us", Weight: ptr.To[int32](25)},
+				{Name: "vertex", Weight: ptr.To[int32](25)},
+				{Name: "anthropic", Weight: ptr.To[int32](25)},
+			},
+			aiServiceBackends: []string{"eu", "us", "vertex", "anthropic"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu"), endpointGroup(2, "vertex"), endpointGroup(3, "anthropic")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 0),
+				internalapi.PerRouteRuleRefBackendName("ns", "vertex", "myroute", 0, 2),
+				internalapi.PerRouteRuleRefBackendName("ns", "anthropic", "myroute", 0, 3),
+			},
+		},
+		{
+			// The translated HTTPRoute still has "us" at a non-zero weight. Matching by position would
+			// give the "us" endpoints the "vertex" backend name.
+			name: "backendRef has weight 0 in the AIGatewayRoute only",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "eu", Weight: ptr.To[int32](50)},
+				{Name: "us", Weight: ptr.To[int32](0)},
+				{Name: "vertex", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"eu", "us", "vertex"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu"), endpointGroup(1, "us"), endpointGroup(2, "vertex")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 0),
+				internalapi.PerRouteRuleRefBackendName("ns", "us", "myroute", 0, 1),
+				internalapi.PerRouteRuleRefBackendName("ns", "vertex", "myroute", 0, 2),
+			},
+		},
+		{
+			// "disabled" has no AIServiceBackend, so the controller leaves it out of the HTTPRoute and
+			// the locality index of "vertex" is 1. The locality can't be trusted, so the endpoint
+			// groups are matched by position.
+			name: "backendRef left out of the HTTPRoute falls back to positional matching",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "eu", Weight: ptr.To[int32](50)},
+				{Name: "disabled", Weight: ptr.To[int32](0)},
+				{Name: "vertex", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"eu", "vertex"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu"), endpointGroup(1, "vertex")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 0),
+				internalapi.PerRouteRuleRefBackendName("ns", "vertex", "myroute", 0, 2),
+			},
+		},
+		{
+			// "cross" has weight 0 and no ReferenceGrant, so the controller leaves it out of the HTTPRoute,
+			// and it references the same Backend as "eu". The "eu" group's locality index is 0, which is
+			// "cross" in the AIGatewayRoute; the shared Backend can't tell them apart, so the endpoint
+			// groups are matched by position.
+			name: "omitted backendRef sharing a Backend with the next one falls back to positional matching",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "cross", Namespace: ptr.To[gwapiv1.Namespace]("other"), Weight: ptr.To[int32](0)},
+				{Name: "eu", Weight: ptr.To[int32](100)},
+			},
+			aiServiceBackends: []string{"cross", "eu"},
+			namespaceOf:       map[string]string{"cross": "other"},
+			backendOf:         map[string]string{"cross": "eu"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "eu")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "eu", "myroute", 0, 1),
+			},
+		},
+		{
+			// Both backendRefs reference the "shared" Backend and none can have been left out of the
+			// HTTPRoute, so the locality index is exact. The translated HTTPRoute still has "first" at
+			// weight 0; matching by position would give the "second" endpoints the "first" name.
+			name: "backendRefs sharing a Backend are matched by locality when none can be left out",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "first", Weight: ptr.To[int32](50)},
+				{Name: "second", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"first", "second"},
+			backendOf:         map[string]string{"first": "shared", "second": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(1, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
+			},
+		},
+		{
+			// "missing" has no AIServiceBackend, so the controller leaves it out of the HTTPRoute, but it
+			// comes after the "first" and "second" backendRefs and can't shift their indices. The
+			// translated HTTPRoute still has "first" at weight 0; matching by position would give the
+			// "second" endpoints the "first" name.
+			name: "backendRefs sharing a Backend before any that can be left out are matched by locality",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "first", Weight: ptr.To[int32](50)},
+				{Name: "second", Weight: ptr.To[int32](50)},
+				{Name: "missing", Weight: ptr.To[int32](50)},
+			},
+			aiServiceBackends: []string{"first", "second"},
+			backendOf:         map[string]string{"first": "shared", "second": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(1, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "second", "myroute", 0, 1),
+			},
+		},
+		{
+			// "created" was left out of the translated HTTPRoute while its AIServiceBackend was missing,
+			// and the AIServiceBackend has been created since, so the "enabled" group's locality index is
+			// 0. "created" has weight 0 and shares the Backend, so the endpoint groups are matched by
+			// position, which skips it.
+			name: "weight-0 backendRef sharing a Backend falls back to positional matching",
+			backendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "created", Weight: ptr.To[int32](0)},
+				{Name: "enabled", Weight: ptr.To[int32](100)},
+			},
+			aiServiceBackends: []string{"created", "enabled"},
+			backendOf:         map[string]string{"created": "shared", "enabled": "shared"},
+			endpointGroups:    []*endpointv3.LocalityLbEndpoints{endpointGroup(0, "shared")},
+			expected: []string{
+				internalapi.PerRouteRuleRefBackendName("ns", "enabled", "myroute", 0, 1),
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newFakeClient()
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "ns"},
+				Spec:       aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{BackendRefs: tc.backendRefs}}},
+			}))
+			for _, name := range tc.aiServiceBackends {
+				require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+					ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: cmp.Or(tc.namespaceOf[name], "ns")},
+					Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+						Group:     ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
+						Kind:      ptr.To[gwapiv1.Kind]("Backend"),
+						Name:      gwapiv1.ObjectName(cmp.Or(tc.backendOf[name], name)),
+						Namespace: ptr.To[gwapiv1.Namespace]("ns"),
+					}},
+				}))
+			}
+			s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+			require.NoError(t, err)
+
+			cluster := &clusterv3.Cluster{
+				Name:           clusterName,
+				LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: tc.endpointGroups},
+			}
+			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil))
+
+			require.Len(t, cluster.LoadAssignment.Endpoints, len(tc.expected))
+			for i, expected := range tc.expected {
+				metadata := cluster.LoadAssignment.Endpoints[i].LbEndpoints[0].Metadata
+				require.Equal(t, expected, metadata.GetFilterMetadata()[internalapi.InternalEndpointMetadataNamespace].
+					GetFields()[internalapi.InternalMetadataBackendNameKey].GetStringValue())
+			}
+		})
+	}
 }
 
 // Helper function to create an InferencePool ExtensionResource.

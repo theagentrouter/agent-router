@@ -32,6 +32,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
@@ -2908,8 +2909,8 @@ func clusterWrappedInHostAllowlist(c *clusterv3.Cluster) bool {
 }
 
 // lbEndpointGroup builds one LocalityLbEndpoints group with a single endpoint. The region encodes the
-// backend index for parity with Envoy Gateway output; endpoint groups are mapped to BackendRefs
-// positionally.
+// backend index for parity with Envoy Gateway output; without Envoy Gateway resource metadata the
+// endpoint groups are mapped to BackendRefs positionally.
 func lbEndpointGroup(route string, backendIdx int) *endpointv3.LocalityLbEndpoints {
 	return &endpointv3.LocalityLbEndpoints{
 		Locality:    &corev3.Locality{Region: fmt.Sprintf("%s/backend/%d", route, backendIdx)},
@@ -3071,6 +3072,68 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 		require.False(t, s1)
 		b, m, s2 := endpointQuotaMeta(c.LoadAssignment.Endpoints[2].LbEndpoints[0])
 		require.True(t, s2)
+		require.Equal(t, "default/be-c", b)
+		require.Equal(t, "claude", m)
+		require.True(t, clusterWrappedInHostAllowlist(c))
+	})
+
+	t.Run("maps endpoint groups by locality when the translated HTTPRoute is a revision behind", func(t *testing.T) {
+		// The translated HTTPRoute still had be-b at weight 0, so the cluster has groups for HTTPRoute
+		// backendRefs 0 and 2 only. Matching by position would give the be-c endpoints the be-b name.
+		quotaOnC := map[string][]aigv1a1.QuotaPolicy{
+			"default/be-c": {{Spec: aigv1a1.QuotaPolicySpec{
+				PerModelQuotas: []aigv1a1.PerModelQuota{{
+					ModelName: ptr.To("claude"),
+					Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+				}},
+			}}},
+		}
+		backendGroup := func(backendIdx int, backend string) *endpointv3.LocalityLbEndpoints {
+			group := lbEndpointGroup(routePrefix, backendIdx)
+			group.Metadata = &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{
+				"envoy-gateway": {Fields: map[string]*structpb.Value{
+					"resources": structpb.NewListValue(&structpb.ListValue{Values: []*structpb.Value{
+						structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{
+							"kind":      structpb.NewStringValue("Backend"),
+							"name":      structpb.NewStringValue(backend),
+							"namespace": structpb.NewStringValue("default"),
+						}}),
+					}}),
+				}},
+			}}
+			return group
+		}
+
+		fakeClient := newFakeClient()
+		localityRoute := route.DeepCopy()
+		localityRoute.ResourceVersion = ""
+		require.NoError(t, fakeClient.Create(t.Context(), localityRoute))
+		for _, name := range []string{"be-a", "be-b", "be-c"} {
+			require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+				Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+					Group: ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
+					Kind:  ptr.To[gwapiv1.Kind]("Backend"),
+					Name:  gwapiv1.ObjectName(name),
+				}},
+			}))
+		}
+		localityServer, err := New(fakeClient, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		require.NoError(t, err)
+
+		c := &clusterv3.Cluster{
+			Name: clusterName,
+			LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+				backendGroup(0, "be-a"),
+				backendGroup(2, "be-c"),
+			}},
+		}
+		localityServer.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnC)
+
+		_, _, s0 := endpointQuotaMeta(c.LoadAssignment.Endpoints[0].LbEndpoints[0])
+		require.False(t, s0)
+		b, m, s1 := endpointQuotaMeta(c.LoadAssignment.Endpoints[1].LbEndpoints[0])
+		require.True(t, s1)
 		require.Equal(t, "default/be-c", b)
 		require.Equal(t, "claude", m)
 		require.True(t, clusterWrappedInHostAllowlist(c))
