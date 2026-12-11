@@ -736,6 +736,8 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 		}
 	}
 
+	result.toolName = upstreamName
+
 	// Rewrite the params with the unprefixed name.
 	params.Name = upstreamName
 	rewrittenParams, err := json.Marshal(params)

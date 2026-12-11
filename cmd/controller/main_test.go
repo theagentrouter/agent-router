@@ -76,6 +76,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 		require.Equal(t, "text", f.extProcLogFormat)
 		require.Equal(t, "text", f.logFormat)
 		require.False(t, f.extProcEnableRedaction)
+		require.False(t, f.mcpMetricsToolNameAttribute)
 		require.Equal(t, "docker.io/envoyproxy/ai-gateway-extproc:latest", f.extProcImage)
 		require.Equal(t, corev1.PullIfNotPresent, f.extProcImagePullPolicy)
 		require.True(t, f.enableLeaderElection)
@@ -117,6 +118,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 					tc.dash + "requestHeaderAttributes=x-tenant-id:tenant.id",
 					tc.dash + "spanRequestHeaderAttributes=x-forwarded-proto:url.scheme",
 					tc.dash + "logRequestHeaderAttributes=x-forwarded-proto:url.scheme",
+					tc.dash + "mcpMetricsToolNameAttribute=true",
 					tc.dash + "endpointPrefixes=openai:/v1,cohere:/cohere/v2,anthropic:/anthropic/v1",
 					tc.dash + "maxRecvMsgSize=33554432",
 					tc.dash + "filterConfigBundleMaxSlots=16",
@@ -134,6 +136,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.Equal(t, "json", f.extProcLogFormat)
 				require.Equal(t, "json", f.logFormat)
 				require.True(t, f.extProcEnableRedaction)
+				require.True(t, f.mcpMetricsToolNameAttribute)
 				require.Equal(t, "example.com/extproc:latest", f.extProcImage)
 				require.Equal(t, corev1.PullAlways, f.extProcImagePullPolicy)
 				require.False(t, f.enableLeaderElection)

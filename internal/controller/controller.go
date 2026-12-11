@@ -93,6 +93,8 @@ type Options struct {
 	MetricsRequestHeaderAttributes *string
 	// LogRequestHeaderAttributes is the comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
 	LogRequestHeaderAttributes *string
+	// MCPMetricsToolNameAttribute enables the gen_ai.tool.name attribute on the mcp.method.count metric for tools/call.
+	MCPMetricsToolNameAttribute bool
 	// RootPrefix is the root prefix for all the routes handled by the AI Gateway.
 	RootPrefix string
 	// ExtProcExtraEnvVars is the semicolon-separated key=value pairs for extra environment variables in extProc container.

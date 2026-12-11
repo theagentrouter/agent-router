@@ -564,3 +564,13 @@ func TestInsecureSeedWarner_FileID(t *testing.T) {
 		})
 	}
 }
+
+func Test_parseAndValidateFlags_mcpMetricsToolNameAttribute(t *testing.T) {
+	flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
+	require.NoError(t, err)
+	require.False(t, flags.mcpMetricsToolNameAttribute)
+
+	flags, err = parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle", "-mcpMetricsToolNameAttribute"})
+	require.NoError(t, err)
+	require.True(t, flags.mcpMetricsToolNameAttribute)
+}

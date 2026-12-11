@@ -2878,3 +2878,67 @@ func TestMCPProxy_handleCompletionComplete_PromptSelector(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 	require.Equal(t, int32(1), hits.Load())
 }
+
+func TestServePOST_ToolsCallToolNameMetric(t *testing.T) {
+	backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":"success"}`))
+	}))
+	t.Cleanup(backendServer.Close)
+
+	tests := []struct {
+		name      string
+		tool      string
+		wantCode  int
+		wantAttrs attribute.Set
+	}{
+		{
+			name:     "allowed tool records upstream name",
+			tool:     "backend1__test-tool",
+			wantCode: http.StatusOK,
+			wantAttrs: attribute.NewSet(
+				attribute.String("mcp.backend", "backend1"),
+				attribute.String("mcp.method.name", "tools/call"),
+				attribute.String("status", "success"),
+				attribute.String("gen_ai.tool.name", "test-tool"),
+			),
+		},
+		{
+			name:     "tool rejected by selector has no tool name",
+			tool:     "backend1__custom-tool",
+			wantCode: http.StatusBadRequest,
+			wantAttrs: attribute.NewSet(
+				attribute.String("mcp.backend", "backend1"),
+				attribute.String("mcp.method.name", "tools/call"),
+				attribute.String("status", "error"),
+			),
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := sdkmetric.NewManualReader()
+			proxy := newTestMCPProxyWithToolNameMetrics(mr)
+			proxy.backendListenerAddr = backendServer.URL
+			sessionID := secureID(t, proxy, "test-route@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+
+			id, err := jsonrpc.MakeID("1")
+			require.NoError(t, err)
+			paramsData, err := json.Marshal(&mcp.CallToolParams{Name: tc.tool})
+			require.NoError(t, err)
+			body, err := jsonrpc.EncodeMessage(&jsonrpc.Request{Method: "tools/call", ID: id, Params: paramsData})
+			require.NoError(t, err)
+
+			req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set(internalapi.MCPRouteHeader, "test-route")
+			req.Header.Set(sessionIDHeader, sessionID)
+			rr := httptest.NewRecorder()
+
+			proxy.servePOST(rr, req)
+
+			require.Equal(t, tc.wantCode, rr.Code, rr.Body.String())
+			require.Equal(t, 1, int(testotel.GetCounterValue(t, mr, "mcp.method.count", tc.wantAttrs)))
+		})
+	}
+}

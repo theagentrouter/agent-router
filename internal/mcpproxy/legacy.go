@@ -720,6 +720,7 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 
 	// Send the request to the MCP backend listener.
 	p.Name = toolName
+	result.toolName = toolName
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("tool", p.Name), slog.Any("session", cse))
