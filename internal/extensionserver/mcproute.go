@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
@@ -129,7 +130,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	}
 	mcpRouteKey := client.ObjectKey{Namespace: key.Namespace, Name: mcpRouteName}
 	var httpRoute gwapiv1.HTTPRoute
-	if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute, true); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix", "httproute", key)
 		}
@@ -142,13 +143,14 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 		return false
 	}
 	var mcpRoute aigv1b1.MCPRoute
-	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute, createdRecently(&httpRoute)); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after", "httproute", key, "mcpRoute", mcpRouteName)
 		}
 		return false
 	}
-	if mcpRoute.UID != owner.UID && !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey) {
+	if mcpRoute.UID != owner.UID &&
+		(!createdRecently(&httpRoute, &mcpRoute) || !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey)) {
 		s.log.V(1).Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName, "ownerUID", owner.UID, "mcpRouteUID", mcpRoute.UID)
 		return false
@@ -156,15 +158,31 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	return true
 }
 
-// getWithAPIReaderFallback gets the object from the cache, and from the API server if the cache does
-// not have it: Envoy Gateway can translate a newly generated HTTPRoute before the cache sees it, and
-// no later translation is guaranteed to fix a route left out then.
-func (s *Server) getWithAPIReaderFallback(ctx context.Context, key client.ObjectKey, obj client.Object) error {
+// getWithAPIReaderFallback gets the object from the cache, and if fallback is set, from the API server
+// when the cache does not have it: Envoy Gateway can translate a newly generated HTTPRoute before the
+// cache sees it, and no later translation is guaranteed to fix a route left out then.
+func (s *Server) getWithAPIReaderFallback(ctx context.Context, key client.ObjectKey, obj client.Object, fallback bool) error {
 	err := s.k8sClient.Get(ctx, key, obj)
-	if apierrors.IsNotFound(err) && s.apiReader != nil {
+	if apierrors.IsNotFound(err) && fallback && s.apiReader != nil {
 		return s.apiReader.Get(ctx, key, obj)
 	}
 	return err
+}
+
+// apiReaderFallbackWindow is how long after creation the API server is read when the cache disagrees about
+// the MCPRoute of an HTTPRoute. The cache lags behind only briefly, while a disagreement that lasts, such as
+// for an HTTPRoute that a tenant gave a controller reference to a missing MCPRoute, would otherwise cost API
+// server reads on every translation.
+const apiReaderFallbackWindow = time.Minute
+
+// createdRecently reports whether any of the objects was created within apiReaderFallbackWindow.
+func createdRecently(objs ...client.Object) bool {
+	for _, obj := range objs {
+		if time.Since(obj.GetCreationTimestamp().Time) < apiReaderFallbackWindow {
+			return true
+		}
+	}
+	return false
 }
 
 // isControlledByMCPRouteFromAPIReader reads the HTTPRoute and the MCPRoute from the API server and reports

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"testing"
+	"time"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
 	accesslogv3 "github.com/envoyproxy/go-control-plane/envoy/config/accesslog/v3"
@@ -924,7 +925,8 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
 		Name: "recreated", Namespace: ns, UID: "uid-previous",
 	}}))
 	require.NoError(t, cache.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
-		Name: recreated.Name, Namespace: ns, OwnerReferences: []metav1.OwnerReference{mcpRouteControllerRef(&current)},
+		Name: recreated.Name, Namespace: ns, CreationTimestamp: metav1.Now(),
+		OwnerReferences: []metav1.OwnerReference{mcpRouteControllerRef(&current)},
 	}}))
 
 	// Controlled by an MCPRoute that the API server does not have either.
@@ -949,6 +951,49 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
 	// Without an apiReader, only the cache is read.
 	s = &Server{log: testr.New(t), k8sClient: cache}
 	require.Empty(t, s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+}
+
+// TestServer_resolveMCPMainHTTPRoutes_apiReaderFallbackWindow checks that the API server is not read when
+// the cache disagrees about the MCPRoute of an HTTPRoute that is not recent, since that would repeat on
+// every translation.
+func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallbackWindow(t *testing.T) {
+	const ns = "ns"
+	created := metav1.NewTime(time.Now().Add(-time.Hour))
+	cache, apiServer := newFakeClient(), newFakeClient()
+	var apiServerReads int
+	apiReader := fake.NewClientBuilder().WithScheme(controller.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+		Get: func(ctx context.Context, _ client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			apiServerReads++
+			return apiServer.Get(ctx, key, obj, opts...)
+		},
+	}).Build()
+
+	// An HTTPRoute with a controller reference to an MCPRoute that does not exist: the cache does not have
+	// the MCPRoute. The API server has it, so that reading it would make the route a main route.
+	missing := createMCPMainHTTPRoute(t, apiServer, ns, "missing")
+	var missingRoute gwapiv1.HTTPRoute
+	require.NoError(t, apiServer.Get(t.Context(), missing, &missingRoute))
+	require.NoError(t, cache.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: missing.Name, Namespace: ns, CreationTimestamp: created, OwnerReferences: missingRoute.OwnerReferences,
+	}}))
+
+	// The cache has another MCPRoute UID than the API server.
+	mismatched := createMCPMainHTTPRoute(t, apiServer, ns, "mismatched")
+	var mismatchedRoute gwapiv1.HTTPRoute
+	require.NoError(t, apiServer.Get(t.Context(), mismatched, &mismatchedRoute))
+	require.NoError(t, cache.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: "mismatched", Namespace: ns, UID: "uid-other", CreationTimestamp: created,
+	}}))
+	require.NoError(t, cache.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Name: mismatched.Name, Namespace: ns, CreationTimestamp: created, OwnerReferences: mismatchedRoute.OwnerReferences,
+	}}))
+
+	s := &Server{log: testr.New(t), k8sClient: cache, apiReader: apiReader}
+	require.Empty(t, s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
+		&routev3.Route{Name: "httproute/" + ns + "/" + missing.Name + "/rule/0/match/0/*"},
+		&routev3.Route{Name: "httproute/" + ns + "/" + mismatched.Name + "/rule/0/match/0/*"},
+	)))
+	require.Zero(t, apiServerReads)
 }
 
 // TestPostTranslateModify_MergedMCPProxyCluster covers a snapshot with both an AIGatewayRoute and a
