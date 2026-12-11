@@ -716,7 +716,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 				)
 			} else {
 				// Handle AIServiceBackend reference with cross-namespace validation.
-				backend, err := c.validateAndGetBackend(ctx, aiGatewayRoute, br)
+				backend, err := ValidateAndGetAIServiceBackend(ctx, c.client, aiGatewayRoute.Namespace, br)
 				if err != nil {
 					c.logger.Error(err, "skipping AIServiceBackend backendRef that failed validation",
 						"namespace", aiGatewayRoute.Namespace, "name", aiGatewayRoute.Name, "backend", dstName)
@@ -871,41 +871,27 @@ func (c *AIGatewayRouteController) syncGateway(ctx context.Context, namespace, n
 	return nil
 }
 
-func (c *AIGatewayRouteController) backend(ctx context.Context, namespace, name string) (*aigv1b1.AIServiceBackend, error) {
-	backend := &aigv1b1.AIServiceBackend{}
-	if err := c.client.Get(ctx, client.ObjectKey{Name: name, Namespace: namespace}, backend); err != nil {
-		return nil, err
-	}
-	return backend, nil
-}
-
-// validateAndGetBackend validates a backend reference (including cross-namespace ReferenceGrant check)
-// and returns the AIServiceBackend if valid.
-func (c *AIGatewayRouteController) validateAndGetBackend(
+// ValidateAndGetAIServiceBackend validates a backendRef of an AIGatewayRoute, including the cross-namespace
+// ReferenceGrant check, and returns the AIServiceBackend if valid. A backendRef that fails is left out of the
+// HTTPRoute, and the extension server uses this to leave it out as well.
+func ValidateAndGetAIServiceBackend(
 	ctx context.Context,
-	aiGatewayRoute *aigv1b1.AIGatewayRoute,
+	c client.Client,
+	routeNamespace string,
 	backendRef *aigv1b1.AIGatewayRouteRuleBackendRef,
 ) (*aigv1b1.AIServiceBackend, error) {
-	backendNamespace := backendRef.GetNamespace(aiGatewayRoute.Namespace)
-
-	// Validate cross-namespace reference if applicable
-	if backendRef.IsCrossNamespace(aiGatewayRoute.Namespace) {
-		if err := c.referenceGrantValidator.validateAIServiceBackendReference(
-			ctx,
-			aiGatewayRoute.Namespace,
-			backendNamespace,
-			backendRef.Name,
+	backendNamespace := backendRef.GetNamespace(routeNamespace)
+	if backendRef.IsCrossNamespace(routeNamespace) {
+		if err := newReferenceGrantValidator(c).validateAIServiceBackendReference(
+			ctx, routeNamespace, backendNamespace, backendRef.Name,
 		); err != nil {
 			return nil, err
 		}
 	}
-
-	// Get the backend
-	backend, err := c.backend(ctx, backendNamespace, backendRef.Name)
-	if err != nil {
+	backend := &aigv1b1.AIServiceBackend{}
+	if err := c.Get(ctx, client.ObjectKey{Name: backendRef.Name, Namespace: backendNamespace}, backend); err != nil {
 		return nil, fmt.Errorf("AIServiceBackend %s.%s not found", backendRef.Name, backendNamespace)
 	}
-
 	return backend, nil
 }
 

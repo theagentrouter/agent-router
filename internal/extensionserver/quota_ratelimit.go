@@ -427,6 +427,8 @@ func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *ai
 	return s.getAIGatewayRouteRule(ctx, client.ObjectKey{Namespace: parts[1], Name: parts[2]}, ruleIndex)
 }
 
+// getAIGatewayRouteRule fetches a rule of an AIGatewayRoute without the AIServiceBackend backendRefs that the
+// controller leaves out of the generated HTTPRoute, such as one not allowed by a ReferenceGrant.
 func (s *Server) getAIGatewayRouteRule(ctx context.Context, key client.ObjectKey, ruleIndex int) *aiGatewayRouteRule {
 	var aigwRoute aigv1b1.AIGatewayRoute
 	if err := s.k8sClient.Get(ctx, key, &aigwRoute); err != nil {
@@ -435,10 +437,19 @@ func (s *Server) getAIGatewayRouteRule(ctx context.Context, key client.ObjectKey
 	if ruleIndex >= len(aigwRoute.Spec.Rules) {
 		return nil
 	}
-	return &aiGatewayRouteRule{
-		namespace: key.Namespace,
-		rule:      &aigwRoute.Spec.Rules[ruleIndex],
+	rule := &aigwRoute.Spec.Rules[ruleIndex]
+	backendRefs := make([]aigv1b1.AIGatewayRouteRuleBackendRef, 0, len(rule.BackendRefs))
+	for i := range rule.BackendRefs {
+		br := &rule.BackendRefs[i]
+		if !br.IsInferencePool() {
+			if _, err := controller.ValidateAndGetAIServiceBackend(ctx, s.k8sClient, key.Namespace, br); err != nil {
+				continue
+			}
+		}
+		backendRefs = append(backendRefs, *br)
 	}
+	rule.BackendRefs = backendRefs
+	return &aiGatewayRouteRule{namespace: key.Namespace, rule: rule}
 }
 
 // ruleHasQuotaBackend reports whether any AIServiceBackend referenced by the rule has a QuotaPolicy.

@@ -31,6 +31,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/utils/ptr"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
 
@@ -1980,12 +1981,14 @@ func aiGatewayRouteMetadata(t *testing.T) *corev3.Metadata {
 }
 
 // newTestServerWithRoute creates a Server backed by a fake k8s client that contains
-// the given AIGatewayRoute and QuotaPolicy objects.
+// the given AIGatewayRoute and QuotaPolicy objects, and the AIServiceBackends that the
+// AIGatewayRoute references.
 func newTestServerWithRoute(t *testing.T, route *aigv1b1.AIGatewayRoute, policies ...aigv1a1.QuotaPolicy) *Server {
 	t.Helper()
 	c := newFakeClient()
 	if route != nil {
 		require.NoError(t, c.Create(t.Context(), route))
+		createReferencedAIServiceBackends(t, c, route)
 	}
 	for i := range policies {
 		require.NoError(t, c.Create(t.Context(), &policies[i]))
@@ -1995,6 +1998,25 @@ func newTestServerWithRoute(t *testing.T, route *aigv1b1.AIGatewayRoute, policie
 	return s
 }
 
+// createReferencedAIServiceBackends creates the AIServiceBackends that the AIGatewayRoute references.
+func createReferencedAIServiceBackends(t *testing.T, c client.Client, route *aigv1b1.AIGatewayRoute) {
+	t.Helper()
+	created := map[string]bool{}
+	for _, rule := range route.Spec.Rules {
+		for i := range rule.BackendRefs {
+			br := &rule.BackendRefs[i]
+			key := br.GetNamespace(route.Namespace) + "/" + br.Name
+			if br.IsInferencePool() || created[key] {
+				continue
+			}
+			created[key] = true
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: br.Name, Namespace: br.GetNamespace(route.Namespace)},
+			}))
+		}
+	}
+}
+
 func TestResolveRouteRule(t *testing.T) {
 	aigwRoute := &aigv1b1.AIGatewayRoute{
 		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
@@ -2002,6 +2024,12 @@ func TestResolveRouteRule(t *testing.T) {
 			Rules: []aigv1b1.AIGatewayRouteRule{
 				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}, {Name: "backend-b"}}},
 				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-c"}}},
+				// No ReferenceGrant allows the reference to the AIServiceBackend in the other namespace, so the
+				// controller leaves it out of the HTTPRoute.
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+					{Name: "backend-x", Namespace: ptr.To(gwapiv1.Namespace("other"))},
+					{Name: "backend-a"},
+				}},
 			},
 		},
 	}
@@ -2014,6 +2042,7 @@ func TestResolveRouteRule(t *testing.T) {
 	}{
 		{name: "first rule", routeName: "httproute/default/myroute/rule/0/match/0/*", expected: []string{"backend-a", "backend-b"}},
 		{name: "second rule", routeName: "httproute/default/myroute/rule/1/match/0/*", expected: []string{"backend-c"}},
+		{name: "a backendRef not allowed by a ReferenceGrant is left out", routeName: "httproute/default/myroute/rule/2/match/0/*", expected: []string{"backend-a"}},
 		{name: "not an HTTPRoute route", routeName: "tcproute/default/myroute/rule/0/match/0/*"},
 		{name: "non-numeric rule index", routeName: "httproute/default/myroute/rule/abc/match/0/*"},
 		{name: "route not found", routeName: "httproute/default/nonexistent/rule/0/match/0/*"},
@@ -2923,6 +2952,33 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 		c := &clusterv3.Cluster{Name: clusterName} // quota backend exists, but no inline endpoints.
 		s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
 		require.False(t, clusterWrappedInHostAllowlist(c))
+	})
+
+	t.Run("maps the endpoints past a backendRef left out of the HTTPRoute", func(t *testing.T) {
+		// No ReferenceGrant allows the reference to be-x in the other namespace, so the HTTPRoute, and so the
+		// cluster, only has be-a.
+		srv := newTestServerWithRoute(t, &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Rules: []aigv1b1.AIGatewayRouteRule{{
+					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+						{Name: "be-x", Namespace: ptr.To(gwapiv1.Namespace("other")), ModelNameOverride: "gpt-5"},
+						{Name: "be-a", ModelNameOverride: "gpt-4"},
+					},
+				}},
+			},
+		})
+		c := &clusterv3.Cluster{
+			Name:           clusterName,
+			LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{lbEndpointGroup(routePrefix, 0)}},
+		}
+		srv.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
+
+		b, m, stamped := endpointQuotaMeta(c.LoadAssignment.Endpoints[0].LbEndpoints[0])
+		require.True(t, stamped)
+		require.Equal(t, "default/be-a", b)
+		require.Equal(t, "gpt-4", m)
+		require.True(t, clusterWrappedInHostAllowlist(c))
 	})
 
 	t.Run("maps non-first backend positionally", func(t *testing.T) {

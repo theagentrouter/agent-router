@@ -406,29 +406,38 @@ func TestAIGatewayRouteController_updateAIGatewayRouteStatus(t *testing.T) {
 	}
 }
 
-func TestAIGatewayRouteController_backend(t *testing.T) {
+func TestValidateAndGetAIServiceBackend(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexes(t)
-	kube := fake2.NewClientset()
-	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-	c := NewAIGatewayRouteController(fakeClient, kube, ctrl.Log, eventCh.Ch, "/v1")
-
-	// Test successful backend retrieval.
-	backend := &aigv1b1.AIServiceBackend{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"},
-		Spec: aigv1b1.AIServiceBackendSpec{
-			BackendRef: gwapiv1.BackendObjectReference{Name: "backend1"},
-		},
+	for _, ns := range []string{"default", "other"} {
+		require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{Name: "backend1"}},
+		}))
 	}
-	err := fakeClient.Create(t.Context(), backend)
-	require.NoError(t, err)
+	other := ptr.To(gwapiv1.Namespace("other"))
 
-	result, err := c.backend(t.Context(), "default", "test-backend")
+	result, err := ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "test-backend"})
 	require.NoError(t, err)
-	require.Equal(t, "test-backend", result.Name)
+	require.Equal(t, "default", result.Namespace)
 
-	// Test backend not found error.
-	_, err = c.backend(t.Context(), "default", "nonexistent")
+	_, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "nonexistent"})
 	require.Error(t, err)
+
+	// A cross-namespace reference needs a ReferenceGrant.
+	crossNamespace := &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "test-backend", Namespace: other}
+	_, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", crossNamespace)
+	require.Error(t, err)
+
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1b1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-routes", Namespace: "other"},
+		Spec: gwapiv1b1.ReferenceGrantSpec{
+			From: []gwapiv1b1.ReferenceGrantFrom{{Group: "aigateway.envoyproxy.io", Kind: "AIGatewayRoute", Namespace: "default"}},
+			To:   []gwapiv1b1.ReferenceGrantTo{{Group: "aigateway.envoyproxy.io", Kind: "AIServiceBackend"}},
+		},
+	}))
+	result, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", crossNamespace)
+	require.NoError(t, err)
+	require.Equal(t, "other", result.Namespace)
 }
 
 func TestAIGatewayRouterController_syncGateway_notFound(t *testing.T) { // This is mostly for coverage.
