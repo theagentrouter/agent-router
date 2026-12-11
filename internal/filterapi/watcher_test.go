@@ -50,77 +50,6 @@ func newTestLoggerWithBuffer() (*slog.Logger, internaltesting.OutBuffer) {
 	return logger, buf
 }
 
-func TestConfigBundlePollingFallback(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		tmpdir := t.TempDir()
-		bundleDir := filepath.Join(tmpdir, "bundle")
-		require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "parts"), 0o700))
-		rcv := &mockReceiver{}
-		const tickInterval = time.Millisecond
-
-		writeBundle := func(cfg string) {
-			raw := []byte(cfg)
-			requireAtomicWriteFile(t, tickInterval, filepath.Join(bundleDir, "parts/000"), raw, 0o600)
-			idx := &ConfigBundleIndex{
-				Checksum: ConfigBundleChecksum(raw),
-				Parts: []ConfigBundlePart{
-					{Name: "part-000", Path: "parts/000"},
-				},
-			}
-			idxRaw, err := MarshalConfigBundleIndex(idx)
-			require.NoError(t, err)
-			requireAtomicWriteFile(t, tickInterval, filepath.Join(bundleDir, ConfigBundleIndexFileName), idxRaw, 0o600)
-		}
-
-		writeBundle("version: dev\nbackends:\n- name: first\n")
-		logger, buf := newTestLoggerWithBuffer()
-		cw := &bundleConfigWatcher{path: bundleDir, rcv: rcv, l: logger, versionStr: "dev"}
-		require.NoError(t, cw.loadConfig(t.Context()))
-		go cw.watch(t.Context(), tickInterval, nil)
-
-		require.Eventually(t, func() bool {
-			cfg := rcv.getConfig()
-			return cfg != nil && len(cfg.Backends) == 1 && cfg.Backends[0].Name == "first"
-		}, time.Second, tickInterval)
-
-		writeBundle("version: dev\nbackends:\n- name: second\n")
-		require.Eventually(t, func() bool {
-			cfg := rcv.getConfig()
-			return cfg != nil && len(cfg.Backends) == 1 && cfg.Backends[0].Name == "second"
-		}, time.Second, tickInterval)
-		secondCfg := rcv.getConfig()
-
-		writeBundle("version: some-new-version\nbackends:\n- name: rejected\n")
-		time.Sleep(2 * tickInterval)
-		require.Equal(t, secondCfg, rcv.getConfig(), "config should not change after a version mismatch")
-		require.Eventually(t, func() bool {
-			return strings.Contains(buf.String(), "failed to update bundled config")
-		}, time.Second, tickInterval, buf.String())
-	})
-}
-
-// requireAtomicWriteFile creates a temporary file, writes the data to it, and then renames it to the final filename.
-// This is an alternative to os.WriteFile but in a way that ensures the write is atomic.
-func requireAtomicWriteFile(t *testing.T, tickInterval time.Duration, filename string, data []byte, perm os.FileMode) {
-	// Advance the test clock so each published file gets a later modification time.
-	time.Sleep(2 * tickInterval)
-
-	tempFile, err := os.CreateTemp(t.TempDir(), filepath.Base(filename)+".tmp.*")
-	require.NoError(t, err, "failed to create temporary file for atomic write")
-	tempName := tempFile.Name()
-	_, err = tempFile.Write(data)
-	require.NoError(t, err, "failed to write data to temporary file")
-	err = tempFile.Chmod(perm)
-	require.NoError(t, err, "failed to set permissions on temporary file")
-	err = tempFile.Close()
-	require.NoError(t, err, "failed to close temporary file")
-	// The filesystem uses the real clock. Stamp the file with the test clock before publishing it.
-	modTime := time.Now()
-	require.NoError(t, os.Chtimes(tempName, modTime, modTime))
-	err = os.Rename(tempName, filename)
-	require.NoError(t, err, "failed to rename temporary file to final destination")
-}
-
 func TestConfigBundlePublication(t *testing.T) {
 	for _, projected := range []bool{false, true} {
 		name := "index rename"
@@ -171,4 +100,75 @@ func TestConfigBundlePublication(t *testing.T) {
 			}, 2*time.Second, 5*time.Millisecond)
 		})
 	}
+}
+
+func TestConfigBundlePollingFallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tmpdir := t.TempDir()
+		bundleDir := filepath.Join(tmpdir, "bundle")
+		require.NoError(t, os.MkdirAll(filepath.Join(bundleDir, "parts"), 0o700))
+		rcv := &mockReceiver{}
+		const tickInterval = time.Millisecond
+
+		writeBundle := func(cfg string) {
+			raw := []byte(cfg)
+			requireAtomicWriteFile(t, tickInterval, filepath.Join(bundleDir, "parts/000"), raw, 0o600)
+			idx := &ConfigBundleIndex{
+				Checksum: ConfigBundleChecksum(raw),
+				Parts: []ConfigBundlePart{
+					{Name: "part-000", Path: "parts/000"},
+				},
+			}
+			idxRaw, err := MarshalConfigBundleIndex(idx)
+			require.NoError(t, err)
+			requireAtomicWriteFile(t, tickInterval, filepath.Join(bundleDir, ConfigBundleIndexFileName), idxRaw, 0o600)
+		}
+
+		writeBundle("version: dev\nbackends:\n- name: first\n")
+		logger, buf := newTestLoggerWithBuffer()
+		cw := &bundleConfigWatcher{ctx: t.Context(), tick: tickInterval, path: bundleDir, rcv: rcv, l: logger, versionStr: "dev"}
+		require.NoError(t, cw.loadConfig(t.Context()))
+		go cw.watch(t.Context(), tickInterval, bundleDirectoryWatch{})
+
+		require.Eventually(t, func() bool {
+			cfg := rcv.getConfig()
+			return cfg != nil && len(cfg.Backends) == 1 && cfg.Backends[0].Name == "first"
+		}, time.Second, tickInterval)
+
+		writeBundle("version: dev\nbackends:\n- name: second\n")
+		require.Eventually(t, func() bool {
+			cfg := rcv.getConfig()
+			return cfg != nil && len(cfg.Backends) == 1 && cfg.Backends[0].Name == "second"
+		}, time.Second, tickInterval)
+		secondCfg := rcv.getConfig()
+
+		writeBundle("version: some-new-version\nbackends:\n- name: rejected\n")
+		time.Sleep(2 * tickInterval)
+		require.Equal(t, secondCfg, rcv.getConfig(), "config should not change after a version mismatch")
+		require.Eventually(t, func() bool {
+			return strings.Contains(buf.String(), "failed to update bundled config")
+		}, time.Second, tickInterval, buf.String())
+	})
+}
+
+// requireAtomicWriteFile creates a temporary file, writes the data to it, and then renames it to the final filename.
+// This is an alternative to os.WriteFile but in a way that ensures the write is atomic.
+func requireAtomicWriteFile(t *testing.T, tickInterval time.Duration, filename string, data []byte, perm os.FileMode) {
+	// Advance the test clock so each published file gets a later modification time.
+	time.Sleep(2 * tickInterval)
+
+	tempFile, err := os.CreateTemp(t.TempDir(), filepath.Base(filename)+".tmp.*")
+	require.NoError(t, err, "failed to create temporary file for atomic write")
+	tempName := tempFile.Name()
+	_, err = tempFile.Write(data)
+	require.NoError(t, err, "failed to write data to temporary file")
+	err = tempFile.Chmod(perm)
+	require.NoError(t, err, "failed to set permissions on temporary file")
+	err = tempFile.Close()
+	require.NoError(t, err, "failed to close temporary file")
+	// The filesystem uses the real clock. Stamp the file with the test clock before publishing it.
+	modTime := time.Now()
+	require.NoError(t, os.Chtimes(tempName, modTime, modTime))
+	err = os.Rename(tempName, filename)
+	require.NoError(t, err, "failed to rename temporary file to final destination")
 }
