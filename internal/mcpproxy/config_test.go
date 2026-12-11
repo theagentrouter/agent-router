@@ -863,3 +863,20 @@ func TestLoadConfig_PrefixModeChangeTriggersNotification(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, map[string]string{"search": "backend1"}, proxy.routes["route1"].neverModeToolIndex)
 }
+
+func TestLoadConfig_SingleBackendPrefixModeChangeWithoutSelectors(t *testing.T) {
+	proxy := &ProxyConfig{mcpProxyConfig: &mcpProxyConfig{}, toolChangeSignaler: newMultiWatcherSignaler()}
+	cfg := &filterapi.Config{MCPConfig: &filterapi.MCPConfig{
+		BackendListenerAddr: "http://localhost:8080",
+		Routes:              []filterapi.MCPRoute{{Name: "route1", Backends: []filterapi.MCPBackend{{Name: "solo"}}}},
+	}}
+	require.NoError(t, proxy.LoadConfig(t.Context(), cfg))
+	changed := proxy.toolChangeSignaler.Watch()
+	cfg.MCPConfig.Routes[0].PrefixMode = filterapi.PrefixModeNever
+	require.NoError(t, proxy.LoadConfig(t.Context(), cfg))
+	select {
+	case <-changed:
+	default:
+		t.Fatal("changing the prefix must notify clients even when the bare-name indexes are empty")
+	}
+}

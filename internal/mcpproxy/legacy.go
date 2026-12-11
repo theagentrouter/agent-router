@@ -645,24 +645,15 @@ func (m *mcpRequestContext) handleClientToServerResponse(ctx context.Context, s 
 }
 
 func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.CallToolParams, span tracingapi.MCPSpan, r *http.Request) (handlerResult, error) {
-	var (
-		backendName, toolName string
-		resolvedFromIndex     bool
-	)
-	// route.neverModeToolIndex is static, per-route config (see LoadConfig), so this lookup is
-	// consistent regardless of how many separate HTTP requests this client session is made of.
-	if route := m.routes[s.route]; route != nil {
-		if indexedBackend, inIndex := route.neverModeToolIndex[p.Name]; inIndex {
-			backendName, toolName, resolvedFromIndex = indexedBackend, p.Name, true
-		}
+	route := m.routes[s.route]
+	var toolIndex map[string]string
+	if route != nil {
+		toolIndex = route.neverModeToolIndex
 	}
-	if !resolvedFromIndex {
-		var err error
-		backendName, toolName, err = upstreamResourceName(p.Name)
-		if err != nil {
-			onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name %s: %v", p.Name, err))
-			return handlerResult{}, err
-		}
+	backendName, toolName, err := route.resolveName(p.Name, toolIndex)
+	if err != nil {
+		onLegacyErrorResponse(w, http.StatusBadRequest, fmt.Sprintf("invalid tool name %s: %v", p.Name, err))
+		return handlerResult{}, err
 	}
 
 	result := handlerResult{backendName: backendName}
@@ -674,7 +665,6 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 	}
 
 	// Validate that the tool is whitelisted for this route.
-	route := m.routes[s.route]
 	if route == nil {
 		// This should never happen as the route must have been validated when the session is created.
 		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("route not found: %s", s.route))
@@ -1190,21 +1180,13 @@ func (m *mcpRequestContext) handlePing(_ context.Context, w http.ResponseWriter,
 	return
 }
 
-// resolvePromptBackend resolves the backend and upstream prompt name for a client-supplied
-// prompt name on the given route. If a Never-mode backend on this route declared this exact
-// name via promptSelector.include (recorded statically in route.neverModePromptIndex at config
-// load — see MCPPromptFilter and LoadConfig), that backend is used and the name is left bare.
-// Otherwise it falls back to parsing the "<backendName>__<prompt>" prefix.
-//
-// Shared by handlePromptGetRequest and handleCompletionComplete's "ref/prompt" case so both
-// resolve names identically.
+// resolvePromptBackend shares prompt name resolution between prompts/get and completion/complete.
 func (m *mcpRequestContext) resolvePromptBackend(routeName filterapi.MCPRouteName, name string) (backendName, promptName string, err error) {
-	if route := m.routes[routeName]; route != nil {
-		if indexedBackend, inIndex := route.neverModePromptIndex[name]; inIndex {
-			return indexedBackend, name, nil
-		}
+	route := m.routes[routeName]
+	if route == nil {
+		return upstreamResourceName(name)
 	}
-	return upstreamResourceName(name)
+	return route.resolveName(name, route.neverModePromptIndex)
 }
 
 // promptAllowed reports whether the backend's promptSelector on the given route allows the

@@ -1600,8 +1600,6 @@ func TestServeModernPOST_ToolsCallIsError(t *testing.T) {
 }
 
 func TestHandleModernToolsCall_NeverModeBareName(t *testing.T) {
-	// A bare tool name is resolved through the static neverModeToolIndex and the
-	// bare name is forwarded to the owning backend unchanged.
 	var gotName, gotBackend string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		gotBackend = r.Header.Get(internalapi.MCPBackendHeader)
@@ -1625,13 +1623,23 @@ func TestHandleModernToolsCall_NeverModeBareName(t *testing.T) {
 	// Allow the bare name through backend1's selector.
 	proxy.routes["test-route"].toolSelectors["backend1"] = &toolSelector{include: map[string]struct{}{"search": {}}}
 
-	rr := httptest.NewRecorder()
-	req := modernReq(t, "tools/call", []byte(`{"name":"search"}`))
-	_, err := proxy.handleModernToolsCall(context.Background(), rr, newModernRequest("tools/call"), req, "test-route", nil)
-	require.NoError(t, err)
-	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
-	require.Equal(t, "backend1", gotBackend)
-	require.Equal(t, "search", gotName)
+	checkCall := func(name string) {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		req := modernReq(t, "tools/call", fmt.Appendf(nil, `{"name":%q}`, name))
+		_, err := proxy.handleModernToolsCall(t.Context(), rr, newModernRequest("tools/call"), req, "test-route", nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+		require.Equal(t, "backend1", gotBackend)
+		require.Equal(t, name, gotName)
+	}
+	checkCall("search")
+
+	proxy.routes["test-route"] = &mcpProxyConfigRoute{
+		backends: map[string]filterapi.MCPBackend{"backend1": {Name: "backend1", PrefixMode: filterapi.PrefixModeNever}},
+	}
+	checkCall("search")
+	checkCall("ns__search")
 }
 
 func TestHandleModernToolsCall_ToolSelectorDenied(t *testing.T) {

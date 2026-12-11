@@ -2732,6 +2732,140 @@ func TestHandlePromptGetRequest_NeverModeBareName(t *testing.T) {
 	require.Equal(t, http.StatusOK, rr.Code)
 }
 
+// TestSingleBackendNeverMode_BareToolAndPromptRouting verifies that a single-backend route with
+// PrefixMode=Never routes bare tool and prompt names (including names containing "__") directly
+// to the sole backend without requiring toolSelector.include or promptSelector.include, while
+// still enforcing exclude filters.
+func TestSingleBackendNeverMode_BareToolAndPromptRouting(t *testing.T) {
+	t.Run("tools/call routes bare name and name with double underscore", func(t *testing.T) {
+		for _, toolName := range []string{"search", "ns__search"} {
+			t.Run(toolName, func(t *testing.T) {
+				var gotBackend, gotTool string
+				backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					gotBackend = r.Header.Get(internalapi.MCPBackendHeader)
+					body, _ := io.ReadAll(r.Body)
+					var req struct {
+						Params struct {
+							Name string `json:"name"`
+						} `json:"params"`
+					}
+					_ = json.Unmarshal(body, &req)
+					gotTool = req.Params.Name
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[]}}`))
+				}))
+				t.Cleanup(backendServer.Close)
+
+				proxy := newTestMCPProxy()
+				proxy.backendListenerAddr = backendServer.URL
+				proxy.routes["test-route"] = &mcpProxyConfigRoute{
+					routePrefixMode: filterapi.PrefixModeNever,
+					backends: map[filterapi.MCPBackendName]filterapi.MCPBackend{
+						"solo": {Name: "solo"},
+					},
+					toolSelectors: map[filterapi.MCPBackendName]*toolSelector{
+						"solo": {exclude: map[string]struct{}{"blocked": {}}},
+					},
+				}
+
+				s := &session{
+					route:  "test-route",
+					reqCtx: proxy,
+					perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
+						"solo": {backendName: "solo", sessionID: "sess-1"},
+					},
+				}
+
+				params := &mcp.CallToolParams{Name: toolName}
+				paramBytes, err := json.Marshal(params)
+				require.NoError(t, err)
+				w := httptest.NewRecorder()
+				_, callErr := proxy.handleToolCallRequest(t.Context(), s, w, &jsonrpc.Request{Method: "tools/call", Params: paramBytes}, params, nil, &http.Request{})
+				require.NoError(t, callErr)
+				require.Equal(t, http.StatusOK, w.Code)
+				require.Equal(t, "solo", gotBackend)
+				require.Equal(t, toolName, gotTool)
+
+				// Excluded tool is still rejected.
+				blockedParams := &mcp.CallToolParams{Name: "blocked"}
+				blockedBytes, err := json.Marshal(blockedParams)
+				require.NoError(t, err)
+				wBlocked := httptest.NewRecorder()
+				_, blockedErr := proxy.handleToolCallRequest(t.Context(), s, wBlocked, &jsonrpc.Request{Method: "tools/call", Params: blockedBytes}, blockedParams, nil, &http.Request{})
+				require.ErrorIs(t, blockedErr, errInvalidToolName)
+				require.Equal(t, http.StatusBadRequest, wBlocked.Code)
+			})
+		}
+	})
+
+	t.Run("prompts/get and completion/complete route bare prompt name", func(t *testing.T) {
+		var gotPrompts []string
+		backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, _ := io.ReadAll(r.Body)
+			var req struct {
+				Method string          `json:"method"`
+				Params json.RawMessage `json:"params"`
+			}
+			_ = json.Unmarshal(body, &req)
+			if req.Method == "completion/complete" {
+				var p mcp.CompleteParams
+				_ = json.Unmarshal(req.Params, &p)
+				gotPrompts = append(gotPrompts, p.Ref.Name)
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":{"completion":{"values":[]}}}`))
+				return
+			}
+			var p mcp.GetPromptParams
+			_ = json.Unmarshal(req.Params, &p)
+			gotPrompts = append(gotPrompts, p.Name)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":1,"result":{"messages":[]}}`))
+		}))
+		t.Cleanup(backendServer.Close)
+
+		proxy := newTestMCPProxy()
+		proxy.backendListenerAddr = backendServer.URL
+		proxy.routes["test-route"] = &mcpProxyConfigRoute{
+			routePrefixMode: filterapi.PrefixModeNever,
+			backends: map[filterapi.MCPBackendName]filterapi.MCPBackend{
+				"solo": {Name: "solo"},
+			},
+			promptSelectors: map[filterapi.MCPBackendName]*toolSelector{
+				"solo": {exclude: map[string]struct{}{"secret": {}}},
+			},
+		}
+
+		s := &session{
+			route:  "test-route",
+			reqCtx: proxy,
+			perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
+				"solo": {backendName: "solo", sessionID: "sess-1"},
+			},
+		}
+
+		rr := httptest.NewRecorder()
+		_, err := proxy.handlePromptGetRequest(t.Context(), s, rr, &jsonrpc.Request{Method: "prompts/get"}, &mcp.GetPromptParams{Name: "ns__greeting"})
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rr.Code)
+
+		reqID, _ := jsonrpc.MakeID("1")
+		rrComp := httptest.NewRecorder()
+		_, err = proxy.handleCompletionComplete(t.Context(), s, rrComp, &jsonrpc.Request{ID: reqID, Method: "completion/complete"}, &mcp.CompleteParams{
+			Ref: &mcp.CompleteReference{Type: "ref/prompt", Name: "ns__greeting"},
+		}, nil)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, rrComp.Code)
+
+		require.Equal(t, []string{"ns__greeting", "ns__greeting"}, gotPrompts)
+
+		// Excluded prompt is still rejected.
+		rrBlocked := httptest.NewRecorder()
+		_, err = proxy.handlePromptGetRequest(t.Context(), s, rrBlocked, &jsonrpc.Request{Method: "prompts/get"}, &mcp.GetPromptParams{Name: "secret"})
+		require.ErrorIs(t, err, errInvalidPromptName)
+		require.Equal(t, http.StatusBadRequest, rrBlocked.Code)
+	})
+}
+
 // TestMCPProxy_handleCompletionComplete_NeverModeBareName verifies that "ref/prompt" completion
 // requests resolve a bare prompt name via route.neverModePromptIndex, the same static index
 // handlePromptGetRequest consults, instead of requiring the "<backend>__" prefix. This closes

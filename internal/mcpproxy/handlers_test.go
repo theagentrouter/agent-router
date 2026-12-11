@@ -1295,3 +1295,45 @@ func TestMergePromptsList_PerBackendPrefixMode(t *testing.T) {
 		})
 	}
 }
+
+// TestMergePromptsList_SingleBackendNeverMode verifies that a single-backend route with
+// PrefixMode=Never exposes all allowed prompts bare without requiring promptSelector.include.
+func TestMergePromptsList_SingleBackendNeverMode(t *testing.T) {
+	proxy := &mcpRequestContext{
+		metrics: stubMetrics{},
+		ProxyConfig: &ProxyConfig{
+			mcpProxyConfig: &mcpProxyConfig{
+				routes: map[filterapi.MCPRouteName]*mcpProxyConfigRoute{
+					"test-route": {
+						routePrefixMode: filterapi.PrefixModeNever,
+						backends: map[filterapi.MCPBackendName]filterapi.MCPBackend{
+							"backend1": {Name: "backend1"},
+						},
+						promptSelectors: map[filterapi.MCPBackendName]*toolSelector{
+							"backend1": {exclude: map[string]struct{}{"secret": {}}},
+						},
+					},
+				},
+			},
+			l: slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		},
+	}
+
+	result := proxy.mergePromptsList(&session{route: "test-route"}, []broadCastResponse[mcp.ListPromptsResult]{
+		{
+			backendName: "backend1",
+			res: mcp.ListPromptsResult{
+				Prompts: []*mcp.Prompt{
+					{Name: "greeting"},
+					{Name: "ns__nested"},
+					{Name: "secret"},
+				},
+			},
+		},
+	})
+	got := make([]string, len(result.Prompts))
+	for i, p := range result.Prompts {
+		got[i] = p.Name
+	}
+	require.ElementsMatch(t, []string{"greeting", "ns__nested"}, got)
+}

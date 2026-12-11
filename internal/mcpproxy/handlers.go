@@ -803,7 +803,7 @@ func (m *mcpRequestContext) mergeToolsList(s *session, responses []broadCastResp
 
 	// Aggregate tools from all backends. Per-backend PrefixMode controls whether a backend's
 	// tools are prefixed with "<backendName>__" (Always) or exposed as bare names (Never).
-	// Never-mode bare names are exactly the ones in route.neverModeToolIndex, a static map
+	// On multi-backend routes Never-mode bare names are exactly the ones in route.neverModeToolIndex, a static map
 	// computed at config load from each Never-mode backend's declared toolSelector.include
 	// (admission-validated for cross-backend uniqueness), so no runtime collision bookkeeping
 	// is needed for them here. Always-mode backends prefix inline; both can coexist on the
@@ -888,6 +888,7 @@ func (m *mcpRequestContext) mergePromptsList(s *session, responses []broadCastRe
 	// Aggregate the resources from all responses with some logic to match the actual proxy behavior.
 	aggregatedResponse := mcp.ListPromptsResult{Prompts: make([]*mcp.Prompt, 0)}
 	route := m.routes[s.route]
+	singleNeverBackend, singleNever := route.singleNeverModeBackend()
 	for _, r := range responses {
 		backendMode := filterapi.PrefixModeAlways
 		var selector *toolSelector
@@ -901,12 +902,9 @@ func (m *mcpRequestContext) mergePromptsList(s *session, responses []broadCastRe
 			if selector != nil && !selector.allows(res.Name) {
 				continue
 			}
-			// A prompt is exposed bare only when this backend is in Never mode AND it opted in
-			// by declaring this exact name via promptSelector.include (statically indexed in
-			// route.neverModePromptIndex at config load — see MCPPromptFilter). Backends that
-			// don't declare a promptSelector keep the "<backendName>__" prefix even under Never
-			// mode, since there's no admission-validated, unique name set to expose bare for them.
-			if backendMode == filterapi.PrefixModeNever && neverModePromptIndex[res.Name] == r.backendName {
+			// A sole backend owns every allowed name. Multiple backends need a declared owner.
+			if (singleNever && singleNeverBackend == r.backendName) ||
+				(backendMode == filterapi.PrefixModeNever && neverModePromptIndex[res.Name] == r.backendName) {
 				aggregatedResponse.Prompts = append(aggregatedResponse.Prompts, res)
 				continue
 			}
