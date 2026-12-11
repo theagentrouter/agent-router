@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -57,12 +58,27 @@ func loggerFromContext(ctx context.Context) *slog.Logger {
 	return nil
 }
 
+// configReloadTimeout bounds how long a request waits for the configuration to be read again when it names a
+// backend that is not in the loaded configuration. Envoy waits up to 10s for each response from this filter.
+const configReloadTimeout = 2 * time.Second
+
+var errUnknownBackend = errors.New("unknown backend")
+
+var _ filterapi.ReloadableConfigReceiver = (*Server)(nil)
+
+// runtimeConfigUser is implemented by router processors. A request's backend can be in a newer configuration than the
+// one its router processor was created with, and the rest of the request then uses that configuration.
+type runtimeConfigUser interface {
+	useRuntimeConfig(*filterapi.RuntimeConfig) error
+}
+
 // Server implements the external processor server.
 type Server struct {
 	logger                        *slog.Logger
 	debugLogEnabled               bool
 	enableRedaction               bool
 	config                        atomic.Pointer[filterapi.RuntimeConfig] // nil until the first LoadConfig.
+	reloadConfig                  func(context.Context) error             // reads the config again; nil until SetConfigReloader is called.
 	processorFactories            map[string]ProcessorFactory
 	prefixProcessorFactories      []prefixProcessorFactory
 	routerProcessorsPerReqID      map[string]Processor
@@ -100,6 +116,12 @@ func (s *Server) LoadConfig(ctx context.Context, config *filterapi.Config) error
 	}
 	s.config.Store(newConfig)
 	return nil
+}
+
+// SetConfigReloader implements [filterapi.ReloadableConfigReceiver.SetConfigReloader].
+// It must be called before the server starts serving.
+func (s *Server) SetConfigReloader(reload func(context.Context) error) {
+	s.reloadConfig = reload
 }
 
 // Register a new processor for the given request path.
@@ -300,6 +322,12 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			_, isEndpoinPicker := headersMap[internalapi.EndpointPickerHeaderKey]
 			if isUpstreamFilter {
 				if err = s.setBackend(ctx, p, internalReqID, isEndpoinPicker, req); err != nil {
+					if errors.Is(err, errUnknownBackend) {
+						s.logger.Warn("responding 503 to a request for a backend that is not in the loaded config",
+							slog.String("error", err.Error()))
+						_ = stream.Send(unknownBackendResponse())
+						return status.Error(codes.Unavailable, err.Error())
+					}
 					s.logger.Error("error processing request message", slog.String("error", err.Error()))
 					return status.Errorf(codes.Unknown, "error processing request message: %v", err)
 				}
@@ -463,10 +491,9 @@ func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID stri
 	}
 	routeName := resolveRouteName(attributes)
 
-	// processorForPath has already checked that a config is loaded, and a loaded config is never unset.
-	backend, ok := s.config.Load().Backends[backendName]
+	backendConfig, backend, ok := s.lookupBackend(ctx, backendName)
 	if !ok {
-		return status.Errorf(codes.Internal, "unknown backend: %s", backendName)
+		return fmt.Errorf("%w: %s", errUnknownBackend, backendName)
 	}
 
 	s.routerProcessorsPerReqIDMutex.RLock()
@@ -477,10 +504,55 @@ func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID stri
 			internalReqID, backendName)
 	}
 
+	// The backend can be in a newer configuration than the router processor was created with, after the reload above
+	// or a periodic load between the two filters. The rest of the request uses the backend's configuration: whether a
+	// streamed request asks for usage, and the costs its response is priced with.
+	if user, isUser := routerProcessor.(runtimeConfigUser); isUser {
+		if err = user.useRuntimeConfig(backendConfig); err != nil {
+			return status.Errorf(codes.Internal, "cannot use the config of backend %s: %v", backendName, err)
+		}
+	}
+
 	if err := p.SetBackend(ctx, backend, routeName, routerProcessor); err != nil {
 		return status.Errorf(codes.Internal, "cannot set backend: %v", err)
 	}
 	return nil
+}
+
+// lookupBackend returns the named backend and the configuration it is in. If the loaded configuration does not have
+// it, it reads the configuration again and looks once more: during a route change, Envoy can send a request to a new
+// backend before the periodic load has picked up the configuration that has it.
+func (s *Server) lookupBackend(ctx context.Context, name string) (*filterapi.RuntimeConfig, *filterapi.RuntimeBackend, bool) {
+	if cfg, b, ok := s.loadedBackend(name); ok {
+		return cfg, b, true
+	}
+	if s.reloadConfig == nil {
+		return nil, nil, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, configReloadTimeout)
+	defer cancel()
+	if err := s.reloadConfig(ctx); err != nil {
+		s.logger.Warn("cannot reload the config for an unknown backend", slog.String("backend", name), slog.String("error", err.Error()))
+	}
+	return s.loadedBackend(name)
+}
+
+func (s *Server) loadedBackend(name string) (*filterapi.RuntimeConfig, *filterapi.RuntimeBackend, bool) {
+	cfg := s.config.Load()
+	if cfg == nil {
+		return nil, nil, false
+	}
+	b, ok := cfg.Backends[name]
+	return cfg, b, ok
+}
+
+// unknownBackendResponse answers 503 to a request for a backend that is not in the loaded configuration, so that
+// clients can retry it. This filter fails closed, so an error on the stream would reach the client as a 500
+// whatever its gRPC code.
+func unknownBackendResponse() *extprocv3.ProcessingResponse {
+	resp := createUserFacingErrorResponse(503, "ServiceUnavailable", "the backend for this route is not loaded yet, retry the request")
+	resp.GetImmediateResponse().GrpcStatus = &extprocv3.GrpcStatus{Status: uint32(codes.Unavailable)}
+	return resp
 }
 
 func resolveBackendName(isEndpointPicker bool, attributes *structpb.Struct) (string, error) {

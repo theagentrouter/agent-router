@@ -95,6 +95,9 @@ type (
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
+		// receivedRequestBody is the request body as the router filter received it. originalRequestBodyRaw is this
+		// body, or a copy changed to ask for usage.
+		receivedRequestBody []byte
 		// tracer is the tracer used for requests.
 		tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT]
 		// span is the tracing span for this request, created in ProcessRequestBody.
@@ -168,6 +171,52 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 		metrics:        metrics,
 		logger:         logger,
 	}
+}
+
+// useRuntimeConfig implements [runtimeConfigUser]. config is the configuration the request's backend is in. When it
+// differs from this processor's on whether requests are priced, the body is parsed again, so that a streamed request
+// asks for usage exactly when config prices it. The response is priced with config's costs.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) useRuntimeConfig(config *filterapi.RuntimeConfig) error {
+	if config == r.config {
+		return nil
+	}
+	if r.receivedRequestBody != nil && hasRequestCosts(config) != hasRequestCosts(r.config) {
+		_, body, _, mutatedOriginalBody, err := r.parseRequestBody(hasRequestCosts(config))
+		if err != nil {
+			return fmt.Errorf("failed to parse the request body again: %w", err)
+		}
+		r.setRequestBody(body, mutatedOriginalBody)
+	}
+	r.config = config
+	return nil
+}
+
+// parseRequestBody parses the request body as the router filter received it. When costConfigured is true, a
+// streamed request that does not ask for usage comes back with a copy of the body changed to ask for it.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) parseRequestBody(costConfigured bool) (
+	internalapi.OriginalModel, *ReqT, bool, []byte, error,
+) {
+	contentType := r.requestHeaders["content-type"]
+	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+		return r.eh.ParseMultipartBody(r.receivedRequestBody, contentType, costConfigured)
+	}
+	return r.eh.ParseBody(r.receivedRequestBody, costConfigured)
+}
+
+// setRequestBody keeps the parsed request and the body the upstream filter sends: the received one, or the copy
+// changed to ask for usage, which the upstream filter then always sends.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) setRequestBody(body *ReqT, mutatedOriginalBody []byte) {
+	r.originalRequestBody = body
+	r.originalRequestBodyRaw = r.receivedRequestBody
+	r.forceBodyMutation = mutatedOriginalBody != nil
+	if mutatedOriginalBody != nil {
+		r.originalRequestBodyRaw = mutatedOriginalBody
+	}
+}
+
+// hasRequestCosts reports whether config prices requests, in which case streamed requests have to ask for usage.
+func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
+	return len(config.RequestCosts) > 0 || len(config.GlobalRequestCosts) > 0
 }
 
 // ProcessResponseHeaders implements [Processor.ProcessResponseHeaders].
@@ -262,13 +311,8 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
-	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
-	contentType := r.requestHeaders["content-type"]
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseMultipartBody(rawBody.Body, contentType, costConfigured)
-	} else {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseBody(rawBody.Body, costConfigured)
-	}
+	r.receivedRequestBody = rawBody.Body
+	originalModel, body, stream, mutatedOriginalBody, err = r.parseRequestBody(hasRequestCosts(r.config))
 	if err != nil {
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			// return to user as 400 -  e.g., "malformed request: failed to parse JSON for /v1/chat/completions"
@@ -307,12 +351,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		}
 	}
 
-	if mutatedOriginalBody != nil {
-		r.originalRequestBodyRaw = mutatedOriginalBody
-		r.forceBodyMutation = true
-	} else {
-		r.originalRequestBodyRaw = rawBody.Body
-	}
+	r.setRequestBody(body, mutatedOriginalBody)
 
 	r.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = originalModel
 
@@ -334,7 +373,6 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		Header:       &corev3.HeaderValue{Key: originalPathHeader, RawValue: []byte(originalPath)},
 	})
 	r.originalModel = originalModel
-	r.originalRequestBody = body
 	r.stream = stream
 
 	// Tracing may need to inject headers, so create a header mutation here.
