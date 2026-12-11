@@ -6,6 +6,7 @@
 package bodymutator
 
 import (
+	"bytes"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -50,9 +51,11 @@ func TestBodyMutator_Mutate_Remove(t *testing.T) {
 	mutator := NewBodyMutator(bodyMutations, originalBody)
 
 	requestBody := []byte(`{"model": "gpt-4", "service_tier": "default", "internal_flag": true, "messages": []}`)
+	before := bytes.Clone(requestBody)
 
 	mutatedBody, err := mutator.Mutate(requestBody)
 	require.NoError(t, err)
+	require.Equal(t, before, requestBody, "removing fields must preserve the caller's request body")
 
 	var result map[string]interface{}
 	err = json.Unmarshal(mutatedBody, &result)
@@ -189,4 +192,39 @@ func TestBodyMutator_Mutate_InvalidJSONValue(t *testing.T) {
 	// Invalid JSON values should be treated as strings
 	require.Equal(t, "not valid json but will be treated as string", result["service_tier"])
 	require.Equal(t, "valid", result["valid_field"])
+}
+
+func TestBodyMutator_Mutate_DoesNotMutateInput(t *testing.T) {
+	const original = `{"model":"gpt-4","service_tier":"default"}`
+	for _, tc := range []struct {
+		name   string
+		remove []string
+		value  string
+		want   string
+	}{
+		{
+			name:  "shorter quoted value",
+			value: `"scale"`,
+			want:  `{"model":"gpt-4","service_tier":"scale"}`,
+		},
+		{
+			name:   "longer plain value after removing an absent key",
+			remove: []string{"absent_key"},
+			value:  "priority",
+			want:   `{"model":"gpt-4","service_tier":"priority"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutator := NewBodyMutator(&filterapi.HTTPBodyMutation{
+				Remove: tc.remove,
+				Set:    []filterapi.HTTPBodyField{{Path: "service_tier", Value: tc.value}},
+			}, nil)
+			requestBody := []byte(original)
+
+			mutatedBody, err := mutator.Mutate(requestBody)
+			require.NoError(t, err)
+			require.Equal(t, []byte(tc.want), mutatedBody)
+			require.True(t, bytes.Equal([]byte(original), requestBody), "Mutate must not modify the caller's buffer")
+		})
+	}
 }
