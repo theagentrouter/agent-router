@@ -70,7 +70,17 @@ func checkToolCallError(req *jsonrpc.Request, msg *jsonrpc.Response, backendName
 	}
 
 	var toolResult mcp.CallToolResult
-	if err := json.Unmarshal(msg.Result, &toolResult); err != nil || !toolResult.IsError {
+	if err := json.Unmarshal(msg.Result, &toolResult); err != nil {
+		// An unfamiliar content type must not hide the tool's reported outcome.
+		var outcome struct {
+			IsError bool `json:"isError"`
+		}
+		if json.Unmarshal(msg.Result, &outcome) != nil || !outcome.IsError {
+			return nil
+		}
+		toolResult = mcp.CallToolResult{IsError: true}
+	}
+	if !toolResult.IsError {
 		return nil
 	}
 
@@ -1653,8 +1663,9 @@ func parseParamsAndMaybeStartSpan[paramType mcp.Params](ctx context.Context, m *
 	if req.Params == nil {
 		return nil, nil
 	}
-	err := json.Unmarshal(req.Params, &p)
-	if err != nil {
+	decoder := json.NewDecoder(bytes.NewReader(req.Params))
+	decoder.UseNumber()
+	if err := decoder.Decode(&p); err != nil {
 		m.l.Error("Failed to unmarshal params", slog.String("method", req.Method), slog.String("error", err.Error()))
 		return nil, err
 	}
@@ -1664,7 +1675,11 @@ func parseParamsAndMaybeStartSpan[paramType mcp.Params](ctx context.Context, m *
 	// request so outbound forwarding (especially the modern path, which used to
 	// re-parse the original req.Params bytes) carries the gateway's traceparent
 	// instead of the client's original parent or an empty _meta.
-	if encoded, encErr := json.Marshal(p); encErr == nil {
+	if meta := p.GetMeta(); len(meta) > 0 {
+		encoded, encErr := replaceMCPParam(req.Params, "_meta", meta)
+		if encErr != nil {
+			return span, encErr
+		}
 		req.Params = encoded
 	}
 	return span, nil

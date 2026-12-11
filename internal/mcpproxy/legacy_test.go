@@ -2501,6 +2501,14 @@ func Test_checkToolCallError(t *testing.T) {
 			wantErr:     false,
 		},
 		{
+			name:        "isError with an unfamiliar content type",
+			req:         &jsonrpc.Request{Method: "tools/call"},
+			msg:         &jsonrpc.Response{Result: []byte(`{"isError":true,"content":[{"type":"new-type"}]}`)},
+			backendName: "backend1",
+			wantErr:     true,
+			errContains: "tool returned isError=true",
+		},
+		{
 			name:        "nil result",
 			req:         &jsonrpc.Request{Method: "tools/call"},
 			msg:         &jsonrpc.Response{Result: nil},

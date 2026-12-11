@@ -131,6 +131,10 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// Modern requests have no transport session or resumable stream.
+	r.Header.Del(sessionIDHeader)
+	r.Header.Del("Last-Event-ID")
+
 	// The incoming request is the source of truth for backendSelector,
 	// forwardHeaders, and per-tool authorization. Tests that invoke handlers
 	// directly still set m.requestHeaders themselves.
@@ -736,9 +740,8 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 		}
 	}
 
-	// Rewrite the params with the unprefixed name.
-	params.Name = upstreamName
-	rewrittenParams, err := json.Marshal(params)
+	// Patch only the routing name. Arguments and extension fields belong to the backend.
+	rewrittenParams, err := replaceMCPParam(req.Params, "name", upstreamName)
 	if err != nil {
 		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid tools/call params: %v", err), req.ID)
 		return result, fmt.Errorf("invalid tools/call params: %w", err)
@@ -751,6 +754,9 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 	// Interim MRTR results (resultType: "input_required") are passed through verbatim.
 	return m.sendModernRequestAndProxy(ctx, w, req, route, backend, result, span,
 		func(resp json.RawMessage) (json.RawMessage, bool) {
+			if span != nil {
+				span.RecordToolCallResult(resp)
+			}
 			return rewriteToolsCallResult(resp, backendName)
 		})
 }
@@ -2297,6 +2303,16 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 	addMCPHeaders(httpReq, req, modernParamsForHeaderMetadata(req), route, backend.Name)
 	m.applyLogHeaderMappings(httpReq, req)
 	m.applyOriginalPathHeaders(httpReq)
+	// Backends validate Mcp-Param-* against x-mcp-header tool arguments
+	// (SEP-2243). The gateway rewrites only the tool name, never arguments, so
+	// the client's values still match the forwarded body.
+	if req.Method == "tools/call" {
+		for key, values := range m.requestHeaders {
+			if strings.HasPrefix(http.CanonicalHeaderKey(key), mcpParamHeaderPrefix) {
+				httpReq.Header[http.CanonicalHeaderKey(key)] = slices.Clone(values)
+			}
+		}
+	}
 	m.applyForwardHeaders(httpReq, route, backend)
 
 	// P1.6: Set modern headers. No Mcp-Session-Id, no Last-Event-Id.
@@ -2309,19 +2325,9 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 
 	// Set Mcp-Name if applicable.
 	if name := extractNameForMethod(req.Method, json.RawMessage(req.Params)); name != "" {
-		httpReq.Header.Set(mcpNameHeader, name)
+		httpReq.Header.Set(mcpNameHeader, encodeMCPName(name))
 	} else if req.Method == "tools/call" {
 		return nil, fmt.Errorf("invalid tools/call params: missing required name")
-	}
-	// Backends validate Mcp-Param-* against x-mcp-header tool arguments
-	// (SEP-2243). The gateway rewrites only the tool name, never arguments, so
-	// the client's values still match the forwarded body.
-	if req.Method == "tools/call" {
-		for key, values := range m.requestHeaders {
-			if strings.HasPrefix(http.CanonicalHeaderKey(key), mcpParamHeaderPrefix) {
-				httpReq.Header[http.CanonicalHeaderKey(key)] = slices.Clone(values)
-			}
-		}
 	}
 
 	resp, err := m.client.Do(httpReq)
@@ -2743,6 +2749,9 @@ func (m *mcpRequestContext) applyForwardHeaders(httpReq *http.Request, route fil
 		perBackend = m.perBackendExtraHeaders[backend.Name]
 	}
 	applyExtractedForwardHeaders(httpReq, m.extraHeaders, perBackend)
+	// A mapping can target a legacy transport header even when the client omitted it.
+	httpReq.Header.Del(sessionIDHeader)
+	httpReq.Header.Del("Last-Event-ID")
 }
 
 func (e *backendJSONRPCError) Error() string {
