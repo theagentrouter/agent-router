@@ -119,22 +119,33 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		return nil, fmt.Errorf("failed to resolve merged backend clusters: %w", err)
 	}
 
-	// Resolved once per snapshot: the namespaces are the Gateway's and apply to every AI cluster.
-	var metadataForwardingNamespaces []string
+	// The Gateways owning the snapshot, resolved once: the metadata forwarding namespaces and the forward
+	// proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is no AI cluster to modify.
+	var snapshotGateways []client.ObjectKey
 	if len(mergedClusters) > 0 || slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
-		var nsErr error
-		if metadataForwardingNamespaces, nsErr = s.metadataForwardingNamespacesForSnapshot(ctx, req.Routes); nsErr != nil {
-			return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", nsErr)
+		snapshotGateways = s.gatewaysOfAISnapshot(req.Routes)
+	}
+
+	metadataForwardingNamespaces, err := s.metadataForwardingNamespacesForGateways(ctx, snapshotGateways)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", err)
+	}
+
+	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
+	var mergedClusterForwardProxyAddr string
+	if len(mergedClusters) > 0 {
+		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, snapshotGateways); err != nil {
+			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
 		}
 	}
 
 	// Process existing clusters - may add metadata or modify configurations.
 	for _, cluster := range req.Clusters {
-		if backend, ok := mergedClusters[cluster.Name]; ok {
-			if err = s.modifyMergedBackendCluster(cluster, backend, metadataForwardingNamespaces); err != nil {
+		if usage, ok := mergedClusters[cluster.Name]; ok {
+			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
 				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
 			}
-		} else if err = s.maybeModifyCluster(ctx, cluster, metadataForwardingNamespaces); err != nil {
+		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
 		}
 		extProcUDSExist = extProcUDSExist || cluster.Name == extProcUDSClusterName
@@ -506,7 +517,7 @@ func (s *Server) insertUpstreamAIGatewayFilters(cluster *clusterv3.Cluster, meta
 //
 // The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
 // Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string) error {
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, snapshotGateways []client.ObjectKey, metadataForwardingNamespaces []string) error {
 	clusterName, err := parseAIGatewayClusterName(cluster.Name)
 	if err != nil {
 		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
@@ -624,11 +635,11 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 		setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
 	}
 
-	// Route upstream egress through a forward proxy when the owning Gateway's GatewayConfig
+	// Route upstream egress through a forward proxy when the GatewayConfig of the snapshot's Gateway
 	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
 	// excluded.
 	if len(pools) == 0 {
-		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute); err != nil {
+		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute, snapshotGateways); err != nil {
 			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
 		}
 	}
@@ -636,21 +647,25 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
 }
 
-// metadataForwardingNamespacesForSnapshot returns the untyped dynamic metadata namespaces Envoy
-// forwards to the external processor on this snapshot's AI traffic. The declaration is the
-// Gateway's, not the routes', so it comes from the Gateways owning the snapshot; under
-// mergeGateways theirs combine.
-func (s *Server) metadataForwardingNamespacesForSnapshot(ctx context.Context, routes []*routev3.RouteConfiguration) ([]string, error) {
+// gatewaysOfAISnapshot returns the Gateways owning a snapshot with AI Gateway clusters.
+// When they cannot be told, it logs what the snapshot's AI traffic goes without.
+func (s *Server) gatewaysOfAISnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey {
 	gateways := gatewaysInSnapshot(routes)
 	if len(gateways) == 0 {
 		routeConfigs := make([]string, 0, len(routes))
 		for _, r := range routes {
 			routeConfigs = append(routeConfigs, r.GetName())
 		}
-		s.log.Error(nil, "cannot tell which Gateway this xDS snapshot belongs to; forwarding no dynamic metadata, so credentialOverride.fromDynamicMetadata falls back to the configured credential",
+		s.log.Error(nil, "cannot tell which Gateway this xDS snapshot belongs to; forwarding no dynamic metadata, so credentialOverride.fromDynamicMetadata falls back to the configured credential, and applying no forward proxy",
 			"route_configs", routeConfigs)
-		return nil, nil
 	}
+	return gateways
+}
+
+// metadataForwardingNamespacesForGateways returns the untyped dynamic metadata namespaces Envoy
+// forwards to the external processor on the AI traffic of the snapshot owned by gateways. The
+// declaration is the Gateway's, not the routes'; under mergeGateways theirs combine.
+func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, gateways []client.ObjectKey) ([]string, error) {
 	var namespaces []string
 	for _, key := range gateways {
 		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
