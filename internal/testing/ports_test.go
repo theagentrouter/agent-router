@@ -6,41 +6,51 @@
 package internaltesting
 
 import (
-	"fmt"
 	"net"
+	"strconv"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 )
 
-func TestRequireRandomPorts(t *testing.T) {
-	ports := RequireRandomPorts(t, 6)
-	require.Len(t, ports, 6)
+func TestRequireListeners(t *testing.T) {
+	listeners := RequireListeners(t, 6)
+	require.Len(t, listeners, 6)
 
-	seen := make(map[int]bool, len(ports))
-	for _, port := range ports {
+	seen := make(map[string]bool, len(listeners))
+	for _, lis := range listeners {
+		addr := lis.Addr().String()
+		require.False(t, seen[addr], "address %s returned twice", addr)
+		seen[addr] = true
+		port := ListenerPort(lis)
 		require.GreaterOrEqual(t, port, minTestPort)
 		require.LessOrEqual(t, port, maxTestPort)
-		require.False(t, seen[port], "port %d returned twice", port)
-		seen[port] = true
-
-		lis := listenOnAllInterfaces(t, port)
-		require.NoError(t, lis.Close())
+		conn, err := net.Dial("tcp", addr)
+		require.NoError(t, err)
+		conn.Close()
 	}
 }
 
-func TestRequireRandomPortsInRange_skipsPortInUse(t *testing.T) {
-	busy := RequireRandomPorts(t, 1)[0]
-	lis := listenOnAllInterfaces(t, busy)
-	t.Cleanup(func() { _ = lis.Close() })
+func TestRequireListenersInRange_skipsPortInUse(t *testing.T) {
+	busy := RequireListeners(t, 1)[0]
+	busyPort := ListenerPort(busy)
 
-	require.Equal(t, []int{busy + 1}, requireRandomPortsInRange(t, 1, busy, busy+1))
+	got := requireListenersInRange(t, 1, busyPort, busyPort+1)
+	require.Equal(t, busyPort+1, ListenerPort(got[0]))
 }
 
-func listenOnAllInterfaces(t *testing.T, port int) net.Listener {
-	t.Helper()
-	var lc net.ListenConfig
-	lis, err := lc.Listen(t.Context(), "tcp", fmt.Sprintf(":%d", port))
+func TestRequireListener(t *testing.T) {
+	lis := RequireListener(t)
+	conn, err := net.Dial("tcp", lis.Addr().String())
 	require.NoError(t, err)
-	return lis
+	conn.Close()
+}
+
+func TestListenerPort(t *testing.T) {
+	lis := RequireListeners(t, 1)[0]
+	_, portStr, err := net.SplitHostPort(lis.Addr().String())
+	require.NoError(t, err)
+	port, err := strconv.Atoi(portStr)
+	require.NoError(t, err)
+	require.Equal(t, port, ListenerPort(lis))
 }
