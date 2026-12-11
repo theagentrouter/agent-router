@@ -667,6 +667,7 @@ func supportsMediumThinkingLevel(model internalapi.RequestModel) bool {
 // - "low" → ThinkingLevelLow
 // - "medium" → ThinkingLevelMedium, except ThinkingLevelHigh for Gemini 3 Pro and 3.1 Flash-Lite Image, which have no medium level
 // - "high" → ThinkingLevelHigh (every Gemini 3 model; it is the Pro default)
+// - "xhigh" → ThinkingLevelXhigh (documented for Gemini 4 Neon and Hydrogen)
 // https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/get-started-with-gemini-3#openai-example
 func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, model internalapi.RequestModel) (genai.ThinkingLevel, error) {
 	isFlash := isGeminiFlashModel(model)
@@ -686,8 +687,10 @@ func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, mode
 		return genai.ThinkingLevelHigh, nil
 	case openai.ReasoningEffortHigh:
 		return genai.ThinkingLevelHigh, nil
+	case openai.ReasoningEffortXhigh:
+		return genai.ThinkingLevelXhigh, nil
 	default:
-		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, minimal, low, medium, high)", internalapi.ErrInvalidRequestBody, reasonEffort)
+		return "", fmt.Errorf("%w: unsupported reasoning effort level: %q (supported: none, minimal, low, medium, high, xhigh)", internalapi.ErrInvalidRequestBody, reasonEffort)
 	}
 }
 
