@@ -36,6 +36,7 @@ import (
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/ratelimit/translator"
 )
 
@@ -739,6 +740,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 	// descriptor path because they read the actual backend/model from metadata.
 	var streamDoneActions []*routev3.RateLimit
 	seenStreamDoneActions := make(map[string]*routev3.RateLimit)
+	gateByModel := hasDynamicQuotaLimit(policies)
 
 	var backendModels map[string][]string
 	if modelInfo != nil {
@@ -782,7 +784,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				entries := buildSimpleModelEntries(modelName, policy.Namespace, policy.Spec.TargetRefs, backendModels, &pmq.Quota.DefaultBucket)
 				rateLimitActions = append(rateLimitActions, entries...)
 				// Simple case: 2-level stream-done (backend_name + model_name_override).
-				const simpleStreamDoneKey = "_simple_"
+				simpleStreamDoneKey := streamDoneKey("_simple_", modelName, gateByModel)
 				limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
 				if existing := seenStreamDoneActions[simpleStreamDoneKey]; existing != nil {
 					// A static model can share this action with a dynamic model:
@@ -793,7 +795,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 					continue
 				}
 				action := &routev3.RateLimit{
-					Actions:           baseDescriptorActions(),
+					Actions:           streamDoneBaseActions(modelName, gateByModel),
 					HitsAddend:        quotaHitsAddend(),
 					Limit:             limitOverride,
 					ApplyOnStreamDone: true,
@@ -817,6 +819,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 					if len(headers) == 0 {
 						dupKey += "|" + translator.BucketRuleDescriptorKey(rIdx, 0, "", "")
 					}
+					dupKey = streamDoneKey(dupKey, modelName, gateByModel)
 					limitOverride := buildQuotaLimitOverride(&rule.Quota)
 					if existing := seenStreamDoneActions[dupKey]; existing != nil {
 						if existing.Limit == nil && limitOverride != nil {
@@ -825,7 +828,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 					} else {
 						clientActions := buildClientSelectorStreamDoneActions(rIdx, rule.ClientSelectors)
 						action := &routev3.RateLimit{
-							Actions:           append(baseDescriptorActions(), clientActions...),
+							Actions:           append(streamDoneBaseActions(modelName, gateByModel), clientActions...),
 							HitsAddend:        quotaHitsAddend(),
 							Limit:             limitOverride,
 							ApplyOnStreamDone: true,
@@ -836,7 +839,8 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				}
 				// Default bucket: 3-level stream-done with GenericKey (always fires).
 				if pmq.Quota.DefaultBucket.Limit > 0 {
-					defaultKey := translator.DefaultBucketDescriptorKey(len(pmq.Quota.BucketRules))
+					descriptorKey := translator.DefaultBucketDescriptorKey(len(pmq.Quota.BucketRules))
+					defaultKey := streamDoneKey(descriptorKey, modelName, gateByModel)
 					limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
 					if existing := seenStreamDoneActions[defaultKey]; existing != nil {
 						if existing.Limit == nil && limitOverride != nil {
@@ -844,11 +848,11 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 						}
 					} else {
 						action := &routev3.RateLimit{
-							Actions: append(baseDescriptorActions(), &routev3.RateLimit_Action{
+							Actions: append(streamDoneBaseActions(modelName, gateByModel), &routev3.RateLimit_Action{
 								ActionSpecifier: &routev3.RateLimit_Action_GenericKey_{
 									GenericKey: &routev3.RateLimit_Action_GenericKey{
-										DescriptorKey:   defaultKey,
-										DescriptorValue: defaultKey,
+										DescriptorKey:   descriptorKey,
+										DescriptorValue: descriptorKey,
 									},
 								},
 							}),
@@ -894,38 +898,64 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 // full route ref path.
 func baseDescriptorActions() []*routev3.RateLimit_Action {
 	return []*routev3.RateLimit_Action{
-		{
-			ActionSpecifier: &routev3.RateLimit_Action_Metadata{
-				Metadata: &routev3.RateLimit_Action_MetaData{
-					DescriptorKey: translator.BackendNameDescriptorKey,
-					MetadataKey: &metadatav3.MetadataKey{
-						Key: aigv1b1.AIGatewayFilterMetadataNamespace,
-						Path: []*metadatav3.MetadataKey_PathSegment{{
-							Segment: &metadatav3.MetadataKey_PathSegment_Key{
-								Key: "ai_service_backend_name",
-							},
-						}},
-					},
-					Source: routev3.RateLimit_Action_MetaData_DYNAMIC,
+		backendNameDescriptorAction(),
+		dynamicMetadataDescriptorAction(translator.ModelNameDescriptorKey, "model_name_override"),
+	}
+}
+
+func backendNameDescriptorAction() *routev3.RateLimit_Action {
+	return dynamicMetadataDescriptorAction(translator.BackendNameDescriptorKey, "ai_service_backend_name")
+}
+
+func dynamicMetadataDescriptorAction(descriptorKey, metadataKey string) *routev3.RateLimit_Action {
+	return &routev3.RateLimit_Action{
+		ActionSpecifier: &routev3.RateLimit_Action_Metadata{
+			Metadata: &routev3.RateLimit_Action_MetaData{
+				DescriptorKey: descriptorKey,
+				MetadataKey: &metadatav3.MetadataKey{
+					Key: aigv1b1.AIGatewayFilterMetadataNamespace,
+					Path: []*metadatav3.MetadataKey_PathSegment{{
+						Segment: &metadatav3.MetadataKey_PathSegment_Key{
+							Key: metadataKey,
+						},
+					}},
 				},
+				Source: routev3.RateLimit_Action_MetaData_DYNAMIC,
 			},
 		},
-		{
-			ActionSpecifier: &routev3.RateLimit_Action_Metadata{
-				Metadata: &routev3.RateLimit_Action_MetaData{
-					DescriptorKey: translator.ModelNameDescriptorKey,
-					MetadataKey: &metadatav3.MetadataKey{
-						Key: aigv1b1.AIGatewayFilterMetadataNamespace,
-						Path: []*metadatav3.MetadataKey_PathSegment{{
-							Segment: &metadatav3.MetadataKey_PathSegment_Key{
-								Key: "model_name_override",
-							},
-						}},
-					},
-					Source: routev3.RateLimit_Action_MetaData_DYNAMIC,
-				},
-			},
-		},
+	}
+}
+
+func hasDynamicQuotaLimit(policies []aigv1a1.QuotaPolicy) bool {
+	for i := range policies {
+		for _, pmq := range policies[i].Spec.PerModelQuotas {
+			if pmq.Quota.DefaultBucket.FromMetadata != nil {
+				return true
+			}
+			for j := range pmq.Quota.BucketRules {
+				if pmq.Quota.BucketRules[j].Quota.FromMetadata != nil {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func streamDoneKey(key, modelName string, gateByModel bool) string {
+	if !gateByModel {
+		return key
+	}
+	return key + "|model=" + modelName
+}
+
+func streamDoneBaseActions(modelName string, gateByModel bool) []*routev3.RateLimit_Action {
+	if !gateByModel {
+		return baseDescriptorActions()
+	}
+	return []*routev3.RateLimit_Action{
+		backendNameDescriptorAction(),
+		dynamicMetadataDescriptorAction(translator.ModelNameDescriptorKey, internalapi.QuotaModelMarkerKey(modelName)),
 	}
 }
 
