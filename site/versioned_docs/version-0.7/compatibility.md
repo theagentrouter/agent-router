@@ -29,15 +29,17 @@ Envoy Gateway and Gateway API versions are up-to-date as per the compatibility m
 ### Helm Upgrade Commands
 
 ```bash
+NEW_VERSION=vX.Y.Z # the release to upgrade to
+
 # 1. Upgrade CRDs
 helm upgrade aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm \
-  --version \
-  envoy-ai-gateway-system < NEW_VERSION > -n
+  --version $NEW_VERSION \
+  --namespace envoy-ai-gateway-system
 
 # 2. Upgrade application
 helm upgrade aieg oci://docker.io/envoyproxy/ai-gateway-helm \
-  --version \
-  envoy-ai-gateway-system < NEW_VERSION > -n
+  --version $NEW_VERSION \
+  --namespace envoy-ai-gateway-system
 ```
 
 ### Migrating from v1alpha1 to v1beta1
