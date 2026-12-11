@@ -50,6 +50,21 @@ func metadataContext(namespace, key, value string) *corev3.Metadata {
 }
 
 func TestCredentialOverrideHandler_FromRequestHeaders(t *testing.T) {
+	t.Run("header lookup is case-insensitive", func(t *testing.T) {
+		inner, err := newAPIKeyHandler(&filterapi.APIKeyAuth{Key: "static-key"})
+		require.NoError(t, err)
+
+		h := &credentialOverrideHandler{
+			inner:   inner,
+			config:  makeHeaderOverride("X-AIGW-API-Key", false),
+			applyFn: applyBearerCredential,
+		}
+		headers := map[string]string{"x-aigw-api-key": "override-key"}
+		out, err := h.Do(t.Context(), headers, nil)
+		require.NoError(t, err)
+		require.Equal(t, []internalapi.Header{{"Authorization", "Bearer override-key"}}, out)
+	})
+
 	t.Run("header present uses override credential", func(t *testing.T) {
 		inner, err := newAPIKeyHandler(&filterapi.APIKeyAuth{Key: "static-key"})
 		require.NoError(t, err)
