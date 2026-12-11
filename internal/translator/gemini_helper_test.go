@@ -2035,6 +2035,19 @@ func TestOpenAIReqToGeminiGenerationConfig(t *testing.T) {
 			requestModel:         "gemini-4-hydrogen",
 		},
 		{
+			name: "xhigh reasoning effort on gemini-4-neon maps to thinking level XHIGH",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortXhigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevel("XHIGH"),
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-neon",
+		},
+		{
 			name: "reasoning effort on publisher-prefixed Gemini 4 model is forwarded",
 			input: &openai.ChatCompletionRequest{
 				ReasoningEffort: openai.ReasoningEffortLow,
@@ -3482,6 +3495,18 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			reasoningEffort:  openai.ReasoningEffortHigh,
 			model:            "gemini-3-pro",
 			expectedThinking: genai.ThinkingLevelHigh,
+		},
+		{
+			name:             "xhigh effort on Gemini 4 Neon maps to XHIGH",
+			reasoningEffort:  openai.ReasoningEffortXhigh,
+			model:            "gemini-4-neon",
+			expectedThinking: genai.ThinkingLevel("XHIGH"),
+		},
+		{
+			name:             "xhigh effort on Gemini 4 Hydrogen maps to XHIGH",
+			reasoningEffort:  openai.ReasoningEffortXhigh,
+			model:            "publishers/google/models/gemini-4-hydrogen",
+			expectedThinking: genai.ThinkingLevel("XHIGH"),
 		},
 		{
 			name:             "empty effort - not supported",
