@@ -1670,9 +1670,9 @@ func TestMCPRouteController_Reconcile_SecurityPolicyBeforeHTTPRoute(t *testing.T
 				CredentialRefs: []gwapiv1.SecretObjectReference{{Name: "client-keys"}},
 				ExtractFrom:    []*egv1a1.ExtractFrom{{Headers: []string{"x-api-key"}}},
 			}},
-			"extAuth": {ExtAuth: &egv1a1.ExtAuth{GRPC: &egv1a1.GRPCExtAuthService{BackendCluster: egv1a1.BackendCluster{
+			"extAuth": {ExtAuth: &aigv1b1.RouteExtAuth{ExtAuth: egv1a1.ExtAuth{GRPC: &egv1a1.GRPCExtAuthService{BackendCluster: egv1a1.BackendCluster{
 				BackendRefs: []egv1a1.BackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "authz", Port: ptr.To(gwapiv1.PortNumber(1073))}}},
-			}}}},
+			}}}}},
 		} {
 			t.Run(name, func(t *testing.T) {
 				var created []string
@@ -2001,7 +2001,7 @@ func TestSecurityPolicyEnforces(t *testing.T) {
 		APIKeyAuth: &egv1a1.APIKeyAuth{},
 		ExtAuth:    &egv1a1.ExtAuth{},
 	}}
-	all := &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{}, APIKeyAuth: &egv1a1.APIKeyAuth{}, ExtAuth: &egv1a1.ExtAuth{}}
+	all := &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{}, APIKeyAuth: &egv1a1.APIKeyAuth{}, ExtAuth: &aigv1b1.RouteExtAuth{ExtAuth: egv1a1.ExtAuth{}}}
 	require.True(t, securityPolicyEnforces(full, all, hr))
 	require.False(t, securityPolicyEnforces(full, all, "other-route"))
 

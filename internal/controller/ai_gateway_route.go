@@ -622,6 +622,9 @@ func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGat
 	// set of authorized backends instead of staying frozen at their last-good state. The error, if any,
 	// is still returned at the end so the caller marks the AIGatewayRoute NotAccepted as before.
 	newHTTPRouteErr := c.newHTTPRoute(ctx, &httpRoute, aiGatewayRoute)
+	if err = syncRouteAuthorization(ctx, c.client, aiGatewayRoute, &httpRoute); err != nil {
+		return fmt.Errorf("sync model route external authorization: %w", err)
+	}
 
 	if err = c.ensureBackendPriorityHTTPRouteFilters(ctx, &httpRoute); err != nil {
 		return err

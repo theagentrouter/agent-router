@@ -316,10 +316,30 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			s.logger.Error("error processing request message", slog.String("error", err.Error()))
 			return status.Errorf(codes.Unknown, "error processing request message: %v", err)
 		}
+		if !isUpstreamFilter {
+			publishRoutingModel(resp)
+		}
 		if err := stream.Send(resp); err != nil {
 			s.logger.Error("cannot send response", slog.String("error", err.Error()))
 			return status.Errorf(codes.Unknown, "cannot send response: %v", err)
 		}
+	}
+}
+
+// Publish only a model selected by the router processor. A client-supplied
+// model header is never evidence that the gateway parsed that model.
+func publishRoutingModel(resp *extprocv3.ProcessingResponse) {
+	common := resp.GetRequestHeaders().GetResponse()
+	if common == nil {
+		common = resp.GetRequestBody().GetResponse()
+	}
+	for _, mutation := range common.GetHeaderMutation().GetSetHeaders() {
+		h := mutation.GetHeader()
+		if h.GetKey() != internalapi.ModelNameHeaderKeyDefault || mutation.GetAppendAction() != corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD {
+			continue
+		}
+		model := structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{internalapi.ExtAuthPublicModel: structpb.NewStringValue(string(h.GetRawValue()))}})
+		resp.DynamicMetadata = mergeDynamicMetadata(resp.DynamicMetadata, &structpb.Struct{Fields: map[string]*structpb.Value{internalapi.AIGatewayFilterMetadataNamespace: model}})
 	}
 }
 
