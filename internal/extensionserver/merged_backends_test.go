@@ -106,7 +106,7 @@ func newMergedBackendsTestServer(t *testing.T) *Server {
 			Spec:       aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{BackendRefs: backendRefs}}},
 		}))
 	}
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	return s
 }
@@ -303,7 +303,7 @@ func TestPostTranslateModify_MergedBackendClusters(t *testing.T) {
 }
 
 func TestInsertUpstreamAIGatewayFilters_RequestAttributes(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	perRule := &clusterv3.Cluster{Name: "httproute/ns/A/rule/0"}

@@ -548,7 +548,7 @@ func newMetadataForwardingServer(t *testing.T) (*Server, client.Client) {
 	} {
 		require.NoError(t, c.Create(t.Context(), obj))
 	}
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	return s, c
 }
@@ -599,7 +599,7 @@ func Test_metadataForwardingNamespacesForGateways(t *testing.T) {
 // rather than silent.
 func Test_gatewaysOfAISnapshot(t *testing.T) {
 	var buf bytes.Buffer
-	logged, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, nil)), udsPath,
+	logged, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, nil)), udsPath,
 		false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
@@ -683,7 +683,7 @@ func Test_maybeModifyCluster_rebuildsOwnFiltersOnExistingChain(t *testing.T) {
 			},
 		},
 	}))
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	// A chain as an earlier pass left it: our two filters, no forwarding namespaces.

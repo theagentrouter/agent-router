@@ -29,6 +29,10 @@ type Server struct {
 	egextension.UnimplementedEnvoyGatewayExtensionServer
 	log       logr.Logger
 	k8sClient client.Client
+	// apiReader reads from the API server, bypassing the informer cache of k8sClient. Envoy Gateway
+	// can translate an object before that cache sees it; apiReader is used where acting on the stale
+	// cache would make the extension server modify the translation wrongly. Nil disables these reads.
+	apiReader client.Reader
 	// udsPath is the path to the UDS socket.
 	// This is used to communicate with the external processor.
 	udsPath          string
@@ -55,7 +59,7 @@ const serverName = "envoy-gateway-extension-server"
 const httpProtocolOptionsKey = "envoy.extensions.upstreams.http.v3.HttpProtocolOptions"
 
 // New creates a new instance of the extension server that implements the EnvoyGatewayExtensionServer interface.
-func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAloneMode bool, requestHeaderAttributes, logRequestHeaderAttributes *string, quotaRateLimitServiceAddr string, quotaRateLimitTimeout int64, quotaRateLimitFailureModeDeny bool) (*Server, error) {
+func New(k8sClient client.Client, apiReader client.Reader, logger logr.Logger, udsPath string, isStandAloneMode bool, requestHeaderAttributes, logRequestHeaderAttributes *string, quotaRateLimitServiceAddr string, quotaRateLimitTimeout int64, quotaRateLimitFailureModeDeny bool) (*Server, error) {
 	logger = logger.WithName(serverName)
 	logAttrs, err := requestheaderattrs.ResolveLog(requestHeaderAttributes, logRequestHeaderAttributes)
 	if err != nil {
@@ -70,6 +74,7 @@ func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAlo
 	return &Server{
 		log:                           logger,
 		k8sClient:                     k8sClient,
+		apiReader:                     apiReader,
 		udsPath:                       udsPath,
 		isStandAloneMode:              isStandAloneMode,
 		logRequestHeaderAttributes:    logAttrs,
