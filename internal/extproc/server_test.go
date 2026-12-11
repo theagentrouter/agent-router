@@ -439,6 +439,25 @@ func TestServer_Process(t *testing.T) {
 		err := s.Process(ms)
 		require.ErrorContains(t, err, `missing backend name in attributes at path: xds.upstream_host_metadata.filter_metadata['aigateway.envoy.io']['per_route_rule_backend_name']`)
 	})
+	t.Run("foreign route on a merged cluster is passed through", func(t *testing.T) {
+		s, _ := requireNewServerWithMockProcessor(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		// No internal request ID: the request did not pass through the router filter.
+		hm := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", Value: "/"}}}
+		req := &extprocv3.ProcessingRequest{
+			Attributes: map[string]*structpb.Struct{
+				"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+					internalapi.XDSClusterMetadataMergedBackendPath: structpb.NewStringValue("default/openai/0"),
+				}},
+			},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
+		}
+		expResponse, err := passThroughProcessor{}.ProcessRequestHeaders(ctx, hm)
+		require.NoError(t, err)
+		ms := &mockExternalProcessingStream{t: t, ctx: ctx, retRecv: req, expResponseOnSend: expResponse}
+		require.ErrorContains(t, s.Process(ms), "context deadline exceeded")
+	})
 	t.Run("ok", func(t *testing.T) {
 		s, p := requireNewServerWithMockProcessor(t)
 
@@ -549,6 +568,32 @@ func TestResolveBackendName(t *testing.T) {
 			isEndpointPicker: true,
 			expectedErr:      "rpc error: code = Internal desc = missing backend name in attributes at path: xds.cluster_metadata.filter_metadata['aigateway.envoy.io']['per_route_rule_backend_name']",
 		},
+		{
+			name: "merged cluster resolves from the route's index",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath:    structpb.NewStringValue("default/openai/0"),
+				internalapi.XDSRouteMetadataMergedBackendNamesPath: structpb.NewStringValue("default/anthropic/0=x;default/openai/0=" + backendName),
+				// Endpoint metadata on a shared cluster is never used.
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue("default/other/route/b/rule/0/ref/0"),
+			},
+			expected: backendName,
+		},
+		{
+			name: "merged cluster missing from the index fails closed",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath:    structpb.NewStringValue("default/openai/0"),
+				internalapi.XDSRouteMetadataMergedBackendNamesPath: structpb.NewStringValue("default/anthropic/0=x"),
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue(backendName),
+			},
+			expectedErr: `rpc error: code = Internal desc = no backend for merged backend "default/openai/0" in the route's index`,
+		},
+		{
+			name: "merged cluster without an index fails closed",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: structpb.NewStringValue("default/openai/0"),
+			},
+			expectedErr: `rpc error: code = Internal desc = no backend for merged backend "default/openai/0" in the route's index`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actual, err := resolveBackendName(
@@ -561,6 +606,36 @@ func TestResolveBackendName(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestOnForeignRouteOnMergedCluster(t *testing.T) {
+	merged := structpb.NewStringValue("default/openai/0")
+	for _, tc := range []struct {
+		name       string
+		attributes *structpb.Struct
+		exp        bool
+	}{
+		{name: "nil attributes"},
+		{name: "not a merged cluster", attributes: &structpb.Struct{Fields: map[string]*structpb.Value{}}},
+		{
+			name: "AI Gateway route on a merged cluster",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: merged,
+				internalapi.XDSRouteMetadataRouteNamePath:       structpb.NewStringValue("default/route"),
+			}},
+		},
+		{
+			name: "foreign route on a merged cluster",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: merged,
+			}},
+			exp: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.exp, onForeignRouteOnMergedCluster(tc.attributes))
 		})
 	}
 }

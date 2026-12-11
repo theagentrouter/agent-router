@@ -6,6 +6,7 @@
 package extensionserver
 
 import (
+	"net/http"
 	"testing"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
@@ -275,6 +276,33 @@ func TestServer_modifyMCPGatewayGeneratedCluster(t *testing.T) {
 			name:             "leaves unrelated routes in a namespace named like the prefix alone",
 			clusters:         []*clusterv3.Cluster{{Name: "httproute/" + internalapi.MCPMainHTTPRoutePrefix + "team/some-route/rule/0"}},
 			expectedClusters: []*clusterv3.Cluster{{Name: "httproute/" + internalapi.MCPMainHTTPRoutePrefix + "team/some-route/rule/0"}},
+		},
+		{
+			// Under MergeBackends, the main HTTPRoutes share one cluster merged from the proxy Backend.
+			name: "rewrites the merged MCP proxy cluster",
+			clusters: []*clusterv3.Cluster{
+				{Name: "backend/default/" + internalapi.MCPProxyBackendName + "/9856/http"},
+				{Name: "backend/default/" + internalapi.MCPProxyBackendName + "/9856"},
+			},
+			expectedClusters: []*clusterv3.Cluster{
+				rewritten("backend/default/" + internalapi.MCPProxyBackendName + "/9856/http"),
+				rewritten("backend/default/" + internalapi.MCPProxyBackendName + "/9856"),
+			},
+		},
+		{
+			// A merged cluster of any other Backend, such as a real MCP server of a per-backend route,
+			// keeps its endpoints, even if its name starts with the main route prefix.
+			name: "leaves other merged clusters alone",
+			clusters: []*clusterv3.Cluster{
+				{Name: "backend/default/mcp-server/443/http"},
+				{Name: "backend/default/" + internalapi.MCPMainHTTPRoutePrefix + "x/443/http"},
+				{Name: "backend/" + internalapi.MCPProxyBackendName + "/other/443/http"},
+			},
+			expectedClusters: []*clusterv3.Cluster{
+				{Name: "backend/default/mcp-server/443/http"},
+				{Name: "backend/default/" + internalapi.MCPMainHTTPRoutePrefix + "x/443/http"},
+				{Name: "backend/" + internalapi.MCPProxyBackendName + "/other/443/http"},
+			},
 		},
 		{
 			// The prefix is looked for in the name segment specifically, so a name missing the
@@ -656,6 +684,95 @@ func TestServer_maybeGenerateResourcesForMCPGateway(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_rejectForeignRoutesOnMergedMCPProxyClusters(t *testing.T) {
+	const (
+		proxyCluster = "backend/default/" + internalapi.MCPProxyBackendName + "/9856/http"
+		otherMerged  = "backend/default/openai/443"
+		perRule      = "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0"
+	)
+	mainRule0 := withClusters(&routev3.Route{Name: "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0/match/0/*"}, proxyCluster)
+	// The OAuth protected resource metadata rule also forwards to the proxy.
+	mainRule1 := withClusters(&routev3.Route{Name: "httproute/default/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/1/match/0/*"}, proxyCluster)
+	foreign := withClusters(&routev3.Route{Name: "httproute/default/evil/rule/0/match/0/*"}, proxyCluster)
+	foreignWeighted := withClusters(&routev3.Route{Name: "httproute/default/evil-weighted/rule/0/match/0/*"}, otherMerged, proxyCluster)
+	foreignOtherMerged := withClusters(&routev3.Route{Name: "httproute/default/ai/rule/0/match/0/*"}, otherMerged)
+	foreignPerRule := withClusters(&routev3.Route{Name: "httproute/default/evil-per-rule/rule/0/match/0/*"}, perRule)
+	// The prefix is only looked for in the HTTPRoute name, not in the namespace.
+	prefixedNamespace := withClusters(&routev3.Route{Name: "httproute/" + internalapi.MCPMainHTTPRoutePrefix + "ns/evil/rule/0/match/0/*"}, proxyCluster)
+	// Not a route name generated from an HTTPRoute rule.
+	malformed := withClusters(&routev3.Route{Name: internalapi.MCPMainHTTPRoutePrefix + "foo"}, proxyCluster)
+	direct := &routev3.Route{Name: "httproute/default/redirect/rule/0/match/0/*", Action: &routev3.Route_DirectResponse{
+		DirectResponse: &routev3.DirectResponseAction{Status: http.StatusOK},
+	}}
+
+	s := &Server{log: testr.New(t)}
+	s.rejectForeignRoutesOnMergedMCPProxyClusters(
+		[]*clusterv3.Cluster{{Name: proxyCluster}, {Name: otherMerged}, {Name: perRule}},
+		routeConfigOf(mainRule0, mainRule1, foreign, foreignWeighted, foreignOtherMerged, foreignPerRule,
+			prefixedNamespace, malformed, direct),
+	)
+
+	rejected := func(r *routev3.Route) bool {
+		return r.GetDirectResponse().GetStatus() == http.StatusInternalServerError && r.GetRoute() == nil
+	}
+	require.False(t, rejected(mainRule0))
+	require.Equal(t, proxyCluster, mainRule0.GetRoute().GetCluster())
+	require.False(t, rejected(mainRule1))
+	require.True(t, rejected(foreign))
+	require.True(t, rejected(foreignWeighted), "one weighted cluster on the proxy is enough")
+	require.False(t, rejected(foreignOtherMerged))
+	// Per-rule clusters are only reached by their own route; they are not checked.
+	require.False(t, rejected(foreignPerRule))
+	require.True(t, rejected(prefixedNamespace))
+	require.True(t, rejected(malformed))
+	require.Equal(t, uint32(http.StatusOK), direct.GetDirectResponse().GetStatus())
+}
+
+// TestPostTranslateModify_MergedMCPProxyCluster covers a snapshot with both an AIGatewayRoute and a
+// main MCP HTTPRoute on merged clusters. The merged MCP proxy cluster is not taken for an AI cluster:
+// it gets no upstream AI Gateway filters and ends up pointed at the in-process proxy. A route that
+// AI Gateway did not generate for MCP and that shares the proxy cluster is rejected.
+func TestPostTranslateModify_MergedMCPProxyCluster(t *testing.T) {
+	s := newMergedBackendsTestServer(t)
+	aiMerged := testCluster("backend/ns/openai/0")
+	proxy := testCluster("backend/ns/" + internalapi.MCPProxyBackendName + "/9856/http")
+	routeB := aiRoute("httproute/ns/B/rule/0/match/0/*", aiMerged.Name)
+	mcpMain := withClusters(&routev3.Route{Name: "httproute/ns/" + internalapi.MCPMainHTTPRoutePrefix + "foo/rule/0/match/0/*"}, proxy.Name)
+	foreign := withClusters(&routev3.Route{Name: "httproute/ns/evil/rule/0/match/0/*"}, proxy.Name)
+
+	req := &egextension.PostTranslateModifyRequest{
+		Listeners: []*listenerv3.Listener{{Name: "listener"}},
+		Clusters:  []*clusterv3.Cluster{aiMerged, proxy},
+		Routes:    routeConfigOf(routeB, mcpMain, foreign),
+	}
+	resp, err := s.PostTranslateModify(t.Context(), req)
+	require.NoError(t, err)
+
+	clusters := make(map[string]*clusterv3.Cluster)
+	for _, c := range resp.Clusters {
+		clusters[c.Name] = c
+	}
+
+	// The AI merged cluster is handled as in TestPostTranslateModify_MergedBackendClusters.
+	require.Contains(t, upstreamExtProcRequestAttributes(t, clusters[aiMerged.Name]), internalapi.XDSClusterMetadataMergedBackendPath)
+	require.Equal(t, "ns/openai/0=ns/openai/route/B/rule/0/ref/0", mergedBackendNamesOf(routeB))
+
+	// The MCP proxy cluster is a plain STATIC cluster on the in-process proxy, without AI filters.
+	got := clusters[proxy.Name]
+	require.NotNil(t, got)
+	require.Empty(t, got.TypedExtensionProtocolOptions)
+	require.Nil(t, got.GetMetadata())
+	require.Equal(t, clusterv3.Cluster_STATIC, got.GetType())
+	addr := got.GetLoadAssignment().GetEndpoints()[0].GetLbEndpoints()[0].GetEndpoint().GetAddress().GetSocketAddress()
+	require.Equal(t, "127.0.0.1", addr.GetAddress())
+	require.Equal(t, uint32(internalapi.MCPProxyPort), addr.GetPortValue())
+
+	// The main MCP route still forwards to it; the foreign route is rejected.
+	require.Equal(t, proxy.Name, mcpMain.GetRoute().GetCluster())
+	require.Nil(t, foreign.GetRoute())
+	require.Equal(t, uint32(http.StatusInternalServerError), foreign.GetDirectResponse().GetStatus())
 }
 
 // TestServer_createBackendListener_headerToMetadataRules pins the header_to_metadata rules the MCP

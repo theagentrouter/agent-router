@@ -112,18 +112,40 @@ func hasAIGatewayClusterName(cluster *clusterv3.Cluster) bool {
 func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostTranslateModifyRequest) (*egextension.PostTranslateModifyResponse, error) {
 	var extProcUDSExist bool
 
-	// Resolved once per snapshot: the namespaces are the Gateway's and apply to every AI cluster.
-	var metadataForwardingNamespaces []string
-	if slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
-		var nsErr error
-		if metadataForwardingNamespaces, nsErr = s.metadataForwardingNamespacesForSnapshot(ctx, req.Routes); nsErr != nil {
-			return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", nsErr)
+	// Find the Envoy Gateway MergeBackends clusters that AIGatewayRoutes send to, and write the index
+	// their routes need, before the clusters are modified. Empty unless MergeBackends is enabled.
+	mergedClusters, err := s.resolveMergedBackendClusters(ctx, req.Clusters, req.Routes)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve merged backend clusters: %w", err)
+	}
+
+	// The Gateways owning the snapshot, resolved once: the metadata forwarding namespaces and the forward
+	// proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is no AI cluster to modify.
+	var snapshotGateways []client.ObjectKey
+	if len(mergedClusters) > 0 || slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
+		snapshotGateways = s.gatewaysOfAISnapshot(req.Routes)
+	}
+
+	metadataForwardingNamespaces, err := s.metadataForwardingNamespacesForGateways(ctx, snapshotGateways)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", err)
+	}
+
+	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
+	var mergedClusterForwardProxyAddr string
+	if len(mergedClusters) > 0 {
+		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, snapshotGateways); err != nil {
+			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
 		}
 	}
 
 	// Process existing clusters - may add metadata or modify configurations.
 	for _, cluster := range req.Clusters {
-		if err := s.maybeModifyCluster(ctx, cluster, metadataForwardingNamespaces); err != nil {
+		if usage, ok := mergedClusters[cluster.Name]; ok {
+			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
+				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
+			}
+		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
 		}
 		extProcUDSExist = extProcUDSExist || cluster.Name == extProcUDSClusterName
@@ -341,6 +363,144 @@ func (s *Server) applyLegacyBackendRefPriority(endpoints *endpointv3.LocalityLbE
 	endpoints.Priority = *priority
 }
 
+// insertUpstreamAIGatewayFilters inserts the AI Gateway upstream external processor and the header
+// mutation filter into the cluster's upstream HTTP filter chain. merged is true for an Envoy Gateway
+// MergeBackends cluster, whose external processor also requests the merged backend index.
+func (s *Server) insertUpstreamAIGatewayFilters(cluster *clusterv3.Cluster, metadataForwardingNamespaces []string, merged bool) error {
+	var err error
+	if cluster.TypedExtensionProtocolOptions == nil {
+		cluster.TypedExtensionProtocolOptions = make(map[string]*anypb.Any)
+	}
+	var po *httpv3.HttpProtocolOptions
+	if raw, ok := cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey]; ok {
+		po = &httpv3.HttpProtocolOptions{}
+		if err = raw.UnmarshalTo(po); err != nil {
+			s.log.Error(err, "failed to unmarshal HttpProtocolOptions", "cluster_name", cluster.Name)
+			return fmt.Errorf("failed to unmarshal HttpProtocolOptions: %w", err)
+		}
+	} else {
+		po = &httpv3.HttpProtocolOptions{}
+		po.UpstreamProtocolOptions = &httpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: &httpv3.HttpProtocolOptions_ExplicitHttpConfig{
+			ProtocolConfig: &httpv3.HttpProtocolOptions_ExplicitHttpConfig_HttpProtocolOptions{},
+		}}
+	}
+
+	// Envoy Gateway rebuilds HttpProtocolOptions from the IR every translation, so a cluster is
+	// not expected to arrive carrying our filters. Drop them if one does, so the rebuild wins.
+	po.HttpFilters = slices.DeleteFunc(po.HttpFilters, func(f *httpconnectionmanagerv3.HttpFilter) bool {
+		return f.GetName() == aiGatewayExtProcName || f.GetName() == aiGatewayHeaderMutationName
+	})
+
+	extProcConfig := &extprocv3.ExternalProcessor{}
+	extProcConfig.MetadataOptions = &extprocv3.MetadataOptions{
+		ReceivingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{
+			Untyped: []string{aigv1b1.AIGatewayFilterMetadataNamespace},
+		},
+	}
+	if len(metadataForwardingNamespaces) > 0 {
+		extProcConfig.MetadataOptions.ForwardingNamespaces = &extprocv3.MetadataOptions_MetadataNamespaces{
+			Untyped: metadataForwardingNamespaces,
+		}
+	}
+	extProcConfig.AllowModeOverride = true
+	extProcConfig.RequestAttributes = []string{
+		internalapi.XDSUpstreamHostMetadataBackendNamePath,
+		internalapi.XDSClusterMetadataBackendNamePath,
+		internalapi.XDSUpstreamHostMetadataUpstreamHostPath,
+		internalapi.XDSRouteMetadataRouteNamePath,
+	}
+	if merged {
+		// A merged cluster is shared across routes, so the backend name comes from the route's index,
+		// selected by the Backend the cluster was merged from. See resolveMergedBackendClusters.
+		extProcConfig.RequestAttributes = append(extProcConfig.RequestAttributes,
+			internalapi.XDSClusterMetadataMergedBackendPath,
+			internalapi.XDSRouteMetadataMergedBackendNamesPath,
+		)
+	}
+	extProcConfig.ProcessingMode = &extprocv3.ProcessingMode{
+		RequestHeaderMode: extprocv3.ProcessingMode_SEND,
+		// At the upstream filter, it can access the original body in its memory, so it can perform the translation
+		// as well as the authentication at the request headers. Hence, there's no need to send the request body to the extproc.
+		RequestBodyMode: extprocv3.ProcessingMode_NONE,
+		// Response will be handled at the router filter level so that we could avoid the shenanigans around the retry+the upstream filter.
+		ResponseHeaderMode: extprocv3.ProcessingMode_SKIP,
+		ResponseBodyMode:   extprocv3.ProcessingMode_NONE,
+	}
+	extProcConfig.MessageTimeout = durationpb.New(10 * time.Second)
+	extProcConfig.GrpcService = &corev3.GrpcService{
+		TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
+			EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
+				ClusterName: extProcUDSClusterName,
+			},
+		},
+		Timeout: durationpb.New(30 * time.Second),
+	}
+	ecAny, err := toAny(extProcConfig)
+	if err != nil {
+		s.log.Error(err, "failed to marshal ExternalProcessor to Any", "cluster_name", cluster.Name)
+		return fmt.Errorf("failed to marshal ExternalProcessor to Any: %w", err)
+	}
+	extProcFilter := &httpconnectionmanagerv3.HttpFilter{
+		Name:       aiGatewayExtProcName,
+		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: ecAny},
+	}
+
+	hmAny, err := toAny(&header_mutationv3.HeaderMutation{
+		Mutations: &header_mutationv3.Mutations{
+			RequestMutations: []*mutation_rulesv3.HeaderMutation{
+				{
+					Action: &mutation_rulesv3.HeaderMutation_Append{
+						Append: &corev3.HeaderValueOption{
+							AppendAction: corev3.HeaderValueOption_ADD_IF_ABSENT,
+							Header: &corev3.HeaderValue{
+								Key:   "content-length",
+								Value: `%DYNAMIC_METADATA(` + aigv1b1.AIGatewayFilterMetadataNamespace + `:content_length)%`,
+							},
+						},
+					},
+				},
+			},
+		},
+	})
+	if err != nil {
+		s.log.Error(err, "failed to marshal HeaderMutation to Any", "cluster_name", cluster.Name)
+		return fmt.Errorf("failed to marshal HeaderMutation to Any: %w", err)
+	}
+	headerMutFilter := &httpconnectionmanagerv3.HttpFilter{
+		Name:       aiGatewayHeaderMutationName,
+		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: hmAny},
+	}
+
+	if len(po.HttpFilters) > 0 {
+		// Insert the ext_proc filter before the last filter since the last one is always the upstream codec filter.
+		last := po.HttpFilters[len(po.HttpFilters)-1]
+		po.HttpFilters = po.HttpFilters[:len(po.HttpFilters)-1]
+		po.HttpFilters = append(po.HttpFilters, extProcFilter, headerMutFilter, last)
+	} else {
+		po.HttpFilters = append(po.HttpFilters, extProcFilter, headerMutFilter)
+		// We always need the upstream_code filter as a last filter.
+		upstreamCodec := &httpconnectionmanagerv3.HttpFilter{}
+		upstreamCodec.Name = "envoy.filters.http.upstream_codec"
+		var ucAny *anypb.Any
+		ucAny, err = toAny(&upstream_codecv3.UpstreamCodec{})
+		if err != nil {
+			s.log.Error(err, "failed to marshal UpstreamCodec to Any", "cluster_name", cluster.Name)
+			return fmt.Errorf("failed to marshal UpstreamCodec to Any: %w", err)
+		}
+		upstreamCodec.ConfigType = &httpconnectionmanagerv3.HttpFilter_TypedConfig{
+			TypedConfig: ucAny,
+		}
+		po.HttpFilters = append(po.HttpFilters, upstreamCodec)
+	}
+	poAny, err := toAny(po)
+	if err != nil {
+		s.log.Error(err, "failed to marshal HttpProtocolOptions to Any", "cluster_name", cluster.Name)
+		return fmt.Errorf("failed to marshal HttpProtocolOptions to Any: %w", err)
+	}
+	cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey] = poAny
+	return nil
+}
+
 // maybeModifyCluster modifies clusters generated from AIGatewayRoute resources to add
 // necessary configurations for AI Gateway functionality. This function performs several key tasks:
 //
@@ -357,7 +517,7 @@ func (s *Server) applyLegacyBackendRefPriority(endpoints *endpointv3.LocalityLbE
 //
 // The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
 // Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, metadataForwardingNamespaces []string) error {
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, snapshotGateways []client.ObjectKey, metadataForwardingNamespaces []string) error {
 	clusterName, err := parseAIGatewayClusterName(cluster.Name)
 	if err != nil {
 		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
@@ -475,155 +635,37 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 		setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
 	}
 
-	// Route upstream egress through a forward proxy when the owning Gateway's GatewayConfig
+	// Route upstream egress through a forward proxy when the GatewayConfig of the snapshot's Gateway
 	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
 	// excluded.
 	if len(pools) == 0 {
-		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute); err != nil {
+		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute, snapshotGateways); err != nil {
 			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
 		}
 	}
 
-	if cluster.TypedExtensionProtocolOptions == nil {
-		cluster.TypedExtensionProtocolOptions = make(map[string]*anypb.Any)
-	}
-	var po *httpv3.HttpProtocolOptions
-	if raw, ok := cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey]; ok {
-		po = &httpv3.HttpProtocolOptions{}
-		if err = raw.UnmarshalTo(po); err != nil {
-			s.log.Error(err, "failed to unmarshal HttpProtocolOptions", "cluster_name", cluster.Name)
-			return fmt.Errorf("failed to unmarshal HttpProtocolOptions: %w", err)
-		}
-	} else {
-		po = &httpv3.HttpProtocolOptions{}
-		po.UpstreamProtocolOptions = &httpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: &httpv3.HttpProtocolOptions_ExplicitHttpConfig{
-			ProtocolConfig: &httpv3.HttpProtocolOptions_ExplicitHttpConfig_HttpProtocolOptions{},
-		}}
-	}
-
-	// Envoy Gateway rebuilds HttpProtocolOptions from the IR every translation, so a cluster is
-	// not expected to arrive carrying our filters. Drop them if one does, so the rebuild wins.
-	po.HttpFilters = slices.DeleteFunc(po.HttpFilters, func(f *httpconnectionmanagerv3.HttpFilter) bool {
-		return f.GetName() == aiGatewayExtProcName || f.GetName() == aiGatewayHeaderMutationName
-	})
-
-	extProcConfig := &extprocv3.ExternalProcessor{}
-	extProcConfig.MetadataOptions = &extprocv3.MetadataOptions{
-		ReceivingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{
-			Untyped: []string{aigv1b1.AIGatewayFilterMetadataNamespace},
-		},
-	}
-	if len(metadataForwardingNamespaces) > 0 {
-		extProcConfig.MetadataOptions.ForwardingNamespaces = &extprocv3.MetadataOptions_MetadataNamespaces{
-			Untyped: metadataForwardingNamespaces,
-		}
-	}
-	extProcConfig.AllowModeOverride = true
-	extProcConfig.RequestAttributes = []string{
-		internalapi.XDSUpstreamHostMetadataBackendNamePath,
-		internalapi.XDSClusterMetadataBackendNamePath,
-		internalapi.XDSUpstreamHostMetadataUpstreamHostPath,
-		internalapi.XDSRouteMetadataRouteNamePath,
-	}
-	extProcConfig.ProcessingMode = &extprocv3.ProcessingMode{
-		RequestHeaderMode: extprocv3.ProcessingMode_SEND,
-		// At the upstream filter, it can access the original body in its memory, so it can perform the translation
-		// as well as the authentication at the request headers. Hence, there's no need to send the request body to the extproc.
-		RequestBodyMode: extprocv3.ProcessingMode_NONE,
-		// Response will be handled at the router filter level so that we could avoid the shenanigans around the retry+the upstream filter.
-		ResponseHeaderMode: extprocv3.ProcessingMode_SKIP,
-		ResponseBodyMode:   extprocv3.ProcessingMode_NONE,
-	}
-	extProcConfig.MessageTimeout = durationpb.New(10 * time.Second)
-	extProcConfig.GrpcService = &corev3.GrpcService{
-		TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
-			EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
-				ClusterName: extProcUDSClusterName,
-			},
-		},
-		Timeout: durationpb.New(30 * time.Second),
-	}
-	ecAny, err := toAny(extProcConfig)
-	if err != nil {
-		s.log.Error(err, "failed to marshal ExternalProcessor to Any", "cluster_name", cluster.Name)
-		return fmt.Errorf("failed to marshal ExternalProcessor to Any: %w", err)
-	}
-	extProcFilter := &httpconnectionmanagerv3.HttpFilter{
-		Name:       aiGatewayExtProcName,
-		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: ecAny},
-	}
-
-	hmAny, err := toAny(&header_mutationv3.HeaderMutation{
-		Mutations: &header_mutationv3.Mutations{
-			RequestMutations: []*mutation_rulesv3.HeaderMutation{
-				{
-					Action: &mutation_rulesv3.HeaderMutation_Append{
-						Append: &corev3.HeaderValueOption{
-							AppendAction: corev3.HeaderValueOption_ADD_IF_ABSENT,
-							Header: &corev3.HeaderValue{
-								Key:   "content-length",
-								Value: `%DYNAMIC_METADATA(` + aigv1b1.AIGatewayFilterMetadataNamespace + `:content_length)%`,
-							},
-						},
-					},
-				},
-			},
-		},
-	})
-	if err != nil {
-		s.log.Error(err, "failed to marshal HeaderMutation to Any", "cluster_name", cluster.Name)
-		return fmt.Errorf("failed to marshal HeaderMutation to Any: %w", err)
-	}
-	headerMutFilter := &httpconnectionmanagerv3.HttpFilter{
-		Name:       aiGatewayHeaderMutationName,
-		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: hmAny},
-	}
-
-	if len(po.HttpFilters) > 0 {
-		// Insert the ext_proc filter before the last filter since the last one is always the upstream codec filter.
-		last := po.HttpFilters[len(po.HttpFilters)-1]
-		po.HttpFilters = po.HttpFilters[:len(po.HttpFilters)-1]
-		po.HttpFilters = append(po.HttpFilters, extProcFilter, headerMutFilter, last)
-	} else {
-		po.HttpFilters = append(po.HttpFilters, extProcFilter, headerMutFilter)
-		// We always need the upstream_code filter as a last filter.
-		upstreamCodec := &httpconnectionmanagerv3.HttpFilter{}
-		upstreamCodec.Name = "envoy.filters.http.upstream_codec"
-		var ucAny *anypb.Any
-		ucAny, err = toAny(&upstream_codecv3.UpstreamCodec{})
-		if err != nil {
-			s.log.Error(err, "failed to marshal UpstreamCodec to Any", "cluster_name", cluster.Name)
-			return fmt.Errorf("failed to marshal UpstreamCodec to Any: %w", err)
-		}
-		upstreamCodec.ConfigType = &httpconnectionmanagerv3.HttpFilter_TypedConfig{
-			TypedConfig: ucAny,
-		}
-		po.HttpFilters = append(po.HttpFilters, upstreamCodec)
-	}
-	poAny, err := toAny(po)
-	if err != nil {
-		s.log.Error(err, "failed to marshal HttpProtocolOptions to Any", "cluster_name", cluster.Name)
-		return fmt.Errorf("failed to marshal HttpProtocolOptions to Any: %w", err)
-	}
-	cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey] = poAny
-	return nil
+	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
 }
 
-// metadataForwardingNamespacesForSnapshot returns the untyped dynamic metadata namespaces Envoy
-// forwards to the external processor on this snapshot's AI traffic. The declaration is the
-// Gateway's, not the routes', so it comes from the Gateways owning the snapshot; under
-// mergeGateways theirs combine.
-func (s *Server) metadataForwardingNamespacesForSnapshot(ctx context.Context, routes []*routev3.RouteConfiguration) ([]string, error) {
+// gatewaysOfAISnapshot returns the Gateways owning a snapshot with AI Gateway clusters.
+// When they cannot be told, it logs what the snapshot's AI traffic goes without.
+func (s *Server) gatewaysOfAISnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey {
 	gateways := gatewaysInSnapshot(routes)
 	if len(gateways) == 0 {
 		routeConfigs := make([]string, 0, len(routes))
 		for _, r := range routes {
 			routeConfigs = append(routeConfigs, r.GetName())
 		}
-		s.log.Error(nil, "cannot tell which Gateway this xDS snapshot belongs to; forwarding no dynamic metadata, so credentialOverride.fromDynamicMetadata falls back to the configured credential",
+		s.log.Error(nil, "cannot tell which Gateway this xDS snapshot belongs to; forwarding no dynamic metadata, so credentialOverride.fromDynamicMetadata falls back to the configured credential, and applying no forward proxy",
 			"route_configs", routeConfigs)
-		return nil, nil
 	}
+	return gateways
+}
+
+// metadataForwardingNamespacesForGateways returns the untyped dynamic metadata namespaces Envoy
+// forwards to the external processor on the AI traffic of the snapshot owned by gateways. The
+// declaration is the Gateway's, not the routes'; under mergeGateways theirs combine.
+func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, gateways []client.ObjectKey) ([]string, error) {
 	var namespaces []string
 	for _, key := range gateways {
 		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
