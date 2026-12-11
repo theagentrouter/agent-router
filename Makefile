@@ -239,8 +239,9 @@ test-controller: apigen ## Run the integration tests for the controller with env
 
 # Prints the Envoy Gateway version that CI installs for e2e tests: the one in go.mod, following any
 # replace directive. An unreleased EG commit has no published Helm chart, so it uses the newest EG
-# release instead, or fails when EG_REQUIRE_TAG=true (release builds must be on an EG tag).
-# EG_RELEASE_ONLY=true also swaps an EG release candidate for the newest EG release.
+# release on that minor or an older one, or fails when EG_REQUIRE_TAG=true (release builds must be
+# on an EG tag). EG_RELEASE_ONLY=true also swaps an EG release candidate for such a release. Capping
+# the minor keeps a pin on a maintenance branch from pulling in a newer EG than it builds against.
 EG_REQUIRE_TAG ?= false
 EG_RELEASE_ONLY ?= false
 .PHONY: envoy-gateway-version
@@ -252,8 +253,11 @@ envoy-gateway-version: ## Print the Envoy Gateway version from go.mod that CI in
 	fi; \
 	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$' || \
 		{ [ "$(EG_RELEASE_ONLY)" = true ] && echo "$$version" | grep -q -- -; }; then \
-		version=$$(go list -m -versions github.com/envoyproxy/gateway | tr ' ' '\n' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | sort -V | tail -n 1); \
-		[ -n "$$version" ] || { echo "failed to list Envoy Gateway releases" >&2; exit 1; }; \
+		minor=$$(echo "$$version" | sed -E 's/^v([0-9]+\.[0-9]+)\..*/\1/'); \
+		version=$$(go list -m -versions github.com/envoyproxy/gateway | tr ' ' '\n' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | \
+			awk -v pin="$$minor" 'BEGIN { split(pin, p, ".") } { split(substr($$0, 2), v, "."); if (v[1] < p[1] || (v[1] == p[1] && v[2] <= p[2])) print }' | \
+			sort -V | tail -n 1); \
+		[ -n "$$version" ] || { echo "no Envoy Gateway release found at or below v$$minor" >&2; exit 1; }; \
 	fi; \
 	echo "$$version"
 
