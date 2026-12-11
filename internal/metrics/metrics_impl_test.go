@@ -21,6 +21,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/httperr"
 )
 
 func TestNewProcessorMetrics(t *testing.T) {
@@ -173,7 +174,9 @@ func testRecordRequestCompletion(t *testing.T) {
 			attribute.Key(genaiAttributeBackend).String("custom"),
 		}
 		attrsSuccess = attribute.NewSet(attrs...)
-		attrsFailure = attribute.NewSet(append(attrs, attribute.Key(genaiAttributeErrorType).String(genaiErrorTypeFallback))...)
+		attrsFailure = func(errorType string) attribute.Set {
+			return attribute.NewSet(append(attrs, attribute.Key(genaiAttributeErrorType).String(errorType))...)
+		}
 	)
 
 	pm.StartRequest(nil)
@@ -183,16 +186,32 @@ func testRecordRequestCompletion(t *testing.T) {
 	pm.SetBackend(&filterapi.Backend{Name: "custom"})
 
 	time.Sleep(10 * time.Millisecond)
-	pm.RecordRequestCompletion(t.Context(), true, nil)
+	pm.RecordRequestCompletion(t.Context(), true, 200, nil)
 	count, sum := testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsSuccess)
 	assert.Equal(t, uint64(1), count)
 	assert.Equal(t, 10*time.Millisecond.Seconds(), sum)
 
-	pm.RecordRequestCompletion(t.Context(), false, nil)
-	pm.RecordRequestCompletion(t.Context(), false, nil)
-	count, sum = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure)
+	pm.RecordRequestCompletion(t.Context(), false, 0, nil)
+	pm.RecordRequestCompletion(t.Context(), false, 0, nil)
+	count, sum = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure(httperr.FallbackGenAI))
 	assert.Equal(t, uint64(2), count)
 	assert.Equal(t, 2*10*time.Millisecond.Seconds(), sum)
+
+	// Failures with an HTTP status use it as error.type, grouping 500, 502 and 503 like the GenAI spans.
+	pm.RecordRequestCompletion(t.Context(), false, 429, nil)
+	count, _ = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure("429"))
+	assert.Equal(t, uint64(1), count)
+	pm.RecordRequestCompletion(t.Context(), false, 502, nil)
+	pm.RecordRequestCompletion(t.Context(), false, 503, nil)
+	count, _ = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure("500"))
+	assert.Equal(t, uint64(2), count)
+	pm.RecordRequestCompletion(t.Context(), false, 504, nil)
+	count, _ = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure("504"))
+	assert.Equal(t, uint64(1), count)
+	// A stream that fails after a 200 response has no error status.
+	pm.RecordRequestCompletion(t.Context(), false, 200, nil)
+	count, _ = testotel.GetHistogramValues(t, mr, genaiMetricServerRequestDuration, attrsFailure(httperr.FallbackGenAI))
+	assert.Equal(t, uint64(3), count)
 }
 
 func TestGetTimeToFirstTokenMsAndGetInterTokenLatencyMs(t *testing.T) {
