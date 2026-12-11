@@ -16,7 +16,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
@@ -197,10 +196,7 @@ func openAIMessageToBedrockMessageRoleAssistant(
 				// A streamed message can carry the text separately from its signature.
 				// Only one block can be paired unambiguously with that text.
 				if len(openAiMessage.ThinkingBlocks) == 1 && text == "" && block.Data == "" {
-					reasoning := gjson.ParseBytes(openAiMessage.ReasoningContent)
-					if reasoning.Type == gjson.String {
-						text = reasoning.Str
-					}
+					text = openAiMessage.ReasoningContent
 				}
 				contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
 					Type:      openai.ChatCompletionAssistantMessageParamContentTypeThinking,
