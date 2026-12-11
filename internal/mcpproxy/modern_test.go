@@ -331,9 +331,36 @@ func TestHandleServerDiscover_MergesBackends(t *testing.T) {
 	require.Equal(t, `"public"`, string(result["cacheScope"]))
 }
 
+func TestHandleServerDiscover_MergesBackendInstructions(t *testing.T) {
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{
+			SupportedVersions: []string{protocolVersion20260728},
+			Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			Instructions:      "Use the tools of " + backend + ".",
+		}
+	}
+	server := httptest.NewServer(modernBackendHandler(t, &perBackendCallCount{}, nil, respFn))
+	defer server.Close()
+
+	proxy := newTestMCPProxy()
+	proxy.backendListenerAddr = server.URL
+	rr := httptest.NewRecorder()
+	req := modernReq(t, "server/discover", nil)
+
+	_, err := proxy.handleServerDiscover(context.Background(), rr, req, "test-route", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 2 backends"+
+		"\n\n[backend1]\nUse the tools of backend1."+
+		"\n\n[backend2]\nUse the tools of backend2.", instructions)
+}
+
 func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
-	respFn := func(_, _ string) any {
-		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}}
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}, Instructions: "Use " + backend + "."}
 	}
 	server := httptest.NewServer(modernBackendHandler(t, nil, map[string]bool{"backend1": true}, respFn))
 	defer server.Close()
@@ -347,6 +374,11 @@ func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rr.Code)
+
+	// The preamble counts only the backends that responded, matching the legacy path.
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 1 backends\n\n[backend2]\nUse backend2.", instructions)
 }
 
 func TestHandleServerDiscover_AllBackendsFail(t *testing.T) {
