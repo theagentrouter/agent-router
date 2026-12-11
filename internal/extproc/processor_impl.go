@@ -54,18 +54,21 @@ var LogRequestHeaderAttributes map[string]string
 // * tracer: Request tracer for tracing requests and responses.
 // * parseBody: Function to parse the request body.
 // * selectTranslator: Function to select the appropriate translator based on the output schema.
+// * spec: The endpoint spec used by the router processors; it also binds the type parameters.
 //
 // Returns:
 // * ProcessorFactory: A factory function to create processors based on the configuration.
 func NewFactory[ReqT any, RespT any, RespChunkT any, EndpointSpecT endpointspec.Spec[ReqT, RespT, RespChunkT]](
 	f metrics.Factory,
 	tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT],
-	_ EndpointSpecT, // This is a type marker to bind EndpointSpecT without specifying ReqT, RespT, RespChunkT explicitly.
+	spec EndpointSpecT,
 ) ProcessorFactory {
 	return func(config *filterapi.RuntimeConfig, requestHeaders map[string]string, logger *slog.Logger, isUpstreamFilter bool, enableRedaction bool) (Processor, error) {
 		logger = logger.With("isUpstreamFilter", fmt.Sprintf("%v", isUpstreamFilter))
 		if !isUpstreamFilter {
-			return newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction), nil
+			p := newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction)
+			p.eh = spec
+			return p, nil
 		}
 		return newUpstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](requestHeaders, f.NewMetrics(), logger), nil
 	}
@@ -450,6 +453,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	// downstream client spoofed — so it never egresses to the upstream provider.
 	headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, internalapi.UpstreamHostHeader)
 
+	var authHeaders []internalapi.Header
 	if h := u.handler; h != nil {
 		var hdrs []internalapi.Header
 		hdrs, err = h.Do(ctx, u.requestHeaders, bodyMutation.GetBody())
@@ -459,11 +463,25 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 			}
 			return nil, fmt.Errorf("failed to do auth request: %w", err)
 		}
+		authHeaders = hdrs
 		for _, h := range hdrs {
 			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
 				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 				Header:       &corev3.HeaderValue{Key: h.Key(), RawValue: []byte(h.Value())},
 			})
+		}
+	}
+
+	// Client headers listed by the translator are dropped, including copies the header mutator restores
+	// on a retry. Only a value the gateway sets on purpose (backend auth, or the route's own set list)
+	// is kept.
+	if remover, ok := u.translator.(translator.RequestHeadersRemover); ok {
+		for _, name := range remover.RemovedRequestHeaders() {
+			if authSetsHeader(authHeaders, name) || u.headerMutator.SetsHeader(name) {
+				continue
+			}
+			headerMutation.SetHeaders = withoutSetHeader(headerMutation.SetHeaders, name)
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, name)
 		}
 	}
 

@@ -109,6 +109,10 @@ spec:
               {{- $typesafe := .Values.endpointConfig.typesafe -}}
               {{- $endpointPrefixes = append $endpointPrefixes (printf "typesafe:%s" $typesafe) -}}
             {{- end -}}
+            {{- if .Values.endpointConfig.awsbedrock -}}
+              {{- $awsbedrock := .Values.endpointConfig.awsbedrock -}}
+              {{- $endpointPrefixes = append $endpointPrefixes (printf "awsbedrock:%s" $awsbedrock) -}}
+            {{- end -}}
             {{- if $endpointPrefixes }}
             - "--endpointPrefixes={{ join "," $endpointPrefixes }}"
             {{- end }}

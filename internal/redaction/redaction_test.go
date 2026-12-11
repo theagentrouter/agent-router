@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 func TestRedactString(t *testing.T) {
@@ -89,4 +91,25 @@ func TestRedactJSONTree_ToolUseInput(t *testing.T) {
 		"nested": map[string]any{"type": RedactString("secret-nested-type")},
 	}, out["input"], "a type key inside tool arguments is an argument, not a discriminator")
 	require.Equal(t, "secret-type-argument", in["input"].(map[string]any)["type"], "input not mutated")
+}
+
+func TestRedactAllJSONStrings(t *testing.T) {
+	in := map[string]any{
+		"type": "LEAK",
+		"a":    []any{map[string]any{"type": "LEAK", "n": 1.0}},
+		"b":    map[string]any{"type": map[string]any{"x": "LEAK"}},
+	}
+	out := RedactAllJSONStrings(in)
+	require.NotContains(t, jsonString(t, out), "LEAK")
+	in["type"] = "changed"
+	in["a"].([]any)[0].(map[string]any)["n"] = 2.0
+	require.NotContains(t, jsonString(t, out), "changed")
+	require.Equal(t, 1.0, out.(map[string]any)["a"].([]any)[0].(map[string]any)["n"])
+}
+
+func jsonString(t *testing.T, v any) string {
+	t.Helper()
+	b, err := json.Marshal(v)
+	require.NoError(t, err)
+	return string(b)
 }

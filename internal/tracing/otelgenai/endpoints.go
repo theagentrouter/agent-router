@@ -9,6 +9,7 @@ import (
 	"go.opentelemetry.io/otel/attribute"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -451,6 +452,59 @@ func responseIdentityAttrs(id, model string) []attribute.KeyValue {
 	}
 	if model != "" {
 		attrs = append(attrs, attribute.String(ResponseModel, model))
+	}
+	return attrs
+}
+
+// NewConverseRecorder creates a tracingapi.ConverseRecorder.
+//
+// Converse is a chat operation. No message content is recorded.
+func NewConverseRecorder(config *Config) tracingapi.ConverseRecorder {
+	return &recorder[awsbedrock.ConverseRequest, awsbedrock.ConverseResponse, awsbedrock.ConverseStreamEvent]{
+		operation:     OperationChat,
+		config:        configOrEnv(config),
+		requestModel:  func(r *awsbedrock.ConverseRequest) string { return r.ModelID },
+		responseAttrs: converseResponseAttrs,
+		chunkAttrs:    converseChunkAttrs,
+	}
+}
+
+func converseResponseAttrs(resp *awsbedrock.ConverseResponse) []attribute.KeyValue {
+	return converseAttrs(resp.Usage, resp.StopReason)
+}
+
+func converseChunkAttrs(chunks []*awsbedrock.ConverseStreamEvent) []attribute.KeyValue {
+	var usage *awsbedrock.TokenUsage
+	var stop *string
+	for _, c := range chunks {
+		if c == nil {
+			continue
+		}
+		if c.Usage != nil {
+			usage = c.Usage
+		}
+		if c.StopReason != nil {
+			stop = c.StopReason
+		}
+	}
+	return converseAttrs(usage, stop)
+}
+
+func converseAttrs(usage *awsbedrock.TokenUsage, stop *string) []attribute.KeyValue {
+	var attrs []attribute.KeyValue
+	if usage != nil {
+		// Matches metrics.ExtractTokenUsageFromExplicitCaching; metrics cannot be imported here (test import cycle).
+		in := usage.InputTokens
+		if usage.CacheReadInputTokens != nil {
+			in += *usage.CacheReadInputTokens
+		}
+		if usage.CacheWriteInputTokens != nil {
+			in += *usage.CacheWriteInputTokens
+		}
+		attrs = append(attrs, usageAttrs(int(in), int(usage.OutputTokens))...)
+	}
+	if stop != nil && *stop != "" {
+		attrs = append(attrs, attribute.StringSlice(ResponseFinishReasons, []string{*stop}))
 	}
 	return attrs
 }

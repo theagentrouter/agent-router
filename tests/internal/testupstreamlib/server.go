@@ -133,6 +133,25 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		s.Logger.Println("no non-expected headers in the request")
 	}
 
+	if v := r.Header.Get(NonExpectedHeaderValuesKey); v != "" {
+		nonExpectedValues, err := base64.StdEncoding.DecodeString(v)
+		if err != nil {
+			s.logAndSendError(w, http.StatusBadRequest, "failed to decode the non-expected header values: %v", err)
+			return
+		}
+		for kv := range bytes.SplitSeq(nonExpectedValues, []byte(",")) {
+			parts := bytes.SplitN(kv, []byte(":"), 2)
+			if len(parts) != 2 {
+				s.logAndSendError(w, http.StatusBadRequest, "invalid header name-substring pair: %s", string(kv))
+				return
+			}
+			if got := r.Header.Get(string(parts[0])); strings.Contains(got, string(parts[1])) {
+				s.logAndSendError(w, http.StatusBadRequest, "header %q value %q must not contain %q", string(parts[0]), got, string(parts[1]))
+				return
+			}
+		}
+	}
+
 	if v := r.Header.Get(ExpectedTestUpstreamIDKey); v != "" {
 		if s.ID != v {
 			msg := fmt.Sprintf("unexpected testupstream-id: received by '%s' but expected '%s'\n", s.ID, v)

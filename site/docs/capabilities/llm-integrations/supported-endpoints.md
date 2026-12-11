@@ -733,6 +733,93 @@ curl $GATEWAY_URL/v1/batches -H "Content-Type: application/json" \
 
 See the [Batch API](./batch-api.md) guide for full usage and caveats.
 
+### AWS Bedrock Converse (native)
+
+**Endpoints:**
+
+- `POST /aws-bedrock/model/{modelId}/converse`
+- `POST /aws-bedrock/model/{modelId}/converse-stream`
+
+**Status:** ✅ Supported (passthrough only, AWS Bedrock backends only)
+
+**Description:** Native AWS Bedrock Converse API for AWS SDK clients. The request body is forwarded to the backend as is, and the native AWS response or error is returned untouched. There is no translation: if the selected backend uses any schema other than `AWSBedrock`, `AWSAnthropic` or `AWSOpenAI`, the request fails with HTTP 422 `invalid request body`.
+
+**Features:**
+
+- ✅ Routing on the model in the URL: the gateway sets the `x-ai-eg-model` header from `{modelId}`, so `AIGatewayRoute` header matches and model name override work as for the other endpoints
+- ✅ The client's SigV4 signature is replaced with the credentials of the `BackendSecurityPolicy`; the client's `x-amz-security-token` and `x-amz-content-sha256` headers are dropped
+- ✅ Streaming and non-streaming responses
+- ✅ Token usage tracking and cost calculation, including cache read and cache write tokens
+- ✅ Metrics with the operation label `converse`
+- ✅ Tracing records the model and token usage. With OpenInference (the default convention) the raw request is recorded as `input.value` (replaced by a redacted placeholder when `OPENINFERENCE_HIDE_INPUTS=true`), and responses are not recorded. The `gen_ai` convention records no message content
+- ✅ Provider fallback and load balancing across AWS Bedrock backends
+
+**Unsupported:**
+
+- `InvokeModel` and `InvokeModelWithResponseStream` are not supported
+- `CountTokens`, `ApplyGuardrail` and any other Bedrock operation are not supported and return 404
+- An unknown action under `/model/{modelId}/` returns 404, and so does any method other than `POST`
+
+**Supported Providers:**
+
+- AWS Bedrock (`AWSBedrock`, `AWSAnthropic` and `AWSOpenAI` schemas)
+
+The schema only selects how the other endpoints translate requests, so a native Converse request is forwarded the same way for all three. The backend must be the Bedrock runtime endpoint (`bedrock-runtime.<region>.amazonaws.com`).
+
+**Example:**
+
+Point the AWS SDK at the gateway by overriding the endpoint, including the `/aws-bedrock` prefix. With boto3:
+
+```python
+import boto3
+
+client = boto3.client(
+    "bedrock-runtime",
+    region_name="us-east-1",
+    endpoint_url="https://<gateway>/aws-bedrock",
+    aws_access_key_id="placeholder",
+    aws_secret_access_key="placeholder",
+)
+client.converse(
+    modelId="<model>",
+    messages=[{"role": "user", "content": [{"text": "Hello"}]}],
+)
+```
+
+This sends `POST /aws-bedrock/model/<model>/converse`. Other AWS SDKs and the AWS CLI have an equivalent endpoint override setting.
+
+**Errors:** errors produced by the gateway itself (HTTP 400 invalid JSON, 404 unsupported path or method, 422 non-Bedrock backend) are not shaped like AWS errors, so SDKs report them as unknown errors. Errors returned by Bedrock are passed through untouched.
+
+**Backend credentials:** every backend needs a `BackendSecurityPolicy`, with AWS credentials (the request is signed with SigV4) or with a Bedrock API key (type `APIKey`, sent as a bearer token). It replaces the client's `Authorization` header, and the client's `x-amz-security-token` and `x-amz-content-sha256` headers are dropped. Without a policy, the client's `Authorization` header is forwarded to AWS as is: a client signature then fails, because it covers the original path, and a client bearer token is used as the Bedrock API key.
+
+**Client credentials:** the gateway does not validate the AWS credentials of the client, because it replaces them with the backend credentials. AWS SDKs that support Bedrock API keys can send a bearer token instead of signing, for example boto3 with the `AWS_BEARER_TOKEN_BEDROCK` environment variable: use the token your gateway authenticates clients with, or a placeholder. Older SDKs can use placeholder AWS credentials. Protect the gateway with an Envoy Gateway `SecurityPolicy` or another authentication mechanism.
+
+**Prefix:** the `/aws-bedrock` prefix is configurable with the Helm value `endpointConfig.awsbedrock` or the extproc flag `--endpointPrefixes=awsbedrock:/x`. An empty value of the flag (`awsbedrock:`) drops the segment and routes at `/model/{modelId}/converse`; the Helm chart does not pass an empty `endpointConfig.awsbedrock` at all, so the default applies. See [Custom endpoint prefixes](#custom-endpoint-prefixes).
+
+:::note Model IDs containing a slash
+
+AWS SDKs send a slash inside a model ID as `%2F`. This covers inference profile ARNs and any alias that contains a slash, such as `bedrock/claude-haiku-4.5`. Envoy Gateway handles escaped slashes according to the `path.escapedSlashesAction` field of the `ClientTrafficPolicy`. Its default, `UnescapeAndRedirect`, unescapes `%2F` and answers with a 307 redirect to the new path. SDKs do not follow redirects on `POST`, so the call fails.
+
+Set `escapedSlashesAction: UnescapeAndForward` on the `ClientTrafficPolicy` targeting the Gateway to forward the request without a redirect. The gateway then sees the plain path and takes the action from its last segment, so the model ID can contain slashes. Filters that read the path see the slash as a separator.
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: forward-unescaped-slashes
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: <gateway>
+  path:
+    escapedSlashesAction: UnescapeAndForward
+```
+
+`KeepUnchanged` also avoids the redirect. It passes the escaped path through and the gateway decodes `%2F` once, but every other filter in the chain that reads the path, such as authorization or usage, must then decode it itself. The remaining value is `RejectRequest`.
+
+:::
+
 ## Provider-Endpoint Compatibility Table
 
 The following table summarizes which providers support which endpoints:
@@ -740,7 +827,7 @@ The following table summarizes which providers support which endpoints:
 | Provider                                                                                              | Chat Completions | Completions | Embeddings | Image Generation | Anthropic Messages | Count Tokens | Rerank | System One | Tokenize | Files | Notes                                                                                                                |
 | ----------------------------------------------------------------------------------------------------- | :--------------: | :---------: | :--------: | :--------------: | :----------------: | :----------: | :----: | :--------: | :------: | :---: | -------------------------------------------------------------------------------------------------------------------- |
 | [OpenAI](https://platform.openai.com/docs/api-reference)                                              |        ✅        |     ✅      |     ✅     |        ❌        |         ✅         |      ❌      |   ❌   |     ❌     |    ❌    |  ✅   | OpenAI does not offer a tokenize REST API                                                                            |
-| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via API translation (embeddings: Titan models only)                                                                  |
+| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via API translation (embeddings: Titan models only); also native Converse passthrough (see AWS Bedrock Converse)     |
 | [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference)                  |        ✅        |     🚧      |     ✅     |        ❌        |         ⚠️         |      ❌      |   ❌   |     ❌     |    ❌    |  ⚠️   | Via API translation or via [OpenAI-compatible API](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/latest) |
 | [Google Gemini](https://ai.google.dev/gemini-api/docs/openai)                                         |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [Groq](https://console.groq.com/docs/openai)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
@@ -776,6 +863,7 @@ By default, the gateway registers provider endpoints under these prefixes:
 - Cohere: `/cohere`
 - Anthropic: `/anthropic`
 - TypeSafe: `/typesafe`
+- AWS Bedrock Converse: `/aws-bedrock`
 
 You can override them via Helm using values under `endpointConfig`:
 
@@ -787,6 +875,7 @@ endpointConfig:
   cohere: "/cohere"
   anthropic: "/anthropic"
   typesafe: "/typesafe"
+  awsbedrock: "/aws-bedrock"
   # rootPrefix applies to all routes; final paths are <rootPrefix><providerPrefix>/...
   # endpointConfig:
   #   rootPrefix: "/"
@@ -800,14 +889,15 @@ helm upgrade --install ai-gateway envoyproxy/ai-gateway-helm \
   --set 'endpointConfig.openai=/' \
   --set 'endpointConfig.cohere=/cohere' \
   --set 'endpointConfig.anthropic=/anthropic' \
-  --set 'endpointConfig.typesafe=/typesafe'
+  --set 'endpointConfig.typesafe=/typesafe' \
+  --set 'endpointConfig.awsbedrock=/aws-bedrock'
 ```
 
 Notes:
 
 - `endpointConfig.rootPrefix` (default `/`) is prepended to all provider prefixes.
-- Only these keys are accepted: `openai`, `cohere`, `anthropic`, `typesafe`.
-- If any key is omitted or empty, defaults are applied as listed above.
+- Only these keys are accepted: `openai`, `cohere`, `anthropic`, `typesafe`, `awsbedrock`.
+- Omitted keys use the defaults listed above. An empty value removes that provider's path segment, except for `awsbedrock`, which the chart then leaves unset (useful when pinning an extproc image that predates it).
 
 ## What's Next
 
