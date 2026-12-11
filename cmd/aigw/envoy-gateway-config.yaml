@@ -19,7 +19,7 @@ provider:
       host: {}
 logging:
   level:
-    default: error
+    default: PLACEHOLDER_LOG_LEVEL
 extensionApis:
   enableBackend: true
 extensionManager:

@@ -110,6 +110,9 @@ func hasAIGatewayClusterName(cluster *clusterv3.Cluster) bool {
 // For InferencePool support, this method creates additional STRICT_DNS clusters that
 // connect to the endpoint picker services specified in InferencePool resources.
 func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostTranslateModifyRequest) (*egextension.PostTranslateModifyResponse, error) {
+	s.k8sClientInUse.RLock()
+	defer s.k8sClientInUse.RUnlock()
+
 	var extProcUDSExist bool
 
 	// Find the Envoy Gateway MergeBackends clusters that AIGatewayRoutes send to, and write the index
@@ -291,7 +294,7 @@ func (s *Server) maybeSetStreamIdleTimeout(ctx context.Context, route *routev3.R
 		return nil
 	}
 
-	aigwRoute, err := retrieveAndCache(ctx, s.k8sClient, cache, "AIGatewayRoute", key)
+	aigwRoute, err := retrieveAndCache(ctx, s.kubeClient(), cache, "AIGatewayRoute", key)
 	if err != nil {
 		return err
 	}
@@ -529,7 +532,7 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 
 	// Get the HTTPRoute object from the cluster name.
 	var aigwRoute aigv1b1.AIGatewayRoute
-	err = s.k8sClient.Get(ctx, client.ObjectKey{Namespace: httpRouteNamespace, Name: httpRouteName}, &aigwRoute)
+	err = s.kubeClient().Get(ctx, client.ObjectKey{Namespace: httpRouteNamespace, Name: httpRouteName}, &aigwRoute)
 	if err != nil {
 		if apierrors.IsNotFound(err) {
 			s.log.Info("Skipping non-AIGatewayRoute HTTPRoute cluster modification",
@@ -595,7 +598,7 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 					continue
 				}
 				// httpRouteRule.BackendRefs comes from a fresh
-				// s.k8sClient.Get(&aigwRoute); cluster.LoadAssignment is
+				// s.kubeClient().Get(&aigwRoute); cluster.LoadAssignment is
 				// whatever Envoy Gateway translated for this cluster. The two
 				// can be a revision apart, so the rule can carry more
 				// non-zero-weight BackendRefs than the cluster has endpoint
@@ -683,6 +686,7 @@ func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, ga
 
 // gatewaysInSnapshot returns the Gateways owning a snapshot, without duplicates. Envoy Gateway
 // records the owning Gateway on virtual hosts only; Listener and RouteConfiguration carry none.
+// Its file provider, which aigw run uses, records the Gateway there without its kind.
 func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey {
 	var gateways []client.ObjectKey
 	for _, r := range routes {
@@ -697,7 +701,7 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 			}
 			for _, resource := range resources.GetListValue().GetValues() {
 				fields := resource.GetStructValue().GetFields()
-				if fields["kind"].GetStringValue() != "Gateway" {
+				if kind := fields["kind"].GetStringValue(); kind != "Gateway" && kind != "" {
 					continue
 				}
 				key := client.ObjectKey{
@@ -719,7 +723,7 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 // annotation, or the GatewayConfig is absent.
 func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatewayNamespace string) (*aigv1b1.GatewayConfig, error) {
 	var gateway gwapiv1.Gateway
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway); err != nil {
+	if err := s.kubeClient().Get(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -731,7 +735,7 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 	}
 	// The GatewayConfig must be in the same namespace as the Gateway.
 	var gatewayConfig aigv1b1.GatewayConfig
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig); err != nil {
+	if err := s.kubeClient().Get(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}

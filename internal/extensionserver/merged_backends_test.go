@@ -211,7 +211,7 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 
 	t.Run("two backendRefs on the same merged backend are left out of the index", func(t *testing.T) {
 		s := newMergedBackendsTestServer(t)
-		require.NoError(t, s.k8sClient.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		require.NoError(t, s.kubeClient().Create(t.Context(), &aigv1b1.AIGatewayRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "dup", Namespace: "ns"},
 			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
 				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "openai"}, {Name: "openai"}},
@@ -227,7 +227,7 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 	t.Run("the same backend on two ports gets an entry per port", func(t *testing.T) {
 		s := newMergedBackendsTestServer(t)
 		for name, port := range map[string]gwapiv1.PortNumber{"openai-443": 443, "openai-8443": 8443} {
-			require.NoError(t, s.k8sClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			require.NoError(t, s.kubeClient().Create(t.Context(), &aigv1b1.AIServiceBackend{
 				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
 				Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
 					Name:  "openai",
@@ -237,7 +237,7 @@ func TestResolveMergedBackendClusters(t *testing.T) {
 				}},
 			}))
 		}
-		require.NoError(t, s.k8sClient.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		require.NoError(t, s.kubeClient().Create(t.Context(), &aigv1b1.AIGatewayRoute{
 			ObjectMeta: metav1.ObjectMeta{Name: "ports", Namespace: "ns"},
 			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
 				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "openai-443"}, {Name: "openai-8443"}},

@@ -176,7 +176,7 @@ func (s *Server) mergedBackendIndexForRoute(
 	if !ok {
 		return nil, nil
 	}
-	aigwRoute, err := retrieveAndCache(ctx, s.k8sClient, routeCache, "AIGatewayRoute", key)
+	aigwRoute, err := retrieveAndCache(ctx, s.kubeClient(), routeCache, "AIGatewayRoute", key)
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +229,7 @@ func (s *Server) backendOfBackendRef(
 	br *aigv1b1.AIGatewayRouteRuleBackendRef,
 	cache map[client.ObjectKey]*aigv1b1.AIServiceBackend,
 ) (string, error) {
-	asb, err := retrieveAndCache(ctx, s.k8sClient, cache, "AIServiceBackend",
+	asb, err := retrieveAndCache(ctx, s.kubeClient(), cache, "AIServiceBackend",
 		client.ObjectKey{Namespace: br.GetNamespace(routeNamespace), Name: br.Name})
 	if err != nil || asb == nil {
 		return "", err
