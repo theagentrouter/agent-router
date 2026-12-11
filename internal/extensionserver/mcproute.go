@@ -132,7 +132,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	}
 	owner := metav1.GetControllerOf(&httpRoute)
 	if owner == nil || owner.Kind != "MCPRoute" || owner.Name != mcpRouteName {
-		s.log.Info("HTTPRoute with the main MCP HTTPRoute name prefix has no controller reference to the MCPRoute it is named after; treating it as not managed by the MCPRoute controller",
+		s.log.V(1).Info("HTTPRoute with the main MCP HTTPRoute name prefix has no controller reference to the MCPRoute it is named after; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName)
 		return false
 	}
@@ -144,7 +144,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 		return false
 	}
 	if mcpRoute.UID != owner.UID && !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey) {
-		s.log.Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
+		s.log.V(1).Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName, "ownerUID", owner.UID, "mcpRouteUID", mcpRoute.UID)
 		return false
 	}
