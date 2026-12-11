@@ -29,6 +29,7 @@ import (
 	"google.golang.org/protobuf/types/known/durationpb"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -87,6 +88,10 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(ctx context.Context, req *e
 //
 // The prefix alone is not enough: an HTTPRoute name is user-chosen, and a route treated as a main
 // route reaches the MCP proxy without the SecurityPolicy and trusted headers of the generated one.
+// Ownership is not a trust boundary either: the API server does not validate owner references, and
+// the MCPRoute UID is readable, so anyone who can create HTTPRoutes in the namespace can copy the
+// controller reference. Only the name collision with the generated HTTPRoute keeps such a route out,
+// and not while the MCPRoute controller has removed it.
 //
 // Candidates come from route names, not cluster names: under MergeBackends the main routes have
 // no per-rule cluster.
@@ -131,7 +136,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 		return false
 	}
 	owner := metav1.GetControllerOf(&httpRoute)
-	if owner == nil || owner.Kind != "MCPRoute" || owner.Name != mcpRouteName {
+	if !isMCPRouteControllerRef(owner) || owner.Name != mcpRouteName {
 		s.log.V(1).Info("HTTPRoute with the main MCP HTTPRoute name prefix has no controller reference to the MCPRoute it is named after; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName)
 		return false
@@ -184,7 +189,15 @@ func (s *Server) isControlledByMCPRouteFromAPIReader(ctx context.Context, httpRo
 		return false
 	}
 	owner := metav1.GetControllerOf(&httpRoute)
-	return owner != nil && owner.Kind == "MCPRoute" && owner.Name == mcpRouteKey.Name && owner.UID == mcpRoute.UID
+	return isMCPRouteControllerRef(owner) && owner.Name == mcpRouteKey.Name && owner.UID == mcpRoute.UID
+}
+
+func isMCPRouteControllerRef(owner *metav1.OwnerReference) bool {
+	if owner == nil || owner.Kind != "MCPRoute" {
+		return false
+	}
+	gv, err := schema.ParseGroupVersion(owner.APIVersion)
+	return err == nil && gv.Group == aigv1b1.GroupName
 }
 
 // isMCPMainHTTPRouteRule reports whether the Envoy route or per-rule cluster name was generated from

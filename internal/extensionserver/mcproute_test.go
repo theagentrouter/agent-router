@@ -838,6 +838,10 @@ func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
 	require.NoError(t, c.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "not-controller", Namespace: ns, UID: "uid-other"}}))
 	missingRef := mcpRouteControllerRef(other)
 	missingRef.Name = "missing"
+	otherGroup := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Name: "other-group", Namespace: ns, UID: "uid-other-group"}}
+	require.NoError(t, c.Create(t.Context(), otherGroup))
+	otherGroupRef := mcpRouteControllerRef(otherGroup)
+	otherGroupRef.APIVersion = "example.com/v1"
 
 	for name, owners := range map[string][]metav1.OwnerReference{
 		// Created by a tenant, with no owner.
@@ -850,6 +854,8 @@ func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
 		mainName("not-controller"): {notControllerRef},
 		// Controlled by an MCPRoute that does not exist.
 		mainName("missing"): {missingRef},
+		// Controlled by an MCPRoute kind of another API group.
+		mainName("other-group"): {otherGroupRef},
 	} {
 		require.NoError(t, c.Create(t.Context(), &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
 			Name: name, Namespace: ns, OwnerReferences: owners,
@@ -865,6 +871,7 @@ func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
 			&routev3.Route{Name: ruleName(mainName("stale"))},
 			&routev3.Route{Name: ruleName(mainName("not-controller"))},
 			&routev3.Route{Name: ruleName(mainName("missing"))},
+			&routev3.Route{Name: ruleName(mainName("other-group"))},
 			// No HTTPRoute of this name exists.
 			&routev3.Route{Name: ruleName(mainName("absent"))},
 			// The prefix alone names no MCPRoute.
