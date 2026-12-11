@@ -221,9 +221,10 @@ func userMsgToGeminiParts(msg openai.ChatCompletionUserMessageParam, requestMode
 					}
 					p = genai.NewPartFromBytes(imgBytes, mimeType)
 				} else {
-					// Identify mimeType based in image url.
+					// Identify mimeType from the extension of the URL path, leaving out any query
+					// string or fragment (such as the signature of a signed URL).
 					mimeType := mimeTypeImageJPEG // Default to jpeg if unknown.
-					if mt := mime.TypeByExtension(path.Ext(imgURL)); mt != "" {
+					if mt := mime.TypeByExtension(path.Ext(parsedURL.Path)); mt != "" {
 						mimeType = mt
 					}
 					p = genai.NewPartFromURI(imgURL, mimeType)
