@@ -35,6 +35,7 @@ export const providers: Provider[] = [
   { name: 'Tencent LLM Knowledge Engine', logoUrl: '/img/providers/tencent-lke.svg', status: 'supported' },
   { name: 'Tetrate Agent Router Service', logoUrl: '/img/providers/tars.svg', status: 'supported' },
   { name: 'Together AI', logoUrl: '/img/providers/together-ai.svg', status: 'supported' },
+  { name: 'TrustedRouter', logoUrl: '/img/providers/trustedrouter.svg', status: 'supported' },
   { name: 'TypeSafe AI', logoUrl: '/img/providers/typesafe-ai.svg', status: 'supported' },
   { name: 'Vertex AI', logoUrl: '/img/providers/vertex-ai.svg', status: 'supported' },
 ];
