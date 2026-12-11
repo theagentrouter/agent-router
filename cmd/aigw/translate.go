@@ -122,36 +122,15 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 	envoyProxies []*egv1a1.EnvoyProxy,
 	err error,
 ) {
-	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader([]byte(yamlInput)), 4096)
 	exists := make(map[string]struct{})
-	for {
-		var rawObj runtime.RawExtension
-		err = decoder.Decode(&rawObj)
-		if errors.Is(err, io.EOF) {
-			err = nil
-			return
-		} else if err != nil {
-			err = fmt.Errorf("error decoding YAML: %w", err)
-			return
-		}
-
-		if len(rawObj.Raw) == 0 {
-			continue
-		}
-
-		obj := &unstructured.Unstructured{}
-		_, _, err = unstructured.UnstructuredJSONScheme.Decode(rawObj.Raw, nil, obj)
-		if err != nil {
-			err = fmt.Errorf("error decoding unstructured object: %w", err)
-			return
-		}
+	err = forEachYAMLObject([]byte(yamlInput), func(obj *unstructured.Unstructured) error {
 		// Deduplicate objects, skipping if already seen.
 		key := fmt.Sprintf("%s/%s/%s", obj.GetKind(), obj.GetNamespace(), obj.GetName())
 		if _, ok := exists[key]; !ok {
 			exists[key] = struct{}{}
 		} else {
 			logger.Info("Skipping duplicate object", "kind", obj.GetKind(), "name", obj.GetName())
-			continue
+			return nil
 		}
 
 		switch obj.GetKind() {
@@ -189,6 +168,32 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			// Now you can inspect or manipulate the CRD.
 			logger.Info("Writing back non-target object into the output as-is", "kind", obj.GetKind(), "name", obj.GetName())
 			mustWriteObj(nil, obj, out)
+		}
+		return nil
+	})
+	return
+}
+
+// forEachYAMLObject calls fn for each object in the multi-document YAML or JSON input, skipping
+// empty documents, and stops at the first error.
+func forEachYAMLObject(input []byte, fn func(obj *unstructured.Unstructured) error) error {
+	decoder := yaml.NewYAMLOrJSONDecoder(bytes.NewReader(input), 4096)
+	for {
+		var rawObj runtime.RawExtension
+		if err := decoder.Decode(&rawObj); errors.Is(err, io.EOF) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("error decoding YAML: %w", err)
+		}
+		if len(rawObj.Raw) == 0 {
+			continue
+		}
+		obj := &unstructured.Unstructured{}
+		if _, _, err := unstructured.UnstructuredJSONScheme.Decode(rawObj.Raw, nil, obj); err != nil {
+			return fmt.Errorf("error decoding unstructured object: %w", err)
+		}
+		if err := fn(obj); err != nil {
+			return err
 		}
 	}
 }

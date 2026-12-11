@@ -65,8 +65,8 @@ type runCmdContext struct {
 	// set the log level of the external process currently. TODO: maybe simply expose the external process log level
 	// at the command line, but that's an implementation detail, so I would rather not right now.
 	isDebug bool
-	// envoyGatewayResourcesOut is the output file for the envoy gateway resources.
-	envoyGatewayResourcesOut io.Writer
+	// envoyGatewayResourcesOut holds the resources Envoy Gateway loads, written to its resources file.
+	envoyGatewayResourcesOut *bytes.Buffer
 	// stderrLogger is the logger for stderr.
 	stderrLogger *slog.Logger
 	// stderr is the writer for stderr output from subprocesses.
@@ -385,6 +385,9 @@ func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Contex
 	for i := range eps.Items {
 		ep := &eps.Items[i]
 		runCtx.mustClearSetOwnerReferencesAndStatusAndWriteObj(&ep.TypeMeta, ep)
+	}
+	if err = checkStandaloneSupported(runCtx.envoyGatewayResourcesOut.Bytes()); err != nil {
+		return nil, nil, 0, err
 	}
 
 	// Get the filter config from the sharded config secrets.
