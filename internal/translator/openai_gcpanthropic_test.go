@@ -285,7 +285,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 
-	t.Run("Missing MaxTokens Passes With Zero", func(t *testing.T) {
+	t.Run("Missing MaxTokens Uses Default", func(t *testing.T) {
 		missingTokensReq := &openai.ChatCompletionRequest{
 			Model:    claudeTestModel,
 			Messages: []openai.ChatCompletionMessageParamUnion{},
@@ -293,7 +293,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
 		_, body, err := translator.RequestBody(nil, missingTokensReq, false)
 		require.NoError(t, err)
-		require.Equal(t, int64(0), gjson.GetBytes(body, "max_tokens").Int())
+		require.Equal(t, defaultAnthropicMaxTokens, gjson.GetBytes(body, "max_tokens").Int())
 	})
 	t.Run("API Version Override", func(t *testing.T) {
 		customAPIVersion := "bedrock-2023-05-31"
@@ -589,15 +589,13 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					{
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										ReasoningText: &awsbedrock.ReasoningTextBlock{
-											Text:      "Let me think about this...",
-											Signature: "signature_123",
-										},
-									},
+							Role:             "assistant",
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "Let me think about this..."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type:      "thinking",
+									Thinking:  "Let me think about this...",
+									Signature: "signature_123",
 								},
 							},
 						},
@@ -636,11 +634,10 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
 							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										RedactedContent: []byte("redacted_data_content"),
-									},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type: "redacted_thinking",
+									Data: "redacted_data_content",
 								},
 							},
 						},
