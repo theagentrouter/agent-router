@@ -14,6 +14,9 @@ runs:
   using: composite
   steps:
     - shell: bash
+      # Run from the repo root so make finds the Makefile, even if the
+      # calling job sets a different default working directory.
+      working-directory: ${{ github.workspace }}
       env:
         VERSION: ${{ inputs.version }}
         REQUIRE_TAG: ${{ inputs.require-tag }}
