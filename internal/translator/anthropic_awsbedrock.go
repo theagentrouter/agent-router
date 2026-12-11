@@ -835,8 +835,10 @@ func (a *anthropicToAWSBedrockTranslator) bedrockStopReasonToAnthropicStopReason
 		return anthropicschema.StopReasonStopSequence
 	case awsbedrock.StopReasonToolUse:
 		return anthropicschema.StopReasonToolUse
-	case awsbedrock.StopReasonContentFiltered:
-		return anthropicschema.StopReasonEndTurn // best effort
+	case awsbedrock.StopReasonContentFiltered, awsbedrock.StopReasonGuardrailIntervened:
+		return anthropicschema.StopReasonRefusal
+	case awsbedrock.StopReasonModelContextWindowExceeded:
+		return anthropicschema.StopReasonModelContextWindowExceeded
 	default:
 		return anthropicschema.StopReasonEndTurn
 	}
