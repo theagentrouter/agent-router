@@ -2734,3 +2734,146 @@ func Test_createUserFacingErrorResponse(t *testing.T) {
 		})
 	}
 }
+
+func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody_SynthesizeDone(t *testing.T) {
+	const (
+		chunk1 = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}` + "\n\n"
+		chunk2 = `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}` + "\n\n"
+	)
+
+	newFilter := func(t *testing.T, headers []*corev3.HeaderValue) (*chatCompletionProcessorUpstreamFilter, *mockMetrics) {
+		t.Helper()
+		tr := translator.NewChatCompletionOpenAIToOpenAITranslator("v1", "")
+		_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}, false)
+		require.NoError(t, err)
+		mm := &mockMetrics{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator: tr,
+			metrics:    mm,
+			parent:     &chatCompletionProcessorRouterFilter{stream: true, config: &filterapi.RuntimeConfig{}},
+		}
+		hdrRes, err := p.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: headers})
+		require.NoError(t, err)
+		require.Equal(t, extprocv3http.ProcessingMode_STREAMED, hdrRes.GetModeOverride().GetResponseBodyMode())
+		return p, mm
+	}
+
+	t.Run("uncompressed stream without DONE appends sentinel on final chunk EndOfStream", func(t *testing.T) {
+		p, mm := newFilter(t, []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		})
+
+		res1, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1), EndOfStream: false})
+		require.NoError(t, err)
+		require.Nil(t, res1.GetResponseBody().GetResponse().GetBodyMutation())
+		mm.RequireRequestNotCompleted(t)
+
+		res2, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk2), EndOfStream: true})
+		require.NoError(t, err)
+		bodyMut := res2.GetResponseBody().GetResponse().GetBodyMutation()
+		require.NotNil(t, bodyMut)
+		require.Equal(t, chunk2+"data: [DONE]\n\n", string(bodyMut.GetBody()))
+		mm.RequireRequestSuccess(t)
+	})
+
+	t.Run("uncompressed stream without DONE emits sentinel on empty EndOfStream frame", func(t *testing.T) {
+		p, mm := newFilter(t, []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		})
+
+		res1, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1), EndOfStream: false})
+		require.NoError(t, err)
+		require.Nil(t, res1.GetResponseBody().GetResponse().GetBodyMutation())
+
+		res2, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk2), EndOfStream: false})
+		require.NoError(t, err)
+		require.Nil(t, res2.GetResponseBody().GetResponse().GetBodyMutation())
+		mm.RequireRequestNotCompleted(t)
+
+		res3, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: nil, EndOfStream: true})
+		require.NoError(t, err)
+		bodyMut := res3.GetResponseBody().GetResponse().GetBodyMutation()
+		require.NotNil(t, bodyMut)
+		require.Equal(t, "data: [DONE]\n\n", string(bodyMut.GetBody()))
+		mm.RequireRequestSuccess(t)
+	})
+
+	t.Run("gzip compressed stream preserves content-encoding without uncompressed mutation", func(t *testing.T) {
+		p, mm := newFilter(t, []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+			{Key: "content-encoding", Value: "gzip"},
+		})
+
+		var gzBuf bytes.Buffer
+		gz := gzip.NewWriter(&gzBuf)
+		_, err := gz.Write([]byte(chunk1 + chunk2))
+		require.NoError(t, err)
+		require.NoError(t, gz.Close())
+
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: gzBuf.Bytes(), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, res.GetResponseBody().GetResponse().GetBodyMutation())
+		require.Empty(t, res.GetResponseBody().GetResponse().GetHeaderMutation().GetRemoveHeaders())
+		mm.RequireRequestSuccess(t)
+	})
+
+	t.Run("backend bodyMutation raising n suppresses DONE until all mutated choices finish", func(t *testing.T) {
+		rawReq := []byte(`{"model":"gpt-4o","stream":true,"messages":[{"role":"user","content":"hi"}]}`)
+		reqBody := &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true}
+		reqHeaders := map[string]string{
+			":path":         "/v1/chat/completions",
+			"x-ai-eg-model": "gpt-4o",
+		}
+		mm := &mockMetrics{}
+		rp := &chatCompletionProcessorRouterFilter{
+			originalRequestBody:    reqBody,
+			originalRequestBodyRaw: rawReq,
+			originalModel:          "gpt-4o",
+			requestHeaders:         reqHeaders,
+			stream:                 true,
+			config:                 &filterapi.RuntimeConfig{},
+		}
+		p := &chatCompletionProcessorUpstreamFilter{
+			requestHeaders: reqHeaders,
+			metrics:        mm,
+			logger:         slog.Default(),
+		}
+		backend := &filterapi.Backend{
+			Name:   "openai-mutated-n",
+			Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI},
+			BodyMutation: &filterapi.HTTPBodyMutation{
+				Set: []filterapi.HTTPBodyField{{Path: "n", Value: "2"}},
+			},
+		}
+		require.NoError(t, p.SetBackend(t.Context(), &filterapi.RuntimeBackend{Backend: backend}, "test-route", rp))
+		_, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+
+		_, err = p.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		}})
+		require.NoError(t, err)
+
+		// Only choice 0 completes before EOF -> must NOT synthesize [DONE] because mutated n=2.
+		resPartial, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1 + chunk2), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, resPartial.GetResponseBody().GetResponse().GetBodyMutation())
+
+		// When both choice 0 and choice 1 complete before EOF -> synthesizes [DONE].
+		_, err = p.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		}})
+		require.NoError(t, err)
+		choice1Stop := `data: {"id":"chatcmpl-1","object":"chat.completion.chunk","model":"gpt-4o","choices":[{"index":1,"delta":{},"finish_reason":"stop"}]}` + "\n\n"
+		resFull, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1 + chunk2 + choice1Stop), EndOfStream: true})
+		require.NoError(t, err)
+		bodyMut := resFull.GetResponseBody().GetResponse().GetBodyMutation()
+		require.NotNil(t, bodyMut)
+		require.Equal(t, chunk1+chunk2+choice1Stop+"data: [DONE]\n\n", string(bodyMut.GetBody()))
+	})
+}
