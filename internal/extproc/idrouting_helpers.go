@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -18,6 +19,7 @@ import (
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/tidwall/gjson"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/envoyproxy/ai-gateway/internal/backendauth"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -50,6 +52,19 @@ func isSafeNativeID(id string) bool {
 		}
 	}
 	return true
+}
+
+// rejectInvalidModel returns a 400 response when model cannot be used as the model header
+// value, and nil otherwise. Control characters are not valid in a header value; httpguts
+// applies the same rule as Envoy's codec, so SP and HTAB stay valid and only controls and DEL
+// are refused. A percent-decoded query parameter can carry such bytes too.
+func rejectInvalidModel(logger *slog.Logger, path, model string) *extprocv3.ProcessingResponse {
+	if httpguts.ValidHeaderFieldValue(model) {
+		return nil
+	}
+	logger.Error("rejecting request due to invalid model name characters", slog.String("path", path))
+	return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
+		"malformed request: model name contains invalid characters")
 }
 
 // backendIdentity returns the canonical namespace/name of the AIServiceBackend served by backend,
