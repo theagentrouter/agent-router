@@ -202,6 +202,7 @@ type streamingToolCallState struct {
 	name        string
 	arguments   strings.Builder
 	outputIndex int64
+	added       bool
 }
 
 type streamingReasoningState struct {
@@ -230,6 +231,7 @@ type chatCompletionStreamToResponsesConverter struct {
 	messageIndex    int64
 	itemCount       int64
 	toolCalls       map[int64]*streamingToolCallState
+	translatedTools responsesChatTools
 	reasoning       *streamingReasoningState
 	finished        bool
 	pendingStatus   string
@@ -288,6 +290,8 @@ func (c *chatCompletionStreamToResponsesConverter) appendTerminalEvent(output []
 		return output
 	}
 	resp := c.buildFinalResponse(status, usage)
+	// Keep the original indices for item events and omit unfinished calls from the terminal response.
+	resp.Output = withoutOmittedResponsesItems(resp.Output)
 	eventType := "response." + status
 	output = append(output, c.marshalSSEEvent(eventType, openai.ResponseCompletedEvent{
 		Response:       resp,
@@ -452,47 +456,9 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 			c.toolCalls = make(map[int64]*streamingToolCallState)
 		}
 		for _, tc := range delta.ToolCalls {
-			state, exists := c.toolCalls[tc.Index]
-			if !exists {
-				state = &streamingToolCallState{
-					outputIndex: c.itemCount,
-					itemID:      cmp.Or(ptr.Deref(tc.ID, ""), fmt.Sprintf("fc_%d", tc.Index)),
-				}
-				c.itemCount++
-				c.toolCalls[tc.Index] = state
-			}
-			if id := ptr.Deref(tc.ID, ""); id != "" {
-				state.id = id
-			}
-			if tc.Function.Name != "" {
-				state.name = tc.Function.Name
-			}
-			if !exists {
-				output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
-					Item: openai.ResponseOutputItemUnion{
-						OfFunctionCall: &openai.ResponseFunctionToolCall{
-							ID:        state.itemID,
-							CallID:    state.id,
-							Name:      state.name,
-							Arguments: "",
-							Type:      "function_call",
-							Status:    "in_progress",
-						},
-					},
-					OutputIndex:    state.outputIndex,
-					SequenceNumber: c.nextSeq(),
-					Type:           "response.output_item.added",
-				})...)
-			}
-			if tc.Function.Arguments != "" {
-				state.arguments.WriteString(tc.Function.Arguments)
-				output = append(output, c.marshalSSEEvent("response.function_call_arguments.delta", openai.ResponseFunctionCallArgumentsDeltaEvent{
-					Delta:          tc.Function.Arguments,
-					ItemID:         state.itemID,
-					OutputIndex:    state.outputIndex,
-					SequenceNumber: c.nextSeq(),
-					Type:           "response.function_call_arguments.delta",
-				})...)
+			output = c.appendToolCallDelta(output, &tc)
+			if c.err != nil {
+				return output
 			}
 		}
 	}
@@ -509,6 +475,54 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		}
 	}
 	return output
+}
+
+func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []byte, tc *openai.ChatCompletionChunkChoiceDeltaToolCall) []byte {
+	state := c.toolCalls[tc.Index]
+	if state == nil {
+		state = &streamingToolCallState{itemID: cmp.Or(ptr.Deref(tc.ID, ""), fmt.Sprintf("fc_%d", tc.Index))}
+		c.toolCalls[tc.Index] = state
+	}
+	if len(c.translatedTools) > 0 && state.added && tc.Function.Name != "" && tc.Function.Name != state.name {
+		c.err = fmt.Errorf("tool name changed from %q to %q in Chat Completions stream", state.name, tc.Function.Name)
+		return output
+	}
+	state.id = cmp.Or(ptr.Deref(tc.ID, ""), state.id)
+	state.name = cmp.Or(tc.Function.Name, state.name)
+	arguments := tc.Function.Arguments
+	state.arguments.WriteString(arguments)
+	if !state.added {
+		// A mapped tool's name determines which type of item to emit.
+		if state.name == "" && len(c.translatedTools) > 0 {
+			return output
+		}
+		state.outputIndex = c.itemCount
+		c.itemCount++
+		item := c.restoreToolCall(state, "in_progress", "")
+		output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
+			Item: item, OutputIndex: state.outputIndex, SequenceNumber: c.nextSeq(), Type: "response.output_item.added",
+		})...)
+		state.added = true
+		arguments = state.arguments.String()
+	}
+	// The Chat Completions arguments for a custom tool are a JSON wrapper, not raw input.
+	if arguments != "" && !c.translatedTools[state.name].custom {
+		output = append(output, c.marshalSSEEvent("response.function_call_arguments.delta", openai.ResponseFunctionCallArgumentsDeltaEvent{
+			Delta: arguments, ItemID: state.itemID, OutputIndex: state.outputIndex,
+			SequenceNumber: c.nextSeq(), Type: "response.function_call_arguments.delta",
+		})...)
+	}
+	return output
+}
+
+func (c *chatCompletionStreamToResponsesConverter) restoreToolCall(state *streamingToolCallState, status, arguments string) openai.ResponseOutputItemUnion {
+	item, err := c.translatedTools.restore(&openai.ResponseFunctionToolCall{
+		ID: state.itemID, CallID: state.id, Name: state.name, Arguments: arguments, Type: "function_call", Status: status,
+	})
+	if err != nil {
+		c.err = err
+	}
+	return item
 }
 
 func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output []byte, status string) []byte {
@@ -564,7 +578,19 @@ func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output
 	items := response.Output
 	for i := range items {
 		item := &items[i]
-		if tool := item.OfFunctionCall; tool != nil {
+		if *item == (openai.ResponseOutputItemUnion{}) {
+			continue
+		}
+		if tool := item.OfCustomToolCall; tool != nil {
+			output = append(output, c.marshalSSEEvent("response.custom_tool_call_input.delta", openai.ResponseCustomToolCallInputDeltaEvent{
+				Delta: tool.Input, ItemID: tool.ID, OutputIndex: int64(i),
+				SequenceNumber: c.nextSeq(), Type: "response.custom_tool_call_input.delta",
+			})...)
+			output = append(output, c.marshalSSEEvent("response.custom_tool_call_input.done", openai.ResponseCustomToolCallInputDoneEvent{
+				Input: tool.Input, ItemID: tool.ID, OutputIndex: int64(i),
+				SequenceNumber: c.nextSeq(), Type: "response.custom_tool_call_input.done",
+			})...)
+		} else if tool := item.OfFunctionCall; tool != nil {
 			output = append(output, c.marshalSSEEvent("response.function_call_arguments.done", openai.ResponseFunctionCallArgumentsDoneEvent{
 				Arguments:      tool.Arguments,
 				ItemID:         tool.ID,
@@ -619,22 +645,20 @@ func (c *chatCompletionStreamToResponsesConverter) buildFinalResponse(status str
 		outputItems[c.messageIndex] = responsesMessageItem(c.messageID, content, itemStatus)
 	}
 	for _, state := range c.toolCalls {
-		outputItems[state.outputIndex] = openai.ResponseOutputItemUnion{
-			OfFunctionCall: &openai.ResponseFunctionToolCall{
-				ID:        state.itemID,
-				CallID:    state.id,
-				Name:      state.name,
-				Arguments: state.arguments.String(),
-				Type:      "function_call",
-				Status:    itemStatus,
-			},
+		if !state.added {
+			if itemStatus == "incomplete" {
+				continue
+			}
+			c.err = fmt.Errorf("missing tool name in Chat Completions stream")
+			return resp
 		}
+		outputItems[state.outputIndex] = c.restoreToolCall(state, itemStatus, state.arguments.String())
 	}
 	resp.Output = outputItems
 	return resp
 }
 
-func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model string) (openai.ChatCompletionRequest, error) {
+func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model string, tools responsesChatTools) (openai.ChatCompletionRequest, error) {
 	chatReq := openai.ChatCompletionRequest{
 		Model:               model,
 		Temperature:         req.Temperature,
@@ -649,8 +673,8 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 		ServiceTier:         req.ServiceTier,
 		User:                req.User,
 	}
-	if req.SafetyIdentifier != "" || req.PromptCacheKey != "" || req.PromptCacheRetention != "" {
-		return chatReq, fmt.Errorf("%w: safety_identifier, prompt_cache_key, and prompt_cache_retention are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+	if req.SafetyIdentifier != "" || req.PromptCacheRetention != "" {
+		return chatReq, fmt.Errorf("%w: safety_identifier and prompt_cache_retention are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
 	}
 	if req.PreviousResponseID != "" {
 		return chatReq, fmt.Errorf("%w: previous_response_id is not supported by Chat Completion backends; provide the conversation in input", internalapi.ErrInvalidRequestBody)
@@ -670,14 +694,20 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 	if (req.Truncation != "" && req.Truncation != "disabled") || len(req.ContextManagement) > 0 {
 		return chatReq, fmt.Errorf("%w: automatic truncation and context management are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
 	}
-	if req.Reasoning.Summary != "" || req.Reasoning.GenerateSummary != "" {
-		return chatReq, fmt.Errorf("%w: reasoning summaries are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+	if (req.Reasoning.Summary != "" && req.Reasoning.Summary != "auto") || req.Reasoning.GenerateSummary != "" {
+		return chatReq, fmt.Errorf("%w: explicit reasoning summaries are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
 	}
 	if req.Prompt.ID != "" || req.Prompt.Version != "" || len(req.Prompt.Variables) > 0 {
 		return chatReq, fmt.Errorf("%w: reusable prompts are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
 	}
-	if req.TopLogprobs != nil || len(req.Include) > 0 {
-		return chatReq, fmt.Errorf("%w: include and top_logprobs are not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+	if req.TopLogprobs != nil {
+		return chatReq, fmt.Errorf("%w: top_logprobs is not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
+	}
+	// Stateless Codex requests ask for this optional output even when there is no encrypted state to replay.
+	for _, include := range req.Include {
+		if include != "reasoning.encrypted_content" {
+			return chatReq, fmt.Errorf("%w: include value %q is not supported by Chat Completion backends", internalapi.ErrInvalidRequestBody, include)
+		}
 	}
 
 	format := req.Text.Format
@@ -699,13 +729,23 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 	case format.OfText != nil:
 		chatReq.ResponseFormat = &openai.ChatCompletionResponseFormatUnion{OfText: &openai.ChatCompletionResponseFormatTextParam{Type: openai.ChatCompletionResponseFormatTypeText}}
 	}
+	var err error
+	chatReq.Tools, err = tools.convert(req.Tools)
+	if err != nil {
+		return chatReq, err
+	}
 	switch choice := req.ToolChoice; {
 	case choice.OfToolChoiceMode != nil:
 		chatReq.ToolChoice = &openai.ChatCompletionToolChoiceUnion{Value: *choice.OfToolChoiceMode}
-	case choice.OfFunctionTool != nil:
+	case choice.OfFunctionTool != nil && tools[choice.OfFunctionTool.Name] == (responsesChatTool{}):
 		chatReq.ToolChoice = &openai.ChatCompletionToolChoiceUnion{Value: openai.ChatCompletionNamedToolChoice{
 			Type:     openai.ToolTypeFunction,
 			Function: openai.ChatCompletionNamedToolChoiceFunction{Name: choice.OfFunctionTool.Name},
+		}}
+	case choice.OfCustomTool != nil && tools[choice.OfCustomTool.Name].custom:
+		chatReq.ToolChoice = &openai.ChatCompletionToolChoiceUnion{Value: openai.ChatCompletionNamedToolChoice{
+			Type:     openai.ToolTypeFunction,
+			Function: openai.ChatCompletionNamedToolChoiceFunction{Name: choice.OfCustomTool.Name},
 		}}
 	case choice != (openai.ResponseToolChoiceUnion{}):
 		return chatReq, fmt.Errorf("%w: unsupported Responses tool choice", internalapi.ErrInvalidRequestBody)
@@ -734,7 +774,6 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 			},
 		})
 	} else if req.Input.OfInputItemList != nil {
-		var err error
 		messages, err = convertInputItemsToMessages(req.Input.OfInputItemList, messages)
 		if err != nil {
 			return chatReq, err
@@ -742,26 +781,6 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 	}
 
 	chatReq.Messages = messages
-
-	for i := range req.Tools {
-		tool := &req.Tools[i]
-		if tool.OfFunction == nil {
-			return chatReq, fmt.Errorf("%w: only function tools are supported by Chat Completion backends", internalapi.ErrInvalidRequestBody)
-		}
-		parameters, strict, err := responsesFunctionParameters(tool.OfFunction)
-		if err != nil {
-			return chatReq, fmt.Errorf("%w: invalid function parameters: %w", internalapi.ErrInvalidRequestBody, err)
-		}
-		chatReq.Tools = append(chatReq.Tools, openai.Tool{
-			Type: openai.ToolTypeFunction,
-			Function: &openai.FunctionDefinition{
-				Name:        tool.OfFunction.Name,
-				Description: tool.OfFunction.Description,
-				Parameters:  parameters,
-				Strict:      strict,
-			},
-		})
-	}
 
 	return chatReq, nil
 }
@@ -901,13 +920,26 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 
 		case item.OfFunctionCall != nil:
 			fc := item.OfFunctionCall
+			name := fc.Name
+			if fc.Namespace != "" {
+				name = namespacedChatToolName(fc.Namespace, fc.Name)
+			}
 			messages = appendToolCallAsAssistantMessage(messages, openai.ChatCompletionMessageToolCallParam{
 				ID: ptr.To(fc.CallID),
 				Function: openai.ChatCompletionMessageToolCallFunctionParam{
-					Name:      fc.Name,
+					Name:      name,
 					Arguments: fc.Arguments,
 				},
 				Type: openai.ChatCompletionMessageToolCallTypeFunction,
+			})
+
+		case item.OfCustomToolCall != nil:
+			fc := item.OfCustomToolCall
+			// This wrapper only contains a string, which always has a JSON encoding.
+			arguments, _ := json.Marshal(customChatToolArguments{Input: &fc.Input})
+			messages = appendToolCallAsAssistantMessage(messages, openai.ChatCompletionMessageToolCallParam{
+				ID: ptr.To(fc.CallID), Type: openai.ChatCompletionMessageToolCallTypeFunction,
+				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: fc.Name, Arguments: string(arguments)},
 			})
 
 		case item.OfFunctionCallOutput != nil:
@@ -925,13 +957,22 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 				}
 				content = strings.Join(parts, "\n\n")
 			}
-			messages = append(messages, openai.ChatCompletionMessageParamUnion{
-				OfTool: &openai.ChatCompletionToolMessageParam{
-					Role:       openai.ChatMessageRoleTool,
-					Content:    openai.ContentUnion{Value: content},
-					ToolCallID: fco.CallID,
-				},
-			})
+			messages = append(messages, responsesToolOutputMessage(fco.CallID, content))
+
+		case item.OfCustomToolCallOutput != nil:
+			fco := item.OfCustomToolCallOutput
+			content := ptr.Deref(fco.Output.OfString, "")
+			if fco.Output.OfString == nil {
+				var parts []string
+				for _, part := range fco.Output.OfOutputContentList {
+					if part.OfInputText == nil {
+						return nil, fmt.Errorf("%w: only text custom tool outputs are supported", internalapi.ErrInvalidRequestBody)
+					}
+					parts = append(parts, part.OfInputText.Text)
+				}
+				content = strings.Join(parts, "\n\n")
+			}
+			messages = append(messages, responsesToolOutputMessage(fco.CallID, content))
 		case item.OfAgentReasoning != nil:
 			var reasoning struct {
 				EncryptedContent string `json:"encrypted_content"`
@@ -951,6 +992,12 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 	}
 
 	return messages, nil
+}
+
+func responsesToolOutputMessage(callID, content string) openai.ChatCompletionMessageParamUnion {
+	return openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
+		Role: openai.ChatMessageRoleTool, Content: openai.ContentUnion{Value: content}, ToolCallID: callID,
+	}}
 }
 
 // responsesReasoningHistoryText preserves readable reasoning as assistant history.
@@ -1115,7 +1162,8 @@ func (t *responsesViaChatCompletionTranslator) RequestBody(_ []byte, req *openai
 		Instructions: req.Instructions, Metadata: req.Metadata,
 	}
 
-	chatReq, err := responsesRequestToChatCompletionRequest(req, req.Model)
+	t.streamConverter.translatedTools = make(responsesChatTools)
+	chatReq, err := responsesRequestToChatCompletionRequest(req, req.Model, t.streamConverter.translatedTools)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1180,6 +1228,15 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 		}
 		fallbackModel := cmp.Or(innerModel, t.requestModel)
 		responsesResp := chatCompletionToResponse(resp, fallbackModel)
+		for i := range responsesResp.Output {
+			if call := responsesResp.Output[i].OfFunctionCall; call != nil {
+				responsesResp.Output[i], err = t.streamConverter.translatedTools.restore(call)
+				if err != nil {
+					return nil, nil, tokenUsage, fallbackModel, err
+				}
+			}
+		}
+		responsesResp.Output = withoutOmittedResponsesItems(responsesResp.Output)
 		applyResponsesRequestSettings(responsesResp, t.streamConverter.requestConfig)
 		newBody, err = json.Marshal(responsesResp)
 		if err != nil {
@@ -1204,7 +1261,7 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 		newBody = append(newBody, t.streamConverter.processLine(line)...)
 	}
 	t.tokenUsage.Override(tokenUsage)
-	if endOfStream {
+	if endOfStream && t.streamConverter.err == nil {
 		if len(t.buffered) > 0 {
 			newBody = append(newBody, t.streamConverter.processLine(t.buffered)...)
 			t.buffered = nil
