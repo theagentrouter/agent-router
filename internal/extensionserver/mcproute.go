@@ -121,8 +121,8 @@ func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*r
 // isMCPMainHTTPRoute reports whether the HTTPRoute is the main HTTPRoute the MCPRoute controller
 // generated for the MCPRoute.
 //
-// A failed lookup fails closed for that route alone: an error here, such as for a namespace outside
-// the watched ones, must not let a route a tenant named fail the whole snapshot.
+// A failed lookup leaves that route out rather than failing the whole snapshot, so that a route a tenant
+// named cannot block the translation. Envoy Gateway does not retry it, so the error log says so.
 func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) bool {
 	mcpRouteName := strings.TrimPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix)
 	if mcpRouteName == "" {
@@ -132,7 +132,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	var httpRoute gwapiv1.HTTPRoute
 	if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute, true); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix", "httproute", key)
+			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key)
 		}
 		return false
 	}
@@ -145,7 +145,7 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 	var mcpRoute aigv1b1.MCPRoute
 	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute, createdRecently(&httpRoute)); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after", "httproute", key, "mcpRoute", mcpRouteName)
+			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key, "mcpRoute", mcpRouteName)
 		}
 		return false
 	}
@@ -195,14 +195,14 @@ func (s *Server) isControlledByMCPRouteFromAPIReader(ctx context.Context, httpRo
 	var httpRoute gwapiv1.HTTPRoute
 	if err := s.apiReader.Get(ctx, httpRouteKey, &httpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix from the API server", "httproute", httpRouteKey)
+			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix from the API server; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", httpRouteKey)
 		}
 		return false
 	}
 	var mcpRoute aigv1b1.MCPRoute
 	if err := s.apiReader.Get(ctx, mcpRouteKey, &mcpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
-			s.log.Error(err, "failed to get the MCPRoute from the API server", "httproute", httpRouteKey, "mcpRoute", mcpRouteKey.Name)
+			s.log.Error(err, "failed to get the MCPRoute from the API server; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", httpRouteKey, "mcpRoute", mcpRouteKey.Name)
 		}
 		return false
 	}
