@@ -556,3 +556,34 @@ func TestOpenAIMessageToBedrockMessageRoleTool(t *testing.T) {
 		require.ErrorContains(t, err, "message 'content' must be a string or an array")
 	})
 }
+
+func TestToolCallWithEmptyArgumentsTranslates(t *testing.T) {
+	// A streamed call to a tool without parameters can end with empty arguments,
+	// for example when Anthropic's content_block_start carries an empty input and
+	// its only input_json_delta is "". Clients send that call back unchanged.
+	for _, args := range []string{"", "  "} {
+		msg := &openai.ChatCompletionAssistantMessageParam{
+			Role: openai.ChatMessageRoleAssistant,
+			ToolCalls: []openai.ChatCompletionMessageToolCallParam{{
+				ID:       ptr.To("call_1"),
+				Type:     openai.ChatCompletionMessageToolCallTypeFunction,
+				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: "get_time", Arguments: args},
+			}},
+		}
+
+		bedrockMsg, err := openAIMessageToBedrockMessageRoleAssistant(msg, openai.ChatMessageRoleAssistant)
+		require.NoError(t, err, "bedrock, arguments %q", args)
+		require.Len(t, bedrockMsg.Content, 1)
+		require.Equal(t, map[string]any{}, bedrockMsg.Content[0].ToolUse.Input)
+
+		anthropicMsg, err := openAIMessageToAnthropicMessageRoleAssistant(msg)
+		require.NoError(t, err, "anthropic, arguments %q", args)
+		require.Len(t, anthropicMsg.Content, 1)
+		require.Equal(t, map[string]any{}, anthropicMsg.Content[0].OfToolUse.Input)
+
+		parts, _, err := assistantMsgToGeminiParts(msg)
+		require.NoError(t, err, "gemini, arguments %q", args)
+		require.Len(t, parts, 1)
+		require.Equal(t, map[string]any{}, parts[0].FunctionCall.Args)
+	}
+}

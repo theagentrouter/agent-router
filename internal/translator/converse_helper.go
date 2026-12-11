@@ -170,7 +170,12 @@ func openAIMessageToBedrockMessageRoleUser(
 }
 
 // unmarshalToolCallArguments is a helper method to unmarshal tool call arguments.
+// Empty arguments are read as an empty object: a streamed call to a tool without
+// parameters can end with no argument text, and clients send it back unchanged.
 func unmarshalToolCallArguments(arguments string) (map[string]any, error) {
+	if strings.TrimSpace(arguments) == "" {
+		return map[string]any{}, nil
+	}
 	var input map[string]any
 	if err := json.Unmarshal([]byte(arguments), &input); err != nil {
 		return nil, fmt.Errorf("failed to unmarshal tool call arguments: %w", err)
