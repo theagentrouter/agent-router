@@ -276,8 +276,12 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
           - name: v1.10.0
             envoy_gateway_version: v1.10.0
-          - name: v1.10.0 with MergeBackends
-            envoy_gateway_version: v1.10.0
+          # Run on the latest Envoy Gateway, so that the quota failover tests, which need it, run with
+          # MergeBackends too.
+          # TODO: switch this entry to the first Envoy Gateway release whose Envoy has the host_allowlist
+          # load balancing policy (envoyproxy/envoy#47805, expected in Envoy v1.41.0).
+          - name: latest with MergeBackends
+            envoy_gateway_version: v0.0.0-latest
             merge_backends: "true"
           - name: v1.9.4
             envoy_gateway_version: v1.9.4
