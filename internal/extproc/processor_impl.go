@@ -129,6 +129,7 @@ type (
 		bodyMutator              *bodymutator.BodyMutator
 		backendName              string
 		aiServiceBackendName     string
+		bedrockOpenAI            bool
 		routeName                string
 		handler                  filterapi.BackendAuthHandler
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
@@ -449,6 +450,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	// (e.g. the AWS handler, via the upstream-host metadata attribute). Strip any copy — including one a
 	// downstream client spoofed — so it never egresses to the upstream provider.
 	headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, internalapi.UpstreamHostHeader)
+
+	if u.bedrockOpenAI && wantBodyReplace {
+		if body := normalizeBedrockToolSchemas(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
+			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
+		}
+	}
 
 	if h := u.handler; h != nil {
 		var hdrs []internalapi.Header
@@ -779,6 +786,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.aiServiceBackendName = resolveAIServiceBackendName(
 		backend.Backend.AIServiceBackendName, u.backendName,
 	)
+	u.bedrockOpenAI = isBedrockOpenAIBackend(backend.Backend.Schema.Name, u.requestHeaders[internalapi.UpstreamHostHeader])
 	u.routeName = routeName
 	u.handler = backend.Handler
 	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
