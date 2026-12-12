@@ -7,6 +7,7 @@ package extensionserver
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"sort"
 	"strings"
@@ -91,6 +92,8 @@ func (s *Server) maybeInjectQuotaRateLimiting(
 		return clusters, nil
 	}
 
+	s.logQuotaNotEnforcedOnMergedClusters(ctx, routes, quotaBackendPolicies)
+
 	// Add rate limit service cluster if it doesn't exist.
 	clusterExists := false
 	for _, c := range clusters {
@@ -138,6 +141,65 @@ func (s *Server) maybeInjectQuotaRateLimiting(
 	}
 
 	return clusters, nil
+}
+
+// logQuotaNotEnforcedOnMergedClusters logs an error for each AIGatewayRoute rule that sends to an Envoy
+// Gateway MergeBackends cluster and references an AIServiceBackend a QuotaPolicy targets. Quota
+// enforcement resolves a route's backends from its per-rule cluster name (see resolveClusterRule), so no
+// quota applies to its requests on a merged cluster.
+//
+// TODO: remove once QuotaPolicy is enforced on merged clusters.
+func (s *Server) logQuotaNotEnforcedOnMergedClusters(
+	ctx context.Context,
+	routeConfigs []*routev3.RouteConfiguration,
+	quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy,
+) {
+	type routeRule struct {
+		route client.ObjectKey
+		rule  int
+	}
+	logged := make(map[routeRule]struct{})
+	for _, rc := range routeConfigs {
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, route := range vh.GetRoutes() {
+				var mergedClusters []string
+				for _, c := range routeActionClusters(route.GetRoute()) {
+					if _, ok := mergedBackendFromClusterName(c); ok {
+						mergedClusters = append(mergedClusters, c)
+					}
+				}
+				if len(mergedClusters) == 0 || !s.isRouteGeneratedByAIGateway(route) {
+					continue
+				}
+				key, ruleIndex, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
+				if !ok {
+					continue
+				}
+				if _, ok := logged[routeRule{key, ruleIndex}]; ok {
+					continue
+				}
+				var aigwRoute aigv1b1.AIGatewayRoute
+				if err := s.k8sClient.Get(ctx, key, &aigwRoute); err != nil || ruleIndex >= len(aigwRoute.Spec.Rules) {
+					continue
+				}
+				var targeted []string
+				for _, br := range aigwRoute.Spec.Rules[ruleIndex].BackendRefs {
+					backend := controller.NamespacedNameKey(br.GetNamespace(aigwRoute.Namespace), br.Name)
+					if _, ok := quotaBackendPolicies[backend]; ok {
+						targeted = append(targeted, backend)
+					}
+				}
+				if len(targeted) == 0 {
+					continue
+				}
+				logged[routeRule{key, ruleIndex}] = struct{}{}
+				s.log.Error(errors.New("QuotaPolicy not supported on Envoy Gateway MergeBackends clusters"),
+					"no quota is enforced on requests of the AIGatewayRoute rule on these clusters; "+
+						"disable MergeBackends for its Gateway",
+					"route", key.String(), "rule", ruleIndex, "backends", targeted, "clusters", mergedClusters)
+			}
+		}
+	}
 }
 
 // listQuotaPolicies lists all QuotaPolicy resources across all namespaces.

@@ -6,9 +6,12 @@
 package extensionserver
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
+	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -3318,4 +3321,36 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 		s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
 		require.False(t, clusterWrappedInHostAllowlist(c))
 	})
+}
+
+func TestLogQuotaNotEnforcedOnMergedClusters(t *testing.T) {
+	const merged = "backend/default/backend-a/0"
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "gpt-4", Namespace: "default"},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}}},
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-b"}}},
+		}},
+	}
+	s := newTestServerWithRoute(t, route)
+	var buf bytes.Buffer
+	s.log = logr.FromSlogHandler(slog.NewTextHandler(&buf, nil))
+	quotaBackendPolicies := map[string][]aigv1a1.QuotaPolicy{"default/backend-a": {{}}}
+
+	s.logQuotaNotEnforcedOnMergedClusters(t.Context(), routeConfigOf(
+		// Rule 0 targets a quota backend on a merged cluster through two Envoy routes, logged once.
+		aiRoute("httproute/default/gpt-4/rule/0/match/0/*", merged),
+		aiRoute("httproute/default/gpt-4/rule/0/match/1/*", merged),
+		// Rule 1 references no quota backend.
+		aiRoute("httproute/default/gpt-4/rule/1/match/0/*", "backend/default/backend-b/0"),
+		// A per-rule cluster is where quota is enforced.
+		aiRoute("httproute/default/gpt-4/rule/0/match/2/*", "httproute/default/gpt-4/rule/0"),
+		// A route AI Gateway does not own.
+		withClusters(&routev3.Route{Name: "httproute/default/plain/rule/0/match/0/*"}, merged),
+	), quotaBackendPolicies)
+
+	require.Equal(t, 1, strings.Count(buf.String(), "QuotaPolicy not supported"), buf.String())
+	require.Contains(t, buf.String(), "route=default/gpt-4 rule=0")
+	require.Contains(t, buf.String(), "default/backend-a")
+	require.Contains(t, buf.String(), merged)
 }
