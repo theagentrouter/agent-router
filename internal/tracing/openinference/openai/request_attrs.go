@@ -99,6 +99,8 @@ func buildRequestAttributes(chatRequest *openai.ChatCompletionRequest, body stri
 							// Audio data is already included in input.value as part of the full request.
 						case part.OfFile != nil:
 							// TODO: skip file content for now.
+						case part.OfPromptEmbeds != nil:
+							// Skip prompt embeddings: they are opaque tensors, not human-readable content.
 						}
 					}
 				}

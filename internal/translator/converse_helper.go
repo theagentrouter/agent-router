@@ -115,6 +115,9 @@ func openAIMessageToBedrockMessageRoleUser(
 		chatMessage.Content = make([]*awsbedrock.ContentBlock, 0, len(contents))
 		for i := range contents {
 			contentPart := &contents[i]
+			if contentPart.OfPromptEmbeds != nil {
+				return nil, fmt.Errorf("%w: prompt_embeds content is only supported by OpenAI-compatible backends", internalapi.ErrInvalidRequestBody)
+			}
 			if contentPart.OfText != nil {
 				textContentPart := contentPart.OfText
 				block := &awsbedrock.ContentBlock{
