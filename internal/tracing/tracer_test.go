@@ -8,6 +8,7 @@ package tracing
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -742,9 +743,13 @@ func TestRequestTracer_ParentFromGRPCMetadata(t *testing.T) {
 			tracer := chatCompletionTracerCtor(tp.Tracer("test"), autoprop.NewTextMapPropagator(), nil)
 
 			ctx := metadata.NewIncomingContext(t.Context(), metadata.Pairs("traceparent", tc.md))
-			span := tracer.StartSpanAndInjectHeaders(ctx, tc.headers, propagation.MapCarrier{}, req, []byte("{}"))
+			carrier := propagation.MapCarrier{}
+			span := tracer.StartSpanAndInjectHeaders(ctx, tc.headers, carrier, req, []byte("{}"))
 			if !tc.expectRecorded {
 				require.Nil(t, span)
+				// The upstream request keeps Envoy's unsampled decision.
+				require.Contains(t, carrier["traceparent"], "-"+mdTraceID+"-")
+				require.True(t, strings.HasSuffix(carrier["traceparent"], "-00"))
 				return
 			}
 			require.NotNil(t, span)
