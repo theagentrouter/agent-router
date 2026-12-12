@@ -276,8 +276,8 @@ func TestWithRealProviders(t *testing.T) {
 						},
 						Model: tc.modelName,
 					}
-					if tc.modelName == internaltesting.OpenAIModelName {
-						// gpt-6-luna accepts tools on Chat Completions only with reasoning_effort "none".
+					if tc.name == "openai" {
+						// See OpenAIModelName: it accepts tools on Chat Completions only with reasoning_effort "none".
 						params.ReasoningEffort = "none"
 					}
 					completion, err := client.Chat.Completions.New(context.Background(), params)

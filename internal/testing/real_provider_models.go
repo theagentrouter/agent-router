@@ -13,13 +13,15 @@ package internaltesting
 // the test suite.
 //
 // Note: AWS Bedrock example manifests (e.g. examples/basic/aws.yaml,
-// examples/provider_fallback/base.yaml, tests/data-plane/envoy.yaml) route by
-// the exact model name and must be kept in sync manually, as they cannot
-// reference these Go constants.
+// examples/provider_fallback/base.yaml) and tests/data-plane/envoy.yaml (AWS
+// Bedrock and OpenAI routes) route by the exact model name and must be kept in
+// sync manually, as they cannot reference these Go constants.
 const (
 	// Chat completion models (one per real provider).
 
-	// OpenAIModelName is the OpenAI chat completion model.
+	// OpenAIModelName is the OpenAI chat completion model. gpt-6-luna accepts
+	// function tools on Chat Completions only with reasoning_effort "none", which
+	// the "uses tool in response" test in tests/data-plane sends for OpenAI.
 	OpenAIModelName = "gpt-6-luna"
 	// AWSBedrockModelName is the AWS Bedrock chat completion model.
 	AWSBedrockModelName = "us.amazon.nova-micro-v1:0"
