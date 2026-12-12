@@ -276,6 +276,10 @@ func TestWithRealProviders(t *testing.T) {
 						},
 						Model: tc.modelName,
 					}
+					if tc.modelName == internaltesting.OpenAIModelName {
+						// gpt-6-luna accepts tools on Chat Completions only with reasoning_effort "none".
+						params.ReasoningEffort = "none"
+					}
 					completion, err := client.Chat.Completions.New(context.Background(), params)
 					if err != nil {
 						t.Logf("error: %v", err)
