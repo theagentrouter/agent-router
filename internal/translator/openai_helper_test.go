@@ -108,8 +108,11 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 
 	t.Run("system prompt prepended as first message", func(t *testing.T) {
 		body := &anthropic.MessagesRequest{
-			Model:  "claude-3",
-			System: &anthropic.SystemPrompt{Text: "You are a helpful assistant."},
+			Model: "claude-3",
+			System: &anthropic.SystemPrompt{Texts: []anthropic.TextBlockParam{
+				{Text: "Return JSON"},
+				{Text: "Do not explain"},
+			}},
 			Messages: []anthropic.MessageParam{
 				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}},
 			},
@@ -118,7 +121,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 		require.Len(t, req.Messages, 2)
 		require.NotNil(t, req.Messages[0].OfSystem)
 		assert.Equal(t, openai.ChatMessageRoleSystem, req.Messages[0].OfSystem.Role)
-		assert.Equal(t, "You are a helpful assistant.", req.Messages[0].OfSystem.Content.Value)
+		assert.Equal(t, "Return JSON\nDo not explain", req.Messages[0].OfSystem.Content.Value)
 		require.NotNil(t, req.Messages[1].OfUser)
 	})
 
@@ -338,14 +341,17 @@ func TestAnthropicSystemPromptToText(t *testing.T) {
 			expected: "You are helpful.",
 		},
 		{
-			name: "array of text blocks concatenated",
+			name: "existing newlines preserved and blank blocks ignored",
 			system: &anthropic.SystemPrompt{
 				Texts: []anthropic.TextBlockParam{
-					{Text: "You are "},
-					{Text: "very helpful."},
+					{},
+					{Text: "Return JSON\n"},
+					{Text: " \t "},
+					{Text: "Do not explain"},
+					{Text: "\nUse double quotes"},
 				},
 			},
-			expected: "You are very helpful.",
+			expected: "Return JSON\nDo not explain\nUse double quotes",
 		},
 		{
 			name:     "empty system prompt",
