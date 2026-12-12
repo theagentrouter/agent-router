@@ -195,7 +195,8 @@ type MCPRouteBackendRef struct {
 
 	// ToolSelector filters the tools exposed by this MCP server.
 	// Supports exact matches and RE2-compatible regular expressions for both include and exclude patterns.
-	// If not specified, all tools from the MCP server are exposed.
+	// If not specified, all tools from the MCP server are exposed. On multi-backend routes,
+	// a backend using PrefixMode Never must enumerate its tool names in Include.
 	// +kubebuilder:validation:Optional
 	// +optional
 	ToolSelector *MCPToolFilter `json:"toolSelector,omitempty"`
@@ -203,11 +204,8 @@ type MCPRouteBackendRef struct {
 	// PromptSelector filters the prompts exposed by this MCP server, analogous to ToolSelector.
 	// If not specified, all prompts from the MCP server are exposed.
 	//
-	// This is also used to determine which prompt names can be safely exposed unprefixed when
-	// this backend's effective PrefixMode is Never: only prompts named in Include are validated
-	// for cross-backend uniqueness and exposed bare. If unset while PrefixMode is Never, this
-	// backend's prompts are not exposed bare (they keep the `<backendName>__` prefix) because
-	// their names cannot be proven unique at admission time.
+	// With PrefixMode Never, a single backend exposes all selected prompts by their upstream
+	// names. On multi-backend routes only prompts named in Include can be exposed unprefixed.
 	//
 	// +kubebuilder:validation:Optional
 	// +optional

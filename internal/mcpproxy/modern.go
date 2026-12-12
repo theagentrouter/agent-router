@@ -656,7 +656,6 @@ func (m *mcpRequestContext) handleModernPromptsList(ctx context.Context, w http.
 }
 
 // handleModernToolsCall handles tools/call on the modern stateless path (P1.5).
-// Routes to the single backend identified by the backend__toolName prefix.
 func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.ResponseWriter, r *http.Request, req *jsonrpc.Request, route filterapi.MCPRouteName, span tracingapi.MCPSpan) (handlerResult, error) {
 	m.requestHeaders = r.Header
 
@@ -672,23 +671,10 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 		return handlerResult{}, fmt.Errorf("invalid tools/call params: %w", &jsonrpc.Error{Code: jsonrpc.CodeInvalidParams, Message: err.Error()})
 	}
 
-	// Resolve the backend: Never-mode backends expose bare tool names (resolved
-	// via the static, per-route neverModeToolIndex computed at config load), so
-	// try that first and fall back to parsing the "<backend>__<tool>" prefix.
-	// This mirrors legacy handleToolCallRequest so both eras route identically.
-	var (
-		backendName, upstreamName string
-		resolvedFromIndex         bool
-	)
-	if indexedBackend, inIndex := routeConfig.neverModeToolIndex[params.Name]; inIndex {
-		backendName, upstreamName, resolvedFromIndex = indexedBackend, params.Name, true
-	}
-	if !resolvedFromIndex {
-		backendName, upstreamName, err = upstreamResourceName(params.Name)
-		if err != nil {
-			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid tool name: %v", err), req.ID)
-			return handlerResult{}, fmt.Errorf("%w: %s", errInvalidToolName, params.Name)
-		}
+	backendName, upstreamName, err := routeConfig.resolveName(params.Name, routeConfig.neverModeToolIndex)
+	if err != nil {
+		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid tool name: %v", err), req.ID)
+		return handlerResult{}, fmt.Errorf("%w: %s", errInvalidToolName, params.Name)
 	}
 	result := handlerResult{backendName: backendName}
 

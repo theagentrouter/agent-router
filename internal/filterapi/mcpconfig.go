@@ -58,9 +58,8 @@ const (
 	// This is the default and preserves existing behavior.
 	PrefixModeAlways PrefixMode = "Always"
 
-	// PrefixModeNever exposes tool/prompt names unprefixed. The gateway resolves the
-	// target backend at call time using the index built from the most recent tools/list
-	// response for this session. Tool names must be unique across all backends on the route.
+	// PrefixModeNever exposes a sole backend's tools and prompts under their upstream names.
+	// On multi-backend routes bare names are resolved from the declared include lists.
 	PrefixModeNever PrefixMode = "Never"
 )
 
@@ -103,9 +102,7 @@ type MCPBackend struct {
 	// ToolSelector filters the tools exposed by this backend. If not set, all tools are exposed.
 	ToolSelector *MCPToolSelector `json:"toolSelector,omitempty"`
 
-	// PromptSelector filters the prompts exposed by this backend. If not set, all prompts are
-	// exposed, but this backend's prompts are never exposed bare under PrefixModeNever (see
-	// MCPPromptSelector).
+	// PromptSelector filters the prompts exposed by this backend.
 	PromptSelector *MCPPromptSelector `json:"promptSelector,omitempty"`
 
 	// ForwardHeaders specifies HTTP headers to extract from the incoming request and forward to this backend.
@@ -161,11 +158,7 @@ type MCPToolSelector struct {
 
 // MCPPromptSelector filters prompts using include and exclude patterns with exact matches or regular expressions.
 //
-// Unlike MCPToolSelector, declaring Include here also determines which prompt names may be
-// exposed unprefixed under PrefixModeNever: the admission-time controller validation only
-// allows a Never-mode backend's prompts to be exposed bare when they are enumerated here (see
-// validatePerBackendPrefixMode), because otherwise their uniqueness across backends can't be
-// proven ahead of time.
+// On multi-backend routes Include identifies the prompts exposed under bare names with PrefixModeNever.
 type MCPPromptSelector struct {
 	// Include is a list of prompt names to include. Only the specified prompts will be available.
 	Include []string `json:"include,omitempty"`

@@ -67,20 +67,9 @@ type (
 		// routePrefixMode is the route-level fallback when a backend has no per-backend PrefixMode set.
 		routePrefixMode filterapi.PrefixMode
 
-		// neverModeToolIndex maps a bare tool name to the backend that owns it, for every backend
-		// whose effective PrefixMode is Never. It is computed once here, at config load, from each
-		// such backend's declared toolSelector.include (admission-time validation requires this to
-		// be set and unique across backends for Never-mode backends — see validatePerBackendPrefixMode
-		// in internal/controller/mcp_route.go). Because it lives on the route config rather than on
-		// a per-client session, tool-call routing can resolve bare names directly from here without
-		// depending on session state that doesn't survive across the separate HTTP requests a real
-		// MCP session is made of.
+		// On multi-backend routes these indexes map a declared bare name to its owner.
 		neverModeToolIndex map[string]string
 
-		// neverModePromptIndex is the prompt equivalent of neverModeToolIndex, populated only for
-		// backends that opt in by declaring promptSelector.include. Never-mode backends that don't
-		// declare a promptSelector keep their prompts prefixed (see mergePromptsList) since there is
-		// no admission-validated, unique set of names to expose bare for them.
 		neverModePromptIndex map[string]string
 	}
 
@@ -121,12 +110,38 @@ func (m *mcpProxyConfig) sameTools(other *mcpProxyConfig) bool {
 
 // effectivePrefixMode returns the effective PrefixMode for the given backend.
 // Per-backend PrefixMode takes precedence; falls back to route-level PrefixMode.
-// An empty string (zero value) for either field is treated as Always (the default).
+// If both fields are unset, the default is Always.
 func (m *mcpProxyConfigRoute) effectivePrefixMode(backendName filterapi.MCPBackendName) filterapi.PrefixMode {
 	if backend, ok := m.backends[backendName]; ok && backend.PrefixMode != "" {
 		return backend.PrefixMode
 	}
-	return m.routePrefixMode
+	if m.routePrefixMode != "" {
+		return m.routePrefixMode
+	}
+	return filterapi.PrefixModeAlways
+}
+
+func (m *mcpProxyConfigRoute) singleNeverModeBackend() (filterapi.MCPBackendName, bool) {
+	if m == nil || len(m.backends) != 1 {
+		return "", false
+	}
+	for name := range m.backends {
+		if m.effectivePrefixMode(name) == filterapi.PrefixModeNever {
+			return name, true
+		}
+	}
+	return "", false
+}
+
+// Resolve a bare name before parsing a prefix: upstream names may themselves contain "__".
+func (m *mcpProxyConfigRoute) resolveName(name string, index map[string]string) (backend, upstreamName string, err error) {
+	if sole, ok := m.singleNeverModeBackend(); ok {
+		return sole, name, nil
+	}
+	if owner, ok := index[name]; ok {
+		return owner, name, nil
+	}
+	return upstreamResourceName(name)
 }
 
 func (m *mcpProxyConfigRoute) sameTools(other *mcpProxyConfigRoute) bool {
@@ -135,6 +150,11 @@ func (m *mcpProxyConfigRoute) sameTools(other *mcpProxyConfigRoute) bool {
 	}
 	if !equalKeys(m.backends, other.backends) {
 		return false
+	}
+	for name := range m.backends {
+		if m.effectivePrefixMode(name) != other.effectivePrefixMode(name) {
+			return false
+		}
 	}
 	if !m.authorization.same(other.authorization) {
 		return false

@@ -1438,9 +1438,14 @@ func TestValidatePerBackendPrefixMode(t *testing.T) {
 			backendRefs: []aigv1b1.MCPRouteBackendRef{backendRef("a", nil), backendRef("b", nil)},
 		},
 		{
-			name:        "per-backend Never without toolSelector.include: rejected",
+			name:        "single-backend per-backend Never without toolSelector.include: accepted",
 			routeMode:   nil,
 			backendRefs: []aigv1b1.MCPRouteBackendRef{backendRef("a", &never)},
+		},
+		{
+			name:        "multi-backend per-backend Never without toolSelector.include: rejected",
+			routeMode:   nil,
+			backendRefs: []aigv1b1.MCPRouteBackendRef{backendRef("a", &never), backendRef("b", &always)},
 			wantErr:     `prefixMode Never requires backend "a" to explicitly enumerate its tools via toolSelector.include`,
 		},
 		{
@@ -1461,13 +1466,18 @@ func TestValidatePerBackendPrefixMode(t *testing.T) {
 			wantErr: `prefixMode Never requires tool names to be unique across backends, but "search" is declared by both "a" and "b"`,
 		},
 		{
-			// Route-level PrefixMode=Never must fall back onto backends that don't set their
-			// own PrefixMode, mirroring effectivePrefixMode's runtime resolution. Without this,
-			// a route-level Never route with no per-backend override would bypass validation
-			// entirely, even though every backend behaves as Never at request time.
-			name:        "route-level Never inherited by backend without own PrefixMode: still requires toolSelector.include",
+			name:        "single-backend route-level Never without toolSelector.include: accepted",
 			routeMode:   &never,
 			backendRefs: []aigv1b1.MCPRouteBackendRef{backendRef("a", nil)},
+		},
+		{
+			// Route-level PrefixMode=Never must fall back onto backends that don't set their
+			// own PrefixMode, mirroring effectivePrefixMode's runtime resolution. Without this,
+			// a multi-backend route-level Never route with no per-backend override would bypass
+			// validation entirely, even though every backend behaves as Never at request time.
+			name:        "multi-backend route-level Never inherited by backend without own PrefixMode: still requires toolSelector.include",
+			routeMode:   &never,
+			backendRefs: []aigv1b1.MCPRouteBackendRef{backendRef("a", nil), backendRef("b", nil, "list")},
 			wantErr:     `prefixMode Never requires backend "a" to explicitly enumerate its tools via toolSelector.include`,
 		},
 		{
@@ -1836,7 +1846,8 @@ func TestMCPRouteController_Reconcile_SecurityPolicyBeforeHTTPRoute(t *testing.T
 		require.NoError(t, c.Get(t.Context(), req.NamespacedName, &current))
 		current.Spec.SecurityPolicy = oauth(server.URL, remoteJWKS)
 		current.Spec.SecurityPolicy.Authorization = &aigv1b1.MCPRouteAuthorization{DefaultAction: ptr.To(egv1a1.AuthorizationActionDeny)}
-		// prefixMode Never without toolSelector.include fails validatePerBackendPrefixMode.
+		// With two backends, Never requires an explicit tool list.
+		current.Spec.BackendRefs = append(current.Spec.BackendRefs, backend("svc-other", ""))
 		current.Spec.BackendRefs[0].PrefixMode = ptr.To(aigv1b1.MCPRoutePrefixModeNever)
 		require.NoError(t, c.Update(t.Context(), &current))
 		_, err = ctrlr.Reconcile(t.Context(), req)
