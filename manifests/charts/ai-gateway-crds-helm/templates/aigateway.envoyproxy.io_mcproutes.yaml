@@ -3881,6 +3881,53 @@ spec:
                           IncludeRouteMetadata sends Envoy Gateway's built-in route metadata to the
                           external authorization service as context.
                         type: boolean
+                      matches:
+                        description: |-
+                          Matches selects requests to check. Any rule may match. Omit to check every request.
+                          The gateway always checks requests whose identity it cannot determine.
+                        items:
+                          description: AuthorizationMatch selects public model names
+                            or MCP methods. Tools further restrict tools/call.
+                          properties:
+                            methods:
+                              description: Methods matches exact JSON-RPC method names.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                            models:
+                              description: Models matches exact public model names
+                                before backend overrides.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                            tools:
+                              description: Tools matches complete public tool names.
+                                * matches zero or more characters and ? matches one.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set either methods or models
+                            rule: has(self.methods) != has(self.models)
+                          - message: tools requires only tools/call
+                            rule: '!has(self.tools) || (has(self.methods) && self.methods
+                              == [''tools/call''])'
+                        maxItems: 16
+                        minItems: 1
+                        type: array
                       recomputeRoute:
                         description: |-
                           RecomputeRoute clears the route cache and recalculates the routing decision.
@@ -3940,6 +3987,17 @@ spec:
                         type: string
                     type: object
                     x-kubernetes-validations:
+                    - message: MCP matches require methods
+                      rule: '!has(self.matches) || self.matches.all(r, has(r.methods))'
+                    - message: specify exactly one of grpc or http
+                      rule: has(self.grpc) != has(self.http)
+                    - message: packAsBytes requires grpc
+                      rule: '!has(self.bodyToExtAuth) || !has(self.bodyToExtAuth.packAsBytes)
+                        || !self.bodyToExtAuth.packAsBytes || has(self.grpc)'
+                    - message: matches require HTTP external authorization
+                      rule: '!has(self.matches) || has(self.http)'
+                    - message: request matches require a stable final route
+                      rule: '!has(self.matches) || !has(self.recomputeRoute) || !self.recomputeRoute'
                     - message: one of grpc or http must be specified
                       rule: (has(self.grpc) || has(self.http))
                     - message: only one of grpc or http can be specified
@@ -9701,6 +9759,53 @@ spec:
                           IncludeRouteMetadata sends Envoy Gateway's built-in route metadata to the
                           external authorization service as context.
                         type: boolean
+                      matches:
+                        description: |-
+                          Matches selects requests to check. Any rule may match. Omit to check every request.
+                          The gateway always checks requests whose identity it cannot determine.
+                        items:
+                          description: AuthorizationMatch selects public model names
+                            or MCP methods. Tools further restrict tools/call.
+                          properties:
+                            methods:
+                              description: Methods matches exact JSON-RPC method names.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                            models:
+                              description: Models matches exact public model names
+                                before backend overrides.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                            tools:
+                              description: Tools matches complete public tool names.
+                                * matches zero or more characters and ? matches one.
+                              items:
+                                maxLength: 256
+                                minLength: 1
+                                type: string
+                              maxItems: 32
+                              minItems: 1
+                              type: array
+                          type: object
+                          x-kubernetes-validations:
+                          - message: set either methods or models
+                            rule: has(self.methods) != has(self.models)
+                          - message: tools requires only tools/call
+                            rule: '!has(self.tools) || (has(self.methods) && self.methods
+                              == [''tools/call''])'
+                        maxItems: 16
+                        minItems: 1
+                        type: array
                       recomputeRoute:
                         description: |-
                           RecomputeRoute clears the route cache and recalculates the routing decision.
@@ -9760,6 +9865,17 @@ spec:
                         type: string
                     type: object
                     x-kubernetes-validations:
+                    - message: MCP matches require methods
+                      rule: '!has(self.matches) || self.matches.all(r, has(r.methods))'
+                    - message: specify exactly one of grpc or http
+                      rule: has(self.grpc) != has(self.http)
+                    - message: packAsBytes requires grpc
+                      rule: '!has(self.bodyToExtAuth) || !has(self.bodyToExtAuth.packAsBytes)
+                        || !self.bodyToExtAuth.packAsBytes || has(self.grpc)'
+                    - message: matches require HTTP external authorization
+                      rule: '!has(self.matches) || has(self.http)'
+                    - message: request matches require a stable final route
+                      rule: '!has(self.matches) || !has(self.recomputeRoute) || !self.recomputeRoute'
                     - message: one of grpc or http must be specified
                       rule: (has(self.grpc) || has(self.http))
                     - message: only one of grpc or http can be specified

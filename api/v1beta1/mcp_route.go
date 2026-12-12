@@ -433,7 +433,8 @@ type MCPRouteSecurityPolicy struct {
 	// ExtAuth defines the configuration for External Authorization.
 	//
 	// +optional
-	ExtAuth *egv1a1.ExtAuth `json:"extAuth,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="!has(self.matches) || self.matches.all(r, has(r.methods))",message="MCP matches require methods"
+	ExtAuth *RouteExtAuth `json:"extAuth,omitempty"`
 
 	// Authorization defines the configuration for the MCP spec compatible authorization.
 	//

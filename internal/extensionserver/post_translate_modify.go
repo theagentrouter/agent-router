@@ -243,6 +243,9 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	if err = s.maybeGenerateResourcesForMCPGateway(req); err != nil {
 		return nil, fmt.Errorf("failed to generate resources for MCP Gateway: %w", err)
 	}
+	if err = s.applyRouteAuthorization(ctx, req.Listeners, req.Routes); err != nil {
+		return nil, fmt.Errorf("apply route external authorization: %w", err)
+	}
 	if err = s.insertRequestHeaderToMetadataFilters(req.Listeners); err != nil {
 		return nil, fmt.Errorf("failed to insert request header metadata filter: %w", err)
 	}
