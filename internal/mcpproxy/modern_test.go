@@ -23,6 +23,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/attribute"
 	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
@@ -436,6 +437,7 @@ func TestHandleModernToolsList_BackendSelectorFilters(t *testing.T) {
 	require.Equal(t, 1, callCount.get("backend2"))
 
 	result := decodeResult(t, rr)
+	require.JSONEq(t, `"private"`, string(result["cacheScope"]))
 	var tools struct {
 		Tools []*mcp.Tool `json:"tools"`
 	}
@@ -1550,6 +1552,50 @@ func TestHandleModernToolsCall_RewritesResultURIs(t *testing.T) {
 	require.Equal(t, downstreamResourceURI("file:///data", "backend2"), link.URI)
 }
 
+// Exercise the public POST path, including era detection and trace metadata injection.
+func TestServePOST_ModernToolCallWithLegacyHeaders(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Empty(t, r.Header.Values(sessionIDHeader))
+		assert.Empty(t, r.Header.Values("Last-Event-ID"))
+		assert.Empty(t, r.Header.Values("X-Old-Session"))
+		assert.Equal(t, "=?base64?5bel5YW3?=", r.Header.Get(mcpNameHeader))
+		var body struct {
+			Params map[string]json.RawMessage `json:"params"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); !assert.NoError(t, err) {
+			return
+		}
+		assert.JSONEq(t, `"工具"`, string(body.Params["name"]))
+		assert.Equal(t, `{"offset":9007199254740993}`, string(body.Params["arguments"]))
+		assert.JSONEq(t, `{"feature":"on"}`, string(body.Params["extension"]))
+		w.Header().Set(sessionIDHeader, "backend-session")
+		_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":"1","result":{"content":[]}}`)
+	}))
+	defer server.Close()
+	proxy := newTestMCPProxy()
+	proxy.backendListenerAddr = server.URL
+	route := proxy.routes["test-route"]
+	route.forwardHeaders = []string{sessionIDHeader, "Last-Event-ID"}
+	route.backends["backend2"] = filterapi.MCPBackend{Name: "backend2", ForwardHeaders: []filterapi.MCPHeaderForward{
+		{Name: sessionIDHeader, BackendHeader: "X-Old-Session"},
+		{Name: "X-Resume", BackendHeader: "Last-Event-ID"},
+	}}
+	r := newModernRequest("tools/call")
+	r.Header.Set(sessionIDHeader, "old-session")
+	r.Header.Set("Last-Event-ID", "old-event")
+	r.Header.Set("X-Resume", "mapped-event")
+	r.Header.Set(mcpNameHeader, "=?base64?YmFja2VuZDJfX+W3peWFtw==?=")
+	r.Body = io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":"1","method":"tools/call","params":{
+		"name":"backend2__工具","arguments":{"offset":9007199254740993},"extension":{"feature":"on"},
+		"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientCapabilities":{}}
+	}}`))
+	rr := httptest.NewRecorder()
+	proxy.servePOST(rr, r)
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.Empty(t, rr.Header().Values(sessionIDHeader))
+	require.NotEmpty(t, decodeResult(t, rr)["content"])
+}
+
 func TestServeModernPOST_ToolsCallIsError(t *testing.T) {
 	// A JSON-RPC success whose tools/call result has isError:true must still be
 	// written to the client, and classified as MCPStatusFailed rather than a
@@ -1577,6 +1623,7 @@ func TestServeModernPOST_ToolsCallIsError(t *testing.T) {
 	require.Contains(t, rr.Body.String(), "missing required parameter: owner")
 	require.Contains(t, rr.Body.String(), `"isError":true`)
 
+	require.Contains(t, string(tracer.span.toolCallResult), "missing required parameter: owner")
 	require.Error(t, tracer.span.err)
 	var toolErr *errToolCall
 	require.ErrorAs(t, tracer.span.err, &toolErr)

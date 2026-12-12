@@ -371,6 +371,23 @@ func upstreamResourceURI(fullURI string) (backendName, uri string, err error) {
 	return parts[0], parts[1], nil
 }
 
+// replaceMCPParam preserves other fields, including protocol extensions unknown to the SDK.
+func replaceMCPParam(params []byte, key string, value any) ([]byte, error) {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(params, &fields); err != nil {
+		return nil, err
+	}
+	if fields == nil {
+		fields = make(map[string]json.RawMessage)
+	}
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	fields[key] = raw
+	return json.Marshal(fields)
+}
+
 // metaResourceURIPaths lists the _meta key paths whose leaf value is a resource URI that
 // must be namespaced with the backend name in multiplexing mode so that a later
 // resources/read on it routes back to the originating backend.
@@ -938,8 +955,8 @@ func forcePrivateCachingIfAuthorized(dst *mcp.Cacheable, route *mcpProxyConfigRo
 	}
 }
 
-// routeHasAuthorization reports whether the route has an authorization policy, which makes the
+// routeHasAuthorization reports whether authorization or backend selection makes the
 // results it returns caller-specific.
 func routeHasAuthorization(route *mcpProxyConfigRoute) bool {
-	return route != nil && route.authorization != nil
+	return route != nil && (route.authorization != nil || route.backendSelector != nil)
 }
