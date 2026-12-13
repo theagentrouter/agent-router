@@ -453,7 +453,14 @@ jobs:
           curl -fsSL https://ollama.com/install.sh | sh && sudo systemctl stop ollama
           nohup ollama serve > ollama.log 2>&1 &
           timeout 30 sh -c 'until nc -z localhost 11434; do sleep 1; done'
-          grep _MODEL .env.ollama | cut -d= -f2 | xargs -I{} ollama pull {}
+          # The Ollama registry intermittently answers a pull with 503, so retry each pull.
+          for model in $(grep _MODEL .env.ollama | cut -d= -f2); do
+            for attempt in 1 2 3; do
+              ollama pull "$model" && break
+              if [ "$attempt" = 3 ]; then exit 1; fi
+              sleep 10
+            done
+          done
         env:
           OLLAMA_CONTEXT_LENGTH: 32768 # cap KV cache to avoid runner OOM, goose recipe is not run in CI
           OLLAMA_HOST: 0.0.0.0
