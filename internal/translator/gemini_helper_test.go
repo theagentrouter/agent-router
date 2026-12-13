@@ -2946,24 +2946,14 @@ func TestExtractTextAndThoughtSummaryFromGeminiParts(t *testing.T) {
 			expectedText:           "Hello, world!",
 		},
 		{
-			name: "regex mode with mixed quoted and unquoted text",
+			name: "regex mode leaves the JSON string literal for the caller to decode",
 			parts: []*genai.Part{
-				{Text: `"positive"`},
-				{Text: `unquoted`},
-				{Text: `"negative"`},
+				{Text: `"He said \"hel`},
+				{Text: `lo\""`},
 			},
 			responseMode:           responseModeRegex,
 			expectedThoughtSummary: "",
-			expectedText:           "positiveunquotednegative",
-		},
-		{
-			name: "regex mode with only double-quoted first and last words",
-			parts: []*genai.Part{
-				{Text: "\"\"ERROR\" Unable to connect to database \"DatabaseModule\"\""},
-			},
-			responseMode:           responseModeRegex,
-			expectedThoughtSummary: "",
-			expectedText:           "\"ERROR\" Unable to connect to database \"DatabaseModule\"",
+			expectedText:           `"He said \"hello\""`,
 		},
 		{
 			name: "non-regex mode with double-quoted text (should not remove quotes)",
@@ -2973,15 +2963,6 @@ func TestExtractTextAndThoughtSummaryFromGeminiParts(t *testing.T) {
 			responseMode:           responseModeJSON,
 			expectedThoughtSummary: "",
 			expectedText:           `"positive"`,
-		},
-		{
-			name: "regex mode with text containing internal quotes",
-			parts: []*genai.Part{
-				{Text: `"He said \"hello\" to me"`},
-			},
-			responseMode:           responseModeRegex,
-			expectedThoughtSummary: "",
-			expectedText:           `He said \"hello\" to me`,
 		},
 		{
 			name: "enum mode trims surrounding whitespace",
@@ -3039,6 +3020,80 @@ func TestExtractTextAndThoughtSummaryFromGeminiParts(t *testing.T) {
 	}
 }
 
+func TestDecodeGeminiRegexText(t *testing.T) {
+	tests := []struct {
+		name string
+		text string
+		want string
+	}{
+		{name: "plain match", text: `"positive"`, want: "positive"},
+		{name: "escaped quotes", text: `"He said \"hello\" to me"`, want: `He said "hello" to me`},
+		{name: "escaped backslash", text: `"C:\\temp"`, want: `C:\temp`},
+		{name: "control and unicode escapes", text: `"a\tb\nc \u00e9 \ud83d\ude00 \/"`, want: "a\tb\nc \u00e9 \U0001F600 /"},
+		{name: "surrounding whitespace", text: " \"x\"\n", want: "x"},
+		{name: "empty match", text: `""`, want: ""},
+		{
+			// Text that is not a JSON string only has one wrapping quote removed from each end.
+			name: "not a JSON string",
+			text: `""ERROR" Unable to connect to database "DatabaseModule""`,
+			want: `"ERROR" Unable to connect to database "DatabaseModule"`,
+		},
+		{name: "unquoted text", text: "positive", want: "positive"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, decodeGeminiRegexText(tc.text))
+		})
+	}
+}
+
+func TestGeminiRegexTextDecoder(t *testing.T) {
+	// Every JSON string literal is decoded the same as json.Unmarshal, wherever the stream splits it.
+	literals := []string{
+		`"positive"`,
+		`"He said \"hello\" to me"`,
+		`"C:\\temp\\new"`,
+		`"a\tb\nc\r\b\f\/"`,
+		`"\u00e9\ud83d\ude00x"`,
+		`"\ud83dA"`,
+		`"\ud83d\n"`,
+		`"\ud83d\u0041"`,
+		`"\ud83d"`,
+		` "x" `,
+		`""`,
+	}
+	for _, literal := range literals {
+		var want string
+		require.NoError(t, json.Unmarshal([]byte(literal), &want), literal)
+		for i := 0; i <= len(literal); i++ {
+			for j := i; j <= len(literal); j++ {
+				decoder := &geminiRegexTextDecoder{}
+				got := decoder.decode(literal[:i]) + decoder.decode(literal[i:j]) + decoder.decode(literal[j:]) + decoder.flush()
+				require.Equal(t, want, got, "literal %q split at %d and %d", literal, i, j)
+			}
+		}
+	}
+
+	t.Run("text that is not a JSON string is kept as is", func(t *testing.T) {
+		decoder := &geminiRegexTextDecoder{}
+		got := decoder.decode("  posi") + decoder.decode(`tive "x"`) + decoder.flush()
+		require.Equal(t, `  positive "x"`, got)
+	})
+	t.Run("invalid escape is kept as is", func(t *testing.T) {
+		decoder := &geminiRegexTextDecoder{}
+		require.Equal(t, `a\qb`, decoder.decode(`"a\qb"`)+decoder.flush())
+	})
+	t.Run("escape cut off by the end of the stream is kept as is", func(t *testing.T) {
+		decoder := &geminiRegexTextDecoder{}
+		require.Equal(t, `abc`, decoder.decode(`"abc\u00`))
+		require.Equal(t, `\u00`, decoder.flush())
+	})
+	t.Run("text after the closing quote is kept, whitespace dropped", func(t *testing.T) {
+		decoder := &geminiRegexTextDecoder{}
+		require.Equal(t, `abtail`, decoder.decode(`"ab" `)+decoder.decode("\ntail")+decoder.flush())
+	})
+}
+
 func TestGeminiCandidatesToOpenAIChoices(t *testing.T) {
 	toolSigB64 := base64.StdEncoding.EncodeToString([]byte("tool-sig"))
 	thoughtThenTool := []*genai.Part{
@@ -3059,6 +3114,26 @@ func TestGeminiCandidatesToOpenAIChoices(t *testing.T) {
 		want         []openai.ChatCompletionResponseChoice
 		wantErr      string
 	}{
+		{
+			name: "regex mode decodes the JSON string literal split across parts",
+			candidates: []*genai.Candidate{
+				{
+					Content:      &genai.Content{Parts: []*genai.Part{{Text: `"He said \"hel`}, {Text: `lo\" from C:\\temp"`}}},
+					FinishReason: genai.FinishReasonStop,
+				},
+			},
+			responseMode: responseModeRegex,
+			want: []openai.ChatCompletionResponseChoice{
+				{
+					Index: 0,
+					Message: openai.ChatCompletionResponseChoiceMessage{
+						Role:    openai.ChatMessageRoleAssistant,
+						Content: ptr.To(`He said "hello" from C:\temp`),
+					},
+					FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+				},
+			},
+		},
 		{
 			name: "plain text assistant message",
 			candidates: []*genai.Candidate{

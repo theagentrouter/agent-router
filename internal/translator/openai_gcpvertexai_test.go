@@ -1999,6 +1999,65 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":""}]},"finishRe
 	require.Equal(t, uint32(18), outputTokens)
 }
 
+func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_StreamingGuidedRegex(t *testing.T) {
+	tests := []struct {
+		name string
+		// texts are the text parts of the streamed chunks; the last chunk carries finishReason STOP and,
+		// when finishWithoutContent is set, comes as a separate chunk with no content.
+		texts                []string
+		finishWithoutContent bool
+		wantDeltas           []string
+	}{
+		{
+			// `"He said \"hello\" from C:\\temp"` split so that one chunk ends inside the `\\` escape.
+			name:       "escape split across chunks",
+			texts:      []string{`"He said \"hel`, `lo\" from C:\`, `\temp"`},
+			wantDeltas: []string{`He said "hel`, `lo" from C:`, `\temp`},
+		},
+		{
+			name:                 "escape cut off before a finish chunk without content",
+			texts:                []string{`"abc\u00`},
+			finishWithoutContent: true,
+			wantDeltas:           []string{`abc`, `\u00`},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			translator := NewChatCompletionOpenAIToGCPVertexAITranslator("gemini-2.5-flash").(*openAIToGCPVertexAITranslatorV1ChatCompletion)
+			translator.responseMode = responseModeRegex
+
+			var candidates []map[string]any
+			for _, text := range tt.texts {
+				candidates = append(candidates, map[string]any{"content": map[string]any{"role": "model", "parts": []any{map[string]any{"text": text}}}})
+			}
+			if tt.finishWithoutContent {
+				candidates = append(candidates, map[string]any{"finishReason": "STOP"})
+			} else {
+				candidates[len(candidates)-1]["finishReason"] = "STOP"
+			}
+			var stream strings.Builder
+			for _, candidate := range candidates {
+				chunk, err := json.Marshal(map[string]any{"candidates": []any{candidate}})
+				require.NoError(t, err)
+				stream.WriteString("data: " + string(chunk) + "\n\n")
+			}
+
+			_, body, _, _, err := translator.handleStreamingResponse(bytes.NewReader([]byte(stream.String())), false, nil)
+			require.NoError(t, err)
+
+			var deltas []string
+			for _, chunk := range getChatCompletionResponseChunk(body) {
+				for _, choice := range chunk.Choices {
+					if choice.Delta != nil && choice.Delta.Content != nil {
+						deltas = append(deltas, *choice.Delta.Content)
+					}
+				}
+			}
+			require.Equal(t, tt.wantDeltas, deltas)
+		})
+	}
+}
+
 func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_StreamingEndOfStream(t *testing.T) {
 	translator := NewChatCompletionOpenAIToGCPVertexAITranslator("gemini-2.0-flash-001").(*openAIToGCPVertexAITranslatorV1ChatCompletion)
 
