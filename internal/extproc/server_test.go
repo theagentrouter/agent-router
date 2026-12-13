@@ -610,6 +610,55 @@ func TestServer_setBackend_unknownBackend(t *testing.T) {
 	})
 }
 
+// The reload adds a second backend to the route rule of a Files or Batch request, and Envoy picked the new one. The
+// router processor was created with the configuration before the reload, where the rule has one backend. SetBackend
+// checks the rule in the configuration the backend came from, and rejects the request as it does on a rule that had
+// two backends from the start.
+func TestServer_setBackend_backendAddedToFilesOrBatchRule(t *testing.T) {
+	const internalReqID = "aaaaaaaaaaaa"
+	before := runtimeConfigWithBackends(t, [3]string{"ns", "a", "route"})
+	after := runtimeConfigWithBackends(t, [3]string{"ns", "a", "route"}, [3]string{"ns", "b", "route"})
+	req := &extprocv3.ProcessingRequest{
+		Attributes: map[string]*structpb.Struct{
+			"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue(
+					internalapi.PerRouteRuleRefBackendName("ns", "b", "route", 0, 1)),
+			}},
+		},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{}},
+	}
+	for _, tc := range []struct {
+		name             string
+		router, upstream Processor
+		wantErr          string
+	}{
+		{
+			name:     "files",
+			router:   &filesProcessor{op: filesOpUpload, config: before, logger: slog.Default()},
+			upstream: &filesProcessor{isUpstreamFilter: true, logger: slog.Default()},
+			wantErr:  "files API supports exactly one backend per route rule",
+		},
+		{
+			name:     "batches",
+			router:   &batchesProcessor{op: batchesOpCreate, config: before, logger: slog.Default()},
+			upstream: &batchesProcessor{isUpstreamFilter: true, logger: slog.Default()},
+			wantErr:  "batch API supports exactly one backend per route rule",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := requireNewServerWithMockProcessor(t)
+			s.config.Store(before)
+			s.SetConfigReloader(func(context.Context) error {
+				s.config.Store(after)
+				return nil
+			})
+			s.routerProcessorsPerReqID[internalReqID] = tc.router
+			err := s.setBackend(t.Context(), tc.upstream, internalReqID, false, req)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
 func Test_unknownBackendResponse(t *testing.T) {
 	ir := unknownBackendResponse().GetImmediateResponse()
 	require.NotNil(t, ir)

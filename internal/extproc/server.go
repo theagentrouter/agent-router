@@ -506,7 +506,8 @@ func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID stri
 
 	// The backend can be in a newer configuration than the router processor was created with, after the reload above
 	// or a periodic load between the two filters. The rest of the request uses the backend's configuration: whether a
-	// streamed request asks for usage, and the costs its response is priced with.
+	// streamed request asks for usage, the costs its response is priced with, and the Files and Batch APIs' check that
+	// the route rule has one backend.
 	if user, isUser := routerProcessor.(runtimeConfigUser); isUser {
 		if err = user.useRuntimeConfig(backendConfig); err != nil {
 			return status.Errorf(codes.Internal, "cannot use the config of backend %s: %v", backendName, err)
