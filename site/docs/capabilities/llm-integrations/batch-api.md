@@ -309,8 +309,10 @@ The only limit is IAM, so grant access narrowly:
   input, and write access only to the ones meant for output, not project-wide storage roles.
 - Use a dedicated project or service account for the batch route, so its credentials cannot reach
   unrelated buckets.
-- If clients must be isolated from each other, give each a separate route with its own backend and
-  credentials.
+- If clients must be isolated from each other, give each a separate route whose backend points to
+  a **separate GCP project**. Separate gateway service accounts in the same project are not
+  enough: Vertex AI reads and writes Cloud Storage as the project's Vertex AI service agent, which
+  is shared by every job in the project, so one client could still reference another's objects.
 
 :::
 
