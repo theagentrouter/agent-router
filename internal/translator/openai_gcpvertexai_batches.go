@@ -289,9 +289,12 @@ func (t *openAIToGCPVertexAIBatchListTranslator) RequestBody(_ []byte, req *Batc
 		return nil, nil, fmt.Errorf("%w: invalid query: %w", internalapi.ErrMalformedRequest, err)
 	}
 	out := url.Values{}
-	if limit := in.Get("limit"); limit != "" {
-		out.Set("pageSize", limit)
+	// OpenAI defaults "limit" to 20; Vertex AI's own default differs, so always send a pageSize.
+	limit := in.Get("limit")
+	if limit == "" {
+		limit = gcpDefaultListLimit
 	}
+	out.Set("pageSize", limit)
 	if after := in.Get("after"); after != "" {
 		token, ok := decodeGCPListCursor(after)
 		if !ok {
@@ -454,6 +457,9 @@ func gcpJobStateToBatchStatus(state gcp.JobState) openai.BatchStatus {
 		return openai.BatchStatusValidating
 	}
 }
+
+// gcpDefaultListLimit is the OpenAI Batch API's default list page size.
+const gcpDefaultListLimit = "20"
 
 // gcpBatchEndpoint returns the batch endpoint recorded in a job's endpoint label. Jobs created
 // outside the gateway have no label; for them, and for the cancel response, which has no job to

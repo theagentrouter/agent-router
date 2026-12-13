@@ -285,7 +285,7 @@ func TestGCPVertexAIBatchList(t *testing.T) {
 
 		hdrs, _, err = tr.RequestBody(nil, &BatchesRequest{Model: "m"}, false)
 		require.NoError(t, err)
-		require.Equal(t, "batchPredictionJobs", headerValue(hdrs, ":path"))
+		require.Equal(t, "batchPredictionJobs?pageSize=20", headerValue(hdrs, ":path"))
 	})
 	t.Run("after that is not a list cursor is rejected", func(t *testing.T) {
 		// A batch id (e.g. from SDK auto-paging) or a raw page token is not a cursor.
@@ -299,7 +299,7 @@ func TestGCPVertexAIBatchList(t *testing.T) {
 		hdrs, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil,
 			&BatchesRequest{Model: "m", Query: "?after=" + encodeGCPListCursor("12345")}, false)
 		require.NoError(t, err)
-		require.Equal(t, "batchPredictionJobs?pageToken=12345", headerValue(hdrs, ":path"))
+		require.Equal(t, "batchPredictionJobs?pageSize=20&pageToken=12345", headerValue(hdrs, ":path"))
 	})
 	t.Run("malformed query", func(t *testing.T) {
 		_, _, err := (&openAIToGCPVertexAIBatchListTranslator{}).RequestBody(nil, &BatchesRequest{Model: "m", Query: "?%zz"}, false)
