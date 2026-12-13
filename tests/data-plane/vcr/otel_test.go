@@ -73,8 +73,8 @@ func verifyTokenUsageMetricsWithProvider(t *testing.T, op string, provider, back
 	inputTokens := getSpanAttributeInt(span.Attributes, "llm.token_count.prompt")
 	outputTokens := getSpanAttributeInt(span.Attributes, "llm.token_count.completion")
 
-	require.Equal(t, inputTokens, getMetricValueByAttribute(metrics, "gen_ai.client.token.usage", "gen_ai.token.type", "input"))
-	require.Equal(t, outputTokens, getMetricValueByAttribute(metrics, "gen_ai.client.token.usage", "gen_ai.token.type", "output"))
+	testotel.RequireTokenUsageMetric(t, metrics, "input", inputTokens)
+	testotel.RequireTokenUsageMetric(t, metrics, "output", outputTokens)
 
 	// Verify attributes for each token type data point
 	for _, metric := range metrics.Metrics {
@@ -170,43 +170,6 @@ func getSpanAttributeString(attrs []*commonv1.KeyValue, key string) string {
 		}
 	}
 	return ""
-}
-
-func requireScopeMetrics(t *testing.T, allMetrics []*metricsv1.ResourceMetrics) *metricsv1.ScopeMetrics {
-	t.Helper()
-
-	// Combine all metrics from multiple batches into a single ScopeMetrics.
-	// Metrics may be sent in multiple batches (e.g., TTFT recorded separately from final metrics).
-	combined := &metricsv1.ScopeMetrics{
-		Scope: &commonv1.InstrumentationScope{Name: "envoyproxy/ai-gateway"},
-	}
-
-	for _, rm := range allMetrics {
-		for _, sm := range rm.ScopeMetrics {
-			combined.Metrics = append(combined.Metrics, sm.Metrics...)
-		}
-	}
-
-	require.NotEmpty(t, combined.Metrics, "no metrics found")
-	return combined
-}
-
-func getMetricValueByAttribute(metrics *metricsv1.ScopeMetrics, metricName string, attrKey string, attrValue string) int64 {
-	for _, metric := range metrics.Metrics {
-		if metric.Name == metricName {
-			histogram := metric.GetHistogram()
-			if histogram != nil {
-				for _, dp := range histogram.DataPoints {
-					for _, attr := range dp.Attributes {
-						if attr.Key == attrKey && attr.Value.GetStringValue() == attrValue {
-							return int64(dp.GetSum())
-						}
-					}
-				}
-			}
-		}
-	}
-	return 0
 }
 
 func getMetricHistogramSum(metrics *metricsv1.ScopeMetrics, metricName string) float64 {
