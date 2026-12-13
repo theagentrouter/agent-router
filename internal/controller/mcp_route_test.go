@@ -106,12 +106,12 @@ func TestMCPRouteController_Reconcile(t *testing.T) {
 	require.Equal(t, "/mcp", *mainHTTPRoute.Spec.Rules[0].Matches[0].Path.Value)
 	require.Equal(t, route.Spec.Headers, mainHTTPRoute.Spec.Rules[0].Matches[0].Headers)
 	require.Len(t, mainHTTPRoute.Spec.Rules[0].BackendRefs, 1)
-	require.Equal(t, gwapiv1.ObjectName(mcpProxySharedBackendName), mainHTTPRoute.Spec.Rules[0].BackendRefs[0].Name)
+	require.Equal(t, gwapiv1.ObjectName(internalapi.MCPProxyBackendName), mainHTTPRoute.Spec.Rules[0].BackendRefs[0].Name)
 
 	// Verify the shared Backend exists in the MCPRoute namespace, has no controller owner (it is
 	// shared across all MCPRoutes/Gateways in the namespace), and is tagged as managed by us.
 	var sharedBackend egv1a1.Backend
-	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &sharedBackend)
+	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &sharedBackend)
 	require.NoError(t, err)
 	require.Nil(t, metav1.GetControllerOf(&sharedBackend))
 	require.Equal(t, managedByValue, sharedBackend.Labels[managedByLabel])
@@ -171,7 +171,7 @@ func TestMCPRouteController_Reconcile(t *testing.T) {
 	require.Len(t, mainHTTPRoute.Spec.Rules, 1)
 	require.Equal(t, "/custom/", *mainHTTPRoute.Spec.Rules[0].Matches[0].Path.Value)
 	require.Len(t, mainHTTPRoute.Spec.Rules[0].BackendRefs, 1)
-	require.Equal(t, gwapiv1.ObjectName(mcpProxySharedBackendName), mainHTTPRoute.Spec.Rules[0].BackendRefs[0].Name)
+	require.Equal(t, gwapiv1.ObjectName(internalapi.MCPProxyBackendName), mainHTTPRoute.Spec.Rules[0].BackendRefs[0].Name)
 
 	// svc-a (still in BackendRefs) per-backend HTTPRoute should still exist.
 	var keptRoute gwapiv1.HTTPRoute
@@ -195,7 +195,7 @@ func TestMCPRouteController_Reconcile(t *testing.T) {
 	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "myroute"}})
 	require.NoError(t, err)
 
-	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &sharedBackend)
+	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &sharedBackend)
 	require.True(t, apierrors.IsNotFound(err), "shared MCP proxy Backend should be deleted after the last MCPRoute is removed")
 }
 
@@ -243,7 +243,7 @@ func TestMCPRouteController_SharedBackendPerNamespace(t *testing.T) {
 	var backends egv1a1.BackendList
 	require.NoError(t, fakeClient.List(t.Context(), &backends, client.InNamespace("default")))
 	require.Len(t, backends.Items, 1)
-	require.Equal(t, mcpProxySharedBackendName, backends.Items[0].Name)
+	require.Equal(t, internalapi.MCPProxyBackendName, backends.Items[0].Name)
 	require.Nil(t, metav1.GetControllerOf(&backends.Items[0]))
 	require.Equal(t, managedByValue, backends.Items[0].Labels[managedByLabel])
 
@@ -251,19 +251,19 @@ func TestMCPRouteController_SharedBackendPerNamespace(t *testing.T) {
 	for _, name := range []string{"r1", "r2"} {
 		var hr gwapiv1.HTTPRoute
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPMainHTTPRoutePrefix + name, Namespace: "default"}, &hr))
-		require.Equal(t, gwapiv1.ObjectName(mcpProxySharedBackendName), hr.Spec.Rules[0].BackendRefs[0].Name)
+		require.Equal(t, gwapiv1.ObjectName(internalapi.MCPProxyBackendName), hr.Spec.Rules[0].BackendRefs[0].Name)
 	}
 
 	// Deleting r1 must NOT remove the Backend, because r2 still uses it.
 	require.NoError(t, fakeClient.Delete(t.Context(), r1))
 	reconcile("r1")
 	var backend egv1a1.Backend
-	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &backend))
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &backend))
 
 	// Deleting r2 (the last MCPRoute) removes the shared Backend.
 	require.NoError(t, fakeClient.Delete(t.Context(), r2))
 	reconcile("r2")
-	err := fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &backend)
+	err := fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &backend)
 	require.True(t, apierrors.IsNotFound(err), "shared Backend should be deleted after the last MCPRoute in the namespace is removed")
 }
 
@@ -279,7 +279,7 @@ func TestMCPRouteController_SharedBackend_PreservesUnmanagedBackend(t *testing.T
 
 	// A user-owned Backend with the same fixed name but WITHOUT our managed-by label.
 	userBackend := &egv1a1.Backend{
-		ObjectMeta: metav1.ObjectMeta{Name: mcpProxySharedBackendName, Namespace: "default", Labels: map[string]string{"owner": "someone-else"}},
+		ObjectMeta: metav1.ObjectMeta{Name: internalapi.MCPProxyBackendName, Namespace: "default", Labels: map[string]string{"owner": "someone-else"}},
 		Spec:       egv1a1.BackendSpec{Endpoints: []egv1a1.BackendEndpoint{{IP: &egv1a1.IPEndpoint{Address: "10.0.0.1", Port: 1234}}}},
 	}
 	require.NoError(t, fakeClient.Create(t.Context(), userBackend))
@@ -301,14 +301,14 @@ func TestMCPRouteController_SharedBackend_PreservesUnmanagedBackend(t *testing.T
 
 	// ensure must not have stamped our label onto the user's Backend nor changed its endpoint.
 	var got egv1a1.Backend
-	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &got))
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &got))
 	require.NotEqual(t, managedByValue, got.Labels[managedByLabel])
 	require.Equal(t, "10.0.0.1", got.Spec.Endpoints[0].IP.Address)
 
 	// Deleting the last MCPRoute must NOT delete a Backend we do not own.
 	require.NoError(t, fakeClient.Delete(t.Context(), route))
 	reconcile("r1")
-	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &got),
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &got),
 		"user-owned Backend of the same name must be preserved")
 }
 
@@ -355,7 +355,7 @@ func TestMCPRouteController_DeletesLegacyPerRouteBackend(t *testing.T) {
 	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: legacyName, Namespace: "default"}, &gone)
 	require.True(t, apierrors.IsNotFound(err), "legacy per-route Backend should be deleted on migration")
 	var shared egv1a1.Backend
-	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: mcpProxySharedBackendName, Namespace: "default"}, &shared))
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPProxyBackendName, Namespace: "default"}, &shared))
 	require.Equal(t, managedByValue, shared.Labels[managedByLabel])
 }
 
@@ -379,13 +379,13 @@ func Test_newHTTPRoute_MCP_PathAndBackendsAndMetadata(t *testing.T) {
 		},
 	}
 
-	err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, mcpProxySharedBackendName)
+	err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, internalapi.MCPProxyBackendName)
 	require.NoError(t, err)
 
 	require.Len(t, httpRoute.Spec.Rules, 1)
 	require.Equal(t, "/custom/", *httpRoute.Spec.Rules[0].Matches[0].Path.Value)
 	require.Len(t, httpRoute.Spec.Rules[0].BackendRefs, 1)
-	require.Equal(t, gwapiv1.ObjectName(mcpProxySharedBackendName), httpRoute.Spec.Rules[0].BackendRefs[0].Name)
+	require.Equal(t, gwapiv1.ObjectName(internalapi.MCPProxyBackendName), httpRoute.Spec.Rules[0].BackendRefs[0].Name)
 
 	// Metadata propagated.
 	require.Equal(t, "v1", httpRoute.Labels["k1"])
@@ -412,7 +412,7 @@ func Test_newHTTPRoute_MCPOauth(t *testing.T) {
 		},
 	}
 
-	err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, mcpProxySharedBackendName)
+	err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, internalapi.MCPProxyBackendName)
 	require.NoError(t, err)
 
 	require.Len(t, httpRoute.Spec.Rules, 4) // 3 default routes for oauth which begins from index 1.
@@ -434,7 +434,7 @@ func Test_newHTTPRoute_MCPOauth(t *testing.T) {
 	prmRule := oauthRules[0]
 	require.Empty(t, prmRule.Filters[0].ExtensionRef)
 	require.Len(t, prmRule.BackendRefs, 1)
-	require.Equal(t, gwapiv1.ObjectName(mcpProxySharedBackendName), prmRule.BackendRefs[0].Name)
+	require.Equal(t, gwapiv1.ObjectName(internalapi.MCPProxyBackendName), prmRule.BackendRefs[0].Name)
 	require.Equal(t, gwapiv1.Kind("Backend"), ptr.Deref(prmRule.BackendRefs[0].Kind, ""))
 	require.Equal(t, gwapiv1.PortNumber(internalapi.MCPProxyPort), ptr.Deref(prmRule.BackendRefs[0].Port, 0))
 	require.Equal(t, gwapiv1.HTTPRouteFilterRequestHeaderModifier, prmRule.Filters[0].Type)
@@ -466,7 +466,7 @@ func Test_newHTTPRoute_MCPOauth_CustomPath(t *testing.T) {
 			BackendRefs:    []aigv1b1.MCPRouteBackendRef{{}},
 		},
 	}
-	require.NoError(t, ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, mcpProxySharedBackendName))
+	require.NoError(t, ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, internalapi.MCPProxyBackendName))
 
 	// The well-known path the proxy serves must be the one the derived resource_metadata URL
 	// points at, i.e. the well-known prefix followed by the route's serving path.
@@ -490,7 +490,7 @@ func Test_newHTTPRoute_MCP_Hostnames(t *testing.T) {
 			},
 		}
 
-		err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, mcpProxySharedBackendName)
+		err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, internalapi.MCPProxyBackendName)
 		require.NoError(t, err)
 		require.Equal(t, mcpRoute.Spec.Hostnames, httpRoute.Spec.Hostnames)
 	})
@@ -505,7 +505,7 @@ func Test_newHTTPRoute_MCP_Hostnames(t *testing.T) {
 			},
 		}
 
-		err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, mcpProxySharedBackendName)
+		err := ctrlr.newMainHTTPRoute(httpRoute, mcpRoute, internalapi.MCPProxyBackendName)
 		require.NoError(t, err)
 		require.Empty(t, httpRoute.Spec.Hostnames)
 	})
