@@ -42,6 +42,15 @@ func TestInteractionsEndpointSpec_ParseBody(t *testing.T) {
 		require.Nil(t, mutated)
 	})
 
+	t.Run("repeated keys inside a nested object are not top-level repeats", func(t *testing.T) {
+		body := `{"agent":"a","store":false,"input":[{"type":"text","store":true,"store":false}],"agent_config":{"background":true,"background":true}}`
+		model, req, _, mutated, err := spec.ParseBody([]byte(body), false)
+		require.NoError(t, err)
+		require.Equal(t, "a", model)
+		require.Equal(t, ptr.To(false), req.Store)
+		require.Nil(t, mutated)
+	})
+
 	for _, tc := range []struct {
 		name    string
 		body    string
@@ -52,6 +61,11 @@ func TestInteractionsEndpointSpec_ParseBody(t *testing.T) {
 		{"background", `{"agent":"a","store":false,"background":true}`, internalapi.ErrInvalidRequestBody, "'background' is not supported"},
 		{"background without store", `{"agent":"a","background":true}`, internalapi.ErrInvalidRequestBody, "'background' is not supported"},
 		{"previous_interaction_id", `{"agent":"a","previous_interaction_id":"v1_prev"}`, internalapi.ErrInvalidRequestBody, "'previous_interaction_id' is not supported"},
+		{"store=true followed by store=null", `{"agent":"a","store":true,"store":null}`, internalapi.ErrInvalidRequestBody, "'store' must not appear more than once"},
+		{"store=true followed by store=false", `{"agent":"a","store":true,"store":false}`, internalapi.ErrInvalidRequestBody, "'store' must not appear more than once"},
+		{"store=true followed by an escaped store key", `{"agent":"a","store":true,"st\u006fre":false}`, internalapi.ErrInvalidRequestBody, "'store' must not appear more than once"},
+		{"background=true followed by background=false", `{"agent":"a","background":true,"background":false}`, internalapi.ErrInvalidRequestBody, "'background' must not appear more than once"},
+		{"previous_interaction_id followed by an empty one", `{"agent":"a","previous_interaction_id":"v1_prev","previous_interaction_id":""}`, internalapi.ErrInvalidRequestBody, "'previous_interaction_id' must not appear more than once"},
 		{"no model or agent", `{"input":"hi"}`, internalapi.ErrInvalidRequestBody, "'model' or 'agent' field is required"},
 		{"malformed", `{"agent":`, internalapi.ErrMalformedRequest, "failed to parse JSON for /interactions"},
 		{"wrong store type", `{"agent":"a","store":"no"}`, internalapi.ErrMalformedRequest, "failed to parse JSON for /interactions"},

@@ -702,6 +702,7 @@ The `/gemini` prefix is configurable with the `gemini` key of `--endpointPrefixe
 
 - A request without `store` is sent with `"store": false`.
 - `"store": true`, `"background": true`, and `previous_interaction_id` are rejected with HTTP 400, because each one needs the provider to keep the interaction.
+- A request that repeats `store`, `background`, or `previous_interaction_id` is rejected with HTTP 400, because JSON parsers disagree on which of the repeated values counts.
 - The endpoints that act on stored interactions (`GET`, `DELETE`, and `POST .../cancel` on `/interactions/{id}`) are not served.
 
 **Features:**

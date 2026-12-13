@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -1581,6 +1582,10 @@ func readFormField(part *multipart.Part) (string, error) {
 // are rejected: "store": true, "background": true (which requires storage), and
 // "previous_interaction_id" (which continues a stored interaction). For the same reason, the
 // endpoints that act on stored interactions (get, cancel, delete) are not served.
+//
+// A request that repeats one of these three fields is rejected too. The decoder here keeps the
+// last of repeated keys, while a parser that keeps the first would read a value these checks never
+// saw: {"store":true,"store":false} would pass as false here and be stored by such a parser.
 func (InteractionsEndpointSpec) ParseBody(body []byte, _ bool) (internalapi.OriginalModel, *gcp.InteractionsRequest, bool, []byte, error) {
 	var req gcp.InteractionsRequest
 	if err := json.Unmarshal(body, &req); err != nil {
@@ -1589,6 +1594,9 @@ func (InteractionsEndpointSpec) ParseBody(body []byte, _ bool) (internalapi.Orig
 	model := req.RoutingModel()
 	if model == "" {
 		return "", nil, false, nil, fmt.Errorf("%w: the 'model' or 'agent' field is required", internalapi.ErrInvalidRequestBody)
+	}
+	if field := repeatedTopLevelKey(body, "store", "background", "previous_interaction_id"); field != "" {
+		return "", nil, false, nil, fmt.Errorf("%w: '%s' must not appear more than once", internalapi.ErrInvalidRequestBody, field)
 	}
 	switch {
 	case req.Store != nil && *req.Store:
@@ -1608,6 +1616,26 @@ func (InteractionsEndpointSpec) ParseBody(body []byte, _ bool) (internalapi.Orig
 		req.Store = ptr.To(false)
 	}
 	return model, &req, req.Stream, mutatedBody, nil
+}
+
+// repeatedTopLevelKey returns the first key of the top-level JSON object in body that is one of
+// names and appears a second time, or "" when there is none. Keys are compared after unescaping,
+// so "st\u006fre" counts as "store", as it does for the decoder.
+func repeatedTopLevelKey(body []byte, names ...string) (repeated string) {
+	seen := make(map[string]bool, len(names))
+	gjson.ParseBytes(body).ForEach(func(key, _ gjson.Result) bool {
+		k := key.String()
+		if !slices.Contains(names, k) {
+			return true
+		}
+		if seen[k] {
+			repeated = k
+			return false
+		}
+		seen[k] = true
+		return true
+	})
+	return repeated
 }
 
 // ParseMultipartBody implements [Spec.ParseMultipartBody].
