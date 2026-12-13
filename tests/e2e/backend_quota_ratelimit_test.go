@@ -27,6 +27,7 @@ import (
 // using the QuotaPolicy CRD. This verifies that the upstream rate limit filter
 // enforces per-model token quotas on requests to AIServiceBackends.
 func Test_Examples_BackendQuotaRateLimit(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	const (
 		redisManifest     = "../../examples/token_ratelimit/redis.yaml"
 		ratelimitManifest = "testdata/ai_gateway_ratelimit.yaml"
