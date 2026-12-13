@@ -337,20 +337,25 @@ func TestAnthropicToOpenAITranslator_ResponseBody_Streaming(t *testing.T) {
 	// Chunk 2: finish_reason → stores stop reason
 	// Chunk 3: usage-only → content_block_stop + message_delta + message_stop
 	// [DONE]: skipped
-	input := "data: {\"id\":\"chatcmpl-xyz\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello!\"}}],\"model\":\"gpt-4o\"}\n\n" +
-		"data: {\"id\":\"chatcmpl-xyz\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n" +
-		"data: {\"id\":\"chatcmpl-xyz\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n" +
-		"data: [DONE]\n\n"
+	chunks := []string{
+		`data: {"id":"chatcmpl-xyz","choices":[{"index":0,"delta":{"role":"assistant","content":"Hello!"}}],"model":"gpt-4o"}`,
+		`data: {"id":"chatcmpl-xyz","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}`,
+		`data: {"id":"chatcmpl-xyz","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}`,
+		"data: [DONE]",
+	}
 
 	for _, tc := range []struct {
-		name  string
-		input string
+		name, firstSeparator, separator string
 	}{
-		{name: "LF", input: input},
-		{name: "CRLF", input: strings.ReplaceAll(input, "\n", "\r\n")},
-		{name: "mixed", input: strings.Replace(input, "\n\n", "\r\n\r\n", 1)},
+		{"LF", "\n\n", "\n\n"},
+		{"CRLF", "\r\n\r\n", "\r\n\r\n"},
+		{"mixed events", "\r\n\r\n", "\n\n"},
+		{"LF then CRLF", "\n\r\n", "\n\n"},
+		{"CRLF then LF", "\r\n\n", "\r\n\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			firstEvent := chunks[0] + tc.firstSeparator
+			input := firstEvent + strings.Join(chunks[1:], tc.separator) + tc.separator
 			for _, delivery := range []string{"whole response", "one byte at a time"} {
 				t.Run(delivery, func(t *testing.T) {
 					translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "claude-3-haiku")
@@ -365,27 +370,26 @@ func TestAnthropicToOpenAITranslator_ResponseBody_Streaming(t *testing.T) {
 					_, _, err := translator.RequestBody(nil, reqBody, false)
 					require.NoError(t, err)
 
-					chunkSize := len(tc.input)
+					chunkSize := len(input)
 					if delivery == "one byte at a time" {
 						chunkSize = 1
 					}
 					var body []byte
 					var tokenUsage metrics.TokenUsage
 					var responseModel string
-					for offset := 0; offset < len(tc.input); offset += chunkSize {
-						end := min(offset+chunkSize, len(tc.input))
+					for offset := 0; offset < len(input); offset += chunkSize {
+						end := min(offset+chunkSize, len(input))
 						_, chunk, usage, model, err := translator.ResponseBody(
 							map[string]string{"content-type": "text/event-stream"},
-							strings.NewReader(tc.input[offset:end]),
-							end == len(tc.input),
+							strings.NewReader(input[offset:end]),
+							end == len(input),
 							nil,
 						)
 						require.NoError(t, err)
 						body = append(body, chunk...)
 						tokenUsage, responseModel = usage, model
 						// A complete text event must reach the client before the stream ends.
-						if end < len(tc.input) && (strings.HasSuffix(tc.input[:end], "}\n\n") ||
-							strings.HasSuffix(tc.input[:end], "}\r\n\r\n")) {
+						if end == len(firstEvent) {
 							require.Contains(t, string(body), "Hello!")
 						}
 					}
