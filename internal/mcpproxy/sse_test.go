@@ -409,3 +409,40 @@ func TestSSEEventParser_EmptyDataLineSkipped(t *testing.T) {
 	_, ok := ev2.messages[0].(*jsonrpc.Response)
 	require.True(t, ok)
 }
+
+// Comment-only heartbeats and leftover blank chunks carry no event name, event
+// ID, or message, so they must not be surfaced as events. Previously they were
+// returned with an empty ID, clobbering the stored per-backend Last-Event-Id.
+func TestSSEEventParser_SkipsEmptyEvents(t *testing.T) {
+	req := &jsonrpc.Request{Method: "notify"}
+	realEvent := bytes.Join([][]byte{
+		[]byte("event: message\nid: real-1\ndata: "), mustEncode(t, req), []byte("\n\n"),
+	}, nil)
+
+	t.Run("comment-only heartbeat before event", func(t *testing.T) {
+		p := newSSEEventParser(bytes.NewReader(append([]byte(":\n\n"), realEvent...)), "mybackend")
+		ev, err := p.next()
+		require.NoError(t, err)
+		require.Equal(t, "real-1", ev.id)
+		require.Len(t, ev.messages, 1)
+		_, err = p.next()
+		require.ErrorIs(t, err, io.EOF)
+	})
+
+	t.Run("trailing newline after final event", func(t *testing.T) {
+		p := newSSEEventParser(bytes.NewReader(append(append([]byte{}, realEvent...), '\n')), "mybackend")
+		ev, err := p.next()
+		require.NoError(t, err)
+		require.Equal(t, "real-1", ev.id)
+		ev, err = p.next()
+		require.ErrorIs(t, err, io.EOF)
+		require.Nil(t, ev)
+	})
+
+	t.Run("only heartbeats", func(t *testing.T) {
+		p := newSSEEventParser(bytes.NewReader([]byte(":\n\n\n\n")), "mybackend")
+		ev, err := p.next()
+		require.ErrorIs(t, err, io.EOF)
+		require.Nil(t, ev)
+	})
+}
