@@ -206,7 +206,7 @@ func TestBatchAPI_GCPVertexAI(t *testing.T) {
 		doBatchRequest(t, addr, &batchRequest{
 			method: http.MethodGet, path: "/v1/batches?after=" + cursor,
 			expHeaders: gcpBatchTestAuthHeader, expPath: gcpBatchTestJobsPath,
-			expQuery:     "pageToken=Cg8x%2FzQ%2BMw%3D%3D",
+			expQuery:     "pageSize=20&pageToken=Cg8x%2FzQ%2BMw%3D%3D",
 			responseBody: `{"batchPredictionJobs":[]}`,
 		}, http.StatusOK)
 	})
