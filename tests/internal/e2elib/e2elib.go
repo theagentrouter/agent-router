@@ -750,14 +750,20 @@ func RequireGatewayListenerAddressViaMetalLB(t *testing.T, namespace, name strin
 
 // requireWaitForGatewayPod waits for the Envoy Gateway pod containing the
 // extproc container.
+//
+// The jsonpath prints one line of container names per pod. Indexing the first pod in jsonpath (.items[0]) makes kubectl fail with "array index out of bounds" on every poll before the pod exists, so the first line is checked here.
 func requireWaitForGatewayPod(t *testing.T, namespace, selector string) {
 	waitUntilKubectl(t, 2*time.Minute, 1*time.Second, func(output string) error {
-		if !strings.Contains(output, "ai-gateway-extproc") {
-			return fmt.Errorf("container not found, output: %s", output)
+		firstPod, _, _ := strings.Cut(output, "\n")
+		if firstPod == "" {
+			return fmt.Errorf("no pod matches selector %q yet", selector)
+		}
+		if !strings.Contains(firstPod, "ai-gateway-extproc") {
+			return fmt.Errorf("container not found, output: %s", firstPod)
 		}
 		return nil
 	}, "get", "pod", "-n", namespace,
-		"--selector="+selector, "-o", "jsonpath='{.items[0].spec.initContainers[*].name} {.items[0].spec.containers[*].name}'")
+		"--selector="+selector, "-o", `jsonpath={range .items[*]}{.spec.initContainers[*].name} {.spec.containers[*].name}{"\n"}{end}`)
 }
 
 // RequireWaitForPodReady waits for the pod with the given selector to be ready.
