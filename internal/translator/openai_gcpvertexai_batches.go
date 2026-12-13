@@ -387,11 +387,10 @@ func gcpBatchPredictionJobToOpenAI(job *gcp.BatchPredictionJob) (*openai.Batch, 
 	if len(errs) > 0 {
 		batch.Errors = &openai.BatchErrors{Object: "list", Data: errs}
 	}
-	if s := job.CompletionStats; s != nil {
-		total := s.SuccessfulCount + s.FailedCount
-		if s.IncompleteCount > 0 {
-			total += s.IncompleteCount
-		}
+	// An incompleteCount of -1 means the number of unfinished requests is unknown, so the total is
+	// unknown too; request_counts is omitted rather than reporting a total that is too low.
+	if s := job.CompletionStats; s != nil && s.IncompleteCount >= 0 {
+		total := s.SuccessfulCount + s.FailedCount + s.IncompleteCount
 		batch.RequestCounts = &openai.BatchRequestCounts{Total: total, Completed: s.SuccessfulCount, Failed: s.FailedCount}
 	}
 

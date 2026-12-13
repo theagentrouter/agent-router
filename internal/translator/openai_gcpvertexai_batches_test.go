@@ -441,3 +441,15 @@ func TestGCPBatchPredictionJobToOpenAI_PartialFailures(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []openai.BatchError{{Code: "13", Message: "internal"}, {Message: "gs://b/in-4.jsonl unreadable"}}, b.Errors.Data)
 }
+
+func TestGCPBatchPredictionJobToOpenAI_UnknownIncompleteCount(t *testing.T) {
+	job := &gcp.BatchPredictionJob{
+		Name:            "projects/p/locations/l/batchPredictionJobs/1",
+		State:           gcp.JobStateRunning,
+		CompletionStats: &gcp.CompletionStats{SuccessfulCount: 8, FailedCount: 2, IncompleteCount: -1},
+	}
+	batch, err := gcpBatchPredictionJobToOpenAI(job)
+	require.NoError(t, err)
+	// The total is unknown, so request_counts is omitted rather than understated.
+	require.Nil(t, batch.RequestCounts)
+}
