@@ -61,6 +61,13 @@ const (
 	processingBodyModeAnnotation = "aigateway.envoyproxy.io/processing-body-mode"
 	// allowModeOverrideAnnotation is the annotation key for configuring allow mode override
 	allowModeOverrideAnnotation = "aigateway.envoyproxy.io/allow-mode-override"
+
+	// Static disabled-by-default ext_proc HTTP filters installed on every HTTP listener so adding,
+	// updating, or removing an InferencePool only changes CDS/RDS and never mutates the LDS
+	// listener filter chain (which does not apply to already-open downstream HTTP/2 connections).
+	inferencePoolExtProcFilterName             = "envoy.filters.http.ext_proc/endpointpicker"
+	inferencePoolExtProcModeOverrideFilterName = "envoy.filters.http.ext_proc/endpointpicker_mode_override"
+	inferencePoolPlaceholderClusterName        = "envoy.clusters.endpointpicker_placeholder"
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -428,41 +435,24 @@ func existingUpstreamProtocolOptions(po *upstreamsv3.HttpProtocolOptions) (http1
 	return http1, http2
 }
 
-// buildInferencePoolHTTPFilter returns a HTTP filter for InferencePool.
-func buildInferencePoolHTTPFilter(pool *gwaiev1.InferencePool) (*httpconnectionmanagerv3.HttpFilter, error) {
-	poolFilter := buildHTTPFilterForInferencePool(pool)
-	a, err := toAny(poolFilter)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build HTTP filter for InferencePool %s/%s: %w", pool.GetNamespace(), pool.GetName(), err)
-	}
-	return &httpconnectionmanagerv3.HttpFilter{
-		Name:       httpFilterNameForInferencePool(pool),
-		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: a},
-	}, nil
-}
-
-// buildHTTPFilterForInferencePool returns the HTTP filter for the given InferencePool.
-func buildHTTPFilterForInferencePool(pool *gwaiev1.InferencePool) *extprocv3.ExternalProcessor {
-	// Read processing body mode from annotations, default to "duplex" (FULL_DUPLEX_STREAMED)
-	processingBodyMode := getProcessingBodyModeFromAnnotations(pool)
-
-	// Read allow mode override from annotations, default to false
-	allowModeOverride := getAllowModeOverrideFromAnnotations(pool)
-
-	return &extprocv3.ExternalProcessor{
+// buildStaticInferencePoolHTTPFilter returns a disabled-by-default ext_proc HTTP filter for
+// InferencePool endpoint pickers. Routes enable it and supply the target pool's gRPC service and
+// processing mode via ExtProcPerRoute overrides, keeping the listener filter chain invariant as
+// InferencePools come and go.
+func buildStaticInferencePoolHTTPFilter(name string, allowModeOverride bool) (*httpconnectionmanagerv3.HttpFilter, error) {
+	ep := &extprocv3.ExternalProcessor{
 		GrpcService: &corev3.GrpcService{
 			TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
 				EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
-					ClusterName: clusterNameForInferencePool(pool),
-					Authority:   authorityForInferencePool(pool),
+					ClusterName: inferencePoolPlaceholderClusterName,
 				},
 			},
 		},
 		ProcessingMode: &extprocv3.ProcessingMode{
 			RequestHeaderMode:   extprocv3.ProcessingMode_SEND,
-			RequestBodyMode:     processingBodyMode,
+			RequestBodyMode:     extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
 			RequestTrailerMode:  extprocv3.ProcessingMode_SEND,
-			ResponseBodyMode:    processingBodyMode,
+			ResponseBodyMode:    extprocv3.ProcessingMode_FULL_DUPLEX_STREAMED,
 			ResponseHeaderMode:  extprocv3.ProcessingMode_SEND,
 			ResponseTrailerMode: extprocv3.ProcessingMode_SEND,
 		},
@@ -470,6 +460,43 @@ func buildHTTPFilterForInferencePool(pool *gwaiev1.InferencePool) *extprocv3.Ext
 		MessageTimeout:    durationpb.New(300 * time.Second),
 		FailureModeAllow:  false,
 	}
+	a, err := toAny(ep)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build static InferencePool HTTP filter %s: %w", name, err)
+	}
+	return &httpconnectionmanagerv3.HttpFilter{
+		Name:       name,
+		Disabled:   true,
+		ConfigType: &httpconnectionmanagerv3.HttpFilter_TypedConfig{TypedConfig: a},
+	}, nil
+}
+
+// buildExtProcPerRouteForInferencePool returns an ExtProcPerRoute enabling the static InferencePool
+// ext_proc filter for pool with its EPP gRPC service and configured processing mode.
+func buildExtProcPerRouteForInferencePool(pool *gwaiev1.InferencePool) (*anypb.Any, error) {
+	processingBodyMode := getProcessingBodyModeFromAnnotations(pool)
+	return toAny(&extprocv3.ExtProcPerRoute{
+		Override: &extprocv3.ExtProcPerRoute_Overrides{
+			Overrides: &extprocv3.ExtProcOverrides{
+				GrpcService: &corev3.GrpcService{
+					TargetSpecifier: &corev3.GrpcService_EnvoyGrpc_{
+						EnvoyGrpc: &corev3.GrpcService_EnvoyGrpc{
+							ClusterName: clusterNameForInferencePool(pool),
+							Authority:   authorityForInferencePool(pool),
+						},
+					},
+				},
+				ProcessingMode: &extprocv3.ProcessingMode{
+					RequestHeaderMode:   extprocv3.ProcessingMode_SEND,
+					RequestBodyMode:     processingBodyMode,
+					RequestTrailerMode:  extprocv3.ProcessingMode_SEND,
+					ResponseBodyMode:    processingBodyMode,
+					ResponseHeaderMode:  extprocv3.ProcessingMode_SEND,
+					ResponseTrailerMode: extprocv3.ProcessingMode_SEND,
+				},
+			},
+		},
+	})
 }
 
 // getProcessingBodyModeFromAnnotations reads the processing body mode from InferencePool annotations.
@@ -574,8 +601,21 @@ func clusterNameForInferencePool(pool *gwaiev1.InferencePool) string {
 	return fmt.Sprintf("envoy.clusters.endpointpicker_%s_%s_ext_proc", pool.GetName(), pool.GetNamespace())
 }
 
-// httpFilterNameForInferencePool returns the name of the ext_proc cluster for the given InferencePool.
+// httpFilterNameForInferencePool returns the static listener ext_proc filter name matching pool's
+// allow-mode-override annotation.
 func httpFilterNameForInferencePool(pool *gwaiev1.InferencePool) string {
+	if getAllowModeOverrideFromAnnotations(pool) {
+		return inferencePoolExtProcModeOverrideFilterName
+	}
+	return inferencePoolExtProcFilterName
+}
+
+// legacyHTTPFilterNameForInferencePool returns the pre-static per-pool ext_proc filter name.
+// Preserving ExtProcPerRoute{Disabled: true} entries under this name on non-matching routes and
+// ClusterWeights keeps connections draining on a pre-upgrade listener filter chain (where legacy
+// per-pool filters are enabled by default) from calling an endpoint picker on unrelated routes or
+// overwriting another pool's destination header during an in-place controller upgrade.
+func legacyHTTPFilterNameForInferencePool(pool *gwaiev1.InferencePool) string {
 	return fmt.Sprintf("envoy.filters.http.ext_proc/endpointpicker/%s_%s_ext_proc", pool.GetName(), pool.GetNamespace())
 }
 
@@ -596,20 +636,6 @@ func findHCM(filterChain *listenerv3.FilterChain) (*httpconnectionmanagerv3.Http
 	return nil, -1, fmt.Errorf("unable to find HTTPConnectionManager in FilterChain: %s", filterChain.Name)
 }
 
-// Tries to find the inference pool ext proc filter in the provided chain.
-func searchInferencePoolInFilterChain(pool *gwaiev1.InferencePool, chain []*httpconnectionmanagerv3.HttpFilter) (*extprocv3.ExternalProcessor, int, error) {
-	for i, filter := range chain {
-		if filter.Name == httpFilterNameForInferencePool(pool) {
-			ep := new(extprocv3.ExternalProcessor)
-			if err := filter.GetTypedConfig().UnmarshalTo(ep); err != nil {
-				return nil, -1, err
-			}
-			return ep, i, nil
-		}
-	}
-	return nil, -1, nil
-}
-
 // --- Weighted routing across multiple InferencePools ---
 //
 // A single HTTPRoute rule may list 2+ backendRefs, of which one or more are InferencePools (see
@@ -621,16 +647,14 @@ func searchInferencePoolInFilterChain(pool *gwaiev1.InferencePool, chain []*http
 //     cluster is set up for its own pool (handleInferencePoolCluster). Clusters of other backend
 //     kinds, such as a Service, don't get the hook at all.
 //   - PostRouteModify, once for the route, with every pool of the rule, so the route metadata names
-//     all of them and patchVirtualHostWithInferencePool leaves every one of their EPP filters
-//     enabled on the route.
+//     all of them.
 //
-// Left as is, every pool's endpoint picker would run on every request of the route, with whichever
-// runs last deciding the endpoint regardless of the cluster Envoy picked. setInferencePoolClusterWeightFilters
-// disables, on each ClusterWeight, the EPP filter of every pool of the route other than the
-// cluster's own, so only the picked pool's endpoint picker scores and forwards the request. Envoy
-// resolves a ClusterWeight's TypedPerFilterConfig as more specific than the Route's once it has
-// picked a weighted cluster. The ClusterWeight's own pool gets no entry, since ExtProcPerRoute's
-// "disabled" oneof is proto-constrained to only ever be true: there is no "force-enabled" override.
+// Because the static InferencePool ext_proc listener filters are disabled by default,
+// patchVirtualHostWithInferencePool skips WeightedClusters routes and
+// setInferencePoolClusterWeightFilters attaches an ExtProcPerRoute override (grpc_service +
+// processing_mode) to each ClusterWeight whose cluster belongs to an InferencePool. Non-pool
+// ClusterWeights receive no override and leave the filter disabled. Once Envoy picks a weighted
+// cluster, only that cluster's endpoint picker runs.
 
 // markClusterWithoutEndpointPicker marks cluster as the cluster of an InferencePool without an
 // endpoint picker, for failInferencePoolClustersWithoutEndpointPicker.
@@ -707,19 +731,18 @@ func failInferencePoolClustersWithoutEndpointPicker(routeConfigs []*routev3.Rout
 	}
 }
 
-// setInferencePoolClusterWeightFilters disables, on every ClusterWeight of every route whose
-// metadata names InferencePools, the EPP ext_proc filter of each of those pools that the
-// ClusterWeight's cluster doesn't belong to. The pool of a cluster is read from the metadata
-// PostClusterModify stamped on it (buildEPPMetadataForCluster); a cluster without one, such as a
-// Service's or Envoy Gateway's "invalid-backend-cluster", gets every pool's filter disabled.
+// setInferencePoolClusterWeightFilters enables the static InferencePool ext_proc filter on each
+// ClusterWeight whose cluster belongs to an InferencePool, overriding its gRPC service and
+// processing mode to that cluster's pool. Non-InferencePool ClusterWeights (e.g. Service or
+// invalid-backend-cluster) receive no static override so the listener's disabled-by-default filter
+// stays disabled for them. It also preserves ExtProcPerRoute{Disabled: true} entries under the
+// legacy per-pool filter names for every other pool on the route so connections draining on a
+// pre-upgrade listener filter chain do not run the wrong pool's endpoint picker.
 func setInferencePoolClusterWeightFilters(routeConfigs []*routev3.RouteConfiguration, clusters []*clusterv3.Cluster) {
-	clusterPoolFilters := make(map[string]map[string]struct{})
+	clusterPool := make(map[string]*gwaiev1.InferencePool)
 	for _, c := range clusters {
-		for _, pool := range getInferencePoolsByMetadata(c.Metadata) {
-			if clusterPoolFilters[c.Name] == nil {
-				clusterPoolFilters[c.Name] = make(map[string]struct{})
-			}
-			clusterPoolFilters[c.Name][httpFilterNameForInferencePool(pool)] = struct{}{}
+		if pools := getInferencePoolsByMetadata(c.Metadata); len(pools) > 0 {
+			clusterPool[c.Name] = pools[0]
 		}
 	}
 
@@ -735,17 +758,27 @@ func setInferencePoolClusterWeightFilters(routeConfigs []*routev3.RouteConfigura
 					continue
 				}
 				for _, cw := range wc.Clusters {
-					own := clusterPoolFilters[cw.Name]
-					for _, pool := range routePools {
-						filterName := httpFilterNameForInferencePool(pool)
-						if _, ok := own[filterName]; ok {
-							// This ClusterWeight's own pool: leave its filter enabled by omitting an entry.
+					pool := clusterPool[cw.Name]
+					var ownLegacyFilter string
+					if pool != nil {
+						ownLegacyFilter = legacyHTTPFilterNameForInferencePool(pool)
+						overrideAny, err := buildExtProcPerRouteForInferencePool(pool)
+						if err == nil {
+							if cw.TypedPerFilterConfig == nil {
+								cw.TypedPerFilterConfig = make(map[string]*anypb.Any, len(routePools))
+							}
+							cw.TypedPerFilterConfig[httpFilterNameForInferencePool(pool)] = overrideAny
+						}
+					}
+					for _, other := range routePools {
+						legacyName := legacyHTTPFilterNameForInferencePool(other)
+						if legacyName == ownLegacyFilter {
 							continue
 						}
 						if cw.TypedPerFilterConfig == nil {
 							cw.TypedPerFilterConfig = make(map[string]*anypb.Any, len(routePools))
 						}
-						cw.TypedPerFilterConfig[filterName] = disabledExtProcPerRoute()
+						cw.TypedPerFilterConfig[legacyName] = disabledExtProcPerRoute()
 					}
 				}
 			}
@@ -753,84 +786,67 @@ func setInferencePoolClusterWeightFilters(routeConfigs []*routev3.RouteConfigura
 	}
 }
 
-// maybeModifyListenerAndRoutes modifies listeners and routes to support InferencePool backends.
-// This function performs the following operations:
-// 1. Identifies listeners and routes that use InferencePool backends
-// 2. Adds endpoint picker (EPP) external processor filters to relevant listeners
-// 3. Configures per-route filters to disable EPP processing for non-InferencePool routes
-// This ensures that only routes targeting InferencePool backends go through the endpoint picker.
+// maybeModifyListenerAndRoutes installs the static disabled-by-default InferencePool ext_proc
+// filters on every user HTTP listener and configures per-route ExtProcPerRoute overrides for
+// single-pool InferencePool routes. Because the listener filter chain never depends on which
+// InferencePools exist, adding or removing a pool never mutates LDS.
 func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration) error {
 	listenerNameToRouteNames := make(map[string][]string)
-	listenerNameToListener := make(map[string]*listenerv3.Listener)
 	for _, listener := range listeners {
 		// Skips two special listeners used for stats and readiness probes created by Envoy Gateway.
 		// https://github.com/envoyproxy/gateway/blob/e7c0e3430f20fd104454dc62f51b5352cde3b26a/internal/xds/bootstrap/bootstrap.yaml.tpl#L89
 		// https://github.com/envoyproxy/gateway/blob/e7c0e3430f20fd104454dc62f51b5352cde3b26a/internal/xds/translator/listener_ready.go#L76
-		//
-		// This assumes that EG keeps the same naming convention, but even if not, the latest EG e2e test will catch any issue.
 		//
 		// The "normal" user-created listeners will have "${gateway obj namespace}-${gateway obj name}-..." format.
 		if strings.HasPrefix(listener.Name, "envoy-gateway-proxy-stats-") || strings.HasPrefix(listener.Name, "envoy-gateway-proxy-ready-") {
 			continue
 		}
 		listenerNameToRouteNames[listener.Name] = findListenerRouteConfigs(listener)
-		listenerNameToListener[listener.Name] = listener
+		s.patchListenerWithInferencePoolFilters(listener)
 	}
 
-	// inferencePoolRoutes builds a matrix of route configs and the inference pools they use.
-	routeNameToRoute := make(map[string]*routev3.RouteConfiguration)
-	// The pools of each route configuration, in route order, so the listener's EPP filters come
-	// out in the same order on every translation and don't cause needless listener updates.
-	routeNameToInferencePools := make(map[string][][]*gwaiev1.InferencePool)
+	routeNameToRoute := make(map[string]*routev3.RouteConfiguration, len(routes))
+	routeNameToPools := make(map[string][]*gwaiev1.InferencePool, len(routes))
 	for _, routeCfg := range routes {
 		routeNameToRoute[routeCfg.Name] = routeCfg
 		for _, vh := range routeCfg.VirtualHosts {
 			for _, route := range vh.Routes {
 				if pools := getInferencePoolsByMetadata(route.Metadata); len(pools) > 0 {
-					routeNameToInferencePools[routeCfg.Name] = append(routeNameToInferencePools[routeCfg.Name], pools)
+					routeNameToPools[routeCfg.Name] = append(routeNameToPools[routeCfg.Name], pools...)
 				}
 			}
 		}
 	}
 
-	// listenerToInferencePools builds a matrix of listeners and the inference pools they use.
-	// routeNameToInferencePools has an entry per route match, so a pool reached by
-	// several matches appears several times. A pool needs exactly one ext proc filter per
-	// listener, so deduplicate here.
-	listenerToInferencePools := make(map[string][]*gwaiev1.InferencePool)
-	for listener, routeCfgNames := range listenerNameToRouteNames {
+	// Collect all legacy per-pool filter names referenced by each listener's route configs so
+	// patchVirtualHostWithInferencePool can keep disabling them on non-matching routes while
+	// pre-upgrade listener filter chains drain.
+	routeNameToListenerPools := make(map[string][]*gwaiev1.InferencePool, len(routes))
+	for _, routeCfgNames := range listenerNameToRouteNames {
 		seen := make(map[string]struct{})
+		var listenerPools []*gwaiev1.InferencePool
 		for _, name := range routeCfgNames {
-			if routeNameToRoute[name] == nil {
-				continue
-			}
-			for _, pools := range routeNameToInferencePools[name] {
-				for _, pool := range pools {
-					key := httpFilterNameForInferencePool(pool)
-					if _, ok := seen[key]; ok {
-						continue
-					}
-					seen[key] = struct{}{}
-					listenerToInferencePools[listener] = append(listenerToInferencePools[listener], pool)
+			for _, pool := range routeNameToPools[name] {
+				key := legacyHTTPFilterNameForInferencePool(pool)
+				if _, ok := seen[key]; ok {
+					continue
 				}
+				seen[key] = struct{}{}
+				listenerPools = append(listenerPools, pool)
 			}
+		}
+		if len(listenerPools) == 0 {
+			continue
+		}
+		for _, name := range routeCfgNames {
+			routeNameToListenerPools[name] = append(routeNameToListenerPools[name], listenerPools...)
 		}
 	}
 
-	// patch the listeners, the route configs and the virtual hosts with inference pool filters.
-	for listener, pools := range listenerToInferencePools {
-		s.log.Info("patching listener with inference pool filters", "listener", listener)
-		s.patchListenerWithInferencePoolFilters(listenerNameToListener[listener], pools)
-		routeCfgNames := listenerNameToRouteNames[listener]
-		for _, routeCfgName := range routeCfgNames {
-			routeCfg := routeNameToRoute[routeCfgName]
-			if routeCfg == nil {
-				continue
-			}
-			for _, vh := range routeCfg.VirtualHosts {
-				s.log.Info("patching virtual host with inference pool filters", "listener", listener, "virtual_host", vh.Name)
-				s.patchVirtualHostWithInferencePool(vh, pools)
-			}
+	for _, routeCfg := range routes {
+		legacyPools := routeNameToListenerPools[routeCfg.Name]
+		for _, vh := range routeCfg.VirtualHosts {
+			s.patchVirtualHostWithInferencePool(vh, legacyPools)
 		}
 	}
 
@@ -858,56 +874,48 @@ func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, 
 	return nil
 }
 
-// patchListenerWithInferencePoolFilters adds the necessary HTTP filters to the listener to support InferencePool backends.
-func (s *Server) patchListenerWithInferencePoolFilters(listener *listenerv3.Listener, inferencePools []*gwaiev1.InferencePool) {
-	// First, get the filter chains from the listener.
+// patchListenerWithInferencePoolFilters ensures the two static disabled-by-default InferencePool
+// ext_proc filters are present before the router filter in every HTTP filter chain of listener.
+func (s *Server) patchListenerWithInferencePoolFilters(listener *listenerv3.Listener) {
 	filterChains := listener.GetFilterChains()
-	defaultFC := listener.DefaultFilterChain
-	if defaultFC != nil {
+	if defaultFC := listener.DefaultFilterChain; defaultFC != nil {
 		filterChains = append(filterChains, defaultFC)
 	}
-	// Go over all of the chains, and add the endpoint picker external processor filters.
+	staticSpecs := []struct {
+		name              string
+		allowModeOverride bool
+	}{
+		{name: inferencePoolExtProcFilterName, allowModeOverride: false},
+		{name: inferencePoolExtProcModeOverrideFilterName, allowModeOverride: true},
+	}
 	for _, currChain := range filterChains {
 		httpConManager, hcmIndex, err := findHCM(currChain)
 		if err != nil {
-			s.log.Error(err, "failed to find an HCM in the current chain")
 			continue
 		}
 		var poolFilters []*httpconnectionmanagerv3.HttpFilter
-		// poolFilters is spliced into httpConManager.HttpFilters only after this loop, so the
-		// search below cannot see what the loop already added. Track those names separately.
-		added := make(map[string]struct{})
-		for _, pool := range inferencePools {
-			filterName := httpFilterNameForInferencePool(pool)
-			if _, ok := added[filterName]; ok {
+		for _, spec := range staticSpecs {
+			if hasHTTPFilter(httpConManager.HttpFilters, spec.name) {
 				continue
 			}
-			_, baIndex, searchErr := searchInferencePoolInFilterChain(pool, httpConManager.HttpFilters)
-			if searchErr != nil {
-				s.log.Error(searchErr, "failed to find an inference pool ext proc filter")
+			f, buildErr := buildStaticInferencePoolHTTPFilter(spec.name, spec.allowModeOverride)
+			if buildErr != nil {
+				s.log.Error(buildErr, "failed to build static inference pool ext proc filter", "filter", spec.name)
 				continue
 			}
-			if baIndex == -1 {
-				s.log.Info("adding inference pool ext proc filter", "pool", pool.Name)
-				var eppExtProc *httpconnectionmanagerv3.HttpFilter
-				eppExtProc, err = buildInferencePoolHTTPFilter(pool)
-				if err != nil {
-					s.log.Error(err, "failed to build inference pool ext proc filter", "pool", pool.Name)
-					continue
-				}
-				added[filterName] = struct{}{}
-				poolFilters = append(poolFilters, eppExtProc)
-			}
+			poolFilters = append(poolFilters, f)
 		}
-		if len(poolFilters) != 0 {
-			length := len(httpConManager.HttpFilters)
-			router := httpConManager.HttpFilters[length-1]
-			httpConManager.HttpFilters = httpConManager.HttpFilters[:length-1]
+		if len(poolFilters) == 0 {
+			continue
+		}
+		if len(httpConManager.HttpFilters) > 0 {
+			last := httpConManager.HttpFilters[len(httpConManager.HttpFilters)-1]
+			httpConManager.HttpFilters = append(httpConManager.HttpFilters[:len(httpConManager.HttpFilters)-1], poolFilters...)
+			httpConManager.HttpFilters = append(httpConManager.HttpFilters, last)
+		} else {
 			httpConManager.HttpFilters = append(httpConManager.HttpFilters, poolFilters...)
-			httpConManager.HttpFilters = append(httpConManager.HttpFilters, router)
 		}
 
-		// Write the updated HCM back to the filter chain.
 		hcmAny, err := toAny(httpConManager)
 		if err != nil {
 			s.log.Error(err, "failed to marshal updated HCM to Any")
@@ -927,8 +935,8 @@ var disabledExtProcPerRouteValue = func() []byte {
 	return b
 }()
 
-// disabledExtProcPerRoute returns a new Any holding the ExtProcPerRoute that disables an ext_proc
-// filter. Each call returns its own Any, so no proto is shared across translations.
+// disabledExtProcPerRoute returns a new Any holding ExtProcPerRoute{Disabled: true}. Each call
+// returns its own Any, so no proto is shared across translations.
 func disabledExtProcPerRoute() *anypb.Any {
 	return &anypb.Any{
 		TypeUrl: "type.googleapis.com/" + string((&extprocv3.ExtProcPerRoute{}).ProtoReflect().Descriptor().FullName()),
@@ -936,32 +944,88 @@ func disabledExtProcPerRoute() *anypb.Any {
 	}
 }
 
-// patchVirtualHostWithInferencePool adds the necessary per-route configuration to disable.
-func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, inferencePools []*gwaiev1.InferencePool) {
-	inferenceMatrix := make(map[string]*gwaiev1.InferencePool)
-	for _, pool := range inferencePools {
-		inferenceMatrix[httpFilterNameForInferencePool(pool)] = pool
+// ensureAIGatewayInferencePoolFiltersDisabled attaches ExtProcPerRoute{Disabled: true} for each
+// static InferencePool filter other than skipFilterName. Envoy builds a stream's HTTP filter chain
+// from the initial route match, and any per-route entry other than FilterConfig.disabled keeps a
+// disabled-by-default filter in that chain. For AIGatewayRoute-generated routes, where the AI
+// Gateway ext_proc may clear the route cache and re-route to an InferencePool route after reading
+// the request body, this keeps the static InferencePool filters in the stream's chain while
+// disabling them whenever the final route is not an InferencePool.
+func ensureAIGatewayInferencePoolFiltersDisabled(route *routev3.Route, skipFilterName string) {
+	if route.TypedPerFilterConfig == nil {
+		route.TypedPerFilterConfig = make(map[string]*anypb.Any, 2)
 	}
-	for _, route := range vh.Routes {
-		var overrideAny *anypb.Any
-		routePools := getInferencePoolsByMetadata(route.Metadata)
-		routePoolKeys := make(map[string]struct{}, len(routePools))
-		for _, pool := range routePools {
-			routePoolKeys[httpFilterNameForInferencePool(pool)] = struct{}{}
+	for _, name := range [...]string{inferencePoolExtProcFilterName, inferencePoolExtProcModeOverrideFilterName} {
+		if name == skipFilterName {
+			continue
 		}
-		for key, pool := range inferenceMatrix {
-			if _, ok := routePoolKeys[key]; ok {
-				// This route is one of the pools using this filter: leave it enabled.
-				continue
+		route.TypedPerFilterConfig[name] = disabledExtProcPerRoute()
+	}
+}
+
+// patchVirtualHostWithInferencePool sets ExtProcPerRoute overrides on single-pool InferencePool
+// routes to enable the static listener ext_proc filter with each pool's gRPC service and body mode.
+// Weighted routes are configured per ClusterWeight by setInferencePoolClusterWeightFilters.
+// It also preserves ExtProcPerRoute{Disabled: true} entries under the legacy per-pool filter names
+// for every pool in legacyPools that the route does not target, so connections draining on a
+// pre-upgrade listener filter chain do not invoke legacy filters on unrelated routes.
+func (s *Server) patchVirtualHostWithInferencePool(vh *routev3.VirtualHost, legacyPools []*gwaiev1.InferencePool) {
+	legacyNames := make([]string, 0, len(legacyPools))
+	seenLegacy := make(map[string]struct{}, len(legacyPools))
+	for _, pool := range legacyPools {
+		name := legacyHTTPFilterNameForInferencePool(pool)
+		if _, ok := seenLegacy[name]; ok {
+			continue
+		}
+		seenLegacy[name] = struct{}{}
+		legacyNames = append(legacyNames, name)
+	}
+
+	for _, route := range vh.Routes {
+		aiGatewayRoute := s.isRouteGeneratedByAIGateway(route)
+		routePools := getInferencePoolsByMetadata(route.Metadata)
+
+		if len(legacyNames) > 0 {
+			ownLegacy := make(map[string]struct{}, len(routePools))
+			for _, pool := range routePools {
+				ownLegacy[legacyHTTPFilterNameForInferencePool(pool)] = struct{}{}
 			}
-			s.log.Info("disabling inference pool filter", "route", route.Name, "filter", key, "pool", pool.Name)
-			if route.TypedPerFilterConfig == nil {
-				route.TypedPerFilterConfig = make(map[string]*anypb.Any)
+			for _, legacyName := range legacyNames {
+				if _, ok := ownLegacy[legacyName]; ok {
+					continue
+				}
+				if route.TypedPerFilterConfig == nil {
+					route.TypedPerFilterConfig = make(map[string]*anypb.Any, len(legacyNames)+2)
+				}
+				route.TypedPerFilterConfig[legacyName] = disabledExtProcPerRoute()
 			}
-			if overrideAny == nil {
-				overrideAny = disabledExtProcPerRoute()
+		}
+
+		if route.GetRoute().GetWeightedClusters() != nil {
+			if aiGatewayRoute {
+				ensureAIGatewayInferencePoolFiltersDisabled(route, "")
 			}
-			route.TypedPerFilterConfig[key] = overrideAny
+			continue
+		}
+		if len(routePools) == 0 {
+			if aiGatewayRoute {
+				ensureAIGatewayInferencePoolFiltersDisabled(route, "")
+			}
+			continue
+		}
+		pool := routePools[0]
+		overrideAny, err := buildExtProcPerRouteForInferencePool(pool)
+		if err != nil {
+			s.log.Error(err, "failed to build ExtProcPerRoute for inference pool", "route", route.Name, "pool", pool.Name)
+			continue
+		}
+		filterName := httpFilterNameForInferencePool(pool)
+		if route.TypedPerFilterConfig == nil {
+			route.TypedPerFilterConfig = make(map[string]*anypb.Any, 2)
+		}
+		route.TypedPerFilterConfig[filterName] = overrideAny
+		if aiGatewayRoute {
+			ensureAIGatewayInferencePoolFiltersDisabled(route, filterName)
 		}
 	}
 }
