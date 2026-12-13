@@ -59,3 +59,4 @@ The paths are the default ones; see [Supported API Endpoints](../supported-endpo
 
 - [Chat Completions Translation](./chat-completions.md): OpenAI Chat Completions requests to Claude (Vertex AI, Bedrock InvokeModel), Amazon Bedrock Converse and Gemini backends.
 - [Anthropic Messages Translation](./messages.md): Anthropic Messages requests to Claude (Anthropic API, Vertex AI, Bedrock InvokeModel), OpenAI-compatible and Amazon Bedrock Converse backends.
+- [Responses API Translation](./responses.md): OpenAI Responses requests on backends with a native Responses API and through the Responses-to-Chat Completions bridge.
