@@ -44,6 +44,7 @@ type openAIToAWSBedrockTranslatorV1ChatCompletion struct {
 	responseID        string
 	toolIndex         int64
 	activeToolStream  bool
+	streamUsage       streamUsage[metrics.TokenUsage]
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -112,6 +113,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 		pathTemplate = "/model/%s/converse"
 	}
 
+	o.streamUsage = streamUsage[metrics.TokenUsage]{}
 	o.requestModel = openAIReq.Model
 	if o.modelNameOverride != "" {
 		// Use modelName override if set.
@@ -381,8 +383,8 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 		for i := range o.events {
 			event := &o.events[i]
 			if usage := event.Usage; usage != nil {
-				tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
-					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
+				o.streamUsage.Observe(metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
+					usage.CacheReadInputTokens, usage.CacheWriteInputTokens), mergeTokenUsage)
 			}
 			oaiEvent, ok := o.convertEvent(event)
 			if !ok {
@@ -397,6 +399,9 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 			}
 		}
 
+		if usage, ok := o.streamUsage.Usage(); ok {
+			tokenUsage = usage
+		}
 		if endOfStream {
 			newBody = append(newBody, sseDoneFullLine...)
 		}

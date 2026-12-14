@@ -56,7 +56,8 @@ type openAIToOpenAITranslatorV1Responses struct {
 	// don't return model in responses, ensuring metrics/tracing always have a model.
 	requestModel internalapi.RequestModel
 	// buffered stores incomplete SSE bytes across ResponseBody calls.
-	buffered []byte
+	buffered    []byte
+	streamUsage streamUsage[metrics.TokenUsage]
 }
 
 // RequestBody implements [OpenAIResponsesTranslator.RequestBody].
@@ -76,6 +77,7 @@ func (o *openAIToOpenAITranslatorV1Responses) RequestBody(original []byte, req *
 
 	// Track if this is a streaming request.
 	o.stream = req.Stream
+	o.streamUsage = streamUsage[metrics.TokenUsage]{}
 
 	// Always set the path header to the responses endpoint so that the request is routed correctly.
 	newHeaders = []internalapi.Header{{pathHeaderName, o.path}}
@@ -118,7 +120,11 @@ func (o *openAIToOpenAITranslatorV1Responses) handleStreamingResponse(body io.Re
 		return nil, nil, tokenUsage, "", fmt.Errorf("failed to read body: %w", err)
 	}
 	o.buffered = append(o.buffered, chunks...)
-	tokenUsage = o.extractUsageFromBufferEvent(span)
+	observed := o.extractUsageFromBufferEvent(span)
+	if !observed.IsZero() {
+		o.streamUsage.Observe(observed, mergeTokenUsage)
+	}
+	tokenUsage, _ = o.streamUsage.Usage()
 	// Use stored streaming response model, fallback to request model for non-compliant backends
 	responseModel = cmp.Or(o.streamingResponseModel, o.requestModel)
 	return

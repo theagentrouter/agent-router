@@ -5,10 +5,17 @@
 
 package translator
 
+import "github.com/envoyproxy/ai-gateway/internal/metrics"
+
 type streamUsage[T any] struct {
 	usage  T
 	seen   bool
 	frames []func(T) []byte
+}
+
+func mergeTokenUsage(current, next metrics.TokenUsage) metrics.TokenUsage {
+	current.Override(next)
+	return current
 }
 
 func (s *streamUsage[T]) Observe(next T, merge func(T, T) T) {

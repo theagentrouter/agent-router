@@ -267,7 +267,6 @@ func match(got, want usage) []string {
 	return bad
 }
 
-
 func runStreamCases(t *testing.T, cases []streamCase) {
 	for i := range cases {
 		c := &cases[i]
@@ -321,6 +320,41 @@ func sse(lines ...string) [][]byte {
 	}
 	return out
 }
+func wrapAnthropicEvents(events [][]byte) [][]byte {
+	out := make([][]byte, 0, len(events))
+	for _, event := range events {
+		var eventType string
+		for _, line := range bytes.Split(event, []byte("\n")) {
+			if after, ok := bytes.CutPrefix(line, []byte("event: ")); ok {
+				eventType = string(after)
+				break
+			}
+		}
+		data := sseData(event)
+		if len(data) == 0 {
+			continue
+		}
+		payload, err := json.Marshal(map[string][]byte{"bytes": []byte(data[0])})
+		if err != nil {
+			panic(err)
+		}
+		var buf bytes.Buffer
+		err = eventstream.NewEncoder().Encode(&buf, eventstream.Message{
+			Headers: eventstream.Headers{
+				{Name: ":event-type", Value: eventstream.StringValue("chunk")},
+				{Name: ":content-type", Value: eventstream.StringValue("application/json")},
+				{Name: ":message-type", Value: eventstream.StringValue("event")},
+				{Name: "event", Value: eventstream.StringValue(eventType)},
+			},
+			Payload: payload,
+		})
+		if err != nil {
+			panic(err)
+		}
+		out = append(out, buf.Bytes())
+	}
+	return out
+}
 
 func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
 
@@ -364,6 +398,8 @@ const (
 	chatStreamReq = `{"model":"claude-opus-4-6","stream":true,"stream_options":{"include_usage":true},"messages":[{"role":"user","content":"hi"}]}`
 )
 
+var awsAnthropicEvents = wrapAnthropicEvents(anthropicEvents)
+
 func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 	msg := endpointspec.MessagesEndpointSpec{}
 	chat := endpointspec.ChatCompletionsEndpointSpec{}
@@ -377,13 +413,16 @@ func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 	intWant := usage{1212, 34, 1000, 200, X, X, X}
 	runStreamCases(t, []streamCase{
 		{"messages->AWSBedrock (Converse)", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, msgStreamReq, ebHdr), bedrockEvents, anthropicClientUsage, anthWant, intWant},
+		{"messages->AWSAnthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}, msgStreamReq, ebHdr), awsAnthropicEvents, anthropicClientUsage, anthWant, intWant},
 		{"messages->OpenAI", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, msgStreamReq, sseHdr), openAIChatEvents, anthropicClientUsage, usage{1212, 34, 1000, X, X, X, X}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"messages->GCPAnthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"}, msgStreamReq, sseHdr), anthropicEvents, anthropicClientUsage, anthWant, intWant},
 		{"messages->Anthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAnthropic}, msgStreamReq, sseHdr), anthropicEvents, anthropicClientUsage, anthWant, intWant},
 		{"chat->AWSBedrock (Converse)", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, chatStreamReq, ebHdr), bedrockEvents, openAIChatClientUsage, usage{1212, 34, 1000, 200, X, X, X}, intWant},
+		{"chat->AWSAnthropic", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}, chatStreamReq, ebHdr), awsAnthropicEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, X}, intWant},
 		{"chat->GCPAnthropic", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"}, chatStreamReq, sseHdr), anthropicEvents, openAIChatClientUsage, usage{1212, 34, 1000, 200, X, X, X}, intWant},
 		{"chat->GCPVertexAI (Gemini)", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, gem, sseHdr), geminiEvents, openAIChatClientUsage, usage{1212, 54, 1000, X, X, X, 20}, usage{1212, 54, 1000, X, X, X, 20}},
 		{"chat->OpenAI", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, chatStreamReq, sseHdr), openAIChatEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
+		{"chat->AWSOpenAI", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSOpenAI}, chatStreamReq, sseHdr), openAIChatEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"chat->AzureOpenAI", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"}, chatStreamReq, sseHdr), openAIChatEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"responses->OpenAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, `{"model":"gpt-5","stream":true,"input":"hi"}`, sseHdr), responsesEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"responses->AzureOpenAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"}, `{"model":"gpt-5","stream":true,"input":"hi"}`, sseHdr), responsesEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
