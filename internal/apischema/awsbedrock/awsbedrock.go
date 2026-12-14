@@ -434,7 +434,15 @@ type TokenUsage struct {
 	OutputTokens          int64  `json:"outputTokens"`
 	TotalTokens           int64  `json:"totalTokens"`
 	CacheReadInputTokens  *int64 `json:"cacheReadInputTokens,omitempty"`
-	CacheWriteInputTokens *int64 `json:"cacheWriteInputTokens,omitempty"`
+	CacheWriteInputTokens *int64        `json:"cacheWriteInputTokens,omitempty"`
+	CacheDetails          []CacheDetail `json:"cacheDetails,omitempty"`
+}
+
+// CacheDetail reports cache-write token counts by TTL.
+// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CacheDetail.html
+type CacheDetail struct {
+	InputTokens int64  `json:"inputTokens"`
+	TTL         string `json:"ttl"`
 }
 
 // ConverseStreamEventType represents a distinct event type received from the Bedrock ConverseStream API.
@@ -610,7 +618,8 @@ type ToolSpecification struct {
 // See https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.
 type CachePointBlock struct {
 	// The type of cache point. Currently only "default" is supported.
-	Type string `json:"type"`
+	Type string  `json:"type"`
+	TTL  *string `json:"ttl,omitempty"`
 }
 
 // TitanEmbeddingRequest is the request body for the Amazon Titan Embed Text models

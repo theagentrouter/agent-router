@@ -27,6 +27,10 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	req := &anthropicschema.MessagesRequest{
 		Model:     "anthropic.claude-3-sonnet-20240229-v1:0",
 		MaxTokens: 1024,
+		TopK:      ptr.To(4),
+		CacheControl: &anthropicschema.CacheControl{
+			Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"},
+		},
 		Messages: []anthropicschema.MessageParam{
 			{
 				Role:    anthropicschema.MessageRoleUser,
@@ -59,6 +63,8 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	assert.Equal(t, "Hello", *bedrockReq.Messages[0].Content[0].Text)
 	require.NotNil(t, bedrockReq.InferenceConfig)
 	assert.Equal(t, int64(1024), *bedrockReq.InferenceConfig.MaxTokens)
+	assert.Equal(t, float64(4), bedrockReq.AdditionalModelRequestFields["top_k"])
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["cache_control"])))
 }
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelNameOverride(t *testing.T) {
@@ -297,9 +303,15 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 		},
 		StopReason: &stopReason,
 		Usage: &awsbedrock.TokenUsage{
-			InputTokens:  10,
-			OutputTokens: 20,
-			TotalTokens:  30,
+			InputTokens:           10,
+			OutputTokens:          20,
+			TotalTokens:           30,
+			CacheReadInputTokens:  ptr.To[int64](11),
+			CacheWriteInputTokens: ptr.To[int64](13),
+			CacheDetails: []awsbedrock.CacheDetail{
+				{TTL: "5m", InputTokens: 8},
+				{TTL: "1h", InputTokens: 5},
+			},
 		},
 	}
 	respBody, _ := json.Marshal(bedrockResp)
@@ -313,7 +325,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 	// Verify token usage.
 	inputTokens, ok := tokenUsage.InputTokens()
 	require.True(t, ok)
-	assert.Equal(t, uint32(10), inputTokens)
+	assert.Equal(t, uint32(34), inputTokens)
 	outputTokens, ok := tokenUsage.OutputTokens()
 	require.True(t, ok)
 	assert.Equal(t, uint32(20), outputTokens)
@@ -333,6 +345,42 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 	require.NotNil(t, anthropicResp.Usage)
 	assert.Equal(t, float64(10), anthropicResp.Usage.InputTokens)
 	assert.Equal(t, float64(20), anthropicResp.Usage.OutputTokens)
+	require.NotNil(t, anthropicResp.Usage.CacheCreation)
+	assert.Equal(t, float64(8), anthropicResp.Usage.CacheCreation.Ephemeral5mInputTokens)
+	assert.Equal(t, float64(5), anthropicResp.Usage.CacheCreation.Ephemeral1hInputTokens)
+	usageJSON, err := json.Marshal(anthropicResp.Usage)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":11,"cache_creation_input_tokens":13,"cache_creation":{"ephemeral_5m_input_tokens":8,"ephemeral_1h_input_tokens":5}}`, string(usageJSON))
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	require.NoError(t, err)
+	return encoded
+}
+
+func feedStreamChunks(chunks [][]byte, consume func([]byte, bool)) {
+	for i, chunk := range chunks {
+		consume(chunk, i == len(chunks)-1)
+	}
+}
+
+func TestCachePointTTLMapping(t *testing.T) {
+	ttl := "1h"
+	point := anthropicCachePoint(&anthropicschema.CacheControl{
+		Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral", TTL: &ttl},
+	})
+	require.NotNil(t, point)
+	require.NotNil(t, point.TTL)
+	require.Equal(t, "1h", *point.TTL)
+
+	fiveMinutes := "5m"
+	point = anthropicCachePoint(&anthropicschema.CacheControl{
+		Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral", TTL: &fiveMinutes},
+	})
+	require.NotNil(t, point)
+	require.Nil(t, point.TTL)
 }
 
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
@@ -389,29 +437,43 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
 			eventType: "metadata",
 			payload: map[string]any{
 				"usage": map[string]any{
-					"inputTokens":  5,
-					"outputTokens": 3,
-					"totalTokens":  8,
+					"inputTokens":           5,
+					"outputTokens":          3,
+					"totalTokens":           8,
+					"cacheReadInputTokens":  11,
+					"cacheWriteInputTokens": 13,
+					"cacheDetails": []any{
+						map[string]any{"ttl": "5m", "inputTokens": 8},
+						map[string]any{"ttl": "1h", "inputTokens": 5},
+					},
 				},
 			},
 		},
 	}
 
-	var eventStreamData bytes.Buffer
+	var eventChunks [][]byte
 	for _, ev := range events {
+		var eventStreamData bytes.Buffer
 		payload, err := json.Marshal(ev.payload)
 		require.NoError(t, err)
 		writeEventStreamMessage(t, &eventStreamData, ev.eventType, payload)
+		eventChunks = append(eventChunks, eventStreamData.Bytes())
 	}
 
-	_, body, tokenUsage, responseModel, err := translator.ResponseBody(nil, &eventStreamData, true, nil)
-	require.NoError(t, err)
-	assert.Equal(t, "test-model", responseModel)
+	var body []byte
+	var tokenUsage metrics.TokenUsage
+	feedStreamChunks(eventChunks, func(chunk []byte, endOfStream bool) {
+		_, responseBody, usage, responseModel, err := translator.ResponseBody(nil, bytes.NewReader(chunk), endOfStream, nil)
+		require.NoError(t, err)
+		body = append(body, responseBody...)
+		tokenUsage = usage
+		assert.Equal(t, "test-model", responseModel)
+	})
 
 	// Verify token usage from metadata event.
 	inputTokens, ok := tokenUsage.InputTokens()
 	require.True(t, ok)
-	assert.Equal(t, uint32(5), inputTokens)
+	assert.Equal(t, uint32(29), inputTokens)
 	outputTokens, ok := tokenUsage.OutputTokens()
 	require.True(t, ok)
 	assert.Equal(t, uint32(3), outputTokens)
@@ -428,6 +490,10 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
 	// Verify usage values are populated from metadata (not hardcoded 0).
 	assert.Contains(t, bodyStr, `"input_tokens":5`)
 	assert.Contains(t, bodyStr, `"output_tokens":3`)
+	assert.Contains(t, bodyStr, `"cache_read_input_tokens":11`)
+	assert.Contains(t, bodyStr, `"cache_creation_input_tokens":13`)
+	assert.Contains(t, bodyStr, `"ephemeral_5m_input_tokens":8`)
+	assert.Contains(t, bodyStr, `"ephemeral_1h_input_tokens":5`)
 	// Verify content_block_start has text type (resolved from delta).
 	assert.Contains(t, bodyStr, `"content_block_start"`)
 	assert.Contains(t, bodyStr, `"type":"text"`)

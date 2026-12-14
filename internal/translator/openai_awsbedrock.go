@@ -94,6 +94,7 @@ func getCachePoint(fields *openai.AnthropicContentFields) *awsbedrock.CachePoint
 	if isCacheEnabled(fields) {
 		return &awsbedrock.CachePointBlock{
 			Type: "default",
+			TTL:  bedrockCacheTTL(string(fields.CacheControl.TTL)),
 		}
 	}
 	return nil

@@ -43,8 +43,7 @@ type anthropicToAWSBedrockTranslator struct {
 	// defer emitting content_block_start until the first delta tells us the actual type.
 	pendingBlockStart    bool
 	pendingBlockStartIdx int
-	// streamingUsage tracks the latest usage from metadata events for emission in SSE.
-	streamingUsage *awsbedrock.TokenUsage
+	streamUsage          streamUsage[awsbedrock.TokenUsage]
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -112,6 +111,13 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 	}
 
 	// Convert inference configuration.
+	if body.CacheControl != nil && body.CacheControl.Ephemeral != nil {
+		if bedrockReq.AdditionalModelRequestFields == nil {
+			bedrockReq.AdditionalModelRequestFields = make(map[string]interface{})
+		}
+		bedrockReq.AdditionalModelRequestFields["cache_control"] = body.CacheControl.Ephemeral
+	}
+
 	bedrockReq.InferenceConfig = &awsbedrock.InferenceConfiguration{}
 	maxTokens := int64(body.MaxTokens)
 	bedrockReq.InferenceConfig.MaxTokens = &maxTokens
@@ -246,14 +252,15 @@ func isOnlyToolResult(msg *anthropicschema.MessageParam) bool {
 	return true
 }
 
-// anthropicCachePoint returns a Bedrock cache point block when the Anthropic cache_control field
-// asks for one, otherwise nil. Bedrock only has a single ephemeral cache point type, so the
-// ephemeral TTL is not representable and is dropped.
 func anthropicCachePoint(cacheControl *anthropicschema.CacheControl) *awsbedrock.CachePointBlock {
 	if cacheControl == nil || cacheControl.Ephemeral == nil {
 		return nil
 	}
-	return &awsbedrock.CachePointBlock{Type: "default"}
+	ttl := ""
+	if cacheControl.Ephemeral.TTL != nil {
+		ttl = *cacheControl.Ephemeral.TTL
+	}
+	return &awsbedrock.CachePointBlock{Type: "default", TTL: bedrockCacheTTL(ttl)}
 }
 
 // appendCachePoint appends a standalone cache point content block when cacheControl asks for one.
@@ -498,7 +505,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseHeaders(headers map[string]str
 }
 
 // ResponseBody implements [AnthropicMessagesTranslator.ResponseBody].
-func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.MessageSpan) (
+func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, endOfStream bool, span tracingapi.MessageSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	responseModel = a.requestModel
@@ -512,13 +519,6 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 		a.bufferedBody = append(a.bufferedBody, buf...)
 		a.extractAmazonEventStreamEvents()
 
-		// Pre-scan for metadata usage so it's available when emitting message_delta.
-		for i := range a.events {
-			if a.events[i].EventType == awsbedrock.ConverseStreamEventTypeMetadata.String() && a.events[i].Usage != nil {
-				a.streamingUsage = a.events[i].Usage
-			}
-		}
-
 		for i := range a.events {
 			event := &a.events[i]
 			if usage := event.Usage; usage != nil {
@@ -526,6 +526,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
+		}
+		for _, frame := range a.streamUsage.Flush(endOfStream) {
+			newBody = append(newBody, frame...)
 		}
 		return
 	}
@@ -610,6 +613,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 		if bedrockResp.Usage.CacheWriteInputTokens != nil {
 			anthropicResp.Usage.CacheCreationInputTokens = float64(*bedrockResp.Usage.CacheWriteInputTokens)
 		}
+		anthropicResp.Usage.CacheCreation = cacheCreationFromBedrock(bedrockResp.Usage.CacheDetails)
 	}
 
 	if span != nil {
@@ -657,8 +661,8 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		}
 		a.role = *event.Role
 		inputTokens := 0
-		if a.streamingUsage != nil {
-			inputTokens = int(a.streamingUsage.InputTokens)
+		if usage, ok := a.streamUsage.Usage(); ok {
+			inputTokens = int(usage.InputTokens)
 		}
 		msgStart := map[string]any{
 			"type": "message_start",
@@ -760,35 +764,87 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		a.writeSSEEvent("content_block_stop", cbStop, out)
 
 	case awsbedrock.ConverseStreamEventTypeMessageStop.String():
-		if event.StopReason == nil {
-			return
+		if event.StopReason != nil {
+			stopReason := a.bedrockStopReasonToAnthropicStopReason(*event.StopReason)
+			a.streamUsage.Defer(func(usage awsbedrock.TokenUsage) []byte {
+				return a.messageEndFrame(string(stopReason), usage)
+			})
 		}
-		stopReason := a.bedrockStopReasonToAnthropicStopReason(*event.StopReason)
-		outputTokens := 0
-		if a.streamingUsage != nil {
-			outputTokens = int(a.streamingUsage.OutputTokens)
-		}
-		msgDelta := map[string]any{
-			"type": "message_delta",
-			"delta": map[string]any{
-				"stop_reason":   string(stopReason),
-				"stop_sequence": nil,
-			},
-			"usage": map[string]any{
-				"output_tokens": outputTokens,
-			},
-		}
-		a.writeSSEEvent("message_delta", msgDelta, out)
-		msgStop := map[string]any{
-			"type": "message_stop",
-		}
-		a.writeSSEEvent("message_stop", msgStop, out)
 
 	case awsbedrock.ConverseStreamEventTypeMetadata.String():
 		if event.Usage != nil {
-			a.streamingUsage = event.Usage
+			a.streamUsage.Observe(*event.Usage, mergeBedrockUsage)
+		}
+		for _, frame := range a.streamUsage.Flush(false) {
+			*out = append(*out, frame...)
 		}
 	}
+}
+
+func mergeBedrockUsage(previous, next awsbedrock.TokenUsage) awsbedrock.TokenUsage {
+	if next.InputTokens != 0 {
+		previous.InputTokens = next.InputTokens
+	}
+	if next.OutputTokens != 0 {
+		previous.OutputTokens = next.OutputTokens
+	}
+	if next.TotalTokens != 0 {
+		previous.TotalTokens = next.TotalTokens
+	}
+	if next.CacheReadInputTokens != nil {
+		previous.CacheReadInputTokens = next.CacheReadInputTokens
+	}
+	if next.CacheWriteInputTokens != nil {
+		previous.CacheWriteInputTokens = next.CacheWriteInputTokens
+	}
+	if len(next.CacheDetails) != 0 {
+		previous.CacheDetails = next.CacheDetails
+	}
+	return previous
+}
+
+func cacheCreationFromBedrock(details []awsbedrock.CacheDetail) *anthropicschema.CacheCreation {
+	if len(details) == 0 {
+		return nil
+	}
+	cacheCreation := &anthropicschema.CacheCreation{}
+	for _, detail := range details {
+		switch detail.TTL {
+		case "5m":
+			cacheCreation.Ephemeral5mInputTokens += float64(detail.InputTokens)
+		case "1h":
+			cacheCreation.Ephemeral1hInputTokens += float64(detail.InputTokens)
+		}
+	}
+	return cacheCreation
+}
+
+func (a *anthropicToAWSBedrockTranslator) messageEndFrame(stopReason string, u awsbedrock.TokenUsage) []byte {
+	usage := map[string]any{
+		"input_tokens":  u.InputTokens,
+		"output_tokens": u.OutputTokens,
+	}
+	if u.CacheReadInputTokens != nil {
+		usage["cache_read_input_tokens"] = *u.CacheReadInputTokens
+	}
+	if u.CacheWriteInputTokens != nil {
+		usage["cache_creation_input_tokens"] = *u.CacheWriteInputTokens
+	}
+	if cacheCreation := cacheCreationFromBedrock(u.CacheDetails); cacheCreation != nil {
+		usage["cache_creation"] = cacheCreation
+	}
+	msgDelta := map[string]any{
+		"type": "message_delta",
+		"delta": map[string]any{
+			"stop_reason":   stopReason,
+			"stop_sequence": nil,
+		},
+		"usage": usage,
+	}
+	var frame []byte
+	a.writeSSEEvent("message_delta", msgDelta, &frame)
+	a.writeSSEEvent("message_stop", map[string]any{"type": "message_stop"}, &frame)
+	return frame
 }
 
 // flushPendingBlockStart emits a deferred content_block_start with the resolved block type.
