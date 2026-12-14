@@ -2543,3 +2543,146 @@ func assertLineEndingTestTokens(t *testing.T, tokenUsage metrics.TokenUsage) {
 	require.True(t, outputSet)
 	require.Equal(t, uint32(16), outputTokens)
 }
+
+func TestMessageToChatCompletion_Thinking(t *testing.T) {
+	type wireMessage struct {
+		Content          *string                `json:"content"`
+		ReasoningContent json.RawMessage        `json:"reasoning_content"`
+		ThinkingBlocks   []openai.ThinkingBlock `json:"thinking_blocks"`
+	}
+
+	tests := []struct {
+		name          string
+		content       string
+		wantReasoning string
+		wantBlocks    []openai.ThinkingBlock
+	}{
+		{
+			name:          "display summarized",
+			content:       `{"type":"thinking","thinking":"THINK","signature":"SIG"},{"type":"tool_use","id":"t1","name":"f","input":{}}`,
+			wantReasoning: `"THINK"`,
+			wantBlocks:    []openai.ThinkingBlock{{Type: "thinking", Thinking: "THINK", Signature: "SIG"}},
+		},
+		{
+			name:       "display omitted",
+			content:    `{"type":"thinking","thinking":"","signature":"SIG"},{"type":"tool_use","id":"t1","name":"f","input":{}}`,
+			wantBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "SIG"}},
+		},
+		{
+			name:          "thinking and redacted_thinking",
+			content:       `{"type":"thinking","thinking":"THINK","signature":"SIG"},{"type":"redacted_thinking","data":"DATA"},{"type":"text","text":"ANSWER"}`,
+			wantReasoning: `"THINK"`,
+			wantBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "THINK", Signature: "SIG"},
+				{Type: "redacted_thinking", Data: "DATA"},
+			},
+		},
+		{
+			name:          "multiple thinking blocks concatenate reasoning_content",
+			content:       `{"type":"thinking","thinking":"PART1 ","signature":"SIG1"},{"type":"thinking","thinking":"PART2","signature":"SIG2"},{"type":"text","text":"ANSWER"}`,
+			wantReasoning: `"PART1 PART2"`,
+			wantBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "PART1 ", Signature: "SIG1"},
+				{Type: "thinking", Thinking: "PART2", Signature: "SIG2"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg anthropic.Message
+			require.NoError(t, json.Unmarshal([]byte(`{"id":"m","type":"message","role":"assistant","model":"x","content":[`+tc.content+`],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":5}}`), &msg))
+
+			resp, _, err := messageToChatCompletion(&msg, "x")
+			require.NoError(t, err)
+			out, err := json.Marshal(resp.Choices[0].Message)
+			require.NoError(t, err)
+
+			var got wireMessage
+			require.NoError(t, json.Unmarshal(out, &got))
+			require.Equal(t, tc.wantReasoning, string(got.ReasoningContent))
+			require.Equal(t, tc.wantBlocks, got.ThinkingBlocks)
+		})
+	}
+}
+
+func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.T) {
+	tests := []struct {
+		name       string
+		reqJSON    string
+		wantBlocks []string
+	}{
+		{
+			name: "thinking_blocks forwarded ahead of tool_use",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"","reasoning_content":"THINK",
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+				{"role":"tool","tool_call_id":"t1","content":"ok"}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "tool_use"},
+		},
+		{
+			name: "streamed signature-only thinking_block pairs with reasoning_content",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"ANSWER","reasoning_content":"STREAMED",
+				 "thinking_blocks":[{"type":"thinking","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:STREAMED:SIG", "text:ANSWER"},
+		},
+		{
+			name: "display omitted empty thinking with signature preserved",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":null,
+				 "thinking_blocks":[{"type":"thinking","thinking":"","signature":"SIG"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+			wantBlocks: []string{"thinking::SIG", "tool_use"},
+		},
+		{
+			name: "thinking and redacted_thinking both forwarded in order",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"","reasoning_content":"STREAMED",
+				 "thinking_blocks":[{"type":"thinking","signature":"SIG"},{"type":"redacted_thinking","data":"OPAQUE"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+			wantBlocks: []string{"thinking:STREAMED:SIG", "redacted_thinking:OPAQUE", "tool_use"},
+		},
+		{
+			name: "unsigned thinking block is skipped",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"ANSWER",
+				 "thinking_blocks":[{"type":"thinking","thinking":"NO_SIG"}]}]}`,
+			wantBlocks: []string{"text:ANSWER"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.reqJSON), &req))
+
+			params, err := buildAnthropicParams(&req, filterapi.APISchemaGCPAnthropic, "")
+			require.NoError(t, err)
+			require.Len(t, params.Messages, len(req.Messages))
+
+			var got []string
+			for _, b := range params.Messages[1].Content {
+				switch {
+				case b.OfThinking != nil:
+					got = append(got, "thinking:"+b.OfThinking.Thinking+":"+b.OfThinking.Signature)
+				case b.OfRedactedThinking != nil:
+					got = append(got, "redacted_thinking:"+b.OfRedactedThinking.Data)
+				case b.OfText != nil:
+					got = append(got, "text:"+b.OfText.Text)
+				case b.OfToolUse != nil:
+					got = append(got, "tool_use")
+				default:
+					got = append(got, "other")
+				}
+			}
+			require.Equal(t, tc.wantBlocks, got)
+		})
+	}
+}

@@ -19,9 +19,9 @@ import (
 	anthropicParam "github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	openAIconstant "github.com/openai/openai-go/shared/constant"
+	"github.com/tidwall/gjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
-	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -434,20 +434,65 @@ func processAssistantContent(contentBlocks []anthropic.ContentBlockParamUnion, c
 	return contentBlocks, nil
 }
 
+// appendAssistantThinkingBlocks translates OpenAI thinking_blocks into Anthropic
+// thinking and redacted_thinking content blocks. When a streamed response separates
+// reasoning_content from a single signature-only thinking block, reasoning_content
+// is paired back into that block.
+func appendAssistantThinkingBlocks(contentBlocks []anthropic.ContentBlockParamUnion, openAiMessage *openai.ChatCompletionAssistantMessageParam) []anthropic.ContentBlockParamUnion {
+	if len(openAiMessage.ThinkingBlocks) == 0 {
+		return contentBlocks
+	}
+
+	signedThinkingCount := 0
+	for i := range openAiMessage.ThinkingBlocks {
+		b := &openAiMessage.ThinkingBlocks[i]
+		if b.Type == string(openai.ChatCompletionAssistantMessageParamContentTypeThinking) && b.Signature != "" {
+			signedThinkingCount++
+		}
+	}
+
+	for i := range openAiMessage.ThinkingBlocks {
+		b := &openAiMessage.ThinkingBlocks[i]
+		switch b.Type {
+		case string(openai.ChatCompletionAssistantMessageParamContentTypeThinking):
+			if b.Signature == "" {
+				continue
+			}
+			text := b.Thinking
+			if signedThinkingCount == 1 && text == "" && b.Data == "" {
+				reasoning := gjson.ParseBytes(openAiMessage.ReasoningContent)
+				if reasoning.Type == gjson.String {
+					text = reasoning.Str
+				}
+			}
+			contentBlocks = append(contentBlocks, anthropic.NewThinkingBlock(b.Signature, text))
+		case string(openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking):
+			if b.Data != "" {
+				contentBlocks = append(contentBlocks, anthropic.NewRedactedThinkingBlock(b.Data))
+			}
+		}
+	}
+	return contentBlocks
+}
+
 // openAIMessageToAnthropicMessageRoleAssistant converts an OpenAI assistant message to Anthropic content blocks.
 // The tool_use content is appended to the Anthropic message content list if tool_calls are present.
 func openAIMessageToAnthropicMessageRoleAssistant(openAiMessage *openai.ChatCompletionAssistantMessageParam) (anthropicMsg anthropic.MessageParam, err error) {
 	contentBlocks := make([]anthropic.ContentBlockParamUnion, 0)
-	if v, ok := openAiMessage.Content.Value.(string); ok && len(v) > 0 {
-		contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
-	} else if content, ok := openAiMessage.Content.Value.(openai.ChatCompletionAssistantMessageParamContent); ok {
+	switch content := openAiMessage.Content.Value.(type) {
+	case nil, string:
+		contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		if v, ok := content.(string); ok && len(v) > 0 {
+			contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
+		}
+	case openai.ChatCompletionAssistantMessageParamContent:
 		contentBlocks, err = processAssistantContent(contentBlocks, content)
 		if err != nil {
 			return
 		}
-	} else if contents, ok := openAiMessage.Content.Value.([]openai.ChatCompletionAssistantMessageParamContent); ok {
-		for _, content := range contents {
-			contentBlocks, err = processAssistantContent(contentBlocks, content)
+	case []openai.ChatCompletionAssistantMessageParamContent:
+		for _, item := range content {
+			contentBlocks, err = processAssistantContent(contentBlocks, item)
 			if err != nil {
 				return
 			}
@@ -1451,6 +1496,7 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		choice.Message.Refusal, choice.Message.RefusalCategory = refusalFields(anthropicResp.StopDetails.Explanation, string(anthropicResp.StopDetails.Category))
 	}
 
+	var reasoningText strings.Builder
 	for i := range anthropicResp.Content { // NOTE: Content structure is massive, do not range over values.
 		output := &anthropicResp.Content[i]
 		switch output.Type {
@@ -1470,28 +1516,23 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 			}
 		case string(constant.ValueOf[constant.Thinking]()):
 			if output.Thinking != "" {
-				choice.Message.ReasoningContent = &openai.ReasoningContentUnion{
-					Value: &openai.ReasoningContent{
-						ReasoningContent: &awsbedrock.ReasoningContentBlock{
-							ReasoningText: &awsbedrock.ReasoningTextBlock{
-								Text:      output.Thinking,
-								Signature: output.Signature,
-							},
-						},
-					},
-				}
+				reasoningText.WriteString(output.Thinking)
+			}
+			if output.Thinking != "" || output.Signature != "" {
+				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, openai.ThinkingBlock{
+					Type:      string(openai.ChatCompletionAssistantMessageParamContentTypeThinking),
+					Thinking:  output.Thinking,
+					Signature: output.Signature,
+				})
 			}
 		case string(constant.ValueOf[constant.RedactedThinking]()):
 			if output.Data != "" {
-				choice.Message.ReasoningContent = &openai.ReasoningContentUnion{
-					Value: &openai.ReasoningContent{
-						ReasoningContent: &awsbedrock.ReasoningContentBlock{
-							RedactedContent: []byte(output.Data),
-						},
-					},
-				}
+				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, redactedThinkingBlock(output.Data))
 			}
 		}
+	}
+	if reasoningText.Len() > 0 {
+		choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: reasoningText.String()}
 	}
 	if anthropicResp.StopReason == anthropic.StopReasonRefusal && choice.Message.Refusal == nil {
 		choice.Message.Refusal = choice.Message.Content
