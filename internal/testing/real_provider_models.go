@@ -12,10 +12,11 @@ package internaltesting
 // single-line change instead of hunting down duplicated string literals across
 // the test suite.
 //
-// Note: AWS Bedrock example manifests (e.g. examples/basic/aws.yaml,
-// examples/provider_fallback/base.yaml) and tests/data-plane/envoy.yaml (AWS
-// Bedrock and OpenAI routes) route by the exact model name and must be kept in
-// sync manually, as they cannot reference these Go constants.
+// Note: example manifests (e.g. examples/basic/aws.yaml,
+// examples/basic/openai.yaml, examples/provider_fallback/base.yaml) and
+// tests/data-plane/envoy.yaml (AWS Bedrock and OpenAI routes) route by the
+// exact model name and must be kept in sync manually, as they cannot reference
+// these Go constants.
 const (
 	// Chat completion models (one per real provider).
 
