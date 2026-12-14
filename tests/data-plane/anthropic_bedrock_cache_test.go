@@ -1,8 +1,12 @@
+// Copyright Envoy AI Gateway Authors
+// SPDX-License-Identifier: Apache-2.0
+// The full text of the Apache license is available in the LICENSE file at
+// the root of the repo.
+
 package dataplane
 
 import (
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"io"
 	"net"
@@ -20,6 +24,7 @@ import (
 	"sigs.k8s.io/yaml"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/version"
 	"github.com/envoyproxy/ai-gateway/tests/internal/dataplaneenv"
 )
@@ -41,7 +46,7 @@ func fakeBedrockUpstream(t testing.TB, _ io.Writer, ports map[string]int) {
 	l, err := net.Listen("tcp", ":"+strconv.Itoa(ports["upstream"])) // nolint: gosec
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = l.Close() })
-	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		recMu.Lock()
 		recLast = recorded{path: r.URL.Path, headers: r.Header.Clone(), body: b}
@@ -59,6 +64,7 @@ func fakeBedrockUpstream(t testing.TB, _ io.Writer, ports map[string]int) {
 }
 
 const cacheRequest = `{"model":"anthropic.claude-sonnet-4-5","max_tokens":100,
+"output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"string"}}}}},
 "cache_control":{"type":"ephemeral","ttl":"1h"},
 "system":[{"type":"text","text":"LONG STABLE POLICY","cache_control":{"type":"ephemeral","ttl":"1h"}}],
 "tools":[{"name":"lookup","description":"d","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
@@ -102,7 +108,7 @@ func fakeBedrockStreamUpstream(t testing.TB, _ io.Writer, ports map[string]int) 
 	listener, err := net.Listen("tcp", ":"+strconv.Itoa(ports["upstream"])) // nolint: gosec
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("content-type", "application/vnd.amazon.eventstream")
 		flusher, ok := w.(http.Flusher)
 		require.True(t, ok)
@@ -211,5 +217,13 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 		}
 		// AWS: Converse automatic caching rides in additionalModelRequestFields.cache_control.
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control.ttl").String(), "top-level cache_control")
+	})
+	t.Run("aws-bedrock converse maps output_config", func(t *testing.T) {
+		got := send(t, "aws-bedrock")
+		require.Equal(t, "high", gjson.GetBytes(got.body, "outputConfig.effort").String())
+		require.Equal(t, "json_schema", gjson.GetBytes(got.body, "outputConfig.textFormat.type").String())
+		require.Equal(t, "structured_output", gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.name").String())
+		require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`,
+			gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.schema").String())
 	})
 }

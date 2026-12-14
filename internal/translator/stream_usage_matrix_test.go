@@ -3,7 +3,6 @@ package translator_test
 import (
 	"bufio"
 	"bytes"
-	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -14,6 +13,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
@@ -78,7 +78,7 @@ func sseData(b []byte) []string {
 	return out
 }
 
-func getInt(r gjson.Result, path string) (int, bool) {
+func getInt(r *gjson.Result, path string) (int, bool) {
 	v := r.Get(path)
 	return int(v.Int()), v.Exists()
 }
@@ -89,22 +89,22 @@ func anthropicClientUsage(b []byte) usage {
 	u := absent()
 	var in, read, write = -1, -1, -1
 	apply := func(r gjson.Result) {
-		if v, ok := getInt(r, "input_tokens"); ok {
+		if v, ok := getInt(&r, "input_tokens"); ok {
 			in = v
 		}
-		if v, ok := getInt(r, "cache_read_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_read_input_tokens"); ok {
 			read = v
 		}
-		if v, ok := getInt(r, "cache_creation_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_creation_input_tokens"); ok {
 			write = v
 		}
-		if v, ok := getInt(r, "output_tokens"); ok {
+		if v, ok := getInt(&r, "output_tokens"); ok {
 			u.Out = v
 		}
-		if v, ok := getInt(r, "cache_creation.ephemeral_5m_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_creation.ephemeral_5m_input_tokens"); ok {
 			u.C5m = v
 		}
-		if v, ok := getInt(r, "cache_creation.ephemeral_1h_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_creation.ephemeral_1h_input_tokens"); ok {
 			u.C1h = v
 		}
 	}
@@ -132,18 +132,18 @@ func openAIChatClientUsage(b []byte) usage {
 			continue
 		}
 		u = absent()
-		u.InTotal, _ = getInt(r, "prompt_tokens")
-		u.Out, _ = getInt(r, "completion_tokens")
-		if v, ok := getInt(r, "prompt_tokens_details.cached_tokens"); ok {
+		u.InTotal, _ = getInt(&r, "prompt_tokens")
+		u.Out, _ = getInt(&r, "completion_tokens")
+		if v, ok := getInt(&r, "prompt_tokens_details.cached_tokens"); ok {
 			u.CacheRead = v
 		}
-		if v, ok := getInt(r, "prompt_tokens_details.cache_write_tokens"); ok {
+		if v, ok := getInt(&r, "prompt_tokens_details.cache_write_tokens"); ok {
 			u.CacheWrite = v
 		}
-		if v, ok := getInt(r, "prompt_tokens_details.cache_creation_input_tokens"); ok {
+		if v, ok := getInt(&r, "prompt_tokens_details.cache_creation_input_tokens"); ok {
 			u.CacheWrite = v
 		}
-		if v, ok := getInt(r, "completion_tokens_details.reasoning_tokens"); ok {
+		if v, ok := getInt(&r, "completion_tokens_details.reasoning_tokens"); ok {
 			u.Reasoning = v
 		}
 	}
@@ -158,12 +158,12 @@ func responsesClientUsage(b []byte) usage {
 			continue
 		}
 		x := r.Get("response.usage")
-		u.InTotal, _ = getInt(x, "input_tokens")
-		u.Out, _ = getInt(x, "output_tokens")
-		if v, ok := getInt(x, "input_tokens_details.cached_tokens"); ok {
+		u.InTotal, _ = getInt(&x, "input_tokens")
+		u.Out, _ = getInt(&x, "output_tokens")
+		if v, ok := getInt(&x, "input_tokens_details.cached_tokens"); ok {
 			u.CacheRead = v
 		}
-		if v, ok := getInt(x, "output_tokens_details.reasoning_tokens"); ok {
+		if v, ok := getInt(&x, "output_tokens_details.reasoning_tokens"); ok {
 			u.Reasoning = v
 		}
 	}
@@ -274,7 +274,8 @@ func knownUsageGap(name string) string {
 }
 
 func runStreamCases(t *testing.T, cases []streamCase) {
-	for _, c := range cases {
+	for i := range cases {
+		c := &cases[i]
 		t.Run(c.name, func(t *testing.T) {
 			if reason := knownUsageGap(c.name); reason != "" {
 				t.Skip(reason)
@@ -439,20 +440,20 @@ func TestNonStreamUsage(t *testing.T) {
 	anthCli := func(b []byte) usage {
 		r := gjson.ParseBytes(b).Get("usage")
 		u := absent()
-		in, _ := getInt(r, "input_tokens")
+		in, _ := getInt(&r, "input_tokens")
 		u.CacheRead = -1
-		if v, ok := getInt(r, "cache_read_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_read_input_tokens"); ok {
 			u.CacheRead = v
 		}
-		if v, ok := getInt(r, "cache_creation_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_creation_input_tokens"); ok {
 			u.CacheWrite = v
 		}
 		u.InTotal = in + max(u.CacheRead, 0) + max(u.CacheWrite, 0)
-		u.Out, _ = getInt(r, "output_tokens")
-		if v, ok := getInt(r, "cache_creation.ephemeral_5m_input_tokens"); ok {
+		u.Out, _ = getInt(&r, "output_tokens")
+		if v, ok := getInt(&r, "cache_creation.ephemeral_5m_input_tokens"); ok {
 			u.C5m = v
 		}
-		if v, ok := getInt(r, "cache_creation.ephemeral_1h_input_tokens"); ok {
+		if v, ok := getInt(&r, "cache_creation.ephemeral_1h_input_tokens"); ok {
 			u.C1h = v
 		}
 		return u
@@ -484,7 +485,8 @@ func TestNonStreamUsage(t *testing.T) {
 }
 
 func runNonStream(t *testing.T, cases []streamCase) {
-	for _, c := range cases {
+	for i := range cases {
+		c := &cases[i]
 		t.Run(c.name, func(t *testing.T) {
 			if reason := knownUsageGap(c.name); reason != "" {
 				t.Skip(reason)
