@@ -3253,7 +3253,7 @@ func TestPostTranslateModify_QuotaOnMergedClusters(t *testing.T) {
 	// qp-a also targets backend-x, which no route references.
 	require.NoError(t, c.Create(t.Context(), quotaPolicy("qp-a", "key-a", "m1", "backend-x")))
 	require.NoError(t, c.Create(t.Context(), quotaPolicy("qp-b", "key-b", "m2")))
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	mergedCluster := testCluster(merged)
