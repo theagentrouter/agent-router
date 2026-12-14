@@ -48,12 +48,14 @@ type openAIToAWSAnthropicTranslatorV1ChatCompletion struct {
 	streamParser      *anthropicStreamParser
 	requestModel      internalapi.RequestModel
 	bufferedBody      []byte
+	streamUsage       streamUsage[metrics.TokenUsage]
 }
 
 // RequestBody implements [OpenAIChatCompletionTranslator.RequestBody] for AWS Anthropic.
 func (o *openAIToAWSAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, openAIReq *openai.ChatCompletionRequest, _ bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
+	o.streamUsage = streamUsage[metrics.TokenUsage]{}
 	o.requestModel = openAIReq.Model
 	if o.modelNameOverride != "" {
 		o.requestModel = o.modelNameOverride
@@ -183,7 +185,12 @@ func (o *openAIToAWSAnthropicTranslatorV1ChatCompletion) ResponseBody(_ map[stri
 		anthropicSSE := o.extractAnthropicSSEFromEventStream()
 
 		// Pass the extracted SSE to the Anthropic parser
-		return o.streamParser.Process(bytes.NewReader(anthropicSSE), endOfStream, span)
+		newHeaders, newBody, tokenUsage, responseModel, err = o.streamParser.Process(bytes.NewReader(anthropicSSE), endOfStream, span)
+		if !tokenUsage.IsZero() {
+			o.streamUsage.Observe(tokenUsage, mergeTokenUsage)
+		}
+		tokenUsage, _ = o.streamUsage.Usage()
+		return newHeaders, newBody, tokenUsage, responseModel, err
 	}
 
 	var anthropicResp anthropic.Message

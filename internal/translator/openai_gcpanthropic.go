@@ -47,6 +47,7 @@ type openAIToGCPAnthropicTranslatorV1ChatCompletion struct {
 	modelNameOverride internalapi.ModelNameOverride
 	streamParser      *anthropicStreamParser
 	requestModel      internalapi.RequestModel
+	streamUsage       streamUsage[metrics.TokenUsage]
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -67,6 +68,7 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, o
 		return
 	}
 
+	o.streamUsage = streamUsage[metrics.TokenUsage]{}
 	o.requestModel = openAIReq.Model
 	if o.modelNameOverride != "" {
 		// Use modelName override if set.
@@ -250,7 +252,12 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) ResponseBody(_ map[stri
 ) {
 	// If a stream parser was initialized, this is a streaming request.
 	if o.streamParser != nil {
-		return o.streamParser.Process(body, endOfStream, span)
+		newHeaders, newBody, tokenUsage, responseModel, err = o.streamParser.Process(body, endOfStream, span)
+		if !tokenUsage.IsZero() {
+			o.streamUsage.Observe(tokenUsage, mergeTokenUsage)
+		}
+		tokenUsage, _ = o.streamUsage.Usage()
+		return newHeaders, newBody, tokenUsage, responseModel, err
 	}
 
 	var anthropicResp anthropic.Message
