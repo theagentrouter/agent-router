@@ -33,6 +33,26 @@ const (
 	InternalMetadataUpstreamHostKey = "upstream_host"
 	// InternalMetadataRouteNameKey is the key used to store the route name.
 	InternalMetadataRouteNameKey = "aigw_route_name"
+	// InternalMetadataMergedBackendKey is the key used to store, on an Envoy Gateway MergeBackends
+	// cluster, the "namespace/name/port" of the Envoy Gateway Backend the cluster was merged from. A merged
+	// cluster is shared by every route that uses the Backend, so it cannot carry a route-scoped backend
+	// name; this backend-scoped value is the same for all of them.
+	InternalMetadataMergedBackendKey = "aigw_backend"
+	// InternalMetadataMergedBackendNamesKey is the key used to store, on a route, the index from
+	// InternalMetadataMergedBackendKey to the route-scoped backend name for each merged cluster the
+	// route can send to. See EncodeMergedBackendNames.
+	InternalMetadataMergedBackendNamesKey = "merged_backend_names"
+	// InternalMetadataShortBackendNameKey is the key used to store the short "namespace/name"
+	// backend identity on endpoint metadata. It is the primary host key the Envoy host_allowlist
+	// load balancing policy matches against the rate limit service's backend_name descriptor in the
+	// passedBackends candidate list for quota-aware routing. Its value must match the rate limit
+	// descriptor value produced by the translator (translator.BackendDomainValue).
+	InternalMetadataShortBackendNameKey = "backend_name"
+	// InternalMetadataModelNameOverrideKey is the key used to store the backend's model name override
+	// on endpoint metadata. It is the secondary host key the Envoy host_allowlist load balancing
+	// policy matches against the rate limit service's model_name_override descriptor in the
+	// passedBackends candidate list for quota-aware routing.
+	InternalMetadataModelNameOverrideKey = "model_name_override"
 	// UpstreamHostHeader carries the upstream host resolved at config time from the upstream ext_proc
 	// filter to backend auth handlers. The AWS handler derives its SigV4 signing region from this host,
 	// so there is no separate region header.
@@ -44,6 +64,19 @@ const (
 	// MCPSubjectHeader carries the authenticated subject (the JWT "sub" claim) as extracted
 	// and verified by Envoy's JWT filter via a claimToHeaders mapping.
 	MCPSubjectHeader = EnvoyAIGatewayHeaderPrefix + "mcp-subject"
+	// MCPJWTClaimsHeader carries the JSON payload of the JWT that Envoy's JWT filter verified for the
+	// request. The gateway renders it from the jwt_authn filter's dynamic metadata (see
+	// MCPJWTProviderName) and always overwrites any client-supplied value, so it is the only source of
+	// JWT claims and scopes the MCP proxy trusts for authorization. The proxy must never parse the
+	// client-controlled Authorization header for that purpose: Envoy may have verified a different
+	// token (e.g. one passed in the access_token query parameter) than the one in that header.
+	MCPJWTClaimsHeader = EnvoyAIGatewayHeaderPrefix + "mcp-jwt-claims"
+	// MCPJWTProviderName is the name of the JWT provider in the SecurityPolicy generated for an
+	// MCPRoute with OAuth configured. Envoy Gateway uses it as the key of the verified payload in the
+	// jwt_authn filter's dynamic metadata.
+	MCPJWTProviderName = "mcp-jwt-provider"
+	// EnvoyJWTAuthnFilterMetadataNamespace is the dynamic metadata namespace of Envoy's jwt_authn filter.
+	EnvoyJWTAuthnFilterMetadataNamespace = "envoy.filters.http.jwt_authn"
 	// MCPBackendSubsetHeader is the trusted, shim-supplied comma-separated backend subset a request may fan out to.
 	MCPBackendSubsetHeader = EnvoyAIGatewayHeaderPrefix + "mcp-backend-subset"
 	// MCPBackendSubsetMetadataKey is the dynamic metadata key the shim sets; Envoy renders it into MCPBackendSubsetHeader.
@@ -54,6 +87,9 @@ const (
 	MCPProxyPort = 9856
 	// MCPGeneratedResourceCommonPrefix is the common prefix for all MCP-related generated resources.
 	MCPGeneratedResourceCommonPrefix = "ai-eg-mcp-"
+	// MCPProxyBackendName is the name of the Backend shared by the main MCP HTTPRoutes of a namespace,
+	// whose clusters the extension server points at the in-process MCP proxy.
+	MCPProxyBackendName = MCPGeneratedResourceCommonPrefix + "proxy"
 	// MCPMainHTTPRoutePrefix is the prefix for the main HTTPRoute resources generated for MCP.
 	MCPMainHTTPRoutePrefix = MCPGeneratedResourceCommonPrefix + "main-"
 	// MCPPerBackendRefHTTPRoutePrefix is the prefix for the per-backend-ref HTTPRoute resources generated for MCP.
@@ -92,6 +128,12 @@ func AWSCredentialOverrideHeaderNames(prefix string) (accessKeyID, secretAccessK
 	return prefix + "access-key-id", prefix + "secret-access-key", prefix + "session-token"
 }
 
+// MCPProxyAddr is the address the MCP proxy listens on. It is loopback-only: its only client is the
+// Envoy proxy in the same pod (the extension server points the MCP main route's cluster at
+// 127.0.0.1), and it trusts the route and subject headers that Envoy's frontend sets after enforcing
+// the MCPRoute's security policy, so it must not be reachable from other pods.
+var MCPProxyAddr = fmt.Sprintf("127.0.0.1:%d", MCPProxyPort)
+
 // MCPInternalHeadersToMetadata maps special MCP headers to metadata keys.
 //
 // Only headers that do not survive to the router belong here. Headers the MCP proxy sets and leaves
@@ -104,6 +146,49 @@ var MCPInternalHeadersToMetadata = map[string]string{
 	MCPMetadataHeaderRequestID:   "mcp_request_id",
 	MCPMetadataHeaderToolName:    "mcp_tool_name",
 	MCPMetadataHeaderResourceURI: "mcp_resource_uri",
+}
+
+// OAuthProtectedResourceMetadataPath is the well-known path prefix that serves the OAuth
+// Protected Resource Metadata document.
+//
+// References:
+// * https://datatracker.ietf.org/doc/html/rfc9728#name-protected-resource-metadata
+// * https://modelcontextprotocol.io/specification/2025-06-18/basic/authorization#authorization-server-location
+const OAuthProtectedResourceMetadataPath = "/.well-known/oauth-protected-resource"
+
+// OAuthProtectedResourceMetadataURL returns the URL of the Protected Resource Metadata document
+// for an RFC 9728 resource identifier, by inserting the well-known path between the identifier's
+// authority and its path component. A trailing slash on the identifier is dropped first.
+//
+// The controller uses it for the 401 challenge of a route that pins its resource, and the MCP
+// proxy for the 403 challenge, so both advertise the same URL for the same identifier.
+//
+// References:
+// * https://datatracker.ietf.org/doc/html/rfc9728#name-www-authenticate-response
+// * https://modelcontextprotocol.io/specification/2025-11-25/basic/authorization#protected-resource-metadata-discovery-requirements
+func OAuthProtectedResourceMetadataURL(resource string) string {
+	resourceURL := strings.TrimSuffix(resource, "/")
+
+	prefixLen := 0
+	switch {
+	case strings.HasPrefix(resourceURL, "https://"):
+		prefixLen = len("https://")
+	case strings.HasPrefix(resourceURL, "http://"):
+		prefixLen = len("http://")
+	}
+
+	baseURL, pathComponent := resourceURL, ""
+	if idx := strings.IndexByte(resourceURL[prefixLen:], '/'); idx != -1 {
+		baseURL = resourceURL[:prefixLen+idx]
+		pathComponent = resourceURL[prefixLen+idx:]
+	}
+
+	// Some agents do not expect the path component to be included in the resource_metadata URL, but according to the
+	// spec https://mcp.mintlify.app/specification/2025-11-25/basic/authorization#protected-resource-metadata-discovery-requirements
+	// they should honor the value returned here.
+	// We can't expose these resource at the root, because there may be multiple MCP routes with different OAuth settings, so we need
+	// to rely on clients properly implementing the spec and using this value returned in the header.
+	return baseURL + OAuthProtectedResourceMetadataPath + pathComponent
 }
 
 const (
@@ -138,7 +223,63 @@ const (
 	XDSUpstreamHostMetadataUpstreamHostPath = "xds.upstream_host_metadata.filter_metadata['aigateway.envoy.io']['upstream_host']"
 	// XDSRouteMetadataRouteNamePath is the full attribute path to access the route name in route metadata in xDS attributes.
 	XDSRouteMetadataRouteNamePath = "xds.route_metadata.filter_metadata['aigateway.envoy.io']['aigw_route_name']"
+	// XDSClusterMetadataMergedBackendPath is the full attribute path to the Backend a MergeBackends cluster
+	// was merged from. Only requested on merged clusters.
+	XDSClusterMetadataMergedBackendPath = "xds.cluster_metadata.filter_metadata['aigateway.envoy.io']['aigw_backend']"
+	// XDSRouteMetadataMergedBackendNamesPath is the full attribute path to the route's index from merged
+	// Backend to route-scoped backend name. Only requested on merged clusters.
+	XDSRouteMetadataMergedBackendNamesPath = "xds.route_metadata.filter_metadata['aigateway.envoy.io']['merged_backend_names']"
 )
+
+const (
+	// mergedBackendNamesEntrySeparator separates the entries of an encoded merged backend index.
+	mergedBackendNamesEntrySeparator = ";"
+	// mergedBackendNamesKVSeparator separates a merged Backend from its backend name.
+	mergedBackendNamesKVSeparator = "="
+)
+
+// EncodeMergedBackendNames encodes an index from merged Backend ("namespace/name/port") to route-scoped
+// backend name as "<backend>=<name>;...", sorted so that the same route always produces the same
+// value and Envoy does not see a route change on every translation.
+func EncodeMergedBackendNames(index map[string]string) string {
+	keys := make([]string, 0, len(index))
+	for k, v := range index {
+		if k == "" || v == "" ||
+			strings.ContainsAny(k, mergedBackendNamesEntrySeparator+mergedBackendNamesKVSeparator) ||
+			strings.ContainsAny(v, mergedBackendNamesEntrySeparator+mergedBackendNamesKVSeparator) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var sb strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteString(mergedBackendNamesEntrySeparator)
+		}
+		sb.WriteString(k)
+		sb.WriteString(mergedBackendNamesKVSeparator)
+		sb.WriteString(index[k])
+	}
+	return sb.String()
+}
+
+// LookupMergedBackendName returns the backend name that an EncodeMergedBackendNames index maps the
+// merged Backend to.
+func LookupMergedBackendName(encoded, mergedBackend string) (string, bool) {
+	if encoded == "" || mergedBackend == "" {
+		return "", false
+	}
+	for rest := encoded; rest != ""; {
+		var entry string
+		entry, rest, _ = strings.Cut(rest, mergedBackendNamesEntrySeparator)
+		k, v, ok := strings.Cut(entry, mergedBackendNamesKVSeparator)
+		if ok && k == mergedBackend && v != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
 
 // PerRouteRuleRefBackendName generates a unique backend name for a per-route rule,
 // i.e., the unique identifier for a backend that is associated with a specific
@@ -155,6 +296,17 @@ func AIServiceBackendName(perRouteRuleRefBackendName string) string {
 		return parts[0] + "/" + parts[1]
 	}
 	return perRouteRuleRefBackendName
+}
+
+// NamespaceAndNameFromBackendName parses the AIServiceBackend namespace and name from a
+// composite backend name produced by PerRouteRuleRefBackendName ("<ns>/<name>/route/...").
+// It returns ok=false if the input is not in the expected form.
+func NamespaceAndNameFromBackendName(backendName string) (namespace, name string, ok bool) {
+	parts := strings.SplitN(backendName, "/", 3)
+	if len(parts) < 2 || parts[0] == "" || parts[1] == "" {
+		return "", "", false
+	}
+	return parts[0], parts[1], true
 }
 
 // awsBedrockHostRE matches an AWS Bedrock runtime host — public, FIPS, PrivateLink (VPCE), or the

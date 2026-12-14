@@ -196,44 +196,69 @@ func TestMCPRouteAuthorization(t *testing.T) {
 		require.Contains(t, errMsg, "forbidden", "unexpected error: %v", err)
 	})
 
-	t.Run("WWW-Authenticate on insufficient scope", func(t *testing.T) {
-		token := makeSignedJWT(t, "sum") // only sum scope; echo requires echo
-		authHTTPClient := &http.Client{
-			Timeout:   10 * time.Second,
-			Transport: &bearerTokenTransport{token: token},
-		}
+	// A missing scope makes the proxy emit the insufficient_scope challenge. The proxy builds
+	// that resource_metadata URL, and it also builds the metadata document; Envoy builds only
+	// the 401 challenge. The derived route has its own path and omits
+	// protectedResourceMetadata.resource, so the URL names the port-forward address this test
+	// reached. The in-process check of the same header is TestHandleToolCallRequest_InsufficientScope.
+	for _, tc := range []struct {
+		name                 string
+		path                 string
+		routeHeader          string
+		wantResourceMetadata string
+	}{
+		{
+			name:                 "WWW-Authenticate on insufficient scope",
+			path:                 "/mcp-authorization",
+			routeHeader:          "default/mcp-route-authorization-default-deny",
+			wantResourceMetadata: "https://foo.bar.com/.well-known/oauth-protected-resource/mcp",
+		},
+		{
+			// No statically configured value could match here: the suite reaches the gateway
+			// through a port-forward on a port picked at run time.
+			name:                 "WWW-Authenticate on insufficient scope with a derived resource",
+			path:                 "/mcp-authorization-derived",
+			routeHeader:          "default/mcp-route-authorization-derived",
+			wantResourceMetadata: fwd.Address() + "/.well-known/oauth-protected-resource/mcp-authorization-derived",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			token := makeSignedJWT(t, "sum") // only sum scope; echo requires echo
+			authHTTPClient := &http.Client{
+				Timeout:   10 * time.Second,
+				Transport: &bearerTokenTransport{token: token},
+			}
 
-		routeHeader := "default/mcp-route-authorization-default-deny"
+			// First, initialize a session to obtain a session ID header.
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			t.Cleanup(cancel)
 
-		// First, initialize a session to obtain a session ID header.
-		ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-		t.Cleanup(cancel)
+			sess := requireConnectMCP(ctx, t, client, fwd.Address()+tc.path, authHTTPClient)
+			t.Cleanup(func() {
+				_ = sess.Close()
+			})
 
-		sess := requireConnectMCP(ctx, t, client, fmt.Sprintf("%s/mcp-authorization", fwd.Address()), authHTTPClient)
-		t.Cleanup(func() {
-			_ = sess.Close()
+			// Now call a tool that requires a missing scope to trigger insufficient_scope.
+			reqBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp-backend-authorization__echo","arguments":{"text":"Hello, world!"}}}`)
+			req, err := http.NewRequest(http.MethodPost, fwd.Address()+tc.path, bytes.NewReader(reqBody))
+			require.NoError(t, err)
+			req.Header.Set("Authorization", "Bearer "+token)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-tenant-id", "t-123")
+			req.Header.Set("mcp-session-id", sess.ID())
+			req.Header.Set("x-ai-eg-mcp-route", tc.routeHeader)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+
+			require.Equal(t, http.StatusForbidden, resp.StatusCode)
+			wwwAuth := resp.Header.Get("WWW-Authenticate")
+			require.Contains(t, wwwAuth, `error="insufficient_scope"`)
+			require.Contains(t, wwwAuth, `scope="echo"`) // expected missing scope
+			require.Contains(t, wwwAuth, fmt.Sprintf(`resource_metadata="%s"`, tc.wantResourceMetadata))
 		})
-
-		// Now call a tool that requires a missing scope to trigger insufficient_scope.
-		reqBody := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"mcp-backend-authorization__echo","arguments":{"text":"Hello, world!"}}}`)
-		req, err := http.NewRequest(http.MethodPost, fmt.Sprintf("%s/mcp-authorization", fwd.Address()), bytes.NewReader(reqBody))
-		require.NoError(t, err)
-		req.Header.Set("Authorization", "Bearer "+token)
-		req.Header.Set("Content-Type", "application/json")
-		req.Header.Set("x-tenant-id", "t-123")
-		req.Header.Set("mcp-session-id", sess.ID())
-		req.Header.Set("x-ai-eg-mcp-route", routeHeader)
-
-		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
-		defer resp.Body.Close()
-
-		require.Equal(t, http.StatusForbidden, resp.StatusCode)
-		wwwAuth := resp.Header.Get("WWW-Authenticate")
-		require.Contains(t, wwwAuth, `error="insufficient_scope"`)
-		require.Contains(t, wwwAuth, `scope="echo"`) // expected missing scope
-		require.Contains(t, wwwAuth, `resource_metadata="https://foo.bar.com/.well-known/oauth-protected-resource/mcp"`)
-	})
+	}
 
 	t.Run("empty source matches all sources", func(t *testing.T) {
 		token := makeSignedJWT(t, "not-a-real-scope")
@@ -280,6 +305,74 @@ func TestMCPRouteAuthorization(t *testing.T) {
 		})
 
 		requireSumToolResult(ctx, t, sess, 41, 1, "42")
+	})
+
+	// The route's defaultAction is Deny (the CRD default) and only the "all-access" rule has no
+	// target, so prompts and resources must only be reachable with that scope.
+	t.Run("non-tool methods are subject to authorization", func(t *testing.T) {
+		const promptName = "mcp-backend-authorization__code_review"
+		connect := func(t *testing.T, scopes ...string) (context.Context, *mcp.ClientSession) {
+			authHTTPClient := &http.Client{
+				Timeout:   10 * time.Second,
+				Transport: &bearerTokenTransport{token: makeSignedJWT(t, scopes...)},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			t.Cleanup(cancel)
+			sess := requireConnectMCP(ctx, t, client, fmt.Sprintf("%s/mcp-authorization", fwd.Address()), authHTTPClient)
+			t.Cleanup(func() { _ = sess.Close() })
+			return ctx, sess
+		}
+
+		// Resource URIs are rewritten by the gateway, so discover the client-facing one first.
+		var resourceURI string
+		t.Run("allowed by untargeted rule", func(t *testing.T) {
+			ctx, sess := connect(t, "all-access")
+
+			prompts, err := sess.ListPrompts(ctx, &mcp.ListPromptsParams{})
+			require.NoError(t, err)
+			require.Len(t, prompts.Prompts, 1)
+			require.Equal(t, promptName, prompts.Prompts[0].Name)
+
+			prompt, err := sess.GetPrompt(ctx, &mcp.GetPromptParams{Name: promptName, Arguments: map[string]string{"Code": "x := 1"}})
+			require.NoError(t, err)
+			require.NotEmpty(t, prompt.Messages)
+
+			resources, err := sess.ListResources(ctx, &mcp.ListResourcesParams{})
+			require.NoError(t, err)
+			for _, r := range resources.Resources {
+				if strings.HasSuffix(r.URI, testmcp.DummyResource.URI) {
+					resourceURI = r.URI
+				}
+			}
+			require.NotEmpty(t, resourceURI, "dummy resource not listed: %+v", resources.Resources)
+
+			contents, err := sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: resourceURI})
+			require.NoError(t, err)
+			require.NotEmpty(t, contents.Contents)
+		})
+
+		t.Run("denied without a matching rule", func(t *testing.T) {
+			require.NotEmpty(t, resourceURI)
+			// "countdown" is allowed for every caller via a tool-targeted rule, which must not
+			// open up prompts or resources.
+			ctx, sess := connect(t, "echo")
+
+			prompts, err := sess.ListPrompts(ctx, &mcp.ListPromptsParams{})
+			require.NoError(t, err)
+			require.Empty(t, prompts.Prompts)
+
+			resources, err := sess.ListResources(ctx, &mcp.ListResourcesParams{})
+			require.NoError(t, err)
+			require.Empty(t, resources.Resources)
+
+			_, err = sess.GetPrompt(ctx, &mcp.GetPromptParams{Name: promptName, Arguments: map[string]string{"Code": "x := 1"}})
+			require.Error(t, err)
+			require.Contains(t, strings.ToLower(err.Error()), "forbidden", "unexpected error: %v", err)
+
+			_, err = sess.ReadResource(ctx, &mcp.ReadResourceParams{URI: resourceURI})
+			require.Error(t, err)
+			require.Contains(t, strings.ToLower(err.Error()), "forbidden", "unexpected error: %v", err)
+		})
 	})
 }
 

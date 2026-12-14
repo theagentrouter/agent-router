@@ -13,14 +13,16 @@ package internaltesting
 // the test suite.
 //
 // Note: AWS Bedrock example manifests (e.g. examples/basic/aws.yaml,
-// examples/provider_fallback/base.yaml, tests/data-plane/envoy.yaml) route by
-// the exact model name and must be kept in sync manually, as they cannot
-// reference these Go constants.
+// examples/provider_fallback/base.yaml) and tests/data-plane/envoy.yaml (AWS
+// Bedrock and OpenAI routes) route by the exact model name and must be kept in
+// sync manually, as they cannot reference these Go constants.
 const (
 	// Chat completion models (one per real provider).
 
-	// OpenAIModelName is the OpenAI chat completion model.
-	OpenAIModelName = "gpt-5-nano"
+	// OpenAIModelName is the OpenAI chat completion model. gpt-6-luna accepts
+	// function tools on Chat Completions only with reasoning_effort "none", which
+	// the "uses tool in response" test in tests/data-plane sends for OpenAI.
+	OpenAIModelName = "gpt-6-luna"
 	// AWSBedrockModelName is the AWS Bedrock chat completion model.
 	AWSBedrockModelName = "us.amazon.nova-micro-v1:0"
 	// AzureOpenAIModelName is the Azure OpenAI chat completion model.
@@ -54,7 +56,7 @@ const (
 	// Anthropic Messages API models.
 
 	// AnthropicModelName is the direct Anthropic API model.
-	AnthropicModelName = "claude-sonnet-4-5"
+	AnthropicModelName = "claude-sonnet-5-5"
 	// AWSBedrockAnthropicGlobalModelName is the Claude model served by AWS
 	// Bedrock via the global cross-region inference profile.
 	AWSBedrockAnthropicGlobalModelName = "global.anthropic.claude-sonnet-4-5-20250929-v1:0"
