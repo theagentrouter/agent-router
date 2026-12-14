@@ -668,6 +668,14 @@ spec:
                 description: ExtProc defines the configuration for the external processor
                   container.
                 properties:
+                  filterPosition:
+                    description: |-
+                      FilterPosition places the AI Gateway external processor filter relative to the ext_proc
+                      filters of EnvoyExtensionPolicies on the same listener.
+                    enum:
+                    - BeforeUserExtProcs
+                    - AfterUserExtProcs
+                    type: string
                   kubernetes:
                     description: Kubernetes defines the configuration for running
                       the external processor as a Kubernetes container.

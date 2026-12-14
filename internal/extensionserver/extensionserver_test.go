@@ -1117,7 +1117,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 	}
 
 	t.Run("empty listeners and routes", func(_ *testing.T) {
-		err := s.maybeModifyListenerAndRoutes([]*listenerv3.Listener{}, []*routev3.RouteConfiguration{})
+		err := s.maybeModifyListenerAndRoutes(t.Context(), []*listenerv3.Listener{}, []*routev3.RouteConfiguration{})
 		require.NoError(t, err)
 	})
 
@@ -1141,7 +1141,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			},
 		}
 
-		err := s.maybeModifyListenerAndRoutes(listeners, routes)
+		err := s.maybeModifyListenerAndRoutes(t.Context(), listeners, routes)
 		require.NoError(t, err)
 		// Should process only normal-listener, not envoy-gateway-listener.
 	})
@@ -1168,7 +1168,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			},
 		}
 
-		err := s.maybeModifyListenerAndRoutes([]*listenerv3.Listener{listener}, []*routev3.RouteConfiguration{})
+		err := s.maybeModifyListenerAndRoutes(t.Context(), []*listenerv3.Listener{listener}, []*routev3.RouteConfiguration{})
 		require.NoError(t, err)
 		// Should handle gracefully when no RDS route config name is found.
 	})
@@ -1179,7 +1179,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			// No DefaultFilterChain set.
 		}
 
-		err := s.maybeModifyListenerAndRoutes([]*listenerv3.Listener{listener}, []*routev3.RouteConfiguration{})
+		err := s.maybeModifyListenerAndRoutes(t.Context(), []*listenerv3.Listener{listener}, []*routev3.RouteConfiguration{})
 		require.NoError(t, err)
 		// Should handle gracefully when no default filter chain exists.
 	})
@@ -1204,7 +1204,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			},
 		}
 
-		err := s.maybeModifyListenerAndRoutes(listeners, routes)
+		err := s.maybeModifyListenerAndRoutes(t.Context(), listeners, routes)
 		require.NoError(t, err)
 		// Should identify and process InferencePool routes.
 	})
@@ -1227,7 +1227,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 				VirtualHosts: []*routev3.VirtualHost{{Name: "vh", Routes: vhRoutes}},
 			}}
 
-			require.NoError(t, s.maybeModifyListenerAndRoutes([]*listenerv3.Listener{listener}, routes))
+			require.NoError(t, s.maybeModifyListenerAndRoutes(t.Context(), []*listenerv3.Listener{listener}, routes))
 
 			hcm := &httpconnectionmanagerv3.HttpConnectionManager{}
 			require.NoError(t, listener.DefaultFilterChain.Filters[0].GetTypedConfig().UnmarshalTo(hcm))
@@ -1272,7 +1272,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			},
 		}
 
-		err := s.maybeModifyListenerAndRoutes(listeners, routes)
+		err := s.maybeModifyListenerAndRoutes(t.Context(), listeners, routes)
 		require.NoError(t, err)
 
 		// Should handle multiple listeners with different route configurations.
@@ -1297,7 +1297,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 			},
 		}
 
-		err := s.maybeModifyListenerAndRoutes(listeners, routes)
+		err := s.maybeModifyListenerAndRoutes(t.Context(), listeners, routes)
 		require.NoError(t, err)
 		// Should handle gracefully when referenced route config is not found.
 	})

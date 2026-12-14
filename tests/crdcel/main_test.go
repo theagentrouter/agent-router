@@ -196,6 +196,11 @@ func TestGatewayConfigs(t *testing.T) {
 			name:   "bad_metadata_forwarding_namespace.yaml",
 			expErr: "metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'",
 		},
+		{name: "filter_position.yaml"},
+		{
+			name:   "bad_filter_position.yaml",
+			expErr: `spec.extProc.filterPosition: Unsupported value: "BeforeRouter"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/gatewayconfigs", tc.name))

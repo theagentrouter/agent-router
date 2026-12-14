@@ -6,6 +6,7 @@
 package extensionserver
 
 import (
+	"context"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -575,8 +576,11 @@ func clusterNameForInferencePool(pool *gwaiev1.InferencePool) string {
 }
 
 // httpFilterNameForInferencePool returns the name of the ext_proc cluster for the given InferencePool.
+// endpointPickerExtProcFilterNamePrefix prefixes the names of the endpoint picker ext_proc filters.
+const endpointPickerExtProcFilterNamePrefix = "envoy.filters.http.ext_proc/endpointpicker/"
+
 func httpFilterNameForInferencePool(pool *gwaiev1.InferencePool) string {
-	return fmt.Sprintf("envoy.filters.http.ext_proc/endpointpicker/%s_%s_ext_proc", pool.GetName(), pool.GetNamespace())
+	return fmt.Sprintf("%s%s_%s_ext_proc", endpointPickerExtProcFilterNamePrefix, pool.GetName(), pool.GetNamespace())
 }
 
 // Tries to find an HTTP connection manager in the provided filter chain.
@@ -759,7 +763,7 @@ func setInferencePoolClusterWeightFilters(routeConfigs []*routev3.RouteConfigura
 // 2. Adds endpoint picker (EPP) external processor filters to relevant listeners
 // 3. Configures per-route filters to disable EPP processing for non-InferencePool routes
 // This ensures that only routes targeting InferencePool backends go through the endpoint picker.
-func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration) error {
+func (s *Server) maybeModifyListenerAndRoutes(ctx context.Context, listeners []*listenerv3.Listener, routes []*routev3.RouteConfiguration) error {
 	listenerNameToRouteNames := make(map[string][]string)
 	listenerNameToListener := make(map[string]*listenerv3.Listener)
 	for _, listener := range listeners {
@@ -849,8 +853,12 @@ func (s *Server) maybeModifyListenerAndRoutes(listeners []*listenerv3.Listener, 
 			enabled = enabled || _enabled
 		}
 		if enabled {
-			s.log.Info("inserting AI Gateway extproc filter into listener", "listener", ln.Name)
-			if err := s.insertRouterLevelAIGatewayExtProc(ln); err != nil {
+			position, err := s.extProcFilterPositionForListener(ctx, ln.Name, listenerNameToRouteNames[ln.Name], routeNameToRoute)
+			if err != nil {
+				return fmt.Errorf("failed to resolve the AI Gateway extproc filter position for listener %s: %w", ln.Name, err)
+			}
+			s.log.Info("inserting AI Gateway extproc filter into listener", "listener", ln.Name, "position", position)
+			if err := s.insertRouterLevelAIGatewayExtProc(ln, position); err != nil {
 				return fmt.Errorf("failed to insert AI Gateway extproc filter into listener %s: %w", ln.Name, err)
 			}
 		}

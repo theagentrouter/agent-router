@@ -16,6 +16,7 @@ import (
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/equality"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/utils/ptr"
 
@@ -320,12 +321,28 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		MaxRecvMsgSize:                 b.maxRecvMsgSize,
 		ExtProcAsSideCar:               b.extProcAsSideCar,
 		NeedMCP:                        input.needMCP,
-		GatewayConfigExtProc:           extProcSpecFromInput(input),
+		GatewayConfigExtProc:           extProcSpecForHash(input),
 		BundleMaxSlots:                 b.nonDefaultBundleMaxSlots(),
 	}
 	marshaled, _ := stdjson.Marshal(digest)
 	sum := sha256.Sum256(marshaled)
 	return hex.EncodeToString(sum[:])
+}
+
+// extProcSpecForHash returns the GatewayConfig extProc fields that shape the extproc container.
+// FilterPosition is left out: it only orders the xDS filters, which reach Envoy through translation,
+// so changing it must not roll the pods. A section with nothing else hashes like no section.
+func extProcSpecForHash(input extProcContainerInput) *aigv1b1.GatewayConfigExtProc {
+	spec := extProcSpecFromInput(input)
+	if spec == nil {
+		return nil
+	}
+	spec = spec.DeepCopy()
+	spec.FilterPosition = ""
+	if equality.Semantic.DeepEqual(*spec, aigv1b1.GatewayConfigExtProc{}) {
+		return nil
+	}
+	return spec
 }
 
 func extProcSpecFromInput(input extProcContainerInput) *aigv1b1.GatewayConfigExtProc {

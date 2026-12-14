@@ -3204,6 +3204,7 @@ MCPRouteList contains a list of MCPRoute.
 - [GCPServiceAccountImpersonationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpserviceaccountimpersonationconfig)
 - [GCPWorkloadIdentityFederationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpworkloadidentityfederationconfig)
 - [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
+- [GatewayConfigExtProcFilterPosition](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextprocfilterposition)
 - [GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy)
 - [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec)
 - [GatewayConfigStatus](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigstatus)
@@ -4306,9 +4307,39 @@ GatewayConfigExtProc holds configuration for the external processor.
   type="string array"
   required="false"
   description="MetadataForwardingNamespaces lists the untyped dynamic metadata namespaces Envoy forwards<br />to the external processor for this Gateway's AI traffic. A BackendSecurityPolicy using<br />credentialOverride.fromDynamicMetadata receives metadata only from a namespace listed here.<br />Under Envoy Gateway's mergeGateways, every Gateway in the class shares one Envoy, so a<br />namespace any one of them declares is forwarded for all of their AI traffic."
+/><ApiField
+  name="filterPosition"
+  type="[GatewayConfigExtProcFilterPosition](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextprocfilterposition)"
+  required="false"
+  description="FilterPosition places the AI Gateway external processor filter relative to the ext_proc<br />filters of EnvoyExtensionPolicies on the same listener.<br />BeforeUserExtProcs (default) runs the AI Gateway filter first on the request path, so user<br />ext_procs see the request after it, e.g. with the x-ai-eg-model header set. On the response<br />path they see the raw upstream response, before translation and token usage accounting.<br />AfterUserExtProcs runs the AI Gateway filter after the user ext_procs on the request path, and<br />so before them on the response path. User ext_procs then see the translated response and the<br />token usage dynamic metadata, but no longer see headers the AI Gateway filter sets on the<br />request, such as x-ai-eg-model. Filters other than ext_proc keep their order.<br />With either position, a buffer filter (envoy.filters.http.buffer) placed after a user ext_proc,<br />e.g. with EnvoyProxy filterOrder, pulls the AI Gateway filter behind it, so that the buffer's<br />request size limit applies to the AI Gateway filter. User ext_procs ahead of the buffer filter<br />then run before the AI Gateway filter on the request path, even with BeforeUserExtProcs.<br />Defaults to BeforeUserExtProcs."
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextprocfilterposition">GatewayConfigExtProcFilterPosition</a>
+
+**Underlying type:** string
+
+**Appears in:**
+- [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
+
+GatewayConfigExtProcFilterPosition is the position of the AI Gateway external processor filter
+relative to user ext_proc filters.
+
+
+
+##### Possible Values
+
+<ApiField
+  name="BeforeUserExtProcs"
+  type="enum"
+  required="false"
+  description="GatewayConfigExtProcFilterPositionBeforeUserExtProcs places the AI Gateway filter before<br />the user ext_proc filters.<br />"
+/><ApiField
+  name="AfterUserExtProcs"
+  type="enum"
+  required="false"
+  description="GatewayConfigExtProcFilterPositionAfterUserExtProcs places the AI Gateway filter after the<br />user ext_proc filters.<br />"
+/>
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy">GatewayConfigForwardProxy</a>
 
 

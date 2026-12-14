@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -22,8 +23,11 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/yaml"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwapiv1a3 "sigs.k8s.io/gateway-api/apis/v1alpha3"
+
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 )
 
 func Test_translate(t *testing.T) {
@@ -105,7 +109,7 @@ spec:
 		{"A+A", a + "---\n" + a, []string{"team-a/mcp-route"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, routes, _, _, _, _, _, _, _, err := collectObjects(tc.input, io.Discard, slog.New(slog.DiscardHandler))
+			_, routes, _, _, _, _, _, _, _, _, err := collectObjects(tc.input, io.Discard, slog.New(slog.DiscardHandler))
 			require.NoError(t, err)
 			var got []string
 			for _, route := range routes {
@@ -200,4 +204,156 @@ func Test_readYamlsAsString(t *testing.T) {
 bar
 ---
 `, got)
+}
+
+func Test_translateCustomResourceObjects_GatewayConfig(t *testing.T) {
+	basic, err := os.ReadFile("testdata/translate_basic.in.yaml")
+	require.NoError(t, err)
+	annotatedGateway := strings.Replace(string(basic), `kind: Gateway
+metadata:
+  name: envoy-ai-gateway-basic
+  namespace: default
+`, `kind: Gateway
+metadata:
+  name: envoy-ai-gateway-basic
+  namespace: default
+  annotations:
+    aigateway.envoyproxy.io/gateway-config: gateway-config
+`, 1)
+	require.NotEqual(t, string(basic), annotatedGateway, "testdata Gateway no longer matches; update the replacement")
+
+	const gatewayConfig = `
+---
+apiVersion: aigateway.envoyproxy.io/%s
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec:
+  globalLLMRequestCosts:
+    - metadataKey: global_test_cost
+      type: InputToken
+`
+	for _, tc := range []struct {
+		name           string
+		input          string
+		wantConfigUsed bool
+	}{
+		{name: "v1beta1", input: annotatedGateway + fmt.Sprintf(gatewayConfig, "v1beta1"), wantConfigUsed: true},
+		{name: "v1alpha1", input: annotatedGateway + fmt.Sprintf(gatewayConfig, "v1alpha1"), wantConfigUsed: true},
+		{name: "annotation without GatewayConfig", input: annotatedGateway},
+		{name: "GatewayConfig without annotation", input: string(basic) + fmt.Sprintf(gatewayConfig, "v1beta1")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			logger := slog.New(slog.DiscardHandler)
+			aigwRoutes, mcpRoutes, aigwBackends, bsps, btps, referenceGrants, gws, secrets, _, gatewayConfigs, err := collectObjects(tc.input, io.Discard, logger)
+			require.NoError(t, err)
+			fakeClient, _, _, _, _, _, translatedSecrets, _, _, err := translateCustomResourceObjects(t.Context(),
+				aigwRoutes, mcpRoutes, aigwBackends, bsps, btps, referenceGrants, gws, gatewayConfigs, secrets, logger)
+			require.NoError(t, err)
+
+			if strings.Contains(tc.input, "kind: GatewayConfig") {
+				var got aigv1b1.GatewayConfig
+				require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "gateway-config"}, &got))
+				require.Len(t, got.Spec.GlobalLLMRequestCosts, 1)
+			}
+
+			var extProcConfigs strings.Builder
+			for i := range translatedSecrets.Items {
+				for _, v := range translatedSecrets.Items[i].StringData {
+					extProcConfigs.WriteString(v)
+				}
+				for _, v := range translatedSecrets.Items[i].Data {
+					extProcConfigs.Write(v)
+				}
+			}
+			require.NotEmpty(t, extProcConfigs.String())
+			require.Equal(t, tc.wantConfigUsed, strings.Contains(extProcConfigs.String(), "global_test_cost"))
+		})
+	}
+}
+
+// The fake client does not run the CRD's validation, so aigw run checks what it would reject.
+func Test_collectObjects_GatewayConfigValidation(t *testing.T) {
+	const gatewayConfig = `apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec:
+%s`
+	for _, tc := range []struct {
+		name, spec, wantErr string
+	}{
+		{name: "empty spec", spec: "  {}\n"},
+		{name: "forward proxy", spec: "  forwardProxy:\n    address: proxy.internal:3128\n"},
+		{
+			name:    "forward proxy without address",
+			spec:    "  forwardProxy: {}\n",
+			wantErr: "GatewayConfig default/gateway-config: forwardProxy.address must be set",
+		},
+		{
+			// A wrong field name leaves the address empty.
+			name:    "forward proxy with a wrong field name",
+			spec:    "  forwardProxy:\n    addr: proxy.internal:3128\n",
+			wantErr: "GatewayConfig default/gateway-config: forwardProxy.address must be set",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, _, _, _, _, _, _, _, _, gatewayConfigs, err := collectObjects(fmt.Sprintf(gatewayConfig, tc.spec), io.Discard, slog.New(slog.DiscardHandler))
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, gatewayConfigs, 1)
+		})
+	}
+}
+
+func Test_collectObjects_GatewayConfigFilterPosition(t *testing.T) {
+	const gatewayConfig = `apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec:
+  extProc:
+    filterPosition: %s
+`
+	for _, tc := range []struct {
+		position string
+		wantErr  string
+	}{
+		{position: "BeforeUserExtProcs"},
+		{position: "AfterUserExtProcs"},
+		{position: `""`},
+		{
+			position: "AfterUserExtProc",
+			wantErr: `GatewayConfig default/gateway-config: invalid extProc.filterPosition "AfterUserExtProc": ` +
+				`must be BeforeUserExtProcs or AfterUserExtProcs`,
+		},
+	} {
+		t.Run(tc.position, func(t *testing.T) {
+			_, _, _, _, _, _, _, _, _, gatewayConfigs, err := collectObjects(fmt.Sprintf(gatewayConfig, tc.position), io.Discard, slog.New(slog.DiscardHandler))
+			if tc.wantErr != "" {
+				require.EqualError(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Len(t, gatewayConfigs, 1)
+		})
+	}
+
+	t.Run("without extProc", func(t *testing.T) {
+		_, _, _, _, _, _, _, _, _, gatewayConfigs, err := collectObjects(`apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: gateway-config
+  namespace: default
+spec: {}
+`, io.Discard, slog.New(slog.DiscardHandler))
+		require.NoError(t, err)
+		require.Len(t, gatewayConfigs, 1)
+	})
 }
