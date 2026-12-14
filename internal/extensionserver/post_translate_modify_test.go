@@ -624,7 +624,7 @@ func Test_maybeModifyCluster_forwardsDeclaredMetadataNamespaces(t *testing.T) {
 		namespaces, err := s.metadataForwardingNamespacesForGateways(t.Context(), gatewaysInSnapshot(snapshotOf(gatewayNames...)))
 		require.NoError(t, err)
 		cluster := &clusterv3.Cluster{Name: clusterName}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, namespaces))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, namespaces, nil))
 		return extProcFilterConfig(t, cluster)
 	}
 
@@ -710,7 +710,7 @@ func Test_maybeModifyCluster_rebuildsOwnFiltersOnExistingChain(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, []string{"envoy.filters.http.ext_authz"}))
+	require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, []string{"envoy.filters.http.ext_authz"}, nil))
 
 	cfg := extProcFilterConfig(t, cluster)
 	require.Equal(t, []string{"envoy.filters.http.ext_authz"},
