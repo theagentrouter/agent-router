@@ -87,7 +87,7 @@ func getInt(r *gjson.Result, path string) (int, bool) {
 // the Anthropic SDKs do: later events override earlier fields they carry.
 func anthropicClientUsage(b []byte) usage {
 	u := absent()
-	var in, read, write = -1, -1, -1
+	in, read, write := -1, -1, -1
 	apply := func(r gjson.Result) {
 		if v, ok := getInt(&r, "input_tokens"); ok {
 			in = v
@@ -279,7 +279,6 @@ func runStreamCases(t *testing.T, cases []streamCase) {
 		t.Run(c.name, func(t *testing.T) {
 			if reason := knownUsageGap(c.name); reason != "" {
 				t.Skip(reason)
-
 			}
 			var first string
 			for _, plan := range splits(c.events) {
@@ -490,7 +489,6 @@ func runNonStream(t *testing.T, cases []streamCase) {
 		t.Run(c.name, func(t *testing.T) {
 			if reason := knownUsageGap(c.name); reason != "" {
 				t.Skip(reason)
-
 			}
 			client, internal, err := c.run(c.events)
 			if err != nil {
