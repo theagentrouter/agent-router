@@ -8,9 +8,9 @@ on each connection. A developer reaches those same services with an inference
 API key, an editor that supports MCP OAuth, and a browser that uses OIDC.
 
 The operator wants to publish each service once. Both clients should use the
-same hostname, port and path for a given operation. Duplicating routes for
-each kind of client also duplicates backend selection, permissions and
-observability settings.
+same hostname, port and path for a given operation. Maintaining separate
+routes for each kind of client means keeping backend selection, permissions
+and observability settings in sync.
 
 **Let an HTTP route accept an explicitly authorized, verified TLS client
 identity in place of one named application authentication step.** When the
@@ -24,16 +24,17 @@ goes through the route's authorization policy.
 | Agent   | `agents.example.com/assistant`           | Authenticate the workload    | Run OIDC login or the configured application authentication flow |
 
 All three gateway types are in scope. Each endpoint can use its own listener.
-Clients of the same endpoint share one route and one backend configuration.
+Operators configure one logical route and one set of backends per endpoint.
+The control plane can generate multiple internal matches from that route.
 
 ## One decision per protected request
 
 The listener owner configures
 [client certificate validation](https://gateway.envoyproxy.io/latest/api/extension_types/#clientvalidationmodetype)
 with `VerifyIfGiven` and a client CA. The TLS handshake establishes the
-connection's peer identity. After matching the HTTP route, the gateway checks
-whether that route accepts the peer and selects the authentication method.
-This second decision is per request, including on a reused HTTP/2 connection.
+peer's identity when a certificate is present. The gateway uses the matched
+route's policy to select the authentication method for each request, including
+requests on a reused HTTP/2 connection.
 
 | TLS peer state                                                   | Route policy             | Result                                                                             |
 | ---------------------------------------------------------------- | ------------------------ | ---------------------------------------------------------------------------------- |
@@ -67,10 +68,10 @@ configuration. No field is enabled by default.
 - `alternativeTo` identifies one authentication method on the same policy.
   Validate this reference against the effective configuration. A missing
   method or an ambiguous match is a configuration error.
-- `allowedURISANs` is a nonempty list of exact URI subject alternative names
-  (SANs). Initially require exactly one URI SAN on the verified leaf
-  certificate. The listener owner controls which issuing authorities are
-  trusted, and each route owner narrows the accepted identities.
+- The initial design requires `allowedURISANs`, a nonempty list of exact URI
+  subject alternative names (SANs). The verified leaf must have exactly one
+  URI SAN. The listener owner controls which issuing authorities are trusted,
+  and each route owner narrows the accepted identities.
 - Keep independent authentication requirements, external authorization,
   rate limits and resource permissions in force. Deployments requiring both
   a workload identity and user consent can leave the field unset.
@@ -153,13 +154,11 @@ HTTPRoutes alike. Agent Router would translate its higher-level policies
 into that mechanism. This design needs coordination with Envoy Gateway before
 any new field is exposed.
 
-Use state from the Envoy instance terminating the client's TLS connection.
-Envoy's [connection attributes](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/advanced/attributes)
-distinguish a presented certificate (`connection.mtls`) from a validated one
-(`connection.peer_certificate_valid`). Check SAN cardinality and membership
-against the verified leaf. Ignore client-supplied identity headers. A shared
-TLS-terminating proxy identifies the proxy itself, so this design requires
-direct client TLS termination at the gateway.
+Use [connection state](https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/advanced/attributes)
+from the Envoy instance terminating the client's TLS connection.
+Ignore client-supplied identity headers. A shared TLS-terminating proxy
+identifies the proxy itself, so this design requires direct client TLS
+termination at the gateway.
 
 Resolve the policy on each listener attachment. Reject unsupported
 attachments, conflicting selectors and combinations that would suppress
@@ -168,13 +167,37 @@ configuration update removes trust or the route opt-in, the old certificate
 path must stop admitting requests, including on existing connections.
 Never install a temporary anonymous route during reconciliation.
 
-### Route adapters and identity consumers
+### Using Envoy's TLS route matches
 
-Select the method before the relevant authentication filter runs. A JWT
-filter can reject a missing token and an OIDC filter can issue a redirect
-before an external authorization service sees the request. Making JWT
-validation optional alone leaves the case of two absent credentials
-unresolved.
+One implementation could use Envoy's
+[`RouteMatch.tls_context`](https://www.envoyproxy.io/docs/envoy/latest/api-v3/config/route/v3/route_components.proto#config-route-v3-routematch-tlscontextmatchoptions)
+and existing per-route filter settings. On a `VerifyIfGiven` listener, expand
+each protected match in place. Keep its original HTTP conditions and priority.
+Envoy uses the first matching entry, so keep these entries together in order.
+
+| Additional TLS match                   | Action for the original HTTP match                                                      |
+| -------------------------------------- | --------------------------------------------------------------------------------------- |
+| `presented: true`, `validated: true`   | Require the route's workload identity check. Omit only the selected application method. |
+| `presented: false`, `validated: false` | Run the original application authentication chain.                                      |
+| No additional condition                | Return 403 before a less specific route can match.                                      |
+
+Both forwarding entries share the original backends, authorization, quota
+and audit policies. Keep discovery, callback and logout routes separate.
+This approach lets the control plane choose the authentication method before
+a JWT filter can reject a request or an OIDC filter can redirect it.
+
+The two flags describe the connection. The certificate branch still needs a
+mandatory check of the verified leaf's URI SAN count and exact value against
+the route policy. Reject a mismatch on that branch. If the gateway cannot
+enforce the check or isolate the selected method's credentials, reject the
+configuration.
+
+Envoy documents that a resumed TLS session can report `validated: false` even
+for a previously verified peer. For this implementation, require both
+stateful and stateless TLS session resumption to be disabled on the listener.
+Reusing an open HTTP/2 connection still allows a separate decision per stream.
+
+### Route adapters and identity consumers
 
 | Route owner                | Policy translation                                                                   | Authorization and accounting                                              |
 | -------------------------- | ------------------------------------------------------------------------------------ | ------------------------------------------------------------------------- |
@@ -204,6 +227,12 @@ Check that denied requests never reach a backend. Cover forged headers, two
 credentials, untrusted issuers, multiple SANs, missing verification state,
 policy removal and concurrent HTTP/2 streams targeting different routes.
 
+For TLS route matching, inspect the generated entries and test them with an
+overlapping, less specific route. A failed identity check or inconsistent
+peer state must never reach that route. Test a fresh handshake and an attempt
+to resume a TLS session. Reject incompatible listener settings. Verify that
+both successful paths use the same backend selection and independent controls.
+
 | Gateway | Additional assertions                                                                                                       |
 | ------- | --------------------------------------------------------------------------------------------------------------------------- |
 | Model   | Changing an unused key cannot change the tenant or quota. Model restrictions and upstream credential injection still apply. |
@@ -219,5 +248,10 @@ both mTLS and application credentials.
   with Agent Router translating route-specific settings for generated routes?
 - Should listener owners explicitly delegate which verified workload
   identities a route may accept on shared infrastructure?
+- Could a route delegate identity matching to a mandatory authorization policy
+  instead of listing `allowedURISANs`? This could support certificates without
+  URI SANs. Such a policy would have to map the verified leaf to a unique
+  principal and explicitly authorize that principal for the route. A missing
+  policy, an ambiguous mapping or an unavailable decision must deny access.
 - Should an endpoint reject mixed credentials instead of preferring the
   workload? Some clients attach application credentials to every request.
