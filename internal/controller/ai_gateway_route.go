@@ -417,8 +417,8 @@ func hasRuleWithSeveralBackendRefs(route *aigv1b1.AIGatewayRoute) bool {
 }
 
 // keepRuleOutOfMergeBackends attaches a priority 0 backendPriority filter to every Envoy Gateway Backend
-// backendRef without a filter, so that Envoy Gateway keeps the rule out of MergeBackends and gives it one
-// cluster, as without MergeBackends. This is done for a rule with two or more Backend backendRefs when:
+// backendRef without a filter, so that Envoy Gateway keeps the rule out of MergeBackends and gives it its
+// own clusters, as without MergeBackends. This is done for a rule with two or more Backend backendRefs when:
 //
 //   - two reference the same Backend and port: they would share one merged cluster, and the upstream
 //     external processor could not tell which one was picked.
