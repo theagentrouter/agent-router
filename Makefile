@@ -339,6 +339,7 @@ else
 	@$(MAKE) docker-build.testupstream CMD_PATH_PREFIX=tests/internal/testupstreamlib DOCKER_BUILD_ARGS="--load"
 	@$(MAKE) docker-build.testmcpserver CMD_PATH_PREFIX=tests/internal/testmcp DOCKER_BUILD_ARGS="--load"
 	@$(MAKE) docker-build.testextauthserver CMD_PATH_PREFIX=tests/internal/testextauth DOCKER_BUILD_ARGS="--load"
+	@$(MAKE) docker-build.testforwardproxy CMD_PATH_PREFIX=tests/internal/testforwardproxy DOCKER_BUILD_ARGS="--load"
 endif
 
 # This builds a docker image for a given command.
