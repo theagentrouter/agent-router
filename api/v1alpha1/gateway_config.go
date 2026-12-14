@@ -104,8 +104,8 @@ type GatewayConfigForwardProxy struct {
 	// IP address; the port is required. Upstream connections are tunnelled through this proxy
 	// via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.
 	//
-	// Envoy accepts only an IP address for the proxy, so a hostname is resolved by the AI
-	// Gateway controller each time Envoy Gateway translates the Gateway, and the lowest
+	// Envoy accepts only an IP address for the proxy, so a hostname is resolved by the Agent
+	// Router controller each time Envoy Gateway translates the Gateway, and the lowest
 	// resolved address is used. A DNS change takes effect at the next translation.
 	//
 	// +kubebuilder:validation:Required

@@ -1532,7 +1532,7 @@ GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream 
   name="address"
   type="string"
   required="true"
-  description="Address is the `host:port` of the HTTP CONNECT proxy. The host may be a hostname or an<br />IP address; the port is required. Upstream connections are tunnelled through this proxy<br />via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.<br />Envoy accepts only an IP address for the proxy, so a hostname is resolved by the AI<br />Gateway controller each time Envoy Gateway translates the Gateway, and the lowest<br />resolved address is used. A DNS change takes effect at the next translation."
+  description="Address is the `host:port` of the HTTP CONNECT proxy. The host may be a hostname or an<br />IP address; the port is required. Upstream connections are tunnelled through this proxy<br />via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.<br />Envoy accepts only an IP address for the proxy, so a hostname is resolved by the Agent<br />Router controller each time Envoy Gateway translates the Gateway, and the lowest<br />resolved address is used. A DNS change takes effect at the next translation."
 />
 
 
@@ -4326,7 +4326,7 @@ GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream 
   name="address"
   type="string"
   required="true"
-  description="Address is the `host:port` of the HTTP CONNECT proxy. The host may be a hostname or an<br />IP address; the port is required. Upstream connections are tunnelled through this proxy<br />via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.<br />Envoy accepts only an IP address for the proxy, so a hostname is resolved by the AI<br />Gateway controller each time Envoy Gateway translates the Gateway, and the lowest<br />resolved address is used. A DNS change takes effect at the next translation."
+  description="Address is the `host:port` of the HTTP CONNECT proxy. The host may be a hostname or an<br />IP address; the port is required. Upstream connections are tunnelled through this proxy<br />via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.<br />Envoy accepts only an IP address for the proxy, so a hostname is resolved by the Agent<br />Router controller each time Envoy Gateway translates the Gateway, and the lowest<br />resolved address is used. A DNS change takes effect at the next translation."
 />
 
 
