@@ -358,10 +358,18 @@ func TestResponsesViaChatCompletion_AnthropicFormats(t *testing.T) {
 	}
 }
 
+// TestResponsesViaChatCompletion_AnthropicRefusal covers non-streaming Claude responses through the bridge: Claude's generated text stays output_text, a refusal marks the response incomplete with content_filter, and a refusal part appears only when Anthropic sends a stop_details explanation, matching the Chat Completions mapping and the streaming bridge.
 func TestResponsesViaChatCompletion_AnthropicRefusal(t *testing.T) {
 	for _, provider := range []string{"aws", "gcp"} {
-		for _, stop := range []string{"end_turn", "refusal"} {
-			t.Run(provider+"/"+stop, func(t *testing.T) {
+		for _, tc := range []struct {
+			name, stop, stopDetails string
+			explanation             string
+		}{
+			{name: "end_turn", stop: "end_turn"},
+			{name: "refusal", stop: "refusal"},
+			{name: "refusal_with_explanation", stop: "refusal", stopDetails: `,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."}`, explanation: "This request was declined."},
+		} {
+			t.Run(provider+"/"+tc.name, func(t *testing.T) {
 				inner := NewChatCompletionOpenAIToAWSAnthropicTranslator("", "")
 				if provider == "gcp" {
 					inner = NewChatCompletionOpenAIToGCPAnthropicTranslator("v1", "")
@@ -369,7 +377,7 @@ func TestResponsesViaChatCompletion_AnthropicRefusal(t *testing.T) {
 				translator := NewResponsesViaChatCompletionTranslator(inner)
 				_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "claude"}, false)
 				require.NoError(t, err)
-				body := fmt.Sprintf(`{"id":"msg_1","type":"message","model":"claude","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":%q,"usage":{"input_tokens":10,"output_tokens":5}}`, stop)
+				body := fmt.Sprintf(`{"id":"msg_1","type":"message","model":"claude","role":"assistant","content":[{"type":"text","text":"answer"}],"stop_reason":%q%s,"usage":{"input_tokens":10,"output_tokens":5}}`, tc.stop, tc.stopDetails)
 				span := &responsesRecordingSpan{}
 				_, converted, _, _, err := translator.ResponseBody(nil, strings.NewReader(body), true, span)
 				require.NoError(t, err)
@@ -377,19 +385,65 @@ func TestResponsesViaChatCompletion_AnthropicRefusal(t *testing.T) {
 				require.NoError(t, json.Unmarshal(converted, &response))
 				require.Len(t, response.Output, 1)
 				parts := response.Output[0].OfOutputMessage.Content.OfContentArray
-				require.Len(t, parts, 1)
-				if stop == "refusal" {
-					require.NotNil(t, parts[0].OfRefusal)
-					require.Equal(t, "answer", parts[0].OfRefusal.Refusal)
-					require.Equal(t, "incomplete", response.Status)
-					require.Equal(t, "content_filter", response.IncompleteDetails.Reason)
-				} else {
-					require.NotNil(t, parts[0].OfOutputText)
-					require.Equal(t, "answer", parts[0].OfOutputText.Text)
+				require.NotEmpty(t, parts)
+				require.NotNil(t, parts[0].OfOutputText)
+				require.Equal(t, "answer", parts[0].OfOutputText.Text)
+				if tc.stop != "refusal" {
+					require.Len(t, parts, 1)
 					require.Equal(t, "completed", response.Status)
+					return
 				}
+				require.Equal(t, "incomplete", response.Status)
+				require.Equal(t, "content_filter", response.IncompleteDetails.Reason)
+				if tc.explanation == "" {
+					require.Len(t, parts, 1)
+					return
+				}
+				require.Len(t, parts, 2)
+				require.NotNil(t, parts[1].OfRefusal)
+				require.Equal(t, tc.explanation, parts[1].OfRefusal.Refusal)
 			})
 		}
+	}
+}
+
+// TestResponsesViaChatCompletion_AnthropicStreamingRefusal covers the streamed counterpart of TestResponsesViaChatCompletion_AnthropicRefusal: the terminal response has the same output_text, incomplete status, and refusal part as the non-streaming response.
+func TestResponsesViaChatCompletion_AnthropicStreamingRefusal(t *testing.T) {
+	for _, tc := range []struct {
+		name, stopDetails, explanation string
+	}{
+		{name: "refusal"},
+		{name: "refusal_with_explanation", stopDetails: `,"stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."}`, explanation: "This request was declined."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			translator := NewResponsesViaChatCompletionTranslator(NewChatCompletionOpenAIToGCPAnthropicTranslator("v1", ""))
+			_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "claude", Stream: true}, false)
+			require.NoError(t, err)
+			body := "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_1\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude\",\"content\":[],\"usage\":{\"input_tokens\":10,\"output_tokens\":0}}}\n\n" +
+				"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"answer\"}}\n\n" +
+				"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\"" + tc.stopDetails + "},\"usage\":{\"output_tokens\":5}}\n\n" +
+				"event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n"
+			_, converted, _, _, err := translator.ResponseBody(nil, strings.NewReader(body), true, &responsesRecordingSpan{})
+			require.NoError(t, err)
+			events := parseSSEEventsFromBytes(converted)
+			require.NotEmpty(t, events)
+			require.Equal(t, "response.incomplete", events[len(events)-1].eventType)
+			var terminal openai.ResponseIncompleteEvent
+			require.NoError(t, json.Unmarshal([]byte(events[len(events)-1].data), &terminal))
+			require.Equal(t, "content_filter", terminal.Response.IncompleteDetails.Reason)
+			require.Len(t, terminal.Response.Output, 1)
+			parts := terminal.Response.Output[0].OfOutputMessage.Content.OfContentArray
+			require.NotEmpty(t, parts)
+			require.NotNil(t, parts[0].OfOutputText)
+			require.Equal(t, "answer", parts[0].OfOutputText.Text)
+			if tc.explanation == "" {
+				require.Len(t, parts, 1)
+				return
+			}
+			require.Len(t, parts, 2)
+			require.NotNil(t, parts[1].OfRefusal)
+			require.Equal(t, tc.explanation, parts[1].OfRefusal.Refusal)
+		})
 	}
 }
 

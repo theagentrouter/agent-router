@@ -1534,10 +1534,6 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 	if reasoningText.Len() > 0 {
 		choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: reasoningText.String()}
 	}
-	if anthropicResp.StopReason == anthropic.StopReasonRefusal && choice.Message.Refusal == nil {
-		choice.Message.Refusal = choice.Message.Content
-		choice.Message.Content = nil
-	}
 	openAIResp.Choices = append(openAIResp.Choices, choice)
 	return openAIResp, tokenUsage, nil
 }
