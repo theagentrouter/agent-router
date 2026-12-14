@@ -9207,8 +9207,10 @@ const (
 
 // TranslationResponse represents the JSON response from /v1/audio/translations.
 type TranslationResponse struct {
-	Text  string              `json:"text"`
-	Usage *TranscriptionUsage `json:"usage,omitempty"`
+	Text string `json:"text"`
+	// Duration is the input audio duration in seconds, only reported with response_format=verbose_json.
+	Duration float64             `json:"duration,omitempty"`
+	Usage    *TranscriptionUsage `json:"usage,omitempty"`
 }
 
 // ResponsesInputTokensResponse represents the response from /v1/responses/input_tokens.

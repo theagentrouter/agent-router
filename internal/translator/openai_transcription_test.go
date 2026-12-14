@@ -346,6 +346,8 @@ func TestTranscriptionTranslator_ResponseBody_InputAudioSeconds(t *testing.T) {
 		wantSet     bool
 	}{
 		{name: "duration usage", respJSON: `{"text": "hi", "usage": {"type": "duration", "seconds": 10.5}}`, wantSeconds: 10.5, wantSet: true},
+		{name: "verbose_json duration", respJSON: `{"text": "hi", "duration": 8.2}`, wantSeconds: 8.2, wantSet: true},
+		{name: "usage preferred over duration", respJSON: `{"text": "hi", "duration": 8.2, "usage": {"type": "duration", "seconds": 9}}`, wantSeconds: 9, wantSet: true},
 		{name: "no duration", respJSON: `{"text": "hi"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

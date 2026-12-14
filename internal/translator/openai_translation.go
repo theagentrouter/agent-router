@@ -78,7 +78,7 @@ func (o *openAIToOpenAITranslatorV1Translation) ResponseBody(_ map[string]string
 	if readErr == nil {
 		var resp openai.TranslationResponse
 		if jsonErr := json.Unmarshal(data, &resp); jsonErr == nil {
-			if seconds, ok := inputAudioSeconds(resp.Usage); ok {
+			if seconds, ok := inputAudioSeconds(resp.Usage, resp.Duration); ok {
 				tokenUsage.SetInputAudioSeconds(seconds)
 			}
 			if span != nil {

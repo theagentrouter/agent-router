@@ -100,7 +100,7 @@ func (o *openAIToOpenAITranslatorV1Transcription) ResponseBody(respHeaders map[s
 	if readErr == nil {
 		var resp openai.TranscriptionResponse
 		if jsonErr := json.Unmarshal(data, &resp); jsonErr == nil {
-			if seconds, ok := inputAudioSeconds(resp.Usage); ok {
+			if seconds, ok := inputAudioSeconds(resp.Usage, resp.Duration); ok {
 				tokenUsage.SetInputAudioSeconds(seconds)
 			}
 			if span != nil {
@@ -115,11 +115,15 @@ func (o *openAIToOpenAITranslatorV1Transcription) ResponseBody(respHeaders map[s
 	return
 }
 
-// inputAudioSeconds returns the input audio duration reported in the "usage" object of a
-// transcription or translation response.
-func inputAudioSeconds(usage *openai.TranscriptionUsage) (float64, bool) {
+// inputAudioSeconds returns the input audio duration of a transcription or translation response.
+// It prefers the "usage" object and falls back to the top-level "duration" that
+// response_format=verbose_json reports. Plain json responses of whisper-1 carry neither.
+func inputAudioSeconds(usage *openai.TranscriptionUsage, duration float64) (float64, bool) {
 	if usage != nil && usage.Seconds > 0 {
 		return usage.Seconds, true
+	}
+	if duration > 0 {
+		return duration, true
 	}
 	return 0, false
 }
