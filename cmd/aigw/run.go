@@ -212,7 +212,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	}
 
 	// Set up middleware with XDG directories and startup hook now that we know listenerPort
-	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerPort, stdout, stderr)
+	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr)
 	ctx = middleware.WithRunMiddleware(ctx, redirectEnvoyStdio)
 
 	lis, err := net.Listen("tcp", "localhost:1061")
@@ -229,6 +229,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if err != nil {
 		return err
 	}
+	extSrv.SetStandaloneListenerAddress(c.ListenAddress)
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
 
@@ -278,13 +279,13 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware
 // that configures Envoy I/O, XDG directories, and sets up a startup hook to print the ready message.
-func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
+func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
 	// Define startup hook that will be called when Envoy admin is ready
 	startupHook := func(_ context.Context, adminClient admin.AdminClient, _ string) error {
 		// Print a status message without any timestamp formatting
 		startDuration := time.Since(start).Round(100 * time.Millisecond)
-		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://localhost:%d (admin http://localhost:%d) after %v\n",
-			listenerPort, adminClient.Port(), startDuration)
+		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://%s (admin http://localhost:%d) after %v\n",
+			net.JoinHostPort(host, strconv.Itoa(listenerPort)), adminClient.Port(), startDuration)
 		return nil
 	}
 
@@ -716,4 +717,14 @@ func maybeResolveHome(p string) string {
 		return filepath.Join(home, p[2:])
 	}
 	return p
+}
+
+// listenerHost is the host to print in the gateway URL for the given listen address:
+// localhost for loopback and unspecified (all interfaces) addresses, the address itself otherwise.
+func listenerHost(listenAddress string) string {
+	ip := net.ParseIP(listenAddress)
+	if ip == nil || ip.IsLoopback() || ip.IsUnspecified() {
+		return "localhost"
+	}
+	return listenAddress
 }

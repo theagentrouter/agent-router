@@ -25,6 +25,7 @@ import (
 // ext_authz limit struct through the AI Gateway quota filter and falls back to
 // its static limit when the configured metadata is missing or removed.
 func Test_QuotaPolicyDynamicMetadata(t *testing.T) {
+	e2elib.SkipIfMergeBackends(t)
 	if !e2elib.EnvoyGatewaySupportsLimitFromMetadata() {
 		t.Skipf("needs Envoy Gateway %s, have %s", e2elib.EnvoyGatewayLatestVersion, e2elib.EnvoyGatewayVersion())
 	}

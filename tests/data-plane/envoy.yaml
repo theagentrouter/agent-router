@@ -93,7 +93,7 @@ static_resources:
                             headers:
                               - name: x-ai-eg-model
                                 string_match:
-                                  exact: claude-sonnet-4-5
+                                  exact: claude-sonnet-5-5
                           route:
                             auto_host_rewrite: true
                             cluster: anthropic

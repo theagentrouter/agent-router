@@ -33,6 +33,15 @@ const (
 	InternalMetadataUpstreamHostKey = "upstream_host"
 	// InternalMetadataRouteNameKey is the key used to store the route name.
 	InternalMetadataRouteNameKey = "aigw_route_name"
+	// InternalMetadataMergedBackendKey is the key used to store, on an Envoy Gateway MergeBackends
+	// cluster, the "namespace/name/port" of the Envoy Gateway Backend the cluster was merged from. A merged
+	// cluster is shared by every route that uses the Backend, so it cannot carry a route-scoped backend
+	// name; this backend-scoped value is the same for all of them.
+	InternalMetadataMergedBackendKey = "aigw_backend"
+	// InternalMetadataMergedBackendNamesKey is the key used to store, on a route, the index from
+	// InternalMetadataMergedBackendKey to the route-scoped backend name for each merged cluster the
+	// route can send to. See EncodeMergedBackendNames.
+	InternalMetadataMergedBackendNamesKey = "merged_backend_names"
 	// InternalMetadataShortBackendNameKey is the key used to store the short "namespace/name"
 	// backend identity on endpoint metadata. It is the primary host key the Envoy host_allowlist
 	// load balancing policy matches against the rate limit service's backend_name descriptor in the
@@ -78,6 +87,9 @@ const (
 	MCPProxyPort = 9856
 	// MCPGeneratedResourceCommonPrefix is the common prefix for all MCP-related generated resources.
 	MCPGeneratedResourceCommonPrefix = "ai-eg-mcp-"
+	// MCPProxyBackendName is the name of the Backend shared by the main MCP HTTPRoutes of a namespace,
+	// whose clusters the extension server points at the in-process MCP proxy.
+	MCPProxyBackendName = MCPGeneratedResourceCommonPrefix + "proxy"
 	// MCPMainHTTPRoutePrefix is the prefix for the main HTTPRoute resources generated for MCP.
 	MCPMainHTTPRoutePrefix = MCPGeneratedResourceCommonPrefix + "main-"
 	// MCPPerBackendRefHTTPRoutePrefix is the prefix for the per-backend-ref HTTPRoute resources generated for MCP.
@@ -211,7 +223,63 @@ const (
 	XDSUpstreamHostMetadataUpstreamHostPath = "xds.upstream_host_metadata.filter_metadata['aigateway.envoy.io']['upstream_host']"
 	// XDSRouteMetadataRouteNamePath is the full attribute path to access the route name in route metadata in xDS attributes.
 	XDSRouteMetadataRouteNamePath = "xds.route_metadata.filter_metadata['aigateway.envoy.io']['aigw_route_name']"
+	// XDSClusterMetadataMergedBackendPath is the full attribute path to the Backend a MergeBackends cluster
+	// was merged from. Only requested on merged clusters.
+	XDSClusterMetadataMergedBackendPath = "xds.cluster_metadata.filter_metadata['aigateway.envoy.io']['aigw_backend']"
+	// XDSRouteMetadataMergedBackendNamesPath is the full attribute path to the route's index from merged
+	// Backend to route-scoped backend name. Only requested on merged clusters.
+	XDSRouteMetadataMergedBackendNamesPath = "xds.route_metadata.filter_metadata['aigateway.envoy.io']['merged_backend_names']"
 )
+
+const (
+	// mergedBackendNamesEntrySeparator separates the entries of an encoded merged backend index.
+	mergedBackendNamesEntrySeparator = ";"
+	// mergedBackendNamesKVSeparator separates a merged Backend from its backend name.
+	mergedBackendNamesKVSeparator = "="
+)
+
+// EncodeMergedBackendNames encodes an index from merged Backend ("namespace/name/port") to route-scoped
+// backend name as "<backend>=<name>;...", sorted so that the same route always produces the same
+// value and Envoy does not see a route change on every translation.
+func EncodeMergedBackendNames(index map[string]string) string {
+	keys := make([]string, 0, len(index))
+	for k, v := range index {
+		if k == "" || v == "" ||
+			strings.ContainsAny(k, mergedBackendNamesEntrySeparator+mergedBackendNamesKVSeparator) ||
+			strings.ContainsAny(v, mergedBackendNamesEntrySeparator+mergedBackendNamesKVSeparator) {
+			continue
+		}
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var sb strings.Builder
+	for i, k := range keys {
+		if i > 0 {
+			sb.WriteString(mergedBackendNamesEntrySeparator)
+		}
+		sb.WriteString(k)
+		sb.WriteString(mergedBackendNamesKVSeparator)
+		sb.WriteString(index[k])
+	}
+	return sb.String()
+}
+
+// LookupMergedBackendName returns the backend name that an EncodeMergedBackendNames index maps the
+// merged Backend to.
+func LookupMergedBackendName(encoded, mergedBackend string) (string, bool) {
+	if encoded == "" || mergedBackend == "" {
+		return "", false
+	}
+	for rest := encoded; rest != ""; {
+		var entry string
+		entry, rest, _ = strings.Cut(rest, mergedBackendNamesEntrySeparator)
+		k, v, ok := strings.Cut(entry, mergedBackendNamesKVSeparator)
+		if ok && k == mergedBackend && v != "" {
+			return v, true
+		}
+	}
+	return "", false
+}
 
 // PerRouteRuleRefBackendName generates a unique backend name for a per-route rule,
 // i.e., the unique identifier for a backend that is associated with a specific

@@ -374,3 +374,36 @@ func TestAWSBedrockRegionFromHost(t *testing.T) {
 		})
 	}
 }
+
+func TestMergedBackendNames(t *testing.T) {
+	encoded := EncodeMergedBackendNames(map[string]string{
+		"ns/openai/0":    "ns/openai/route/A/rule/0/ref/0",
+		"ns/anthropic/0": "ns/anthropic/route/A/rule/0/ref/1",
+		"bad;key":        "ignored",
+		"ns/bad":         "bad=value",
+		"":               "ignored",
+		"ns/empty":       "",
+	})
+	// Sorted by key, so the same index always encodes to the same string.
+	require.Equal(t, "ns/anthropic/0=ns/anthropic/route/A/rule/0/ref/1;ns/openai/0=ns/openai/route/A/rule/0/ref/0", encoded)
+
+	name, ok := LookupMergedBackendName(encoded, "ns/openai/0")
+	require.True(t, ok)
+	require.Equal(t, "ns/openai/route/A/rule/0/ref/0", name)
+	name, ok = LookupMergedBackendName(encoded, "ns/anthropic/0")
+	require.True(t, ok)
+	require.Equal(t, "ns/anthropic/route/A/rule/0/ref/1", name)
+
+	for _, tc := range []struct{ encoded, backend string }{
+		{encoded, "ns/missing/0"},
+		{encoded, "ns/openai"}, // An identifier without the port does not match one with it.
+		{encoded, ""},
+		{"", "ns/openai/0"},
+		{"ns/openai/0", "ns/openai/0"},
+		{"ns/openai/0=", "ns/openai/0"},
+	} {
+		_, ok = LookupMergedBackendName(tc.encoded, tc.backend)
+		require.False(t, ok, "%q in %q", tc.backend, tc.encoded)
+	}
+	require.Empty(t, EncodeMergedBackendNames(nil))
+}
