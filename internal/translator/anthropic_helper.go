@@ -1496,7 +1496,9 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		choice.Message.Refusal, choice.Message.RefusalCategory = refusalFields(anthropicResp.StopDetails.Explanation, string(anthropicResp.StopDetails.Category))
 	}
 
-	var reasoningText strings.Builder
+	// Text and thinking blocks are concatenated in order, as the streaming path emits
+	// each block's deltas back to back with nothing in between.
+	var text, reasoningText strings.Builder
 	for i := range anthropicResp.Content { // NOTE: Content structure is massive, do not range over values.
 		output := &anthropicResp.Content[i]
 		switch output.Type {
@@ -1509,11 +1511,7 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 				choice.Message.ToolCalls = append(choice.Message.ToolCalls, toolCalls...)
 			}
 		case string(constant.ValueOf[constant.Text]()):
-			if output.Text != "" {
-				if choice.Message.Content == nil {
-					choice.Message.Content = &output.Text
-				}
-			}
+			text.WriteString(output.Text)
 		case string(constant.ValueOf[constant.Thinking]()):
 			if output.Thinking != "" {
 				reasoningText.WriteString(output.Thinking)
@@ -1530,6 +1528,10 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, redactedThinkingBlock(output.Data))
 			}
 		}
+	}
+	if text.Len() > 0 {
+		content := text.String()
+		choice.Message.Content = &content
 	}
 	if reasoningText.Len() > 0 {
 		choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: reasoningText.String()}
