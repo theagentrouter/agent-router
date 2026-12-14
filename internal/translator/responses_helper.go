@@ -292,7 +292,7 @@ func (c *chatCompletionStreamToResponsesConverter) appendTerminalEvent(output []
 	resp := c.buildFinalResponse(status, usage)
 	// Keep the original indices for item events and omit unfinished calls from the terminal response.
 	resp.Output = withoutOmittedResponsesItems(resp.Output)
-	eventType := "response." + status
+	eventType := "response." + resp.Status
 	output = append(output, c.marshalSSEEvent(eventType, openai.ResponseCompletedEvent{
 		Response:       resp,
 		SequenceNumber: c.nextSeq(),
@@ -466,7 +466,7 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 	if choice.FinishReason != "" {
 		c.stopReason = choice.FinishReason
 		response := c.buildFinalResponse("completed", nil)
-		output = c.appendOutputDoneEvents(output, response.Status)
+		output = c.appendOutputDoneEvents(output, &response)
 		if usage != nil {
 			output = c.appendTerminalEvent(output, response.Status, usage)
 		} else {
@@ -498,7 +498,7 @@ func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []
 		}
 		state.outputIndex = c.itemCount
 		c.itemCount++
-		item := c.restoreToolCall(state, "in_progress", "")
+		item, _ := c.restoreToolCall(state, "in_progress", "")
 		output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 			Item: item, OutputIndex: state.outputIndex, SequenceNumber: c.nextSeq(), Type: "response.output_item.added",
 		})...)
@@ -515,18 +515,16 @@ func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []
 	return output
 }
 
-func (c *chatCompletionStreamToResponsesConverter) restoreToolCall(state *streamingToolCallState, status, arguments string) openai.ResponseOutputItemUnion {
-	item, err := c.translatedTools.restore(&openai.ResponseFunctionToolCall{
+func (c *chatCompletionStreamToResponsesConverter) restoreToolCall(state *streamingToolCallState, status, arguments string) (openai.ResponseOutputItemUnion, error) {
+	return c.translatedTools.restore(&openai.ResponseFunctionToolCall{
 		ID: state.itemID, CallID: state.id, Name: state.name, Arguments: arguments, Type: "function_call", Status: status,
 	})
-	if err != nil {
-		c.err = err
-	}
-	return item
 }
 
-func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output []byte, status string) []byte {
-	response := c.buildFinalResponse(status, nil)
+func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output []byte, response *openai.Response) []byte {
+	if response.Status == "failed" && len(response.Output) == 0 {
+		return output
+	}
 	if c.reasoning != nil {
 		output = append(output, c.marshalSSEEvent("response.reasoning_text.done", openai.ResponseReasoningTextDoneEvent{
 			Type: "response.reasoning_text.done", SequenceNumber: c.nextSeq(),
@@ -652,7 +650,12 @@ func (c *chatCompletionStreamToResponsesConverter) buildFinalResponse(status str
 			c.err = fmt.Errorf("missing tool name in Chat Completions stream")
 			return resp
 		}
-		outputItems[state.outputIndex] = c.restoreToolCall(state, itemStatus, state.arguments.String())
+		item, err := c.restoreToolCall(state, itemStatus, state.arguments.String())
+		if err != nil {
+			failResponsesCustomToolCall(&resp, err)
+			return resp
+		}
+		outputItems[state.outputIndex] = item
 	}
 	resp.Output = outputItems
 	return resp
@@ -1232,7 +1235,8 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 			if call := responsesResp.Output[i].OfFunctionCall; call != nil {
 				responsesResp.Output[i], err = t.streamConverter.translatedTools.restore(call)
 				if err != nil {
-					return nil, nil, tokenUsage, fallbackModel, err
+					failResponsesCustomToolCall(responsesResp, err)
+					break
 				}
 			}
 		}
@@ -1268,7 +1272,8 @@ func (t *responsesViaChatCompletionTranslator) ResponseBody(respHeaders map[stri
 		}
 		if t.streamConverter.started && !t.streamConverter.finished && !t.streamConverter.terminalEmitted && !t.streamConverter.receivedError {
 			t.streamConverter.stopReason = openai.ChatCompletionChoicesFinishReasonError
-			newBody = t.streamConverter.appendOutputDoneEvents(newBody, "failed")
+			response := t.streamConverter.buildFinalResponse("failed", nil)
+			newBody = t.streamConverter.appendOutputDoneEvents(newBody, &response)
 			t.streamConverter.finished = true
 			t.streamConverter.pendingStatus = "failed"
 		}

@@ -6,7 +6,10 @@
 package translator
 
 import (
+	"crypto/sha256"
 	"fmt"
+	"regexp"
+	"strings"
 
 	"k8s.io/utils/ptr"
 
@@ -23,8 +26,19 @@ type responsesChatTool struct {
 	custom          bool
 }
 
+var invalidChatToolNameChar = regexp.MustCompile(`[^a-zA-Z0-9_-]`)
+
 func namespacedChatToolName(namespace, name string) string {
-	return namespace + "__" + name
+	const maxLength = 64
+	qualified := strings.TrimSuffix(namespace, "__") + "__" + name
+	if len(qualified) <= maxLength && !invalidChatToolNameChar.MatchString(qualified) {
+		return qualified
+	}
+	// Keep aliases stable when replaying a call without its original tool definition.
+	prefix := invalidChatToolNameChar.ReplaceAllString(qualified, "_")
+	hash := sha256.Sum256([]byte(namespace + "\x00" + name))
+	suffix := fmt.Sprintf("_%x", hash[:8])
+	return prefix[:min(len(prefix), maxLength-len(suffix))] + suffix
 }
 
 func (translated responsesChatTools) convert(tools []openai.ResponseToolUnion) ([]openai.Tool, error) {
@@ -84,9 +98,6 @@ func (translated responsesChatTools) convert(tools []openai.ResponseToolUnion) (
 					return nil, fmt.Errorf("%w: namespace %q must contain eager function tools", internalapi.ErrInvalidRequestBody, ns.Name)
 				}
 				name := namespacedChatToolName(ns.Name, fn.Name)
-				if len(name) > 64 {
-					return nil, fmt.Errorf("%w: translated tool name %q exceeds 64 characters", internalapi.ErrInvalidRequestBody, name)
-				}
 				parameters, ok := fn.Parameters.(map[string]any)
 				if fn.Parameters != nil && !ok {
 					return nil, fmt.Errorf("%w: parameters for tool %q must be an object", internalapi.ErrInvalidRequestBody, name)
@@ -158,4 +169,10 @@ func (translated responsesChatTools) restore(call *openai.ResponseFunctionToolCa
 	}
 	custom.Input = *args.Input
 	return openai.ResponseOutputItemUnion{OfCustomToolCall: custom}, nil
+}
+
+func failResponsesCustomToolCall(resp *openai.Response, err error) {
+	resp.Status = "failed"
+	resp.Error = openai.ResponseError{Code: "server_error", Message: err.Error()}
+	resp.Output = []openai.ResponseOutputItemUnion{}
 }
