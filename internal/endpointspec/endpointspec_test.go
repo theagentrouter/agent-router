@@ -2715,3 +2715,79 @@ func TestMessagesCountTokensEndpointSpec_GetTranslator_AnthropicPrefix(t *testin
 		})
 	}
 }
+
+func BenchmarkForceStreamOptionsIncludeUsage(b *testing.B) {
+	turn := `{"role":"user","content":"` + strings.Repeat("lorem ipsum ", 40) + `"},{"role":"assistant","content":"` + strings.Repeat("dolor sit amet ", 30) + `"},`
+	for _, tc := range []struct{ name, streamOptions string }{
+		{name: "without_stream_options"},
+		{name: "with_include_usage_false", streamOptions: `"stream_options":{"include_usage":false},`},
+	} {
+		for _, turns := range []int{2, 20} {
+			body := []byte(`{"model":"gpt-4o","stream":true,` + tc.streamOptions + `"messages":[` + strings.Repeat(turn, turns) +
+				`{"role":"user","content":"hi"}],"temperature":0.2}`)
+			b.Run(tc.name+"/"+strconv.Itoa(len(body))+"B", func(b *testing.B) {
+				b.ReportAllocs()
+				for b.Loop() {
+					if _, err := forceStreamOptionsIncludeUsage(body); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestForceStreamOptionsIncludeUsage(t *testing.T) {
+	// The expected bodies are the exact bytes produced by sjson, so the single-copy path for bodies
+	// without stream_options must not change what is sent upstream.
+	for _, tc := range []struct {
+		name, body, exp string
+	}{
+		{
+			name: "compact",
+			body: `{"model":"m","stream":true}`,
+			exp:  `{"model":"m","stream":true,"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "surrounding whitespace",
+			body: " \n{\"model\":\"m\",\"stream\":true }\r\n",
+			exp:  `{"model":"m","stream":true ,"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "indented",
+			body: "{\n  \"model\": \"m\",\n  \"stream\": true\n}",
+			exp:  "{\n  \"model\": \"m\",\n  \"stream\": true\n,\"stream_options\":{\"include_usage\":true}}",
+		},
+		{
+			name: "empty object",
+			body: `{ }`,
+			exp:  `{ "stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "nested and quoted key",
+			body: `{"messages":[{"role":"user","content":"\"stream_options\":null"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"stream_options":{}}}}]}`,
+			exp:  `{"messages":[{"role":"user","content":"\"stream_options\":null"}],"tools":[{"type":"function","function":{"name":"f","parameters":{"stream_options":{}}}}],"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "null",
+			body: `{"model":"m","stream_options":null,"stream":true}`,
+			exp:  `{"model":"m","stream":true,"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "include_usage false",
+			body: `{"model":"m","stream":true,"stream_options":{"include_usage":false}}`,
+			exp:  `{"model":"m","stream":true,"stream_options":{"include_usage":true}}`,
+		},
+		{
+			name: "escaped key",
+			body: `{"model":"m","stream":true,"stream` + "\\" + `u005foptions":{"continuous_usage_stats":true}}`,
+			exp:  `{"model":"m","stream":true,"stream_options":{"continuous_usage_stats":true,"include_usage":true}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mutated, err := forceStreamOptionsIncludeUsage([]byte(tc.body))
+			require.NoError(t, err)
+			require.Equal(t, tc.exp, string(mutated))
+		})
+	}
+}
