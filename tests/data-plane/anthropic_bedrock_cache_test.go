@@ -58,7 +58,7 @@ func fakeBedrockUpstream(t testing.TB, _ io.Writer, ports map[string]int) {
 	go func() { _ = srv.Serve(l) }()
 }
 
-const cacheReq14714 = `{"model":"anthropic.claude-sonnet-4-5","max_tokens":100,
+const cacheRequest = `{"model":"anthropic.claude-sonnet-4-5","max_tokens":100,
 "cache_control":{"type":"ephemeral","ttl":"1h"},
 "system":[{"type":"text","text":"LONG STABLE POLICY","cache_control":{"type":"ephemeral","ttl":"1h"}}],
 "tools":[{"name":"lookup","description":"d","input_schema":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}],
@@ -145,7 +145,7 @@ func TestBedrockConverseStreamingUsage(t *testing.T) {
 	require.Less(t, strings.Index(stream, "event: message_delta"), strings.Index(stream, "event: message_stop"))
 }
 
-func TestCacheTTL14714(t *testing.T) {
+func TestAnthropicBedrockCacheTTL(t *testing.T) {
 	config := &filterapi.Config{
 		Version: version.Parse(),
 		Backends: []filterapi.Backend{
@@ -168,7 +168,7 @@ func TestCacheTTL14714(t *testing.T) {
 		var got recorded
 		require.Eventually(t, func() bool {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost,
-				fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), bytes.NewReader([]byte(cacheReq14714)))
+				fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), bytes.NewReader([]byte(cacheRequest)))
 			req.Header.Set("x-test-backend", backend)
 			req.Header.Set("anthropic-beta", "extended-cache-ttl-2025-04-11,prompt-caching-scope-2026-01-05")
 			resp, err := http.DefaultClient.Do(req)
