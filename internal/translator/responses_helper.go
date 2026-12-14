@@ -498,6 +498,7 @@ func (c *chatCompletionStreamToResponsesConverter) appendToolCallDelta(output []
 		}
 		state.outputIndex = c.itemCount
 		c.itemCount++
+		// In-progress calls skip argument validation, the only step that can fail.
 		item, _ := c.restoreToolCall(state, "in_progress", "")
 		output = append(output, c.marshalSSEEvent("response.output_item.added", openai.ResponseOutputItemAddedEvent{
 			Item: item, OutputIndex: state.outputIndex, SequenceNumber: c.nextSeq(), Type: "response.output_item.added",
@@ -522,6 +523,7 @@ func (c *chatCompletionStreamToResponsesConverter) restoreToolCall(state *stream
 }
 
 func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output []byte, response *openai.Response) []byte {
+	// After a malformed custom call, a done event could make the client run a sibling call.
 	if response.Status == "failed" && len(response.Output) == 0 {
 		return output
 	}

@@ -94,7 +94,7 @@ func (translated responsesChatTools) convert(tools []openai.ResponseToolUnion) (
 			}
 			for _, member := range ns.Tools {
 				fn := member.OfFunction
-				if fn == nil || fn.Type != "function" || fn.Name == "" || ptr.Deref(fn.DeferLoading, false) {
+				if fn == nil || (fn.Type != "" && fn.Type != "function") || fn.Name == "" || ptr.Deref(fn.DeferLoading, false) {
 					return nil, fmt.Errorf("%w: namespace %q must contain eager function tools", internalapi.ErrInvalidRequestBody, ns.Name)
 				}
 				name := namespacedChatToolName(ns.Name, fn.Name)

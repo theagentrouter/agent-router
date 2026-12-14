@@ -479,17 +479,29 @@ data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_toke
 }
 
 func TestResponsesBridge_NamespacedToolAliases(t *testing.T) {
+	t.Run("long name", func(t *testing.T) {
+		prefix := strings.Repeat("workspace_", 9)
+		alias := roundTripNamespacedTool(t, prefix+".read", prefix+".write")
+		require.Regexp(t, `^[a-zA-Z0-9_-]{64}$`, alias)
+	})
+	t.Run("short name with invalid character", func(t *testing.T) {
+		alias := roundTripNamespacedTool(t, "a.b", "a_b")
+		require.Regexp(t, `^mcp__codex_apps__a_b_[0-9a-f]{16}$`, alias)
+	})
+}
+
+func roundTripNamespacedTool(t *testing.T, original, other string) string {
+	t.Helper()
 	const namespace = "mcp__codex_apps__"
-	longName := strings.Repeat("workspace_", 9)
 	request := fmt.Sprintf(`{
 		"tools":[{"type":"namespace","name":%q,"tools":[
-			{"type":"function","name":"read","parameters":{"type":"object"}},
+			{"name":"read","parameters":{"type":"object"}},
 			{"type":"function","name":%q,"parameters":{"type":"object"}},
 			{"type":"function","name":%q,"parameters":{"type":"object"}}
 		]}],
 		"input":[{"type":"function_call","call_id":"old_call","namespace":%q,"name":%q,"arguments":"{}"},
 			{"type":"function_call_output","call_id":"old_call","output":"ok"}]
-	}`, namespace, longName+".read", longName+".write", namespace, longName+".read")
+	}`, namespace, original, other, namespace, original)
 	var req openai.ResponseRequest
 	require.NoError(t, json.Unmarshal([]byte(request), &req))
 	tr := newResponsesChatCompletionTestTranslator()
@@ -498,9 +510,9 @@ func TestResponsesBridge_NamespacedToolAliases(t *testing.T) {
 	var chat openai.ChatCompletionRequest
 	require.NoError(t, json.Unmarshal(body, &chat))
 	require.Len(t, chat.Tools, 3)
+	require.Equal(t, openai.ToolTypeFunction, chat.Tools[0].Type)
 	require.Equal(t, "mcp__codex_apps__read", chat.Tools[0].Function.Name)
 	name := chat.Tools[1].Function.Name
-	require.Regexp(t, `^[a-zA-Z0-9_-]{64}$`, name)
 	require.NotEqual(t, name, chat.Tools[2].Function.Name)
 	require.Equal(t, name, chat.Messages[0].OfAssistant.ToolCalls[0].Function.Name)
 
@@ -513,7 +525,8 @@ func TestResponsesBridge_NamespacedToolAliases(t *testing.T) {
 	call := resp.Output[0].OfFunctionCall
 	require.NotNil(t, call)
 	require.Equal(t, namespace, call.Namespace)
-	require.Equal(t, longName+".read", call.Name)
+	require.Equal(t, original, call.Name)
+	return name
 }
 
 func TestResponsesBridge_CustomToolArguments(t *testing.T) {
@@ -604,6 +617,8 @@ func TestResponsesBridge_InvalidToolRequests(t *testing.T) {
 		{"duplicate custom tool", `{"tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"lookup"}]}`, `duplicate translated tool name "lookup"`},
 		{"unnamed custom tool", `{"tools":[{"type":"custom"}]}`, "a custom tool must have a name"},
 		{"unnamed namespace", `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"lookup"}]}]}`, "a namespace must have a name"},
+		{"unknown namespace member", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"unknown","name":"lookup"}]}]}`, "must contain eager function tools"},
+		{"deferred namespace member", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"name":"lookup","defer_loading":true}]}]}`, "must contain eager function tools"},
 		{"non-object parameters", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":[]}]}]}`, `parameters for tool "workspace__lookup" must be an object`},
 		{"deep namespace schema", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":` + strings.Repeat(`{"items":`, 101) + `{}` + strings.Repeat(`}`, 101) + `}]}]}`, "invalid function parameters"},
 		{"image tool output", `{"input":[{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"https://example.com/image.png","detail":"auto"}]}]}`, "only text custom tool outputs are supported"},
