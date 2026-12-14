@@ -430,10 +430,10 @@ type ServiceTier struct {
 // TokenUsage is defined in the AWS Bedrock API:
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_TokenUsage.html
 type TokenUsage struct {
-	InputTokens           int64  `json:"inputTokens"`
-	OutputTokens          int64  `json:"outputTokens"`
-	TotalTokens           int64  `json:"totalTokens"`
-	CacheReadInputTokens  *int64 `json:"cacheReadInputTokens,omitempty"`
+	InputTokens           int64         `json:"inputTokens"`
+	OutputTokens          int64         `json:"outputTokens"`
+	TotalTokens           int64         `json:"totalTokens"`
+	CacheReadInputTokens  *int64        `json:"cacheReadInputTokens,omitempty"`
 	CacheWriteInputTokens *int64        `json:"cacheWriteInputTokens,omitempty"`
 	CacheDetails          []CacheDetail `json:"cacheDetails,omitempty"`
 }
