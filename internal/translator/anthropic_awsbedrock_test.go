@@ -31,6 +31,12 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 		CacheControl: &anthropicschema.CacheControl{
 			Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"},
 		},
+		OutputConfig: &anthropicschema.OutputConfig{
+			Effort: anthropicschema.OutputConfigEffortHigh,
+			Format: &anthropicschema.JSONOutputFormat{
+				Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`),
+			},
+		},
 		Messages: []anthropicschema.MessageParam{
 			{
 				Role:    anthropicschema.MessageRoleUser,
@@ -65,6 +71,10 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	assert.Equal(t, int64(1024), *bedrockReq.InferenceConfig.MaxTokens)
 	assert.Equal(t, float64(4), bedrockReq.AdditionalModelRequestFields["top_k"])
 	assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["cache_control"])))
+	require.NotNil(t, bedrockReq.OutputConfig)
+	assert.Equal(t, "high", bedrockReq.OutputConfig.Effort)
+	assert.JSONEq(t, `{"type":"json_schema","structure":{"jsonSchema":{"name":"structured_output","schema":"{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"}}}`,
+		string(mustJSON(t, bedrockReq.OutputConfig.TextFormat)))
 }
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelNameOverride(t *testing.T) {

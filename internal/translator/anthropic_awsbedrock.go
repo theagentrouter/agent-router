@@ -110,6 +110,12 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		bedrockReq.System = a.convertSystemPrompt(systemPrompt)
 	}
 
+	var outputErr error
+	bedrockReq.OutputConfig, outputErr = anthropicOutputConfigToBedrock(body.OutputConfig)
+	if outputErr != nil {
+		return nil, nil, outputErr
+	}
+
 	// Convert inference configuration.
 	if body.CacheControl != nil && body.CacheControl.Ephemeral != nil {
 		if bedrockReq.AdditionalModelRequestFields == nil {
@@ -779,6 +785,43 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 			*out = append(*out, frame...)
 		}
 	}
+}
+
+func anthropicOutputConfigToBedrock(config *anthropicschema.OutputConfig) (*awsbedrock.OutputConfig, error) {
+	if config == nil {
+		return nil, nil
+	}
+	output := &awsbedrock.OutputConfig{}
+	switch config.Effort {
+	case "":
+	case anthropicschema.OutputConfigEffortLow, anthropicschema.OutputConfigEffortMedium,
+		anthropicschema.OutputConfigEffortHigh, anthropicschema.OutputConfigEffortXhigh,
+		anthropicschema.OutputConfigEffortMax:
+		output.Effort = string(config.Effort)
+	default:
+		return nil, fmt.Errorf("%w: unsupported output_config.effort %q", internalapi.ErrInvalidRequestBody, config.Effort)
+	}
+	if config.Format != nil {
+		if config.Format.Type != "json_schema" {
+			return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, config.Format.Type)
+		}
+		var schema map[string]any
+		if err := json.Unmarshal(config.Format.Schema, &schema); err != nil || schema == nil {
+			return nil, fmt.Errorf("%w: output_config.format.schema must be a JSON object", internalapi.ErrInvalidRequestBody)
+		}
+		output.TextFormat = &awsbedrock.OutputFormat{
+			Type: "json_schema",
+			Structure: &awsbedrock.OutputFormatStructure{
+				JSONSchema: &awsbedrock.JSONSchemaDefinition{
+					Name: "structured_output", Schema: string(config.Format.Schema),
+				},
+			},
+		}
+	}
+	if output.Effort == "" && output.TextFormat == nil {
+		return nil, nil
+	}
+	return output, nil
 }
 
 func mergeBedrockUsage(previous, next awsbedrock.TokenUsage) awsbedrock.TokenUsage {

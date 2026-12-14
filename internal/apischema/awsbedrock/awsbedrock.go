@@ -132,6 +132,25 @@ type GuardrailConfiguration struct {
 	Trace *string `json:"trace,omitempty"`
 }
 
+type OutputConfig struct {
+	Effort     string        `json:"effort,omitempty"`
+	TextFormat *OutputFormat `json:"textFormat,omitempty"`
+}
+
+type OutputFormat struct {
+	Type      string                 `json:"type"`
+	Structure *OutputFormatStructure `json:"structure"`
+}
+
+type OutputFormatStructure struct {
+	JSONSchema *JSONSchemaDefinition `json:"jsonSchema,omitempty"`
+}
+
+type JSONSchemaDefinition struct {
+	Name   string `json:"name,omitempty"`
+	Schema string `json:"schema"`
+}
+
 type ConverseInput struct {
 	// Additional model parameters field paths to return in the response. Converse
 	// returns the requested fields as a JSON Pointer object in the additionalModelResponseFields
@@ -164,6 +183,8 @@ type ConverseInput struct {
 	//
 	// Messages is a required field.
 	Messages []*Message `json:"messages"`
+
+	OutputConfig *OutputConfig `json:"outputConfig,omitempty"`
 
 	// A system prompt to pass to the model.
 	System []*SystemContentBlock `json:"system,omitempty"`
