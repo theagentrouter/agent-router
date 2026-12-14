@@ -2070,17 +2070,49 @@ func TestResolveClusterRule(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
 		Spec: aigv1b1.AIGatewayRouteSpec{
 			Rules: []aigv1b1.AIGatewayRouteRule{
-				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}}},
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}, {Name: "backend-b"}}},
 			},
 		},
 	}
 	s := newTestServerWithRoute(t, aigwRoute)
 
-	rule := s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0")
+	rule, perBackend := s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0")
 	require.NotNil(t, rule)
+	require.False(t, perBackend)
 	require.Equal(t, "backend-a", rule.rule.BackendRefs[0].Name)
 
+	// Envoy Gateway can give each backendRef its own cluster.
+	rule, perBackend = s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/1")
+	require.NotNil(t, rule)
+	require.True(t, perBackend)
+	require.Len(t, rule.rule.BackendRefs, 1)
+	require.Equal(t, "backend-b", rule.rule.BackendRefs[0].Name)
+
+	t.Run("backend index counts the HTTPRoute's backendRefs", func(t *testing.T) {
+		// No ReferenceGrant allows the reference to be-x in the other namespace, so the HTTPRoute leaves it
+		// out and its backendRef 0 is backend-a.
+		srv := newTestServerWithRoute(t, &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "default"},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Rules: []aigv1b1.AIGatewayRouteRule{{
+					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+						{Name: "be-x", Namespace: ptr.To(gwapiv1.Namespace("other"))},
+						{Name: "backend-a"},
+					},
+				}},
+			},
+		})
+		rule, perBackend := srv.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/0")
+		require.NotNil(t, rule)
+		require.True(t, perBackend)
+		require.Equal(t, "backend-a", rule.rule.BackendRefs[0].Name)
+	})
+
 	for _, clusterName := range []string{
+		"httproute/default/myroute/rule/0/backend/2",
+		"httproute/default/myroute/rule/0/backend/-1",
+		"httproute/default/myroute/rule/0/notbackend/0",
+		"httproute/default/myroute/rule/0/backend",
 		"too/few/parts",
 		"tcproute/default/myroute/rule/0",
 		"httproute/default/myroute/notrule/0",
@@ -2093,7 +2125,8 @@ func TestResolveClusterRule(t *testing.T) {
 		"backend/default/backend-a/0/http",
 	} {
 		t.Run(clusterName, func(t *testing.T) {
-			require.Nil(t, s.resolveClusterRule(t.Context(), clusterName))
+			rule, _ := s.resolveClusterRule(t.Context(), clusterName)
+			require.Nil(t, rule)
 		})
 	}
 }
@@ -3089,10 +3122,69 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 		s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
 		require.False(t, clusterWrappedInHostAllowlist(c))
 	})
+
+	t.Run("per-backend cluster: every endpoint group belongs to its backend", func(t *testing.T) {
+		// Envoy Gateway gave be-a its own cluster and split its endpoints, for example one group per zone.
+		c := &clusterv3.Cluster{
+			Name: routePrefix + "/backend/0",
+			LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+				lbEndpointGroup(routePrefix, 0),
+				lbEndpointGroup(routePrefix, 0),
+			}},
+		}
+		s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
+		for _, group := range c.LoadAssignment.Endpoints {
+			b, m, stamped := endpointQuotaMeta(group.LbEndpoints[0])
+			require.True(t, stamped)
+			require.Equal(t, "default/be-a", b)
+			require.Equal(t, "gpt-4", m)
+		}
+		require.True(t, clusterWrappedInHostAllowlist(c))
+	})
+
+	t.Run("per-backend cluster of a backend without quota is not wrapped", func(t *testing.T) {
+		c := &clusterv3.Cluster{
+			Name: routePrefix + "/backend/1",
+			LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+				lbEndpointGroup(routePrefix, 1),
+			}},
+		}
+		s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnA)
+		_, _, stamped := endpointQuotaMeta(c.LoadAssignment.Endpoints[0].LbEndpoints[0])
+		require.False(t, stamped)
+		require.False(t, clusterWrappedInHostAllowlist(c))
+	})
+
+	t.Run("rule split into per-backend clusters: each is stamped with its own backend", func(t *testing.T) {
+		// Both be-a and be-b have quota. Unwrapped, be-a's cluster would serve requests past be-a's quota for
+		// as long as be-b has quota left.
+		quotaOnAAndB := map[string][]aigv1a1.QuotaPolicy{
+			"default/be-a": quotaOnA["default/be-a"],
+			"default/be-b": {{Spec: aigv1a1.QuotaPolicySpec{
+				PerModelQuotas: []aigv1a1.PerModelQuota{{
+					ModelName: ptr.To("gpt-5"),
+					Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+				}},
+			}}},
+		}
+		for i, want := range []string{"default/be-a", "default/be-b"} {
+			c := &clusterv3.Cluster{
+				Name: fmt.Sprintf("%s/backend/%d", routePrefix, i),
+				LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+					lbEndpointGroup(routePrefix, i),
+				}},
+			}
+			s.applyHostAllowlistToQuotaCluster(context.Background(), c, quotaOnAAndB)
+			b, _, stamped := endpointQuotaMeta(c.LoadAssignment.Endpoints[0].LbEndpoints[0])
+			require.True(t, stamped, c.Name)
+			require.Equal(t, want, b, c.Name)
+			require.True(t, clusterWrappedInHostAllowlist(c), c.Name)
+		}
+	})
 }
 
 // TestMaybeInjectQuotaRateLimiting_MergedClusters covers routes that send to clusters merged by Envoy
-// Gateway MergeBackends: quota is resolved from the route, and only per-rule clusters are wrapped in
+// Gateway MergeBackends: quota is resolved from the route, and merged clusters are not wrapped in
 // host_allowlist.
 func TestMaybeInjectQuotaRateLimiting_MergedClusters(t *testing.T) {
 	const (

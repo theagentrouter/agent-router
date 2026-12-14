@@ -9,7 +9,6 @@ import (
 	"context"
 	"fmt"
 	"sort"
-	"strconv"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -412,19 +411,34 @@ func (s *Server) resolveRouteRule(ctx context.Context, route *routev3.Route) *ai
 	return s.getAIGatewayRouteRule(ctx, key, ruleIndex)
 }
 
-// resolveClusterRule fetches the AIGatewayRoute rule that a per-rule cluster was generated for, or returns
-// nil when the cluster is not one, such as a cluster merged by Envoy Gateway MergeBackends.
-// Cluster name format: "httproute/{namespace}/{routeName}/rule/{ruleIndex}"
-func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *aiGatewayRouteRule {
-	parts := strings.Split(clusterName, "/")
-	if len(parts) != 5 || parts[0] != "httproute" || parts[3] != "rule" {
-		return nil
+// resolveClusterRule fetches the AIGatewayRoute rule that a cluster was generated for, or returns nil when
+// the cluster belongs to no rule, such as a cluster merged by Envoy Gateway MergeBackends.
+//
+// Envoy Gateway names the cluster of a rule "httproute/{namespace}/{routeName}/rule/{ruleIndex}". When it
+// gives each backendRef its own cluster instead, for example for zone-aware routing or for FQDN and IP
+// endpoints in one rule, it appends "/backend/{backendRefIndex}". For such a per-backend cluster, the
+// returned rule holds only that backendRef and perBackend is true. The index counts the generated
+// HTTPRoute's backendRefs, so it is mapped as in maybeModifyCluster (see perBackendClusterRefIndex).
+func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) (r *aiGatewayRouteRule, perBackend bool) {
+	name, err := parseAIGatewayClusterName(clusterName)
+	if err != nil {
+		return nil, false
 	}
-	ruleIndex, err := strconv.Atoi(parts[4])
-	if err != nil || ruleIndex < 0 {
-		return nil
+	key := client.ObjectKey{Namespace: name.namespace, Name: name.routeName}
+	if name.backendRefIndex == noBackendRefIndex {
+		return s.getAIGatewayRouteRule(ctx, key, name.ruleIndex), false
 	}
-	return s.getAIGatewayRouteRule(ctx, client.ObjectKey{Namespace: parts[1], Name: parts[2]}, ruleIndex)
+	var aigwRoute aigv1b1.AIGatewayRoute
+	if err = s.k8sClient.Get(ctx, key, &aigwRoute); err != nil || name.ruleIndex >= len(aigwRoute.Spec.Rules) {
+		return nil, false
+	}
+	i, _, ok, err := s.perBackendClusterRefIndex(ctx, &aigwRoute, name.ruleIndex, name.backendRefIndex)
+	if err != nil || !ok {
+		return nil, false
+	}
+	rule := &aigwRoute.Spec.Rules[name.ruleIndex]
+	rule.BackendRefs = rule.BackendRefs[i : i+1]
+	return &aiGatewayRouteRule{namespace: name.namespace, rule: rule}, true
 }
 
 // getAIGatewayRouteRule fetches a rule of an AIGatewayRoute without the AIServiceBackend backendRefs that the
@@ -474,7 +488,9 @@ func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string]
 // with the passedBackends list the rate limit service advertises.
 //
 // Endpoint groups are mapped to BackendRefs positionally, matching maybeModifyCluster: zero-weight
-// BackendRefs are omitted from the LoadAssignment by Envoy Gateway, so they are skipped here too.
+// BackendRefs are omitted from the LoadAssignment by Envoy Gateway, so they are skipped here too. A
+// per-backend cluster is the exception, also as in maybeModifyCluster: all of its endpoint groups belong
+// to its one BackendRef. Envoy Gateway can split them into several groups, for example one per zone.
 //
 // The cluster is wrapped only when at least one quota endpoint was actually stamped. A quota backend
 // whose endpoint group is not present (nil LoadAssignment for EDS clusters, or a stale revision with
@@ -483,39 +499,45 @@ func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string]
 // with no stamped host is inert and would only add a no-op policy. Once the endpoint groups appear on
 // a later reconcile the endpoints get stamped and the wrap is applied then.
 //
-// Only per-rule clusters are wrapped. The endpoints of a merged cluster are shared across routes, so they
-// cannot carry a route's backend, and with a single backend there is nothing to fail over to: the rate limit
-// filter enforces quota there. The controller keeps rules that can fail over out of merging.
+// Per-rule and per-backend clusters are wrapped, merged clusters are not. The endpoints of a merged cluster
+// are shared across routes, so they cannot carry a route's backend, and with a single backend there is
+// nothing to fail over to: the rate limit filter enforces quota there. The controller keeps rules that can
+// fail over out of merging. When Envoy Gateway still splits such a rule into per-backend clusters,
+// host_allowlist cannot fail over across them: a request routed to the cluster of a backend without quota
+// left gets a 429, instead of being served past that backend's quota.
 func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *clusterv3.Cluster, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) {
 	if cluster.Name == quotaRateLimitClusterName {
 		return
 	}
-	info := s.resolveClusterRule(ctx, cluster.Name)
+	info, perBackend := s.resolveClusterRule(ctx, cluster.Name)
 	if info == nil {
 		return
 	}
 
 	stamped := false
+	endpointGroups := cluster.GetLoadAssignment().GetEndpoints()
 	var lbEndpointIndex int
 	for _, backendRef := range info.rule.BackendRefs {
 		if backendRef.Weight != nil && *backendRef.Weight == 0 {
 			continue
 		}
-		var group *endpointv3.LocalityLbEndpoints
-		if la := cluster.GetLoadAssignment(); la != nil && lbEndpointIndex < len(la.Endpoints) {
-			group = la.Endpoints[lbEndpointIndex]
+		groups := endpointGroups
+		if !perBackend {
+			groups = nil
+			if lbEndpointIndex < len(endpointGroups) {
+				groups = endpointGroups[lbEndpointIndex : lbEndpointIndex+1]
+			}
+			lbEndpointIndex++
 		}
-		lbEndpointIndex++
-		if group == nil {
-			continue
-		}
-		if !backendRefHasQuotaForModel(&backendRef, info.namespace, quotaBackendPolicies) {
+		if len(groups) == 0 || !backendRefHasQuotaForModel(&backendRef, info.namespace, quotaBackendPolicies) {
 			continue
 		}
 		namespace := backendRef.GetNamespace(info.namespace)
-		for _, endpoint := range group.GetLbEndpoints() {
-			setEndpointMetadataQuotaRouting(endpoint, namespace, backendRef.Name, backendRef.ModelNameOverride)
-			stamped = true
+		for _, group := range groups {
+			for _, endpoint := range group.GetLbEndpoints() {
+				setEndpointMetadataQuotaRouting(endpoint, namespace, backendRef.Name, backendRef.ModelNameOverride)
+				stamped = true
+			}
 		}
 	}
 
