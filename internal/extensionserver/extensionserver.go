@@ -11,6 +11,8 @@ import (
 	"net"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
 	"github.com/go-logr/logr"
@@ -27,8 +29,12 @@ import (
 // Server is the implementation of the EnvoyGatewayExtensionServer interface.
 type Server struct {
 	egextension.UnimplementedEnvoyGatewayExtensionServer
-	log       logr.Logger
-	k8sClient client.Client
+	log logr.Logger
+	// k8sClient holds the client the AI Gateway resources are read from. It is swapped by SetK8sClient.
+	k8sClient atomic.Pointer[client.Client]
+	// k8sClientInUse is held for reading by every hook that reads from k8sClient, so SetK8sClient waits
+	// for them and one hook never reads from two clients.
+	k8sClientInUse sync.RWMutex
 	// udsPath is the path to the UDS socket.
 	// This is used to communicate with the external processor.
 	udsPath          string
@@ -67,9 +73,8 @@ func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAlo
 		return nil, fmt.Errorf("invalid quotaRateLimitServiceAddr %q: %w", quotaRateLimitServiceAddr, err)
 	}
 
-	return &Server{
+	s := &Server{
 		log:                           logger,
-		k8sClient:                     k8sClient,
 		udsPath:                       udsPath,
 		isStandAloneMode:              isStandAloneMode,
 		logRequestHeaderAttributes:    logAttrs,
@@ -77,7 +82,25 @@ func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAlo
 		quotaRateLimitServicePort:     port,
 		quotaRateLimitTimeout:         quotaRateLimitTimeout,
 		quotaRateLimitFailureModeDeny: quotaRateLimitFailureModeDeny,
-	}, nil
+	}
+	s.SetK8sClient(k8sClient)
+	return s, nil
+}
+
+// SetK8sClient replaces the client the AI Gateway resources are read from. Stand-alone mode uses it
+// to apply a reloaded configuration. It waits for the hooks in progress to finish.
+func (s *Server) SetK8sClient(k8sClient client.Client) {
+	s.k8sClientInUse.Lock()
+	defer s.k8sClientInUse.Unlock()
+	s.k8sClient.Store(&k8sClient)
+}
+
+// kubeClient returns the client the AI Gateway resources are read from.
+func (s *Server) kubeClient() client.Client {
+	if c := s.k8sClient.Load(); c != nil {
+		return *c
+	}
+	return nil
 }
 
 // parseHostPort splits a "host:port" string. If no port is present,

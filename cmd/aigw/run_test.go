@@ -15,15 +15,21 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/func-e/api"
+	"github.com/tetratelabs/func-e/experimental/admin"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+	"sigs.k8s.io/yaml"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 	"github.com/envoyproxy/ai-gateway/internal/version"
@@ -340,7 +346,7 @@ func Test_newEnvoyMiddleware(t *testing.T) {
 			listenerPort := 1975
 
 			dirs := newTempDirectories(t)
-			middleware := newEnvoyRunMiddleware(dirs, "test-run", start, "localhost", listenerPort, &stdout, &stderr)
+			middleware := newEnvoyRunMiddleware(dirs, "test-run", start, "localhost", listenerPort, &stdout, &stderr, func(admin.AdminClient) {})
 			require.NotNil(t, middleware)
 
 			err := middleware(func(ctx context.Context, args []string, options ...api.RunOption) error {
@@ -657,5 +663,97 @@ func TestListenerHost(t *testing.T) {
 		"fd00::1":     "fd00::1",
 	} {
 		require.Equal(t, expected, listenerHost(address), address)
+	}
+}
+
+func TestRunCmdContext_writeEnvoyResourcesAndRunExtProc_gatewayConfig(t *testing.T) {
+	internaltesting.ClearTestEnv(t)
+	t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+	t.Setenv("OPENAI_API_KEY", "unused")
+
+	out := &bytes.Buffer{}
+	runCtx := &runCmdContext{
+		envoyGatewayResourcesOut: out,
+		stderrLogger:             slog.New(slog.DiscardHandler),
+		stderr:                   io.Discard,
+		tmpdir:                   t.TempDir(),
+		extProcLauncher: func(ctx context.Context, _ []string, _ io.Writer) error {
+			<-ctx.Done()
+			return nil
+		},
+	}
+	config := readFileFromProjectRoot(t, "examples/aigw/ollama.yaml") + `
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: aigw-run
+  namespace: default
+spec:
+  globalLLMRequestCosts:
+    - metadataKey: global_test_cost
+      type: InputToken
+`
+	ctx, cancel := context.WithCancel(t.Context())
+	fakeClient, done, _, err := runCtx.writeEnvoyResourcesAndRunExtProc(ctx, config)
+	require.NoError(t, err)
+	cancel()
+	require.NoError(t, <-done)
+
+	// Envoy Gateway's file provider fails on kinds it does not know, so GatewayConfig must not reach it.
+	require.NotContains(t, out.String(), "kind: GatewayConfig")
+	var gatewayConfig aigv1b1.GatewayConfig
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "aigw-run"}, &gatewayConfig))
+}
+
+func Test_renderEnvoyGatewayConfig(t *testing.T) {
+	for _, tc := range []struct {
+		level, want string
+	}{
+		{level: "", want: "error"},
+		{level: "debug", want: "debug"},
+		{level: "warn", want: "warn"},
+	} {
+		t.Run(tc.level, func(t *testing.T) {
+			var cfg egv1a1.EnvoyGateway
+			require.NoError(t, yaml.UnmarshalStrict([]byte(renderEnvoyGatewayConfig("/resources", tc.level)), &cfg))
+			require.Equal(t, []string{"/resources"}, cfg.Provider.Custom.Resource.File.Paths)
+			require.Equal(t, egv1a1.LogLevel(tc.want), cfg.Logging.Level[egv1a1.LogComponentGatewayDefault])
+		})
+	}
+}
+
+func Test_newControllerLogHandler(t *testing.T) {
+	logAll := func(h slog.Handler) {
+		l := slog.New(h)
+		l.Debug("debug-record")
+		l.Info("info-record")
+		l.Warn("warn-record")
+		l.Error("error-record")
+	}
+	all := []string{"debug-record", "info-record", "warn-record", "error-record"}
+	for _, tc := range []struct {
+		name       string
+		level      string
+		debug      bool
+		wantStderr []string
+	}{
+		{name: "warn", level: "warn", wantStderr: []string{"warn-record", "error-record"}},
+		{name: "error", level: "error", wantStderr: []string{"error-record"}},
+		{name: "debug", level: "debug", wantStderr: all},
+		{name: "unset writes nothing to stderr", level: ""},
+		{name: "--debug shows info and above", level: "warn", debug: true, wantStderr: []string{"info-record", "warn-record", "error-record"}},
+		{name: "--debug with an unset level", level: "", debug: true, wantStderr: []string{"info-record", "warn-record", "error-record"}},
+		{name: "--debug with debug level", level: "debug", debug: true, wantStderr: all},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logFile, stderr bytes.Buffer
+			logAll(newControllerLogHandler(&logFile, &stderr, tc.debug, parseControllerLogLevel(tc.level)))
+
+			for _, record := range all {
+				require.Equal(t, record != "debug-record", strings.Contains(logFile.String(), record), "log file: %s", record)
+				require.Equal(t, slices.Contains(tc.wantStderr, record), strings.Contains(stderr.String(), record), "stderr: %s", record)
+			}
+		})
 	}
 }

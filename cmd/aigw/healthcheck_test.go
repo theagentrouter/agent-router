@@ -34,7 +34,7 @@ func Test_healthcheck(t *testing.T) {
 		require.Contains(t, buf.String(), "Failed to find Envoy admin server")
 	})
 
-	t.Run("returns nil when ready", func(t *testing.T) {
+	t.Run("returns an error when ready without listeners", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 
@@ -60,7 +60,54 @@ func Test_healthcheck(t *testing.T) {
 		// Expect nil error since Run returns nil on context cancellation (documented behavior)
 		require.NoError(t, err)
 
-		require.NoError(t, healthCheckErr)
-		require.Empty(t, log)
+		require.EqualError(t, healthCheckErr, "envoy has no active listeners")
+		require.Contains(t, log.String(), "Envoy listeners are not serving")
+	})
+}
+
+func Test_checkListeners(t *testing.T) {
+	const (
+		active   = `{"name":"default/aigw-run/http","active_state":{"version_info":"1","listener":{"name":"default/aigw-run/http"}}}`
+		rejected = `{"name":"default/aigw-run/https","error_state":{"failed_configuration":{},` +
+			`"details":"Proto constraint validation failed: invalid jwks uri"}}`
+		warming = `{"name":"default/aigw-run/warming","warming_state":{"version_info":"2"}}`
+	)
+	for _, tc := range []struct {
+		name, body, wantErr string
+	}{
+		{name: "one active listener", body: `{"configs":[` + active + `]}`},
+		{name: "active and warming", body: `{"configs":[` + active + `,` + warming + `]}`},
+		{
+			name:    "a rejected listener next to an active one",
+			body:    `{"configs":[` + active + `,` + rejected + `]}`,
+			wantErr: "envoy rejected listeners: default/aigw-run/https: Proto constraint validation failed: invalid jwks uri",
+		},
+		{
+			// A listener update that failed keeps the previous version active, but the new configuration is not served.
+			name: "a rejected update of an active listener",
+			body: `{"configs":[{"name":"default/aigw-run/http","active_state":{"version_info":"1"},` +
+				`"error_state":{"details":"duplicate filter"}}]}`,
+			wantErr: "envoy rejected listeners: default/aigw-run/http: duplicate filter",
+		},
+		{name: "only warming", body: `{"configs":[` + warming + `]}`, wantErr: "envoy has no active listeners"},
+		{name: "no listeners", body: `{}`, wantErr: "envoy has no active listeners"},
+		{name: "invalid JSON", body: `not json`, wantErr: "failed to parse the listeners: "},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeEnvoyAdmin(t)
+			f.configDumpBody = tc.body
+			err := checkListeners(t.Context(), f)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+
+	t.Run("admin API error", func(t *testing.T) {
+		f := newFakeEnvoyAdmin(t)
+		f.server.Close()
+		require.ErrorContains(t, checkListeners(t.Context(), f), "failed to read the listeners: ")
 	})
 }

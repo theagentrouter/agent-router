@@ -10,11 +10,13 @@ import (
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -118,26 +120,31 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	}
 	defer aigwLogFile.Close()
 
-	// Tee debug logger to both stderr and log file
-	var logWriter io.Writer
-	if c.Debug {
-		logWriter = io.MultiWriter(stderr, aigwLogFile)
-		// keep stdout visible in debug mode
-	} else {
-		logWriter = aigwLogFile
-		stdout = io.Discard // until GW logs are reasonable
+	// Envoy Gateway's logger writes to the command's out. Outside debug mode, stdout is discarded until
+	// GW logs are reasonable, and Envoy Gateway logs at --controller-log-level to stderr instead.
+	// See https://github.com/envoyproxy/gateway/issues/6596.
+	envoyGatewayOut, envoyGatewayErr := stdout, stderr
+	if !c.Debug {
+		stdout = io.Discard
+		envoyGatewayOut, envoyGatewayErr = io.Discard, io.Discard
+		if c.ControllerLogLevel != "" {
+			envoyGatewayOut, envoyGatewayErr = stderr, stderr
+		}
 	}
+	controllerLogLevel := parseControllerLogLevel(c.ControllerLogLevel)
 
-	logHandler := slog.NewTextHandler(logWriter, &slog.HandlerOptions{})
+	logHandler := newControllerLogHandler(aigwLogFile, stderr, c.Debug, controllerLogLevel)
 	ctrl.SetLogger(logr.FromSlogHandler(logHandler))
 	debugLogger := slog.New(logHandler)
+
+	envoyAdmin := &envoyAdminRef{}
+	ctx, stopServing := untilDrained(ctx, c.DrainTimeout, envoyAdmin, stderr, debugLogger)
+	defer stopServing()
 
 	// Write the Envoy Gateway config which points to the resourcesDir to tell Envoy Gateway where to find the resources.
 	resourcesDir := filepath.Dir(o.egResourcesPath)
 	debugLogger.Info("Writing Envoy Gateway config", "path", o.egConfigPath)
-	err = os.WriteFile(o.egConfigPath, []byte(strings.ReplaceAll(
-		envoyGatewayConfigTemplate, "PLACEHOLDER_TMPDIR", resourcesDir),
-	), 0o600)
+	err = os.WriteFile(o.egConfigPath, []byte(renderEnvoyGatewayConfig(resourcesDir, c.ControllerLogLevel)), 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to write file %s: %w", o.egConfigPath, err)
 	}
@@ -206,13 +213,17 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if err != nil {
 		return fmt.Errorf("failed to write envoy resources and run extproc: %w", err)
 	}
+	if err = checkSystemTrustStore(resourcesBuf.Bytes(), systemTrustStorePath()); err != nil {
+		return err
+	}
 	err = os.WriteFile(o.egResourcesPath, resourcesBuf.Bytes(), 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to write file %s: %w", o.egResourcesPath, err)
 	}
 
 	// Set up middleware with XDG directories and startup hook now that we know listenerPort
-	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr)
+	redirectEnvoyStdio := newEnvoyRunMiddleware(&o.Directories, o.runID, start, listenerHost(c.ListenAddress), listenerPort, stdout, stderr,
+		func(client admin.AdminClient) { envoyAdmin.set(client) })
 	ctx = middleware.WithRunMiddleware(ctx, redirectEnvoyStdio)
 
 	lis, err := net.Listen("tcp", "localhost:1061")
@@ -232,6 +243,27 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	extSrv.SetStandaloneListenerAddress(c.ListenAddress)
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
+
+	if c.ReloadOnSIGHUP {
+		r := &reloader{
+			runCtx: runCtx,
+			readConfig: func() (string, error) {
+				return readConfig(o.configPath, c.mcpConfig, c.Debug, nil)
+			},
+			setClient:             extSrv.SetK8sClient,
+			currentClient:         fakeClient,
+			egResourcesPath:       o.egResourcesPath,
+			statusPath:            filepath.Join(runCtx.tmpdir, reloadStatusFileName),
+			settleTime:            extProcConfigSettleTime,
+			systemTrustStorePath:  systemTrustStorePath(),
+			validateExtProcConfig: validateExtProcConfig,
+			watchEnvoy:            newEnvoyWatch(envoyGatewayMetricsURL, envoyAdmin, defaultEnvoyWatchTiming, debugLogger),
+		}
+		hangups := make(chan os.Signal, 1)
+		signal.Notify(hangups, syscall.SIGHUP)
+		defer signal.Stop(hangups)
+		go r.reloadOnSignal(ctx, hangups)
+	}
 
 	serverCtx, serverCancel := context.WithCancel(ctx)
 
@@ -259,14 +291,8 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	runnerErrorHandler := newRunnerErrorHandler(os.Stderr, serverCancel)
 	server := root.GetRootCommand(runnerErrorHandler)
 
-	// TODO: enable the log by default after the issue is resolved: https://github.com/envoyproxy/gateway/issues/6596
-	if c.Debug {
-		server.SetOut(stdout)
-		server.SetErr(stderr)
-	} else {
-		server.SetOut(io.Discard)
-		server.SetErr(io.Discard)
-	}
+	server.SetOut(envoyGatewayOut)
+	server.SetErr(envoyGatewayErr)
 	server.SetArgs([]string{"server", "--config-path", o.egConfigPath})
 
 	// Start the gateway server. This will block until the server is stopped.
@@ -277,11 +303,56 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	return extProcErr
 }
 
+// renderEnvoyGatewayConfig returns the Envoy Gateway configuration reading the resources from
+// resourcesDir and logging at logLevel, or at error when logLevel is empty.
+func renderEnvoyGatewayConfig(resourcesDir, logLevel string) string {
+	if logLevel == "" {
+		logLevel = "error"
+	}
+	return strings.NewReplacer(
+		"PLACEHOLDER_TMPDIR", resourcesDir,
+		"PLACEHOLDER_LOG_LEVEL", logLevel,
+	).Replace(envoyGatewayConfigTemplate)
+}
+
+// parseControllerLogLevel returns the slog level for a --controller-log-level value, which Kong
+// restricts to debug, info, warn and error. An empty value means nothing is written to stderr.
+func parseControllerLogLevel(level string) slog.Level {
+	switch level {
+	case "debug":
+		return slog.LevelDebug
+	case "info":
+		return slog.LevelInfo
+	case "warn":
+		return slog.LevelWarn
+	case "error":
+		return slog.LevelError
+	default:
+		return slog.LevelError + 1
+	}
+}
+
+// newControllerLogHandler returns the handler for the AI Gateway controller logs. Records at info or
+// above go to the run's log file. Records at stderrLevel or above also go to stderr, and in debug mode
+// so do all records at info or above.
+func newControllerLogHandler(logFile, stderr io.Writer, debug bool, stderrLevel slog.Level) slog.Handler {
+	if debug {
+		stderrLevel = min(stderrLevel, slog.LevelInfo)
+	}
+	return slog.NewMultiHandler(
+		slog.NewTextHandler(logFile, &slog.HandlerOptions{}),
+		slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: stderrLevel}),
+	)
+}
+
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware
 // that configures Envoy I/O, XDG directories, and sets up a startup hook to print the ready message.
-func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer) func(next api.RunFunc) api.RunFunc {
+func newEnvoyRunMiddleware(dirs *xdg.Directories, runID string, start time.Time, host string, listenerPort int, stdout, stderr io.Writer,
+	onAdminReady func(admin.AdminClient),
+) func(next api.RunFunc) api.RunFunc {
 	// Define startup hook that will be called when Envoy admin is ready
 	startupHook := func(_ context.Context, adminClient admin.AdminClient, _ string) error {
+		onAdminReady(adminClient)
 		// Print a status message without any timestamp formatting
 		startDuration := time.Since(start).Round(100 * time.Millisecond)
 		_, _ = fmt.Fprintf(stderr, "Envoy AI Gateway listening on http://%s (admin http://localhost:%d) after %v\n",
@@ -324,13 +395,27 @@ func recreateDir(path string) error {
 // writeEnvoyResourcesAndRunExtProc reads all resources from the given string, writes them to the output file, and runs
 // external processes for EnvoyExtensionPolicy resources.
 func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Context, original string) (client.Client, <-chan error, int, error) {
-	aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSPolicies, referenceGrants, gateways, secrets, _, err := collectObjects(original, runCtx.envoyGatewayResourcesOut, runCtx.stderrLogger)
+	fakeClient, fc, listenerPort, err := runCtx.writeEnvoyResources(ctx, original)
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	runCtx.stderrLogger.Info("Running external process", "config", *fc)
+	done := runCtx.mustStartExtProc(ctx, fc)
+	return fakeClient, done, listenerPort, nil
+}
+
+// writeEnvoyResources translates all resources from the given string and writes the Envoy Gateway resources to the
+// output. It returns the client holding the translated resources, the external processor's filter configuration, and
+// the port of the Gateway's first listener.
+func (runCtx *runCmdContext) writeEnvoyResources(ctx context.Context, original string) (client.Client, *filterapi.Config, int, error) {
+	aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSPolicies, referenceGrants, gateways, secrets, _, gatewayConfigs, err := collectObjects(original, runCtx.envoyGatewayResourcesOut, runCtx.stderrLogger)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error collecting: %w", err)
 	}
 	if len(gateways) > 1 {
 		return nil, nil, 0, fmt.Errorf("multiple gateways are not supported: %s", gateways[0].Name)
 	}
+	runCtx.warnIgnoredResources(original, secrets)
 	for _, bsp := range backendSecurityPolicies {
 		spec := bsp.Spec
 		if spec.AWSCredentials != nil && spec.AWSCredentials.OIDCExchangeToken != nil {
@@ -347,7 +432,7 @@ func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Contex
 	}
 
 	var secretList *corev1.SecretList
-	fakeClient, _fakeClientSet, httpRoutes, eps, httpRouteFilters, backends, secretList, backendTrafficPolicies, securityPolicies, err := translateCustomResourceObjects(ctx, aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSPolicies, referenceGrants, gateways, secrets, runCtx.stderrLogger)
+	fakeClient, _fakeClientSet, httpRoutes, eps, httpRouteFilters, backends, secretList, backendTrafficPolicies, securityPolicies, err := translateCustomResourceObjects(ctx, aigwRoutes, mcpRoutes, aigwBackends, backendSecurityPolicies, backendTLSPolicies, referenceGrants, gateways, gatewayConfigs, secrets, runCtx.stderrLogger)
 	if err != nil {
 		return nil, nil, 0, fmt.Errorf("error translating: %w", err)
 	}
@@ -419,9 +504,7 @@ func (runCtx *runCmdContext) writeEnvoyResourcesAndRunExtProc(ctx context.Contex
 		return nil, nil, 0, fmt.Errorf("failed to reassemble filter config bundle: %w", err)
 	}
 
-	runCtx.stderrLogger.Info("Running external process", "config", *fc)
-	done := runCtx.mustStartExtProc(ctx, fc)
-	return fakeClient, done, runCtx.tryFindEnvoyListenerPort(gw), nil
+	return fakeClient, fc, runCtx.tryFindEnvoyListenerPort(gw), nil
 }
 
 const (
@@ -544,14 +627,9 @@ func (runCtx *runCmdContext) mustStartExtProc(
 	ctx context.Context,
 	filterCfg *filterapi.Config,
 ) <-chan error {
-	runCtx.setEncryptionSeeds(filterCfg)
-	marshaled, err := yaml.Marshal(filterCfg)
+	configBundlePath, err := runCtx.writeExtProcConfig(filterCfg)
 	if err != nil {
-		panic(fmt.Sprintf("BUG: failed to marshal filter config: %v", err))
-	}
-	configBundlePath := filepath.Join(runCtx.tmpdir, "extproc-config-bundle")
-	if err = writeExtProcConfigBundle(configBundlePath, marshaled); err != nil {
-		panic(fmt.Sprintf("BUG: failed to write extension proc config bundle: %v", err))
+		panic(fmt.Sprintf("BUG: %v", err))
 	}
 	args := []string{
 		"--configBundlePath", configBundlePath,
@@ -588,6 +666,36 @@ func (runCtx *runCmdContext) mustStartExtProc(
 		close(done)
 	}()
 	return done
+}
+
+// writeExtProcConfig writes the filter configuration to the external processor's config bundle and returns the
+// bundle's path. The external processor watches the bundle, so a running one picks up a rewritten configuration.
+func (runCtx *runCmdContext) writeExtProcConfig(filterCfg *filterapi.Config) (string, error) {
+	runCtx.setEncryptionSeeds(filterCfg)
+	marshaled, err := yaml.Marshal(filterCfg)
+	if err != nil {
+		return "", fmt.Errorf("failed to marshal filter config: %w", err)
+	}
+	configBundlePath := runCtx.extProcConfigBundlePath()
+	if err = writeExtProcConfigBundle(configBundlePath, marshaled); err != nil {
+		return "", fmt.Errorf("failed to write extension proc config bundle: %w", err)
+	}
+	return configBundlePath, nil
+}
+
+// extProcConfigBundlePath is the directory of the external processor's config bundle.
+func (runCtx *runCmdContext) extProcConfigBundlePath() string {
+	return filepath.Join(runCtx.tmpdir, "extproc-config-bundle")
+}
+
+// readExtProcConfigBundle returns the configuration in the bundle that writeExtProcConfigBundle wrote, or nil if
+// there is none.
+func readExtProcConfigBundle(bundlePath string) ([]byte, error) {
+	raw, err := os.ReadFile(filepath.Join(bundlePath, filepath.FromSlash(filterapi.ConfigBundlePartPath(0))))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, nil
+	}
+	return raw, err
 }
 
 func writeExtProcConfigBundle(bundlePath string, raw []byte) error {

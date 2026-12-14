@@ -863,3 +863,52 @@ func TestLoadConfig_PrefixModeChangeTriggersNotification(t *testing.T) {
 	wg.Wait()
 	require.Equal(t, map[string]string{"search": "backend1"}, proxy.routes["route1"].neverModeToolIndex)
 }
+
+func TestValidateConfig(t *testing.T) {
+	withRoute := func(route filterapi.MCPRoute) *filterapi.Config {
+		return &filterapi.Config{MCPConfig: &filterapi.MCPConfig{
+			BackendListenerAddr: "http://localhost:8080",
+			Routes:              []filterapi.MCPRoute{route},
+		}}
+	}
+	for _, tc := range []struct {
+		name    string
+		config  *filterapi.Config
+		wantErr string
+	}{
+		{name: "no MCP config", config: &filterapi.Config{}},
+		{
+			name: "valid",
+			config: withRoute(filterapi.MCPRoute{Name: "route1", Backends: []filterapi.MCPBackend{{
+				Name: "backend1", ToolSelector: &filterapi.MCPToolSelector{IncludeRegex: []string{"^test.*"}},
+			}}}),
+		},
+		{
+			name: "invalid tool regex",
+			config: withRoute(filterapi.MCPRoute{Name: "route1", Backends: []filterapi.MCPBackend{{
+				Name: "backend1", ToolSelector: &filterapi.MCPToolSelector{IncludeRegex: []string{"[invalid"}},
+			}}}),
+			wantErr: "failed to compile include regex",
+		},
+		{
+			name: "invalid backend selector CEL",
+			config: withRoute(filterapi.MCPRoute{
+				Name:     "route1",
+				Backends: []filterapi.MCPBackend{{Name: "backend1"}},
+				BackendSelector: &filterapi.MCPRouteAuthorization{
+					Rules: []filterapi.MCPRouteAuthorizationRule{{CEL: ptr.To("request.")}},
+				},
+			}),
+			wantErr: "failed to compile backend selector rules for route route1",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := ValidateConfig(tc.config)
+			if tc.wantErr == "" {
+				require.NoError(t, err)
+				return
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}

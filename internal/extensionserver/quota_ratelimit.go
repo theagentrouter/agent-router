@@ -180,7 +180,7 @@ func (s *Server) logQuotaNotEnforcedOnMergedClusters(
 					continue
 				}
 				var aigwRoute aigv1b1.AIGatewayRoute
-				if err := s.k8sClient.Get(ctx, key, &aigwRoute); err != nil || ruleIndex >= len(aigwRoute.Spec.Rules) {
+				if err := s.kubeClient().Get(ctx, key, &aigwRoute); err != nil || ruleIndex >= len(aigwRoute.Spec.Rules) {
 					continue
 				}
 				var targeted []string
@@ -206,7 +206,7 @@ func (s *Server) logQuotaNotEnforcedOnMergedClusters(
 // listQuotaPolicies lists all QuotaPolicy resources across all namespaces.
 func (s *Server) listQuotaPolicies(ctx context.Context) ([]aigv1a1.QuotaPolicy, error) {
 	var list aigv1a1.QuotaPolicyList
-	if err := s.k8sClient.List(ctx, &list); err != nil {
+	if err := s.kubeClient().List(ctx, &list); err != nil {
 		return nil, err
 	}
 	return list.Items, nil
@@ -236,7 +236,7 @@ func (s *Server) authorizedQuotaPolicies(
 			}
 			seenTargets[targetKey] = struct{}{}
 			if err := controller.ValidateQuotaPolicyAIServiceBackendReference(
-				ctx, s.k8sClient, policy.Namespace, targetNamespace, string(ref.Name)); err != nil {
+				ctx, s.kubeClient(), policy.Namespace, targetNamespace, string(ref.Name)); err != nil {
 				continue
 			}
 			targets = append(targets, ref)
@@ -493,7 +493,7 @@ func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *cl
 	}
 
 	var aigwRoute aigv1b1.AIGatewayRoute
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{
+	if err := s.kubeClient().Get(ctx, client.ObjectKey{
 		Namespace: namespace,
 		Name:      routeName,
 	}, &aigwRoute); err != nil {
