@@ -155,9 +155,9 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) ResponseBody(_ map[strin
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
 ) {
 	if o.stream {
-		newHeaders, newBody, observed, responseModel, err := o.handleStreamingResponse(body, endOfStream, span)
-		if !observed.IsZero() {
-			o.streamUsage.Observe(observed, mergeTokenUsage)
+		newHeaders, newBody, tokenUsage, responseModel, err = o.handleStreamingResponse(body, endOfStream, span)
+		if !tokenUsage.IsZero() {
+			o.streamUsage.Observe(tokenUsage, mergeTokenUsage)
 		}
 		tokenUsage, _ = o.streamUsage.Usage()
 		return newHeaders, newBody, tokenUsage, responseModel, err

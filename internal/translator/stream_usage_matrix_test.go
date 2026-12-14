@@ -270,70 +270,55 @@ func match(got, want usage) []string {
 func assertStreamingTranslatorRegistryCovered(t *testing.T, cases []streamCase) {
 	t.Helper()
 	rows := make(map[string]bool, len(cases))
-	for _, c := range cases {
-		pair, _, _ := strings.Cut(c.name, " ")
+	for i := range cases {
+		pair, _, _ := strings.Cut(cases[i].name, " ")
 		rows[pair] = true
 	}
 	msg := endpointspec.MessagesEndpointSpec{}
 	chat := endpointspec.ChatCompletionsEndpointSpec{}
 	resp := endpointspec.ResponsesEndpointSpec{}
-	messagePairs := []filterapi.VersionedAPISchema{
-		{Name: filterapi.APISchemaAnthropic},
-		{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"},
-		{Name: filterapi.APISchemaAWSAnthropic},
-		{Name: filterapi.APISchemaAWSBedrock},
+	schemas := []filterapi.VersionedAPISchema{
 		{Name: filterapi.APISchemaOpenAI},
-	}
-	chatPairs := []filterapi.VersionedAPISchema{
-		{Name: filterapi.APISchemaOpenAI},
-		{Name: filterapi.APISchemaAWSOpenAI},
+		{Name: filterapi.APISchemaCohere},
 		{Name: filterapi.APISchemaAWSBedrock},
-		{Name: filterapi.APISchemaAWSAnthropic},
 		{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"},
 		{Name: filterapi.APISchemaGCPVertexAI},
 		{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"},
+		{Name: filterapi.APISchemaAnthropic},
+		{Name: filterapi.APISchemaAWSAnthropic},
+		{Name: filterapi.APISchemaAWSOpenAI},
+		{Name: filterapi.APISchemaTypeSafe},
 	}
-	responsePairs := []filterapi.VersionedAPISchema{
-		{Name: filterapi.APISchemaOpenAI},
-		{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"},
+	_, _, messageStreams, _, err := msg.ParseBody([]byte(msgStreamReq), false)
+	if err != nil || !messageStreams {
+		t.Fatalf("Messages stream request: streaming=%t, err=%v", messageStreams, err)
 	}
-	for _, schema := range messagePairs {
-		if _, err := msg.GetTranslator(schema, ""); err != nil {
-			t.Fatalf("Messages translator for %s: %v", schema.Name, err)
-		}
-		_, _, streaming, _, err := msg.ParseBody([]byte(msgStreamReq), false)
-		if err != nil || !streaming {
-			t.Fatalf("Messages stream request: streaming=%t, err=%v", streaming, err)
-		}
-		pair := "messages->" + string(schema.Name)
-		if !rows[pair] {
-			t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
-		}
+	_, _, chatStreams, _, err := chat.ParseBody([]byte(chatStreamReq), false)
+	if err != nil || !chatStreams {
+		t.Fatalf("Chat stream request: streaming=%t, err=%v", chatStreams, err)
 	}
-	for _, schema := range chatPairs {
-		if _, err := chat.GetTranslator(schema, ""); err != nil {
-			t.Fatalf("Chat translator for %s: %v", schema.Name, err)
-		}
-		_, _, streaming, _, err := chat.ParseBody([]byte(chatStreamReq), false)
-		if err != nil || !streaming {
-			t.Fatalf("Chat stream request: streaming=%t, err=%v", streaming, err)
-		}
-		pair := "chat->" + string(schema.Name)
-		if !rows[pair] {
-			t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
-		}
+	_, _, responseStreams, _, err := resp.ParseBody([]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`), false)
+	if err != nil || !responseStreams {
+		t.Fatalf("Responses stream request: streaming=%t, err=%v", responseStreams, err)
 	}
-	for _, schema := range responsePairs {
-		if _, err := resp.GetTranslator(schema, ""); err != nil {
-			t.Fatalf("Responses translator for %s: %v", schema.Name, err)
+	for _, schema := range schemas {
+		if _, err := msg.GetTranslator(schema, ""); err == nil {
+			pair := "messages->" + string(schema.Name)
+			if !rows[pair] {
+				t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
+			}
 		}
-		_, _, streaming, _, err := resp.ParseBody([]byte(`{"model":"gpt-5","stream":true,"input":"hi"}`), false)
-		if err != nil || !streaming {
-			t.Fatalf("Responses stream request: streaming=%t, err=%v", streaming, err)
+		if _, err := chat.GetTranslator(schema, ""); err == nil {
+			pair := "chat->" + string(schema.Name)
+			if !rows[pair] {
+				t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
+			}
 		}
-		pair := "responses->" + string(schema.Name)
-		if !rows[pair] {
-			t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
+		if _, err := resp.GetTranslator(schema, ""); err == nil {
+			pair := "responses->" + string(schema.Name)
+			if !rows[pair] {
+				t.Errorf("streaming endpoint/schema pair %s has no split-matrix row", pair)
+			}
 		}
 	}
 }
@@ -391,6 +376,7 @@ func sse(lines ...string) [][]byte {
 	}
 	return out
 }
+
 func wrapAnthropicEvents(events [][]byte) [][]byte {
 	out := make([][]byte, 0, len(events))
 	for _, event := range events {
@@ -496,7 +482,11 @@ func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 		{"chat->AWSOpenAI", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSOpenAI}, chatStreamReq, sseHdr), openAIChatEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"chat->AzureOpenAI", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"}, chatStreamReq, sseHdr), openAIChatEvents, openAIChatClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"responses->OpenAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, `{"model":"gpt-5","stream":true,"input":"hi"}`, sseHdr), responsesEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
+		{"responses->AWSOpenAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSOpenAI}, `{"model":"gpt-5","stream":true,"input":"hi"}`, sseHdr), responsesEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
 		{"responses->AzureOpenAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"}, `{"model":"gpt-5","stream":true,"input":"hi"}`, sseHdr), responsesEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, 20}, usage{1212, 34, 1000, X, X, X, 20}},
+		{"responses->AWSAnthropic", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}, `{"model":"claude-opus-4-6","stream":true,"input":"hi"}`, ebHdr), awsAnthropicEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, X}, intWant},
+		{"responses->GCPAnthropic", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"}, `{"model":"claude-opus-4-6","stream":true,"input":"hi"}`, sseHdr), anthropicEvents, responsesClientUsage, usage{1212, 34, 1000, X, X, X, X}, intWant},
+		{"responses->GCPVertexAI", newStreamRun(resp, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, `{"model":"gemini-3-pro-preview","stream":true,"input":"hi"}`, sseHdr), geminiEvents, responsesClientUsage, usage{1212, 54, 1000, X, X, X, 20}, usage{1212, 54, 1000, X, X, X, 20}},
 	}
 	t.Run("every streaming endpointspec pair has a matrix row", func(t *testing.T) {
 		assertStreamingTranslatorRegistryCovered(t, cases)
