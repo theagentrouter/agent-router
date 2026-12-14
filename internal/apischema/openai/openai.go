@@ -2817,7 +2817,8 @@ type ResponseFormatTextJSONSchemaConfigParam struct {
 	Name string `json:"name"`
 	// The schema for the response format, described as a JSON Schema object. Learn how
 	// to build JSON schemas [here](https://json-schema.org/).
-	Schema map[string]any `json:"schema,omitzero"`
+	// The raw bytes are kept so that translation preserves the caller's property order.
+	Schema json.RawMessage `json:"schema,omitzero"`
 	// Whether to enable strict schema adherence when generating the output. If set to
 	// true, the model will always follow the exact schema defined in the `schema`
 	// field. Only a subset of JSON Schema is supported when `strict` is `true`. To
