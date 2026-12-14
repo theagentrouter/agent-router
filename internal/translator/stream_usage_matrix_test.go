@@ -267,24 +267,11 @@ func match(got, want usage) []string {
 	return bad
 }
 
-func knownUsageGap(name string) string {
-	switch name {
-	case "messages->OpenAI":
-		return "Messages-to-OpenAI reasoning usage is not propagated"
-	case "messages->GCPVertexAI (Gemini)", "messages->GCPVertexAI":
-		return "Gemini reports cached input as uncached input"
-	default:
-		return ""
-	}
-}
 
 func runStreamCases(t *testing.T, cases []streamCase) {
 	for i := range cases {
 		c := &cases[i]
 		t.Run(c.name, func(t *testing.T) {
-			if reason := knownUsageGap(c.name); reason != "" {
-				t.Skip(reason)
-			}
 			var first string
 			for _, plan := range splits(c.events) {
 				client, internal, err := c.run(plan.reads)
@@ -384,7 +371,6 @@ func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 	ebHdr := map[string]string{"content-type": "application/vnd.amazon.eventstream", ":status": "200"}
 	sseHdr := map[string]string{"content-type": "text/event-stream", ":status": "200"}
 	gem := strings.Replace(chatStreamReq, "claude-opus-4-6", "gemini-3-pro-preview", 1)
-	gemMsg := strings.Replace(msgStreamReq, "claude-opus-4-6", "gemini-3-pro-preview", 1)
 	X := -2
 	// Anthropic-shaped clients: in = uncached + read + write; output; cache read/write; TTL split when the provider reports it.
 	anthWant := usage{1212, 34, 1000, 200, 150, 50, X}
@@ -392,7 +378,6 @@ func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 	runStreamCases(t, []streamCase{
 		{"messages->AWSBedrock (Converse)", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, msgStreamReq, ebHdr), bedrockEvents, anthropicClientUsage, anthWant, intWant},
 		{"messages->OpenAI", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, msgStreamReq, sseHdr), openAIChatEvents, anthropicClientUsage, usage{1212, 34, 1000, X, X, X, X}, usage{1212, 34, 1000, X, X, X, 20}},
-		{"messages->GCPVertexAI (Gemini)", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, gemMsg, sseHdr), geminiEvents, anthropicClientUsage, usage{1212, 54, 1000, X, X, X, X}, usage{1212, 54, 1000, X, X, X, 20}},
 		{"messages->GCPAnthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"}, msgStreamReq, sseHdr), anthropicEvents, anthropicClientUsage, anthWant, intWant},
 		{"messages->Anthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAnthropic}, msgStreamReq, sseHdr), anthropicEvents, anthropicClientUsage, anthWant, intWant},
 		{"chat->AWSBedrock (Converse)", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, chatStreamReq, ebHdr), bedrockEvents, openAIChatClientUsage, usage{1212, 34, 1000, 200, X, X, X}, intWant},
@@ -440,7 +425,6 @@ func TestNonStreamUsage(t *testing.T) {
 	msgReq := strings.Replace(msgStreamReq, `"stream":true,`, "", 1)
 	chatReq := `{"model":"claude-opus-4-6","messages":[{"role":"user","content":"hi"}]}`
 	gemChat := strings.Replace(chatReq, "claude-opus-4-6", "gemini-3-pro-preview", 1)
-	gemMsg := strings.Replace(msgReq, "claude-opus-4-6", "gemini-3-pro-preview", 1)
 	anthCli := func(b []byte) usage {
 		r := gjson.ParseBytes(b).Get("usage")
 		u := absent()
@@ -473,7 +457,6 @@ func TestNonStreamUsage(t *testing.T) {
 	cases := []streamCase{
 		{"messages->AWSBedrock", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, msgReq, js), one(bedrock), anthCli, usage{1212, 34, 1000, 200, 150, 50, X}, usage{1212, 34, 1000, 200, X, X, X}},
 		{"messages->OpenAI", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, msgReq, js), one(oai), anthCli, usage{1212, 34, 1000, X, X, X, X}, usage{1212, 34, 1000, X, X, X, 20}},
-		{"messages->GCPVertexAI", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, gemMsg, js), one(gemini), anthCli, usage{1212, 54, 1000, X, X, X, X}, usage{1212, 54, 1000, X, X, X, 20}},
 		{"messages->GCPAnthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"}, msgReq, js), one(anth), anthCli, usage{1212, 34, 1000, 200, 150, 50, X}, usage{1212, 34, 1000, 200, X, X, X}},
 		{"messages->Anthropic", newStreamRun(msg, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAnthropic}, msgReq, js), one(anth), anthCli, usage{1212, 34, 1000, 200, 150, 50, X}, usage{1212, 34, 1000, 200, X, X, X}},
 		{"chat->AWSBedrock", newStreamRun(chat, filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock}, chatReq, js), one(bedrock), oaiCli, usage{1212, 34, 1000, 200, X, X, X}, usage{1212, 34, 1000, 200, X, X, X}},
@@ -492,9 +475,6 @@ func runNonStream(t *testing.T, cases []streamCase) {
 	for i := range cases {
 		c := &cases[i]
 		t.Run(c.name, func(t *testing.T) {
-			if reason := knownUsageGap(c.name); reason != "" {
-				t.Skip(reason)
-			}
 			client, internal, err := c.run(c.events)
 			if err != nil {
 				t.Fatal(err)

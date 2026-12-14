@@ -139,6 +139,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) responseBodyNonStreaming(b
 		cacheReadTokens,
 		cacheWriteTokens,
 	)
+	if openAIResp.Usage.CompletionTokensDetails != nil {
+		tokenUsage.SetReasoningTokens(uint32(openAIResp.Usage.CompletionTokensDetails.ReasoningTokens)) //nolint:gosec
+	}
 
 	anthropicResp := openAIResponseToAnthropic(openAIResp, responseModel)
 
