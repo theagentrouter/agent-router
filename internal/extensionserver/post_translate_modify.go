@@ -142,7 +142,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	// Process existing clusters - may add metadata or modify configurations.
 	for _, cluster := range req.Clusters {
 		if usage, ok := mergedClusters[cluster.Name]; ok {
-			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
+			if err = s.modifyMergedBackendCluster(ctx, cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
 				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
 			}
 		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
