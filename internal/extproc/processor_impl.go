@@ -262,9 +262,9 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
-	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
+	costConfigured := hasRequestCosts(r.config)
 	contentType := r.requestHeaders["content-type"]
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+	if isMultipart(contentType) {
 		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseMultipartBody(rawBody.Body, contentType, costConfigured)
 	} else {
 		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseBody(rawBody.Body, costConfigured)
@@ -711,9 +711,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// the usage payload), not only at end-of-stream. This ensures the access log still captures usage
 	// even if the downstream client disconnects right after the terminal chunk, before EndOfStream
 	// is observed by the extproc. The EndOfStream write below remains as the final refresh.
-	if (body.EndOfStream || !tokenUsage.IsZero()) && (len(u.parent.config.GlobalRequestCosts) > 0 || len(u.parent.config.RequestCosts) > 0) {
-		identity := resolveAIServiceBackendName(u.aiServiceBackendName, u.backendName)
-		metadata, err := buildDynamicMetadataWithBackendIdentity(u.parent.config.GlobalRequestCosts, u.parent.config.RequestCosts, &u.costs, u.requestHeaders, u.backendName, identity, u.routeName, responseModel)
+	if (body.EndOfStream || !tokenUsage.IsZero()) && hasRequestCosts(u.parent.config) {
+		metadata, err := u.costMetadata(&u.costs, responseModel)
 		if err != nil {
 			return nil, fmt.Errorf("failed to build dynamic metadata: %w", err)
 		}
@@ -751,6 +750,19 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 	newData := allDecompressed[u.decompressedOffset:]
 	u.decompressedOffset = len(allDecompressed)
 	return contentDecodingResult{reader: bytes.NewReader(newData), isEncoded: true}, nil
+}
+
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) costMetadata(usage *metrics.TokenUsage, responseModel string) (*structpb.Struct, error) {
+	identity := resolveAIServiceBackendName(u.aiServiceBackendName, u.backendName)
+	return buildDynamicMetadataWithBackendIdentity(u.parent.config.GlobalRequestCosts, u.parent.config.RequestCosts, usage, u.requestHeaders, u.backendName, identity, u.routeName, responseModel)
+}
+
+func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
+	return len(config.RequestCosts) > 0 || len(config.GlobalRequestCosts) > 0
+}
+
+func isMultipart(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data")
 }
 
 // SetBackend implements [Processor.SetBackend].
