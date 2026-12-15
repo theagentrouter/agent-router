@@ -1402,68 +1402,51 @@ func TestAppendAnthropicAssistantMessage_NoThinkingUnchanged(t *testing.T) {
 }
 
 func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
-	t.Run("thinking enabled with budget", func(t *testing.T) {
-		body := &anthropic.MessagesRequest{
-			Model:     "claude-3",
-			MaxTokens: 8192,
-			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think hard"}}},
-			Thinking:  &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
-		}
-		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
-		require.NotNil(t, req.Thinking)
-		require.NotNil(t, req.Thinking.OfEnabled)
-		assert.Equal(t, "enabled", req.Thinking.OfEnabled.Type)
-		assert.Equal(t, int64(4096), req.Thinking.OfEnabled.BudgetTokens)
-	})
+	enabled := func(budget float64) *anthropic.Thinking {
+		return &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: budget}}
+	}
+	disabled := &anthropic.Thinking{Disabled: &anthropic.ThinkingDisabled{Type: "disabled"}}
+	adaptive := &anthropic.Thinking{Adaptive: &anthropic.ThinkingAdaptive{Type: "adaptive"}}
+	betweenTools := &anthropic.Thinking{BetweenTools: &anthropic.ThinkingBetweenTools{Type: "between_tools"}}
 
-	t.Run("thinking disabled", func(t *testing.T) {
-		body := &anthropic.MessagesRequest{
-			Model:     "claude-3",
-			MaxTokens: 100,
-			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
-			Thinking:  &anthropic.Thinking{Disabled: &anthropic.ThinkingDisabled{Type: "disabled"}},
-		}
-		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
-		require.NotNil(t, req.Thinking)
-		require.NotNil(t, req.Thinking.OfDisabled)
-		assert.Equal(t, "disabled", req.Thinking.OfDisabled.Type)
-	})
-
-	t.Run("thinking adaptive", func(t *testing.T) {
-		body := &anthropic.MessagesRequest{
-			Model:     "claude-3",
-			MaxTokens: 100,
-			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
-			Thinking:  &anthropic.Thinking{Adaptive: &anthropic.ThinkingAdaptive{Type: "adaptive"}},
-		}
-		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
-		require.NotNil(t, req.Thinking)
-		require.NotNil(t, req.Thinking.OfAdaptive)
-		assert.Equal(t, "adaptive", req.Thinking.OfAdaptive.Type)
-	})
-
-	t.Run("thinking between_tools", func(t *testing.T) {
-		body := &anthropic.MessagesRequest{
-			Model:     "claude-3",
-			MaxTokens: 100,
-			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
-			Thinking:  &anthropic.Thinking{BetweenTools: &anthropic.ThinkingBetweenTools{Type: "between_tools"}},
-		}
-		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
-		require.NotNil(t, req.Thinking)
-		require.NotNil(t, req.Thinking.OfBetweenTools)
-		assert.Equal(t, "between_tools", req.Thinking.OfBetweenTools.Type)
-	})
-
-	t.Run("no thinking config", func(t *testing.T) {
-		body := &anthropic.MessagesRequest{
-			Model:     "claude-3",
-			MaxTokens: 100,
-			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
-		}
-		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
-		assert.Nil(t, req.Thinking)
-	})
+	for _, tc := range []struct {
+		name           string
+		thinking       *anthropic.Thinking
+		effort         anthropic.OutputConfigEffort
+		expectedEffort openai.ReasoningEffort
+	}{
+		{name: "no thinking config", thinking: nil, expectedEffort: ""},
+		{name: "enabled, minimum budget", thinking: enabled(1024), expectedEffort: openai.ReasoningEffortLow},
+		{name: "enabled, budget just below medium", thinking: enabled(4095), expectedEffort: openai.ReasoningEffortLow},
+		{name: "enabled, budget at medium", thinking: enabled(4096), expectedEffort: openai.ReasoningEffortMedium},
+		{name: "enabled, budget just below high", thinking: enabled(16383), expectedEffort: openai.ReasoningEffortMedium},
+		{name: "enabled, budget at high", thinking: enabled(16384), expectedEffort: openai.ReasoningEffortHigh},
+		{name: "enabled, large budget", thinking: enabled(64000), expectedEffort: openai.ReasoningEffortHigh},
+		// "none" is not accepted by every model, so disabled sends nothing.
+		{name: "disabled", thinking: disabled, expectedEffort: ""},
+		{name: "adaptive", thinking: adaptive, expectedEffort: ""},
+		{name: "between_tools", thinking: betweenTools, expectedEffort: ""},
+		// output_config.effort is the explicit setting and wins over the budget.
+		{name: "effort with enabled", thinking: enabled(32000), effort: anthropic.OutputConfigEffortLow, expectedEffort: openai.ReasoningEffortLow},
+		{name: "effort with adaptive", thinking: adaptive, effort: anthropic.OutputConfigEffortXhigh, expectedEffort: openai.ReasoningEffortXhigh},
+		{name: "effort with disabled", thinking: disabled, effort: anthropic.OutputConfigEffortMedium, expectedEffort: openai.ReasoningEffortMedium},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &anthropic.MessagesRequest{
+				Model:     "claude-3",
+				MaxTokens: 65536,
+				Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think hard"}}},
+				Thinking:  tc.thinking,
+			}
+			if tc.effort != "" {
+				body.OutputConfig = &anthropic.OutputConfig{Effort: tc.effort}
+			}
+			req := mustBuildOpenAIChatCompletionRequest(t, body, "")
+			assert.Equal(t, tc.expectedEffort, req.ReasoningEffort)
+			// Chat Completions has no thinking parameter: OpenAI rejects it with 400.
+			assert.Nil(t, req.Thinking)
+		})
+	}
 }
 
 func TestAppendAnthropicUserMessage_Base64Image(t *testing.T) {
