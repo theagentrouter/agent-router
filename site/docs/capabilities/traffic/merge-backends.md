@@ -43,10 +43,10 @@ graph TB
 
 As a result, some settings stay separate and others are shared:
 
-| Separate for each rule | Shared by all rules on the cluster |
-| --- | --- |
-| `modelNameOverride` | Upstream connection pools |
-| Header and body mutations | Active health checks |
+| Separate for each rule             | Shared by all rules on the cluster       |
+| ---------------------------------- | ---------------------------------------- |
+| `modelNameOverride`                | Upstream connection pools                |
+| Header and body mutations          | Active health checks                     |
 | Schema translation and credentials | Circuit breaker limits and retry budgets |
 
 For example, two `AIServiceBackend` resources can point to the same `Backend` with different API keys. Their rules share a cluster, but each request still uses the key of its own `AIServiceBackend`.
@@ -143,15 +143,15 @@ For Basic Usage, the output includes a name that starts with `backend/default/en
 
 These are the common cases in which a rule of `AIGatewayRoute`, or one of its backends, keeps its own cluster:
 
-| Case | What is not merged |
-| --- | --- |
-| A `backendRef` has a non-zero `priority`, as in [Provider Fallback](./provider-fallback.md) | The whole rule |
-| The rule has several backends and one of their `Backend` resources has `fallback: true` | The whole rule |
-| One rule reaches the same `Backend` and port through two or more `backendRefs`, for example to split traffic between two models of one provider with `modelNameOverride` | The whole rule |
-| The rule has several backends and [QuotaPolicy](./quota-policy.md) targets at least one of them | The whole rule |
-| `BackendTrafficPolicy` on the generated `HTTPRoute` sets a cluster-scoped field or has no `mergeType` | The rules the policy applies to |
-| The backend is `InferencePool` or `Backend` of type `DynamicResolver` | That backend |
-| `Backend` does not match `mergeBackends.selector` | That backend |
+| Case                                                                                                                                                                     | What is not merged              |
+| ------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------- |
+| A `backendRef` has a non-zero `priority`, as in [Provider Fallback](./provider-fallback.md)                                                                              | The whole rule                  |
+| The rule has several backends and one of their `Backend` resources has `fallback: true`                                                                                  | The whole rule                  |
+| One rule reaches the same `Backend` and port through two or more `backendRefs`, for example to split traffic between two models of one provider with `modelNameOverride` | The whole rule                  |
+| The rule has several backends and [QuotaPolicy](./quota-policy.md) targets at least one of them                                                                          | The whole rule                  |
+| `BackendTrafficPolicy` on the generated `HTTPRoute` sets a cluster-scoped field or has no `mergeType`                                                                    | The rules the policy applies to |
+| The backend is `InferencePool` or `Backend` of type `DynamicResolver`                                                                                                    | That backend                    |
+| `Backend` does not match `mergeBackends.selector`                                                                                                                        | That backend                    |
 
 ### BackendTrafficPolicy
 
