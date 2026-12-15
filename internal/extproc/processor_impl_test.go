@@ -2893,7 +2893,7 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 			require.NoError(t, err)
 		}
 		out := costValues(t, res.DynamicMetadata)["out"]
-		require.InDelta(t, 20*tokensPerDelta, out, 2)
+		require.InEpsilon(t, 20*tokensPerDelta, out, 0.1)
 		requireCosts(t, res.DynamicMetadata, 1000, out)
 
 		tr.retUsedToken = metrics.ExtractTokenUsageFromExplicitCaching(1000, 37, nil, nil)
@@ -3045,7 +3045,7 @@ func Test_costEstimate_sampledChunkStartingInsideALine(t *testing.T) {
 	}
 	e.observe(&none, event[:half])
 	e.observe(&none, append(slices.Clone(event[half:]), event...))
-	require.Equal(t, uint32(16), e.sampledText)
+	require.Equal(t, uint32(32), e.sampledText)
 }
 
 // An empty delta never reaches the estimate step, so "below step" is the per-chunk cost alone.

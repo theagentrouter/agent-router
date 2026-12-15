@@ -835,7 +835,7 @@ const (
 	estimatedBytesPerToken = 4
 	// costEstimateStep is how many estimated output tokens accumulate before the cost metadata is rewritten.
 	costEstimateStep = 64
-	// costEstimateSampleInterval is how often a streamed chunk is scanned; the rest scale by the scanned text share.
+	// costEstimateSampleInterval is how often a streamed chunk is scanned after the first text; the rest scale by the scanned text share.
 	costEstimateSampleInterval = 16
 )
 
@@ -877,7 +877,7 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 	}
 	e.chunks++
 	e.streamedBytes += uint32(len(streamed)) // #nosec G115
-	if e.chunks%costEstimateSampleInterval == 0 {
+	if e.chunks%costEstimateSampleInterval == 0 || (e.sampledText == 0 && e.chunks < costEstimateSampleInterval) {
 		lines := streamed
 		if e.midLine {
 			_, lines, _ = bytes.Cut(lines, []byte{'\n'})
