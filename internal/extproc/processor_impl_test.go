@@ -3047,3 +3047,36 @@ func Test_costEstimate_sampledChunkStartingInsideALine(t *testing.T) {
 	e.observe(&none, append(slices.Clone(event[half:]), event...))
 	require.Equal(t, uint32(16), e.sampledText)
 }
+
+// An empty delta never reaches the estimate step, so "below step" is the per-chunk cost alone.
+func BenchmarkUpstreamProcessor_ProcessResponseBody_streamChunk(b *testing.B) {
+	for _, bc := range []struct {
+		name       string
+		text       string
+		translator bool
+	}{
+		{name: "mock/below step", text: ""},
+		{name: "mock/one token per chunk", text: "word"},
+		{name: "openai/below step", text: "", translator: true},
+		{name: "openai/one token per chunk", text: "word", translator: true},
+	} {
+		b.Run(bc.name, func(b *testing.B) {
+			p, _ := newStreamCostProcessor(b, streamCostConfig(b), true)
+			if bc.translator {
+				tr, err := p.parent.eh.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, "")
+				require.NoError(b, err)
+				p.translator = tr
+			}
+			_, err := p.ProcessRequestHeaders(b.Context(), nil)
+			require.NoError(b, err)
+			p.responseHeaders = map[string]string{":status": "200"}
+			body := &extprocv3.HttpBody{Body: openAIDeltaEvent(bc.text)}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := p.ProcessResponseBody(b.Context(), body); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
