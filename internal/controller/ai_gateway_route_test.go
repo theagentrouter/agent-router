@@ -406,29 +406,38 @@ func TestAIGatewayRouteController_updateAIGatewayRouteStatus(t *testing.T) {
 	}
 }
 
-func TestAIGatewayRouteController_backend(t *testing.T) {
+func TestValidateAndGetAIServiceBackend(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexes(t)
-	kube := fake2.NewClientset()
-	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-	c := NewAIGatewayRouteController(fakeClient, kube, ctrl.Log, eventCh.Ch, "/v1")
-
-	// Test successful backend retrieval.
-	backend := &aigv1b1.AIServiceBackend{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: "default"},
-		Spec: aigv1b1.AIServiceBackendSpec{
-			BackendRef: gwapiv1.BackendObjectReference{Name: "backend1"},
-		},
+	for _, ns := range []string{"default", "other"} {
+		require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{Name: "backend1"}},
+		}))
 	}
-	err := fakeClient.Create(t.Context(), backend)
-	require.NoError(t, err)
+	other := ptr.To(gwapiv1.Namespace("other"))
 
-	result, err := c.backend(t.Context(), "default", "test-backend")
+	result, err := ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "test-backend"})
 	require.NoError(t, err)
-	require.Equal(t, "test-backend", result.Name)
+	require.Equal(t, "default", result.Namespace)
 
-	// Test backend not found error.
-	_, err = c.backend(t.Context(), "default", "nonexistent")
+	_, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "nonexistent"})
 	require.Error(t, err)
+
+	// A cross-namespace reference needs a ReferenceGrant.
+	crossNamespace := &aigv1b1.AIGatewayRouteRuleBackendRef{Name: "test-backend", Namespace: other}
+	_, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", crossNamespace)
+	require.Error(t, err)
+
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1b1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-routes", Namespace: "other"},
+		Spec: gwapiv1b1.ReferenceGrantSpec{
+			From: []gwapiv1b1.ReferenceGrantFrom{{Group: "aigateway.envoyproxy.io", Kind: "AIGatewayRoute", Namespace: "default"}},
+			To:   []gwapiv1b1.ReferenceGrantTo{{Group: "aigateway.envoyproxy.io", Kind: "AIServiceBackend"}},
+		},
+	}))
+	result, err = ValidateAndGetAIServiceBackend(t.Context(), fakeClient, "default", crossNamespace)
+	require.NoError(t, err)
+	require.Equal(t, "other", result.Namespace)
 }
 
 func TestAIGatewayRouterController_syncGateway_notFound(t *testing.T) { // This is mostly for coverage.
@@ -1330,11 +1339,21 @@ func newQuotaPolicy(name, namespace string, limit uint, targets ...string) *aigv
 	}
 }
 
-func Test_computeQuotaPolicyHash(t *testing.T) {
+func Test_newHTTPRoute_quotaPolicyHash(t *testing.T) {
 	const ns = "default"
 	newController := func(client client.Client) *AIGatewayRouteController {
+		require.NoError(t, client.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "apple", Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend"}},
+		}))
 		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
 		return NewAIGatewayRouteController(client, fake2.NewClientset(), logr.Discard(), eventCh.Ch, "/")
+	}
+	// quotaPolicyHash returns the QuotaPolicy hash annotation that newHTTPRoute stamps on the HTTPRoute.
+	quotaPolicyHash := func(c *AIGatewayRouteController, route *aigv1b1.AIGatewayRoute) (string, error) {
+		var httpRoute gwapiv1.HTTPRoute
+		err := c.newHTTPRoute(t.Context(), &httpRoute, route)
+		return httpRoute.Annotations[httpRouteQuotaPolicyHashAnnotationKey], err
 	}
 	newRoute := func() *aigv1b1.AIGatewayRoute {
 		return &aigv1b1.AIGatewayRoute{
@@ -1350,7 +1369,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 	t.Run("no policy returns empty hash", func(t *testing.T) {
 		fakeClient := requireNewFakeClientWithIndexes(t)
 		c := newController(fakeClient)
-		hash, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Empty(t, hash)
 	})
@@ -1360,12 +1379,12 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp", ns, 100, "apple")))
 
-		hash1, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash1, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEmpty(t, hash1)
 
 		// Deterministic: computing again yields the same hash.
-		hash2, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash2, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Equal(t, hash1, hash2)
 	})
@@ -1375,7 +1394,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		qp := newQuotaPolicy("qp", ns, 100, "apple")
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		// Bump only the limit value (no structural change).
@@ -1383,7 +1402,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		qp.Spec.ServiceQuota.Quota.Limit = 200
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "a limit-value change must change the hash")
 	})
@@ -1393,7 +1412,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		c := newController(fakeClient)
 		qp := newQuotaPolicy("qp", ns, 100, "apple")
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		// Add a per-model quota (structural change).
@@ -1404,7 +1423,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		}}
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "a structural change must change the hash")
 	})
@@ -1426,14 +1445,14 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 			},
 		}}
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
-		before, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		before, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 
 		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKeyFromObject(qp), qp))
 		qp.Spec.PerModelQuotas[0].Quota.DefaultBucket.FromMetadata.Key = "other_limit"
 		require.NoError(t, fakeClient.Update(t.Context(), qp))
 
-		after, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		after, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEqual(t, before, after, "changing only fromMetadata.key must change the hash")
 	})
@@ -1448,7 +1467,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		require.NoError(t, fakeClient.Create(t.Context(), qp))
 
 		// While live, the policy contributes to a non-empty hash.
-		live, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		live, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.NotEmpty(t, live)
 
@@ -1459,7 +1478,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		require.False(t, terminating.DeletionTimestamp.IsZero(), "policy should be terminating, not removed")
 
 		// A terminating policy must be treated as already-absent, yielding an empty hash.
-		got, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		got, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Empty(t, got, "a terminating QuotaPolicy must be excluded from the hash")
 	})
@@ -1470,9 +1489,9 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 		// Two policies target the same backend; the hash must be stable regardless of listing order.
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp-b", ns, 200, "apple")))
 		require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp-a", ns, 100, "apple")))
-		hash1, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash1, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
-		hash2, err := c.computeQuotaPolicyHash(t.Context(), newRoute())
+		hash2, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Equal(t, hash1, hash2)
 		require.NotEmpty(t, hash1)
@@ -1493,7 +1512,7 @@ func Test_computeQuotaPolicyHash(t *testing.T) {
 				},
 			},
 		}
-		hash, err := c.computeQuotaPolicyHash(t.Context(), route)
+		hash, err := quotaPolicyHash(c, route)
 		require.NoError(t, err)
 		require.Empty(t, hash)
 	})
@@ -1842,7 +1861,7 @@ func Test_aiGatewayRouteToBackendPriorityIndexFunc(t *testing.T) {
 	}
 }
 
-func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *testing.T) {
+func TestAIGatewayRouteController_keepRuleOutOfMergeBackends(t *testing.T) {
 	backendRef := func(name string, port int32, ns *string) gwapiv1.HTTPBackendRef {
 		ref := gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{BackendObjectReference: gwapiv1.BackendObjectReference{
 			Group: ptr.To(gwapiv1.Group("gateway.envoyproxy.io")),
@@ -1870,20 +1889,20 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 	t.Run("repeated backend gets the priority 0 filter on every backendRef", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil), backendRef("openai", 0, ptr.To("ns"))}
 		refs[1].Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Equal(t, zero, refs[0].Filters)
 		require.Equal(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(3)}, refs[1].Filters, "an existing priority filter is kept")
 		require.Equal(t, zero, refs[2].Filters)
 	})
 	t.Run("distinct backends are left alone", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Empty(t, refs[0].Filters)
 		require.Empty(t, refs[1].Filters)
 	})
 	t.Run("same backend on different ports or namespaces is not a repeat", func(t *testing.T) {
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 443, nil), backendRef("openai", 8443, nil), backendRef("openai", 443, ptr.To("other"))}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		for _, r := range refs {
 			require.Empty(t, r.Filters)
 		}
@@ -1904,7 +1923,7 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 			"repeated InferencePool": {pool, pool, backendRef("openai", 0, nil)},
 			"repeated Service":       {service, service},
 		} {
-			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false), name)
 			for _, r := range refs {
 				require.Empty(t, r.Filters, name)
 			}
@@ -1912,7 +1931,7 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 
 		// A repeated Backend next to an InferencePool: only the Backend refs get the filter.
 		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), pool, backendRef("openai", 0, nil)}
-		require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"))
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false))
 		require.Equal(t, zero, refs[0].Filters)
 		require.Empty(t, refs[1].Filters)
 		require.Equal(t, zero, refs[2].Filters)
@@ -1922,12 +1941,134 @@ func TestAIGatewayRouteController_keepRuleOutOfMergeBackendsIfBackendRepeats(t *
 			"the repeated backend is the fallback": {backendRef("standby", 0, nil), backendRef("standby", 0, nil), backendRef("openai", 0, nil)},
 			"another backend is the fallback":      {backendRef("openai", 0, nil), backendRef("openai", 0, nil), backendRef("standby", 0, nil)},
 		} {
-			require.NoError(t, s.keepRuleOutOfMergeBackendsIfBackendRepeats(t.Context(), refs, "ns"), name)
+			require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", false), name)
 			for _, r := range refs {
 				require.Empty(t, r.Filters, name)
 			}
 		}
 	})
+	t.Run("a rule with a quota backend and another backendRef gets the priority 0 filter", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("anthropic", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		require.Equal(t, zero, refs[0].Filters)
+		require.Equal(t, zero, refs[1].Filters)
+	})
+	t.Run("a rule with a quota backend and nowhere to fail over to is left alone", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		require.Empty(t, refs[0].Filters)
+	})
+	t.Run("a rule with a quota backend and a fallback backend is left alone", func(t *testing.T) {
+		refs := []gwapiv1.HTTPBackendRef{backendRef("openai", 0, nil), backendRef("standby", 0, nil)}
+		require.NoError(t, s.keepRuleOutOfMergeBackends(t.Context(), refs, "ns", true))
+		for _, r := range refs {
+			require.Empty(t, r.Filters)
+		}
+	})
+}
+
+// TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackend covers rules that reference an
+// AIServiceBackend targeted by a QuotaPolicy: one that can fail over to another backendRef is kept out of
+// MergeBackends, and is let back in when the QuotaPolicy is deleted.
+func TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackend(t *testing.T) {
+	const ns, backendNS = "ns1", "backend-ns"
+	s, fakeClient := newBackendPriorityTestController(t)
+	createAIServiceBackends(t, fakeClient, ns, "quota", "other", "third")
+	createAIServiceBackends(t, fakeClient, backendNS, "other")
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1b1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-routes", Namespace: backendNS},
+		Spec: gwapiv1b1.ReferenceGrantSpec{
+			From: []gwapiv1b1.ReferenceGrantFrom{{Group: "aigateway.envoyproxy.io", Kind: "AIGatewayRoute", Namespace: ns}},
+			To:   []gwapiv1b1.ReferenceGrantTo{{Group: "aigateway.envoyproxy.io", Kind: "AIServiceBackend"}},
+		},
+	}))
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "quota"}, {Name: "other"}}},
+			// Neither backend is targeted: the targeted "other" is in another namespace.
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "other"}, {Name: "third"}}},
+			{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "other", Namespace: ptr.To(gwapiv1.Namespace(backendNS))}, {Name: "third"},
+			}},
+		}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+	qp := newQuotaPolicy("qp", ns, 100, "quota")
+	require.NoError(t, fakeClient.Create(t.Context(), qp))
+	remoteQP := newQuotaPolicy("qp", backendNS, 100, "other")
+	require.NoError(t, fakeClient.Create(t.Context(), remoteQP))
+
+	requireFilters := func(t *testing.T, want ...[]gwapiv1.HTTPRouteFilter) {
+		t.Helper()
+		require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+		var hr gwapiv1.HTTPRoute
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+		for i, w := range want {
+			for _, br := range hr.Spec.Rules[i].BackendRefs {
+				require.Equal(t, w, br.Filters, "rule %d backendRef %s", i, br.Name)
+			}
+		}
+	}
+	zero := []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)}
+	requireFilters(t, zero, nil, zero)
+	var f egv1a1.HTTPRouteFilter
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: getBackendPriorityFilterName(0), Namespace: ns}, &f))
+
+	// Without the QuotaPolicies, the rules can be merged again.
+	require.NoError(t, fakeClient.Delete(t.Context(), qp))
+	require.NoError(t, fakeClient.Delete(t.Context(), remoteQP))
+	requireFilters(t, nil, nil, nil)
+}
+
+// TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackendFallbackChange covers a Backend that becomes a
+// fallback after a rule with a quota backend got the priority 0 filter: the reconcile the Backend watch
+// triggers takes the filter off, and puts it back when the Backend stops being a fallback.
+func TestAIGatewayRouteController_syncAIGatewayRoute_quotaBackendFallbackChange(t *testing.T) {
+	const ns = "ns1"
+	s, fakeClient := newBackendPriorityTestController(t)
+	createAIServiceBackends(t, fakeClient, ns, "quota", "standby")
+	require.NoError(t, fakeClient.Create(t.Context(), newQuotaPolicy("qp", ns, 100, "quota")))
+	// The standby Backend does not exist yet when the route is first reconciled.
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: ns},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "quota"}, {Name: "standby"}},
+		}}},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+
+	requireFilters := func(t *testing.T, want []gwapiv1.HTTPRouteFilter) {
+		t.Helper()
+		var hr gwapiv1.HTTPRoute
+		require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "route", Namespace: ns}, &hr))
+		for _, br := range hr.Spec.Rules[0].BackendRefs {
+			require.Equal(t, want, br.Filters, br.Name)
+		}
+	}
+	reconcileOnBackendEvent := func(t *testing.T, backend *egv1a1.Backend) {
+		t.Helper()
+		reqs := s.backendToAIGatewayRoutes(t.Context(), backend)
+		require.Equal(t, []reconcile.Request{{NamespacedName: client.ObjectKey{Namespace: ns, Name: "route"}}}, reqs)
+		require.NoError(t, fakeClient.Get(t.Context(), reqs[0].NamespacedName, route))
+		require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	}
+
+	require.NoError(t, s.syncAIGatewayRoute(t.Context(), route))
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
+
+	standby := &egv1a1.Backend{
+		ObjectMeta: metav1.ObjectMeta{Name: "standby-backend", Namespace: ns},
+		Spec:       egv1a1.BackendSpec{Fallback: ptr.To(true)},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, nil)
+
+	standby.Spec.Fallback = nil
+	require.NoError(t, fakeClient.Update(t.Context(), standby))
+	reconcileOnBackendEvent(t, standby)
+	requireFilters(t, []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(0)})
 }
 
 func TestAIGatewayRouteController_syncAIGatewayRoute_repeatedBackend(t *testing.T) {
