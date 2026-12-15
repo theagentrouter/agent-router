@@ -74,7 +74,7 @@ func (m mockProcessor) ProcessResponseBody(_ context.Context, body *extprocv3.Ht
 
 // mockTranslator implements [translator.Translator] for testing.
 type mockTranslator struct {
-	t                           *testing.T
+	t                           testing.TB
 	expHeaders                  map[string]string
 	expRequestBody              *openai.ChatCompletionRequest
 	expResponseBody             *extprocv3.HttpBody
