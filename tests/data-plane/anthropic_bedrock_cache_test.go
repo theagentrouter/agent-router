@@ -7,6 +7,7 @@ package dataplane
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -36,8 +37,9 @@ type recorded struct {
 }
 
 var (
-	recMu   sync.Mutex
-	recLast recorded
+	recMu                 sync.Mutex
+	recLast               recorded
+	bedrockStreamCanceled = make(chan struct{}, 1)
 )
 
 // fakeBedrockUpstream records exactly what the gateway sends and replays a canned
@@ -108,11 +110,39 @@ func fakeBedrockStreamUpstream(t testing.TB, _ io.Writer, ports map[string]int) 
 	listener, err := net.Listen("tcp", ":"+strconv.Itoa(ports["upstream"])) // nolint: gosec
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = listener.Close() })
-	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := &http.Server{ReadHeaderTimeout: 5 * time.Second, Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requestBody, _ := io.ReadAll(r.Body)
+		responseFrames := frames
+		if bytes.Contains(requestBody, []byte("NO_METADATA")) {
+			responseFrames = frames[:len(frames)-1]
+		}
+		if bytes.Contains(requestBody, []byte("EXCEPTION")) {
+			var exceptionFrame bytes.Buffer
+			err := eventstream.NewEncoder().Encode(&exceptionFrame, eventstream.Message{
+				Headers: eventstream.Headers{
+					{Name: ":message-type", Value: eventstream.StringValue("exception")},
+					{Name: ":exception-type", Value: eventstream.StringValue("InternalServerException")},
+					{Name: ":content-type", Value: eventstream.StringValue("application/json")},
+				},
+				Payload: []byte(`{"message":"fake upstream exception"}`),
+			})
+			require.NoError(t, err)
+			responseFrames = append(append([][]byte(nil), frames[:3]...), exceptionFrame.Bytes())
+		}
 		w.Header().Set("content-type", "application/vnd.amazon.eventstream")
 		flusher, ok := w.(http.Flusher)
 		require.True(t, ok)
-		for _, frame := range frames {
+		if bytes.Contains(requestBody, []byte("DISCONNECT")) {
+			_, _ = w.Write(responseFrames[0])
+			flusher.Flush()
+			<-r.Context().Done()
+			select {
+			case bedrockStreamCanceled <- struct{}{}:
+			default:
+			}
+			return
+		}
+		for _, frame := range responseFrames {
 			_, _ = w.Write(frame)
 			flusher.Flush()
 			time.Sleep(20 * time.Millisecond)
@@ -151,6 +181,87 @@ func TestBedrockConverseStreamingUsage(t *testing.T) {
 	require.Less(t, strings.Index(stream, "event: message_delta"), strings.Index(stream, "event: message_stop"))
 }
 
+func TestBedrockConverseStreamingEdgeCases(t *testing.T) {
+	config := &filterapi.Config{
+		Version:  version.Parse(),
+		Backends: []filterapi.Backend{testUpstreamAAWSBackend},
+	}
+	configBytes, err := yaml.Marshal(config)
+	require.NoError(t, err)
+	env := dataplaneenv.StartTestEnvironment(t, fakeBedrockStreamUpstream, map[string]int{"upstream": 8080},
+		string(configBytes), nil, envoyConfig, true, true, 120*time.Second)
+	port := env.EnvoyListenerPort()
+	client := &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
+	newRequest := func(ctx context.Context, marker string) *http.Request {
+		body := fmt.Sprintf(`{"model":"anthropic.claude-sonnet-4-5","max_tokens":100,"stream":true,"messages":[{"role":"user","content":%q}]}`, marker)
+		req, reqErr := http.NewRequestWithContext(ctx, http.MethodPost,
+			fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), strings.NewReader(body))
+		require.NoError(t, reqErr)
+		req.Header.Set("x-test-backend", "aws-bedrock")
+		return req
+	}
+	warmupCtx, warmupCancel := context.WithTimeout(t.Context(), 5*time.Second)
+	warmup, warmupErr := client.Do(newRequest(warmupCtx, ""))
+	require.NoError(t, warmupErr)
+	_, warmupReadErr := io.ReadAll(warmup.Body)
+	_ = warmup.Body.Close()
+	warmupCancel()
+	require.NoError(t, warmupReadErr)
+	client.CloseIdleConnections()
+
+	t.Run("without metadata flushes terminal events", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		resp, requestErr := client.Do(newRequest(ctx, "NO_METADATA"))
+		require.NoError(t, requestErr)
+		defer func() { _ = resp.Body.Close() }()
+		body, readErr := io.ReadAll(resp.Body)
+		require.NoError(t, readErr)
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+		require.Contains(t, string(body), "event: message_delta")
+		require.Contains(t, string(body), "event: message_stop")
+	})
+
+	t.Run("exception event terminates without timeout", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		resp, requestErr := client.Do(newRequest(ctx, "EXCEPTION"))
+		require.NoError(t, requestErr)
+		_, readErr := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		require.NoError(t, readErr)
+		require.NoError(t, ctx.Err(), "exception stream timed out")
+		require.Equal(t, http.StatusOK, resp.StatusCode)
+	})
+	client.CloseIdleConnections()
+
+	t.Run("disconnect cancels upstream and leaves a later stream responsive", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		resp, requestErr := client.Do(newRequest(ctx, "DISCONNECT"))
+		require.NoError(t, requestErr)
+		buf := make([]byte, 1)
+		_, readErr := resp.Body.Read(buf)
+		require.NoError(t, readErr)
+		cancel()
+		_ = resp.Body.Close()
+		select {
+		case <-bedrockStreamCanceled:
+		case <-time.After(5 * time.Second):
+			t.Fatal("upstream request context was not canceled")
+		}
+
+		followupCtx, followupCancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer followupCancel()
+		followup, followupErr := client.Do(newRequest(followupCtx, ""))
+		require.NoError(t, followupErr)
+		followupBody, followupReadErr := io.ReadAll(followup.Body)
+		_ = followup.Body.Close()
+		require.NoError(t, followupReadErr)
+		require.Contains(t, string(followupBody), "event: message_stop")
+		client.CloseIdleConnections()
+	})
+}
+
 func TestAnthropicBedrockCacheTTL(t *testing.T) {
 	config := &filterapi.Config{
 		Version: version.Parse(),
@@ -170,11 +281,11 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 		string(configBytes), nil, envoyConfig, true, false, 120*time.Second)
 	port := env.EnvoyListenerPort()
 
-	send := func(t *testing.T, backend string) recorded {
+	send := func(t *testing.T, backend, requestBody string) recorded {
 		var got recorded
 		require.Eventually(t, func() bool {
 			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost,
-				fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), bytes.NewReader([]byte(cacheRequest)))
+				fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), bytes.NewReader([]byte(requestBody)))
 			req.Header.Set("x-test-backend", backend)
 			req.Header.Set("anthropic-beta", "extended-cache-ttl-2025-04-11,prompt-caching-scope-2026-01-05")
 			resp, err := http.DefaultClient.Do(req)
@@ -198,17 +309,17 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 	}
 
 	t.Run("direct anthropic keeps ttl and top-level cache_control", func(t *testing.T) {
-		got := send(t, "anthropic")
+		got := send(t, "anthropic", cacheRequest)
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "system.0.cache_control.ttl").String())
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "cache_control.ttl").String(), "top-level cache_control")
 	})
 	t.Run("aws-anthropic invoke keeps ttl and top-level cache_control", func(t *testing.T) {
-		got := send(t, "aws-anthropic")
+		got := send(t, "aws-anthropic", cacheRequest)
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "system.0.cache_control.ttl").String())
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "cache_control.ttl").String(), "top-level cache_control")
 	})
 	t.Run("aws-bedrock converse keeps ttl and top-level cache_control", func(t *testing.T) {
-		got := send(t, "aws-bedrock")
+		got := send(t, "aws-bedrock", cacheRequest)
 		points := regexp.MustCompile(`"cachePoint":\{[^}]*\}`).FindAllString(string(got.body), -1)
 		t.Logf("cachePoints=%v", points)
 		require.Len(t, points, 3, "one cachePoint per block-level cache_control")
@@ -219,12 +330,24 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 		require.Equal(t, "1h", gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control.ttl").String(), "top-level cache_control")
 	})
 	t.Run("aws-bedrock converse maps output_config", func(t *testing.T) {
-		got := send(t, "aws-bedrock")
+		got := send(t, "aws-bedrock", cacheRequest)
 		require.Equal(t, "high", gjson.GetBytes(got.body, "additionalModelRequestFields.output_config.effort").String())
 		require.False(t, gjson.GetBytes(got.body, "outputConfig.effort").Exists())
 		require.Equal(t, "json_schema", gjson.GetBytes(got.body, "outputConfig.textFormat.type").String())
 		require.Equal(t, "structured_output", gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.name").String())
 		require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`,
 			gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.schema").String())
+	})
+	t.Run("aws-bedrock converse accepts cache_control without ttl", func(t *testing.T) {
+		body := strings.Replace(cacheRequest, `"cache_control":{"type":"ephemeral","ttl":"1h"},`, `"cache_control":{"type":"ephemeral"},`, 1)
+		got := send(t, "aws-bedrock", body)
+		cacheControl := gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control")
+		require.Equal(t, "ephemeral", cacheControl.Get("type").String())
+		require.False(t, cacheControl.Get("ttl").Exists())
+	})
+	t.Run("aws-bedrock converse accepts a five-minute top-level ttl", func(t *testing.T) {
+		body := strings.Replace(cacheRequest, `"cache_control":{"type":"ephemeral","ttl":"1h"},`, `"cache_control":{"type":"ephemeral","ttl":"5m"},`, 1)
+		got := send(t, "aws-bedrock", body)
+		require.Equal(t, "5m", gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control.ttl").String())
 	})
 }
