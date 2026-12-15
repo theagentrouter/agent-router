@@ -3048,6 +3048,16 @@ func Test_costEstimate_sampledChunkStartingInsideALine(t *testing.T) {
 	require.Equal(t, uint32(32), e.sampledText)
 }
 
+func Test_costEstimate_textlessFirstChunkDoesNotLowerTheEstimate(t *testing.T) {
+	var none metrics.TokenUsage
+	e := &costEstimate{}
+	e.observe(&none, []byte("data: "+`{"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"m","usage":{"input_tokens":0}}}`+strings.Repeat(" ", 140)+"\n\n"))
+	for range 272 {
+		e.observe(&none, openAIDeltaEvent("abcde"))
+	}
+	require.InEpsilon(t, 340, e.outputTokens(), 0.02)
+}
+
 // An empty delta never reaches the estimate step, so "below step" is the per-chunk cost alone.
 func BenchmarkUpstreamProcessor_ProcessResponseBody_streamChunk(b *testing.B) {
 	for _, bc := range []struct {

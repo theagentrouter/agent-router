@@ -876,16 +876,23 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 		return
 	}
 	e.chunks++
-	e.streamedBytes += uint32(len(streamed)) // #nosec G115
-	if e.chunks%costEstimateSampleInterval == 0 || (e.sampledText == 0 && e.chunks < costEstimateSampleInterval) {
+	midLine := e.midLine
+	e.midLine = streamed[len(streamed)-1] != '\n'
+	warmup := e.sampledText == 0 && e.chunks < costEstimateSampleInterval
+	if warmup || e.chunks%costEstimateSampleInterval == 0 {
 		lines := streamed
-		if e.midLine {
+		if midLine {
 			_, lines, _ = bytes.Cut(lines, []byte{'\n'})
 		}
-		e.sampledBytes += uint32(len(lines))              // #nosec G115
-		e.sampledText += uint32(streamedTextBytes(lines)) // #nosec G115
+		text := streamedTextBytes(lines)
+		// A scanned chunk without text is known to add nothing, so it must not dilute the text share.
+		if warmup && text == 0 {
+			return
+		}
+		e.sampledBytes += uint32(len(lines)) // #nosec G115
+		e.sampledText += uint32(text)        // #nosec G115
 	}
-	e.midLine = streamed[len(streamed)-1] != '\n'
+	e.streamedBytes += uint32(len(streamed)) // #nosec G115
 }
 
 func (e *costEstimate) due() bool {
