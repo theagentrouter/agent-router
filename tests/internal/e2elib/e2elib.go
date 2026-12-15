@@ -185,6 +185,7 @@ func initKindCluster(ctx context.Context, clusterName string, _ bool) (err error
 		"docker.io/envoyproxy/ai-gateway-testupstream:latest",
 		"docker.io/envoyproxy/ai-gateway-testmcpserver:latest",
 		"docker.io/envoyproxy/ai-gateway-testextauthserver:latest",
+		"docker.io/envoyproxy/ai-gateway-testforwardproxy:latest",
 	}
 	for _, image := range loadImages {
 		cmd := testsinternal.GoToolCmdContext(ctx, "kind", "load", "docker-image", image, "--name", clusterName)
@@ -410,6 +411,13 @@ func EnvoyGatewayVersion() string {
 	return cmp.Or(os.Getenv("EG_VERSION"), EnvoyGatewayLatestVersion)
 }
 
+// XDSNameSchemeV2 reports whether the e2e suite installs Envoy Gateway with its XDSNameSchemeV2
+// runtime flag (E2E_XDS_NAME_SCHEME_V2=true), which renames the xDS listeners and routes the
+// extension server patches.
+func XDSNameSchemeV2() bool {
+	return os.Getenv("E2E_XDS_NAME_SCHEME_V2") == "true"
+}
+
 // EnvoyGatewaySupportsLimitFromMetadata reports whether the installed Envoy Gateway has
 // BackendTrafficPolicy limit.fromMetadata (envoyproxy/gateway#9216), which only landed on main.
 //
@@ -535,6 +543,10 @@ func initEnvoyGateway(ctx context.Context, namespace string, inferenceExtension 
 	if EnvoyGatewayMergeBackends() {
 		initLog("\tEnabling MergeBackends in the default EnvoyProxy spec")
 		helmArgs = append(helmArgs, "--set-json", `config.envoyGateway.envoyProxy={"mergeBackends":{}}`)
+	}
+	if XDSNameSchemeV2() {
+		initLog("\tEnabling the XDSNameSchemeV2 runtime flag")
+		helmArgs = append(helmArgs, "--set", "config.envoyGateway.runtimeFlags.enabled={XDSNameSchemeV2}")
 	}
 	helm := testsinternal.GoToolCmdContext(ctx, "helm", helmArgs...)
 	helm.Stdout = os.Stdout

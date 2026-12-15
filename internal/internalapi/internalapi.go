@@ -87,6 +87,9 @@ const (
 	MCPProxyPort = 9856
 	// MCPGeneratedResourceCommonPrefix is the common prefix for all MCP-related generated resources.
 	MCPGeneratedResourceCommonPrefix = "ai-eg-mcp-"
+	// MCPProxyBackendName is the name of the Backend shared by the main MCP HTTPRoutes of a namespace,
+	// whose clusters the extension server points at the in-process MCP proxy.
+	MCPProxyBackendName = MCPGeneratedResourceCommonPrefix + "proxy"
 	// MCPMainHTTPRoutePrefix is the prefix for the main HTTPRoute resources generated for MCP.
 	MCPMainHTTPRoutePrefix = MCPGeneratedResourceCommonPrefix + "main-"
 	// MCPPerBackendRefHTTPRoutePrefix is the prefix for the per-backend-ref HTTPRoute resources generated for MCP.
