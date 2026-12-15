@@ -115,6 +115,13 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 	if outputErr != nil {
 		return nil, nil, outputErr
 	}
+	// AWS Claude guide: on Converse, effort goes in additionalModelRequestFields.output_config.
+	if body.OutputConfig != nil && body.OutputConfig.Effort != "" {
+		if bedrockReq.AdditionalModelRequestFields == nil {
+			bedrockReq.AdditionalModelRequestFields = make(map[string]interface{})
+		}
+		bedrockReq.AdditionalModelRequestFields["output_config"] = map[string]any{"effort": body.OutputConfig.Effort}
+	}
 
 	// Convert inference configuration.
 	if body.CacheControl != nil && body.CacheControl.Ephemeral != nil {
@@ -791,37 +798,31 @@ func anthropicOutputConfigToBedrock(config *anthropicschema.OutputConfig) (*awsb
 	if config == nil {
 		return nil, nil
 	}
-	output := &awsbedrock.OutputConfig{}
 	switch config.Effort {
-	case "":
-	case anthropicschema.OutputConfigEffortLow, anthropicschema.OutputConfigEffortMedium,
+	case "", anthropicschema.OutputConfigEffortLow, anthropicschema.OutputConfigEffortMedium,
 		anthropicschema.OutputConfigEffortHigh, anthropicschema.OutputConfigEffortXhigh,
 		anthropicschema.OutputConfigEffortMax:
-		output.Effort = string(config.Effort)
 	default:
 		return nil, fmt.Errorf("%w: unsupported output_config.effort %q", internalapi.ErrInvalidRequestBody, config.Effort)
 	}
-	if config.Format != nil {
-		if config.Format.Type != "json_schema" {
-			return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, config.Format.Type)
-		}
-		var schema map[string]any
-		if err := json.Unmarshal(config.Format.Schema, &schema); err != nil || schema == nil {
-			return nil, fmt.Errorf("%w: output_config.format.schema must be a JSON object", internalapi.ErrInvalidRequestBody)
-		}
-		output.TextFormat = &awsbedrock.OutputFormat{
-			Type: "json_schema",
-			Structure: &awsbedrock.OutputFormatStructure{
-				JSONSchema: &awsbedrock.JSONSchemaDefinition{
-					Name: "structured_output", Schema: string(config.Format.Schema),
-				},
-			},
-		}
-	}
-	if output.Effort == "" && output.TextFormat == nil {
+	if config.Format == nil {
 		return nil, nil
 	}
-	return output, nil
+	if config.Format.Type != "json_schema" {
+		return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, config.Format.Type)
+	}
+	var schema map[string]any
+	if err := json.Unmarshal(config.Format.Schema, &schema); err != nil || schema == nil {
+		return nil, fmt.Errorf("%w: output_config.format.schema must be a JSON object", internalapi.ErrInvalidRequestBody)
+	}
+	return &awsbedrock.OutputConfig{TextFormat: &awsbedrock.OutputFormat{
+		Type: "json_schema",
+		Structure: &awsbedrock.OutputFormatStructure{
+			JSONSchema: &awsbedrock.JSONSchemaDefinition{
+				Name: "structured_output", Schema: string(config.Format.Schema),
+			},
+		},
+	}}, nil
 }
 
 func mergeBedrockUsage(previous, next awsbedrock.TokenUsage) awsbedrock.TokenUsage {

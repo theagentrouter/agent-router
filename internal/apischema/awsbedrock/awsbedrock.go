@@ -133,7 +133,6 @@ type GuardrailConfiguration struct {
 }
 
 type OutputConfig struct {
-	Effort     string        `json:"effort,omitempty"`
 	TextFormat *OutputFormat `json:"textFormat,omitempty"`
 }
 

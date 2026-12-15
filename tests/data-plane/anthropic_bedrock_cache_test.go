@@ -220,7 +220,8 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 	})
 	t.Run("aws-bedrock converse maps output_config", func(t *testing.T) {
 		got := send(t, "aws-bedrock")
-		require.Equal(t, "high", gjson.GetBytes(got.body, "outputConfig.effort").String())
+		require.Equal(t, "high", gjson.GetBytes(got.body, "additionalModelRequestFields.output_config.effort").String())
+		require.False(t, gjson.GetBytes(got.body, "outputConfig.effort").Exists())
 		require.Equal(t, "json_schema", gjson.GetBytes(got.body, "outputConfig.textFormat.type").String())
 		require.Equal(t, "structured_output", gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.name").String())
 		require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`,
