@@ -41,6 +41,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
+	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 	"github.com/envoyproxy/ai-gateway/internal/version"
 )
 
@@ -252,6 +253,20 @@ func bodyMutationToFilterAPI(m *aigv1b1.HTTPBodyMutation) *filterapi.HTTPBodyMut
 		return nil
 	}
 	ret := &filterapi.HTTPBodyMutation{}
+	if response := m.Response; response != nil {
+		ret.Response = &responsemutator.Config{Enabled: response.Enabled}
+		for _, r := range response.Rules {
+			rule := responsemutator.Rule{Name: r.Name, Target: r.Target, Remove: r.Remove}
+			for _, f := range r.Set {
+				field := responsemutator.Field{Path: f.Path, Value: f.Value}
+				if f.ValueFrom != nil {
+					field.ValueFrom = &responsemutator.Source{Provider: f.ValueFrom.Provider}
+				}
+				rule.Set = append(rule.Set, field)
+			}
+			ret.Response.Rules = append(ret.Response.Rules, rule)
+		}
+	}
 	ret.Remove = make([]string, 0, len(m.Remove))
 	ret.Remove = append(ret.Remove, m.Remove...)
 	for _, field := range m.Set {
@@ -315,7 +330,12 @@ func mergeBodyMutations(routeLevel, backendLevel *aigv1b1.HTTPBodyMutation) *aig
 		return routeLevel
 	}
 
-	result := &aigv1b1.HTTPBodyMutation{}
+	// Ordered response rules are an atomic override. In particular, an explicit
+	// disabled route must take precedence over an enabled backend.
+	result := &aigv1b1.HTTPBodyMutation{Response: backendLevel.Response}
+	if routeLevel.Response != nil {
+		result.Response = routeLevel.Response
+	}
 
 	// Merge Set operations (route-level wins conflicts)
 	fieldMap := make(map[string]aigv1b1.HTTPBodyField)

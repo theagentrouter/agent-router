@@ -120,6 +120,7 @@ type (
 		requestHeaders           map[string]string
 		responseHeaders          map[string]string
 		responseEncoding         string
+		mutateResponse           bool
 		compressedBuf            []byte // accumulates raw compressed bytes across streaming chunks
 		decompressedOffset       int    // tracks decompressed bytes already returned
 		responseStreamTerminated bool   // a terminal SSE error was returned; discard any later upstream chunks
@@ -529,9 +530,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	}()
 
 	u.responseHeaders = headersToMap(headers)
-	if enc := u.responseHeaders["content-encoding"]; enc != "" {
-		u.responseEncoding = enc
-	}
+	u.responseEncoding = u.responseHeaders["content-encoding"]
 	// Reset streaming decompression state for new response (important for retries).
 	u.compressedBuf = nil
 	u.decompressedOffset = 0
@@ -553,6 +552,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// is invalid for a streaming SSE response.
 	if mode != nil {
 		headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, "content-length")
+		// The translator emits decoded SSE bytes even before the first tool call.
+		if u.mutateResponse && (u.responseEncoding == "gzip" || u.responseEncoding == "br") {
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, "content-encoding")
+		}
 	}
 	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 		ResponseHeaders: &extprocv3.HeadersResponse{
@@ -801,6 +804,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 			return nil
 		}
 		return fmt.Errorf("failed to create translator for backend %s: %w", backend.Backend.Name, err)
+	}
+	if plan := backend.ResponseMutation; plan != nil {
+		if setter, ok := u.translator.(translator.ResponseMutationSetter); ok {
+			setter.SetResponseMutations(plan.Body.Bind(ctx), plan.ToolCallArguments.Bind(ctx))
+			u.mutateResponse = true
+		}
 	}
 	if setter, ok := u.translator.(translator.ContentTypeSetter); ok {
 		setter.SetContentType(rp.requestHeaders["content-type"])

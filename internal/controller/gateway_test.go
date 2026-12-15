@@ -4539,6 +4539,36 @@ func Test_mergeHeaderMutations(t *testing.T) {
 	}
 }
 
+func TestResponseMutationOverride(t *testing.T) {
+	backend := &aigv1b1.HTTPBodyMutation{
+		Set: []aigv1b1.HTTPBodyField{{Path: "model", Value: "backend"}},
+		Response: &aigv1b1.HTTPResponseBodyMutation{Enabled: true, Rules: []aigv1b1.HTTPResponseBodyRule{{
+			Name: "annotate", Target: "ToolCallArguments", Remove: []string{"debug"},
+			Set: []aigv1b1.HTTPResponseBodyField{
+				{Path: "origin", Value: ptr.To("gateway")},
+				{Path: "trace_id", ValueFrom: &aigv1b1.HTTPResponseBodyValueSource{Provider: "trace"}},
+			},
+		}}},
+	}
+	route := &aigv1b1.HTTPBodyMutation{Set: []aigv1b1.HTTPBodyField{{Path: "model", Value: "route"}}}
+	actual := bodyMutationToFilterAPI(mergeBodyMutations(route, backend))
+	require.Equal(t, "route", actual.Set[0].Value)
+	require.True(t, actual.Response.Enabled)
+	require.Len(t, actual.Response.Rules, 1)
+	rule := actual.Response.Rules[0]
+	require.Equal(t, "annotate", rule.Name)
+	require.Equal(t, "ToolCallArguments", rule.Target)
+	require.Equal(t, []string{"debug"}, rule.Remove)
+	require.Equal(t, "gateway", *rule.Set[0].Value)
+	require.Equal(t, "trace", rule.Set[1].ValueFrom.Provider)
+
+	route.Response = &aigv1b1.HTTPResponseBodyMutation{Enabled: false}
+	actual = bodyMutationToFilterAPI(mergeBodyMutations(route, backend))
+	require.False(t, actual.Response.Enabled)
+	require.Empty(t, actual.Response.Rules)
+	require.True(t, backend.Response.Enabled)
+}
+
 func Test_bodyMutationToFilterAPI(t *testing.T) {
 	tests := []struct {
 		name     string

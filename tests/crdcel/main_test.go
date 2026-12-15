@@ -112,6 +112,11 @@ func TestAIServiceBackends(t *testing.T) {
 			expErr: "spec.schema.name: Unsupported value: \"SomeRandomVendor\": supported values: \"OpenAI\", \"Cohere\", \"AWSBedrock\", \"AzureOpenAI\", \"GCPVertexAI\", \"GCPAnthropic\", \"Anthropic\"",
 		},
 		{name: "k8s-svc.yaml", expErr: "BackendRef must be a Backend resource of Envoy Gateway"},
+		{name: "response-mutation.yaml"},
+		{
+			name:   "response-mutation-conflicting-sources.yaml",
+			expErr: "specify exactly one of value or valueFrom",
+		},
 		{name: "header-value-filters-gcpanthropic.yaml"},
 		{name: "header-value-filters-awsanthropic.yaml"},
 		{

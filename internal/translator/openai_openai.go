@@ -59,6 +59,7 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 	streamingResponseModel internalapi.ResponseModel
 	stream                 bool
 	buffered               []byte
+	mutation               *chatMutation
 	// The path of the chat completions endpoint to be used for the request. It is prefixed with the OpenAI path prefix.
 	path string
 	// Redaction configuration for debug logging
@@ -135,6 +136,10 @@ func convertErrorOpenAIToOpenAIError(respHeaders map[string]string, body io.Read
 
 // ResponseHeaders implements [OpenAIChatCompletionTranslator.ResponseHeaders].
 func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseHeaders(map[string]string) (newHeaders []internalapi.Header, err error) {
+	if m := o.mutation; m != nil {
+		o.buffered = nil
+		o.SetResponseMutations(m.body, m.tools)
+	}
 	return nil, nil
 }
 
@@ -142,7 +147,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseHeaders(map[string]st
 // OpenAI supports model virtualization through automatic routing and resolution,
 // so we return the actual model from the response body which may differ from the requested model
 // (e.g., request "gpt-4o" → response "gpt-4o-2024-08-06").
-func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.ChatCompletionSpan) (
+func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(headers map[string]string, body io.Reader, end bool, span tracingapi.ChatCompletionSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
 ) {
 	if o.stream {
@@ -152,13 +157,31 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 			return nil, nil, tokenUsage, o.requestModel, fmt.Errorf("failed to read body: %w", err)
 		}
 		o.buffered = append(o.buffered, buf...)
-		tokenUsage = o.extractUsageFromBufferEvent(span)
+		tokenUsage, newBody, err = o.processStream(span, end)
+		// Compressed streams switch to decoded bytes at response headers.
+		if o.mutation != nil && headers["content-encoding"] != "gzip" && headers["content-encoding"] != "br" && bytes.Equal(newBody, buf) {
+			newBody = nil
+		}
 		// Use stored streaming response model, fallback to request model for non-compliant backends
 		responseModel = cmp.Or(o.streamingResponseModel, o.requestModel)
 		return
 	}
 	resp := &openai.ChatCompletionResponse{}
-	if err := json.NewDecoder(body).Decode(&resp); err != nil {
+	var data []byte
+	if o.mutation != nil {
+		if buf, ok := body.(*bytes.Buffer); ok {
+			data = buf.Bytes()
+		} else {
+			data, err = io.ReadAll(body)
+			if err != nil {
+				return nil, nil, tokenUsage, responseModel, err
+			}
+		}
+		err = json.Unmarshal(data, &resp)
+	} else {
+		err = json.NewDecoder(body).Decode(&resp)
+	}
+	if err != nil {
 		return nil, nil, tokenUsage, responseModel, fmt.Errorf("failed to unmarshal body: %w", err)
 	}
 	// A JSON `null` body decodes into a nil *resp without an error (the decode
@@ -193,26 +216,63 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 	if span != nil {
 		span.RecordResponse(resp)
 	}
+	if o.mutation != nil {
+		modified, mutateErr := o.mutation.response(data, resp)
+		if mutateErr != nil {
+			return nil, nil, tokenUsage, responseModel, mutateErr
+		}
+		if !bytes.Equal(modified, data) {
+			newBody = modified
+			newHeaders = []internalapi.Header{{contentLengthHeaderName, strconv.Itoa(len(newBody))}}
+		}
+	}
 	return
 }
 
-// extractUsageFromBufferEvent extracts the token usage from the buffered event.
-// It scans complete lines and returns the latest usage found in this batch.
-func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEvent(span tracingapi.ChatCompletionSpan) (tokenUsage metrics.TokenUsage) {
-	for {
-		i := bytes.IndexByte(o.buffered, '\n')
-		if i == -1 {
-			return
+// processStream consumes complete SSE lines once for usage, tracing and optional
+// response rules. With mutation enabled a partial line must stay private until
+// the translator knows whether its arguments need replacement.
+func (o *openAIToOpenAITranslatorV1ChatCompletion) processStream(span tracingapi.ChatCompletionSpan, end bool) (tokenUsage metrics.TokenUsage, out []byte, err error) {
+	m := o.mutation
+	unwritten := o.buffered
+	for len(o.buffered) > 0 {
+		n := bytes.IndexByte(o.buffered, '\n') + 1
+		if n == 0 {
+			if m == nil || !end {
+				break
+			}
+			n = len(o.buffered)
 		}
-		line := o.buffered[:i]
-		o.buffered = o.buffered[i+1:]
+		line := bytes.TrimRight(o.buffered[:n], "\r\n")
+		o.buffered = o.buffered[n:]
 		data, ok := cutSSEDataPrefix(line)
-		if !ok {
+		if !ok || len(data) == 0 {
+			continue
+		}
+		if bytes.Equal(data, sseDoneMessage) {
+			if m != nil && m.pending > 0 {
+				return tokenUsage, nil, fmt.Errorf("incomplete tool calls before DONE")
+			}
 			continue
 		}
 		event := &openai.ChatCompletionResponseChunk{}
-		if err := json.Unmarshal(data, event); err != nil {
+		if decodeErr := json.Unmarshal(data, event); decodeErr != nil {
+			if m != nil {
+				return tokenUsage, nil, fmt.Errorf("invalid response event: %w", decodeErr)
+			}
 			continue
+		}
+		if m != nil {
+			modified, mutateErr := m.event(data, event)
+			if mutateErr != nil {
+				return tokenUsage, nil, mutateErr
+			}
+			if !bytes.Equal(data, modified) {
+				endOfData := len(unwritten) - len(o.buffered) - n + len(line)
+				out = append(out, unwritten[:endOfData-len(data)]...)
+				out = append(out, modified...)
+				unwritten = unwritten[endOfData:]
+			}
 		}
 		if span != nil {
 			span.RecordResponseChunk(event)
@@ -235,6 +295,24 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEvent(s
 			// Do not mark buffering done; keep scanning to return the latest usage in this batch.
 		}
 	}
+	if m != nil {
+		if len(o.buffered) > maxMutationBuffer {
+			return tokenUsage, nil, fmt.Errorf("response event too large")
+		}
+		if end && m.pending > 0 {
+			return tokenUsage, nil, fmt.Errorf("incomplete tool calls at end of stream")
+		}
+		tail := unwritten[:len(unwritten)-len(o.buffered)]
+		if out == nil {
+			out = tail
+		} else {
+			out = append(out, tail...)
+		}
+		if out == nil {
+			out = []byte{}
+		}
+	}
+	return
 }
 
 // SetRedactionConfig implements [ResponseRedactor.SetRedactionConfig].

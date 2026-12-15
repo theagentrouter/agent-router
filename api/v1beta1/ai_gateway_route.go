@@ -375,10 +375,10 @@ type AIGatewayRouteRuleBackendRef struct {
 	// +optional
 	HeaderMutation *HTTPHeaderMutation `json:"headerMutation,omitempty"`
 
-	// BodyMutation defines the request body mutation to be applied to this backend.
-	// This allows modification of JSON fields in the request body before sending to the backend.
+	// BodyMutation modifies request and response JSON fields for this backend.
 	// When both route-level and backend-level BodyMutation are defined,
-	// route-level takes precedence over backend-level for conflicting operations.
+	// route-level operations take precedence for conflicting request fields.
+	// A route response configuration replaces the entire backend response configuration.
 	// This field is ignored when referencing InferencePool resources.
 	//
 	// +optional
@@ -422,8 +422,12 @@ type AIGatewayRouteRuleMatch struct {
 	Headers []gwapiv1.HTTPHeaderMatch `json:"headers,omitempty"`
 }
 
-// HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
+// HTTPBodyMutation modifies request fields and optionally configures response rules.
 type HTTPBodyMutation struct {
+	// Response controls response mutation independently of request set and remove operations.
+	// +optional
+	Response *HTTPResponseBodyMutation `json:"response,omitempty"`
+
 	// Set overwrites/adds the request body with the given JSON field (name, value)
 	// before sending to the backend. Only top-level fields are currently supported.
 	//
@@ -472,6 +476,71 @@ type HTTPBodyMutation struct {
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	Remove []string `json:"remove,omitempty"`
+}
+
+// HTTPResponseBodyMutation applies ordered rules to OpenAI-compatible Chat Completions responses.
+// +kubebuilder:validation:XValidation:rule="!self.enabled || has(self.rules)",message="enabled response mutation requires rules"
+type HTTPResponseBodyMutation struct {
+	// Enabled activates response mutation. Set to false on a route to disable backend defaults.
+	Enabled bool `json:"enabled"`
+
+	// Rules apply in declaration order within each target.
+	// +optional
+	// +listType=atomic
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Rules []HTTPResponseBodyRule `json:"rules,omitempty"`
+}
+
+// HTTPResponseBodyRule removes fields before setting fields on each matching object.
+// +kubebuilder:validation:XValidation:rule="has(self.set) || has(self.remove)",message="specify set or remove"
+type HTTPResponseBodyRule struct {
+	// Name identifies the rule within this configuration.
+	// +kubebuilder:validation:MinLength=1
+	Name string `json:"name"`
+
+	// Target selects the response object (each JSON event for streams) or each function's decoded arguments.
+	// +kubebuilder:validation:Enum=Body;ToolCallArguments
+	Target string `json:"target"`
+
+	// Set adds or replaces fields.
+	// +optional
+	// +listType=map
+	// +listMapKey=path
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	Set []HTTPResponseBodyField `json:"set,omitempty"`
+
+	// Remove lists top-level field names on the target.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern="^[a-zA-Z0-9_-]+$"
+	Remove []string `json:"remove,omitempty"`
+}
+
+// HTTPResponseBodyField defines a field with a static or provider-supplied value.
+// +kubebuilder:validation:XValidation:rule="has(self.value) != has(self.valueFrom)",message="specify exactly one of value or valueFrom"
+type HTTPResponseBodyField struct {
+	// Path is a top-level field name relative to the target.
+	// +kubebuilder:validation:Pattern="^[a-zA-Z0-9_-]+$"
+	Path string `json:"path"`
+
+	// Value is a JSON literal or a plain string.
+	// +optional
+	Value *string `json:"value,omitempty"`
+
+	// ValueFrom resolves a string for each matched object.
+	// +optional
+	ValueFrom *HTTPResponseBodyValueSource `json:"valueFrom,omitempty"`
+}
+
+// HTTPResponseBodyValueSource references a provider registered in the external processor.
+type HTTPResponseBodyValueSource struct {
+	// Provider is resolved when loading the configuration.
+	// +kubebuilder:validation:MinLength=1
+	Provider string `json:"provider"`
 }
 
 // HTTPBodyField represents a JSON field name and value for body mutation

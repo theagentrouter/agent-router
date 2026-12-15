@@ -454,12 +454,13 @@ data: [DONE]
 	})
 }
 
-func TestExtractUsageFromBufferEvent(t *testing.T) {
+func TestChatCompletionStreamUsage(t *testing.T) {
 	t.Run("valid usage data", func(t *testing.T) {
 		s := &testotel.MockSpan{}
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: {\"usage\": {\"total_tokens\": 42}}\n")
-		usedToken := o.extractUsageFromBufferEvent(s)
+		usedToken, _, err := o.processStream(s, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(0, -1, -1, 0, 42, -1), usedToken)
 		require.Empty(t, o.buffered)
 		require.Len(t, s.RespChunks, 1)
@@ -468,7 +469,8 @@ func TestExtractUsageFromBufferEvent(t *testing.T) {
 	t.Run("valid usage data after invalid", func(t *testing.T) {
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: invalid\ndata: {\"usage\": {\"total_tokens\": 42}}\n")
-		usedToken := o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err := o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(0, -1, -1, 0, 42, -1), usedToken)
 		require.Empty(t, o.buffered)
 	})
@@ -476,12 +478,14 @@ func TestExtractUsageFromBufferEvent(t *testing.T) {
 	t.Run("no usage data and then become valid", func(t *testing.T) {
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: {}\n\ndata: ")
-		usedToken := o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err := o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(-1, -1, -1, -1, -1, -1), usedToken)
 		require.GreaterOrEqual(t, len(o.buffered), 1)
 
 		o.buffered = append(o.buffered, []byte("{\"usage\": {\"total_tokens\": 42}}\n")...)
-		usedToken = o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err = o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(0, -1, -1, 0, 42, -1), usedToken)
 		require.Empty(t, o.buffered)
 	})
@@ -489,7 +493,8 @@ func TestExtractUsageFromBufferEvent(t *testing.T) {
 	t.Run("valid usage data with cached tokens", func(t *testing.T) {
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: {\"usage\": {\"prompt_tokens\": 5, \"completion_tokens\": 3, \"total_tokens\": 8, \"prompt_tokens_details\": {\"cached_tokens\": 2, \"cache_write_tokens\": 1}}}\n")
-		usedToken := o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err := o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(5, 2, 1, 3, 8, -1), usedToken)
 		require.Empty(t, o.buffered)
 	})
@@ -497,7 +502,8 @@ func TestExtractUsageFromBufferEvent(t *testing.T) {
 	t.Run("valid usage data with reasoning tokens", func(t *testing.T) {
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: {\"usage\": {\"prompt_tokens\": 10, \"completion_tokens\": 20, \"total_tokens\": 30, \"completion_tokens_details\": {\"reasoning_tokens\": 8}}}\n")
-		usedToken := o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err := o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, 8), usedToken)
 		require.Empty(t, o.buffered)
 	})
@@ -505,7 +511,8 @@ func TestExtractUsageFromBufferEvent(t *testing.T) {
 	t.Run("invalid JSON", func(t *testing.T) {
 		o := &openAIToOpenAITranslatorV1ChatCompletion{}
 		o.buffered = []byte("data: invalid\n")
-		usedToken := o.extractUsageFromBufferEvent(nil)
+		usedToken, _, err := o.processStream(nil, false)
+		require.NoError(t, err)
 		require.Equal(t, tokenUsageFrom(-1, -1, -1, -1, -1, -1), usedToken)
 		require.Empty(t, o.buffered)
 	})
