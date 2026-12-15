@@ -195,6 +195,19 @@ func testMCPRouteTools(ctx context.Context, t *testing.T, client *mcp.Client, fw
 		}
 	}
 
+	if len(names) < len(expectedTools) {
+		// Probe the same session once to see whether the missing tools reappear.
+		// Only the first list determines the test result.
+		logMCPToolList(t, "first", expectedTools, tools)
+		probeCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		second, probeErr := sess.ListTools(probeCtx, &mcp.ListToolsParams{})
+		cancel()
+		if probeErr != nil {
+			t.Logf("same-session tools/list failed: %v", probeErr)
+		} else {
+			logMCPToolList(t, "same-session", expectedTools, second)
+		}
+	}
 	require.ElementsMatch(t, expectedTools, names, "tool names do not match")
 
 	// Call the echo tool and verify the response content.
@@ -228,6 +241,22 @@ func testMCPRouteTools(ctx context.Context, t *testing.T, client *mcp.Client, fw
 		require.True(t, ok2)
 		require.Equal(t, "42", txt2.Text)
 	}
+}
+
+func logMCPToolList(t *testing.T, label string, expected []string, result *mcp.ListToolsResult) {
+	t.Helper()
+	present := make(map[string]bool, len(result.Tools))
+	for _, tool := range result.Tools {
+		present[tool.Name] = true
+	}
+	missing := make(map[string]int)
+	for _, name := range expected {
+		if !present[name] {
+			backend, _, _ := strings.Cut(name, "__")
+			missing[backend]++
+		}
+	}
+	t.Logf("%s tools/list: %d/%d tools, missing by backend: %v", label, len(result.Tools), len(expected), missing)
 }
 
 // testMCPServerAllToolNames returns all tool names with the given prefix.
