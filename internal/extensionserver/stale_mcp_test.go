@@ -8,6 +8,7 @@ package extensionserver
 import (
 	"context"
 	"errors"
+	"net/http"
 	"testing"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
@@ -162,6 +163,50 @@ func TestPostTranslateModify_DeletedMCPHTTPRoute(t *testing.T) {
 			}
 		})
 	}
+}
+
+// With MergeBackends, withdrawing the proxy cluster would also cut off a live
+// MCPRoute. Reject only the stale rule, even when it still has the route header.
+func TestPostTranslateModify_DeletedMCPHTTPRouteOnMergedProxy(t *testing.T) {
+	const proxy = "backend/ns/" + internalapi.MCPProxyBackendName + "/9856/http"
+	cache := newFakeClient()
+	api := &mcpSnapshotReader{
+		Client: newFakeClient(),
+		key:    client.ObjectKey{Namespace: "ns", Name: internalapi.MCPMainHTTPRoutePrefix + "deleted"},
+	}
+	createMCPMainHTTPRoute(t, cache, "ns", "resident")
+	createMCPMainHTTPRoute(t, api, "ns", "resident")
+	s, err := New(cache, api, testr.New(t), udsPath, false, nil, nil, "ratelimit", 20, false)
+	require.NoError(t, err)
+
+	_, live := mcpSnapshotRule("ns", "resident")
+	_, stale := mcpSnapshotRule("ns", "deleted")
+	merged := &clusterv3.Cluster{
+		Name:                 proxy,
+		ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_EDS},
+		EdsClusterConfig:     &clusterv3.Cluster_EdsClusterConfig{ServiceName: proxy},
+	}
+	resp, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
+		Listeners: []*listenerv3.Listener{{Name: "listener"}},
+		Clusters:  []*clusterv3.Cluster{merged},
+		Routes:    routeConfigOf(withClusters(live, proxy), withClusters(stale, proxy)),
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, api.reads)
+	var shared *clusterv3.Cluster
+	for _, c := range resp.GetClusters() {
+		if c.GetName() == proxy {
+			shared = c
+		}
+	}
+	require.Equal(t, "proxy", mcpSnapshotClusterState(t, shared))
+	require.Equal(t, proxy, live.GetRoute().GetCluster())
+	require.Len(t, live.GetRequestHeadersToAdd(), 3)
+	require.Equal(t, mcpProxyDynamicMetadataHeaders(), live.GetRequestHeadersToAdd()[1:])
+	require.Nil(t, stale.GetRoute())
+	require.Equal(t, uint32(http.StatusInternalServerError), stale.GetDirectResponse().GetStatus())
+	require.Len(t, stale.GetRequestHeadersToAdd(), 1)
+	require.Equal(t, internalapi.MCPRouteHeader, stale.GetRequestHeadersToAdd()[0].GetHeader().GetKey())
 }
 
 func mcpSnapshotRule(namespace, name string) (*clusterv3.Cluster, *routev3.Route) {
