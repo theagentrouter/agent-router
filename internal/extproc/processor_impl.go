@@ -274,13 +274,27 @@ type userFacingErrorDetail struct {
 // response path. It records that on the parent so [upstreamProcessor.ProcessResponseBody] can
 // skip it, and ends the span here because the response path no longer will.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
-	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	u.recordLocalReply(ctx, statusCode, resp)
+	return resp
+}
+
+// recordLocalReply records that the gateway answers the request with resp itself: it records the completion, marks
+// the reply as local on the parent and ends the span.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) recordLocalReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse) {
+	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
 	}
-	return resp
+}
+
+// localReply implements [localReplier]. When an earlier attempt of the request set a backend, the response path
+// still goes through that attempt's upstream filter, so the reply is recorded there and passed through unchanged.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) localReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse) {
+	if r.upstreamFilter != nil {
+		r.upstreamFilter.recordLocalReply(ctx, statusCode, resp)
+	}
 }
 
 // createUserFacingErrorResponse creates an ImmediateResponse for user-facing errors with JSON body.

@@ -109,7 +109,13 @@ func writeConfigChangeTestBundleWithCosts(t *testing.T, dir string, mtime time.T
 	for _, b := range backends {
 		cfg.WriteString("- name: " + b + "\n  schema:\n    name: OpenAI\n")
 	}
-	raw := []byte(cfg.String())
+	writeConfigChangeTestConfig(t, dir, mtime, cfg.String())
+}
+
+// writeConfigChangeTestConfig writes the filter config cfg, in YAML, as a one-part bundle in dir.
+func writeConfigChangeTestConfig(t *testing.T, dir string, mtime time.Time, cfg string) {
+	t.Helper()
+	raw := []byte(cfg)
 	part := filepath.Join(dir, "parts", "000")
 	require.NoError(t, os.MkdirAll(filepath.Dir(part), 0o700))
 	require.NoError(t, os.WriteFile(part, raw, 0o600))
@@ -231,6 +237,49 @@ func requestWithConfigChange(t *testing.T, costsBefore, costsAfter string) (*ext
 	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(configChangeTestResponseBody), EndOfStream: true})
 	require.NoError(t, err)
 	return stream.sent[0].GetRequestHeaders().GetResponse(), resp.GetDynamicMetadata()
+}
+
+// A retry of a request whose first attempt went to an AWS Bedrock backend goes to a backend that neither the loaded
+// config nor the bundle on disk has. The router's response path still uses the first attempt's upstream filter,
+// which must pass the gateway's 503 through instead of translating it as a Bedrock error.
+func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
+	dir := t.TempDir()
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	s, err := NewServer(logger, false)
+	require.NoError(t, err)
+	s.Register(configChangeTestPath, NewFactory(&mockMetricsFactory{}, tracingapi.NoopChatCompletionTracer{},
+		endpointspec.ChatCompletionsEndpointSpec{}))
+	writeConfigChangeTestConfig(t, dir, time.Now(),
+		"version: dev\nbackends:\n- name: "+configChangeTestBackend0+"\n  schema:\n    name: AWSBedrock\n")
+	require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), dir, s, logger, time.Hour))
+
+	router, err := s.processorForPath(map[string]string{":path": configChangeTestPath}, false, logger)
+	require.NoError(t, err)
+	_, err = router.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{
+		Body: []byte(`{"model":"some-model","messages":[{"role":"user","content":"hi"}]}`), EndOfStream: true,
+	})
+	require.NoError(t, err)
+	s.routerProcessorsPerReqID["req-1"] = router
+	first := &configChangeTestStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{
+		configChangeTestUpstreamRequest(configChangeTestBackend0),
+	}}
+	require.NoError(t, s.Process(first))
+
+	retry := &configChangeTestStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{
+		configChangeTestUpstreamRequest(configChangeTestBackend1),
+	}}
+	require.Equal(t, codes.Unavailable, status.Code(s.Process(retry)))
+	require.Len(t, retry.sent, 1)
+	reply := retry.sent[0].GetImmediateResponse().GetBody()
+	require.NotEmpty(t, reply)
+
+	_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+		{Key: ":status", Value: "503"}, {Key: "content-type", Value: "application/json"},
+	}})
+	require.NoError(t, err)
+	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: reply, EndOfStream: true})
+	require.NoError(t, err)
+	require.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation(), "the 503 must reach the client as the gateway wrote it")
 }
 
 // configChangeTestTokens returns the cost the test route's request costs put in metadata.

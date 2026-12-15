@@ -72,6 +72,12 @@ type runtimeConfigUser interface {
 	useRuntimeConfig(*filterapi.RuntimeConfig) error
 }
 
+// localReplier is implemented by router processors. The gateway can answer a retry itself, after the request's
+// earlier attempt set a backend, and the router's response path must then pass that answer through.
+type localReplier interface {
+	localReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse)
+}
+
 // Server implements the external processor server.
 type Server struct {
 	logger                        *slog.Logger
@@ -325,7 +331,9 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 					if errors.Is(err, errUnknownBackend) {
 						s.logger.Warn("responding 503 to a request for a backend that is not in the loaded config",
 							slog.String("error", err.Error()))
-						_ = stream.Send(unknownBackendResponse())
+						reply := unknownBackendResponse()
+						s.recordLocalReply(ctx, internalReqID, http.StatusServiceUnavailable, reply)
+						_ = stream.Send(reply)
 						return status.Error(codes.Unavailable, err.Error())
 					}
 					s.logger.Error("error processing request message", slog.String("error", err.Error()))
@@ -545,6 +553,17 @@ func (s *Server) loadedBackend(name string) (*filterapi.RuntimeConfig, *filterap
 	}
 	b, ok := cfg.Backends[name]
 	return cfg, b, ok
+}
+
+// recordLocalReply tells the request's router processor that the gateway answers the request with resp, so that a
+// retry's answer is not translated as the response of the backend an earlier attempt went to.
+func (s *Server) recordLocalReply(ctx context.Context, internalReqID string, statusCode int, resp *extprocv3.ProcessingResponse) {
+	s.routerProcessorsPerReqIDMutex.RLock()
+	routerProcessor := s.routerProcessorsPerReqID[internalReqID]
+	s.routerProcessorsPerReqIDMutex.RUnlock()
+	if replier, ok := routerProcessor.(localReplier); ok {
+		replier.localReply(ctx, statusCode, resp)
+	}
 }
 
 // unknownBackendResponse answers 503 to a request for a backend that is not in the loaded configuration, so that
