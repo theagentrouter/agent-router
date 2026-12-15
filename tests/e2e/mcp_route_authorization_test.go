@@ -46,7 +46,6 @@ func (t *bearerTokenTransport) RoundTrip(req *http.Request) (*http.Response, err
 }
 
 func TestMCPRouteAuthorization(t *testing.T) {
-	e2elib.SkipIfMergeBackends(t)
 	const manifest = "testdata/mcp_route_authorization.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {

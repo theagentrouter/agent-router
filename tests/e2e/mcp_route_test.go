@@ -52,7 +52,6 @@ func (h mcpRequestHeaderInjector) RoundTrip(req *http.Request) (*http.Response, 
 }
 
 func TestMCP(t *testing.T) {
-	e2elib.SkipIfMergeBackends(t)
 	const manifest = "testdata/mcp_route.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {

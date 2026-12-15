@@ -27,7 +27,6 @@ import (
 //   - Mixed: Never and Always backends coexist on one route.
 //   - Collision: two Never backends with the same tool name → NotAccepted.
 func TestMCPPrefixMode(t *testing.T) {
-	e2elib.SkipIfMergeBackends(t)
 	// Apply the base mcp_route.yaml first: it creates the mcp-gateway Gateway and the
 	// mcp-backend Deployment that this test's routes and Services reuse. Applying it here
 	// (rather than relying on TestMCP having run) makes this test independent of test
