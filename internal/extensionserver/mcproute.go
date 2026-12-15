@@ -53,7 +53,8 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(ctx context.Context, req *e
 	}
 	// Resolved once per snapshot and shared by every step below that treats a main MCP HTTPRoute
 	// differently from any other route.
-	mainRoutes := s.resolveMCPMainHTTPRoutes(ctx, req.Routes)
+	mainRoutes, missing := s.resolveMCPMainHTTPRoutes(ctx, req.Routes)
+	disableMissingMCPClusters(req, missing)
 
 	// Update existing MCP routes to remove JWT authn filter from non-proxy rules.
 	// Order matters: do this before moving rules to the backend listener.
@@ -84,8 +85,8 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(ctx context.Context, req *e
 	return nil
 }
 
-// resolveMCPMainHTTPRoutes returns the main MCP HTTPRoutes of the snapshot: those the MCPRoute
-// controller generated, found by the name prefix and confirmed by ownership (see isMCPMainHTTPRoute).
+// resolveMCPMainHTTPRoutes returns the main MCP HTTPRoutes confirmed by ownership and,
+// separately, candidates the API server confirms no longer exist.
 //
 // The prefix alone is not enough: an HTTPRoute name is user-chosen, and a route treated as a main
 // route reaches the MCP proxy without the SecurityPolicy and trusted headers of the generated one.
@@ -96,7 +97,7 @@ func (s *Server) maybeGenerateResourcesForMCPGateway(ctx context.Context, req *e
 //
 // Candidates come from route names, not cluster names: under MergeBackends the main routes have
 // no per-rule cluster.
-func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*routev3.RouteConfiguration) sets.Set[client.ObjectKey] {
+func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*routev3.RouteConfiguration) (owned, missing sets.Set[client.ObjectKey]) {
 	candidates := sets.New[client.ObjectKey]()
 	for _, rc := range routeConfigs {
 		for _, vh := range rc.GetVirtualHosts() {
@@ -109,13 +110,28 @@ func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*r
 		}
 	}
 
-	mainRoutes := sets.New[client.ObjectKey]()
+	owned = sets.New[client.ObjectKey]()
+	missing = sets.New[client.ObjectKey]()
 	for key := range candidates {
-		if s.isMCPMainHTTPRoute(ctx, key) {
-			mainRoutes.Insert(key)
+		if key.Name == internalapi.MCPMainHTTPRoutePrefix {
+			continue
+		}
+		var httpRoute gwapiv1.HTTPRoute
+		if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute, true); err != nil {
+			// With fallback enabled, a cache miss always goes to the API reader when present.
+			// A cache-only miss, a read error and a missing MCPRoute are all inconclusive.
+			if !apierrors.IsNotFound(err) {
+				s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key)
+			} else if s.apiReader != nil {
+				missing.Insert(key)
+			}
+			continue
+		}
+		if s.isMCPMainHTTPRoute(ctx, key, &httpRoute) {
+			owned.Insert(key)
 		}
 	}
-	return mainRoutes
+	return owned, missing
 }
 
 // isMCPMainHTTPRoute reports whether the HTTPRoute is the main HTTPRoute the MCPRoute controller
@@ -123,39 +139,71 @@ func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*r
 //
 // A failed lookup leaves that route out rather than failing the whole snapshot, so that a route a tenant
 // named cannot block the translation. Envoy Gateway does not retry it, so the error log says so.
-func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) bool {
+func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey, httpRoute *gwapiv1.HTTPRoute) bool {
 	mcpRouteName := strings.TrimPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix)
-	if mcpRouteName == "" {
-		return false
-	}
 	mcpRouteKey := client.ObjectKey{Namespace: key.Namespace, Name: mcpRouteName}
-	var httpRoute gwapiv1.HTTPRoute
-	if err := s.getWithAPIReaderFallback(ctx, key, &httpRoute, true); err != nil {
-		if !apierrors.IsNotFound(err) {
-			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key)
-		}
-		return false
-	}
-	owner := metav1.GetControllerOf(&httpRoute)
+	owner := metav1.GetControllerOf(httpRoute)
 	if !isMCPRouteControllerRef(owner) || owner.Name != mcpRouteName {
 		s.log.V(1).Info("HTTPRoute with the main MCP HTTPRoute name prefix has no controller reference to the MCPRoute it is named after; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName)
 		return false
 	}
 	var mcpRoute aigv1b1.MCPRoute
-	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute, createdRecently(&httpRoute)); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute, createdRecently(httpRoute)); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key, "mcpRoute", mcpRouteName)
 		}
 		return false
 	}
 	if mcpRoute.UID != owner.UID &&
-		(!createdRecently(&httpRoute, &mcpRoute) || !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey)) {
+		(!createdRecently(httpRoute, &mcpRoute) || !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey)) {
 		s.log.V(1).Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName, "ownerUID", owner.UID, "mcpRouteUID", mcpRoute.UID)
 		return false
 	}
 	return true
+}
+
+// disableMissingMCPClusters handles a snapshot still containing a deleted HTTPRoute.
+// Switching a previously static cluster to EDS can block new clusters until the endpoint
+// fetch times out. Keep its dedicated cluster empty until the stale rule disappears.
+// No endpoint, trusted headers or access to the MCP proxy is granted to the missing route.
+func disableMissingMCPClusters(req *egextension.PostTranslateModifyRequest, missing sets.Set[client.ObjectKey]) {
+	if len(missing) == 0 {
+		return
+	}
+	// Only consider the dedicated per-rule target of a matching proxy route. The
+	// route header narrows the scope of a refusal. It never establishes ownership.
+	targets := sets.New[string]()
+	for _, rc := range req.Routes {
+		for _, vh := range rc.GetVirtualHosts() {
+			for _, route := range vh.GetRoutes() {
+				key, rule, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
+				if !ok || !missing.Has(key) {
+					continue
+				}
+				cluster := route.GetRoute().GetCluster()
+				if cluster != fmt.Sprintf("httproute/%s/%s/rule/%d", key.Namespace, key.Name, rule) {
+					continue
+				}
+				want := key.Namespace + "/" + strings.TrimPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix)
+				for _, h := range route.GetRequestHeadersToAdd() {
+					if strings.EqualFold(h.GetHeader().GetKey(), internalapi.MCPRouteHeader) && h.GetHeader().GetValue() == want {
+						targets.Insert(cluster)
+						break
+					}
+				}
+			}
+		}
+	}
+	for _, c := range req.Clusters {
+		if !targets.Has(c.GetName()) || c.GetType() != clusterv3.Cluster_EDS || c.GetEdsClusterConfig().GetServiceName() != c.GetName() {
+			continue
+		}
+		c.ClusterDiscoveryType = &clusterv3.Cluster_Type{Type: clusterv3.Cluster_STATIC}
+		c.EdsClusterConfig = nil
+		c.LoadAssignment = &endpointv3.ClusterLoadAssignment{ClusterName: c.Name}
+	}
 }
 
 // getWithAPIReaderFallback gets the object from the cache, and if fallback is set, from the API server
