@@ -460,6 +460,40 @@ func TestRedactAnthropicBody_CitationsAndWebSearch(t *testing.T) {
 	}
 }
 
+// TestRedactAnthropicBody_UnknownVariants verifies that a response content block or citation whose type the anthropic package does not model still marshals for logging, keeps its type, and logs nothing else: not its strings, keys, numbers or nested "type" values.
+func TestRedactAnthropicBody_UnknownVariants(t *testing.T) {
+	blockJSON := `{"type":"future_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"secret-kind-marker","account-key-marker":987654321}}`
+	citationJSON := `{"type":"future_citation","quote":"quote-marker","index":987654321}`
+	body := `{"id":"msg-kept","type":"message","role":"assistant","model":"model-kept","content":[` + blockJSON + `,` +
+		`{"type":"text","text":"text-marker","citations":[` + citationJSON + `]}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+	for _, tc := range []struct {
+		name       string
+		translator interface {
+			RedactAnthropicBody(*anthropicschema.MessagesResponse) *anthropicschema.MessagesResponse
+		}
+	}{
+		{name: "anthropic to anthropic", translator: &anthropicToAnthropicTranslator{}},
+		{name: "anthropic to openai", translator: &anthropicToOpenAIV1ChatCompletionTranslator{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var resp anthropicschema.MessagesResponse
+			require.NoError(t, json.Unmarshal([]byte(body), &resp))
+
+			out, err := json.Marshal(tc.translator.RedactAnthropicBody(&resp))
+			require.NoError(t, err)
+
+			require.NotContains(t, string(out), "-marker")
+			require.NotContains(t, string(out), "987654321")
+			require.Contains(t, string(out), `{"type":"future_tool_result","redacted":"`+redaction.RedactString(blockJSON)+`"}`)
+			require.Contains(t, string(out), `{"type":"future_citation","redacted":"`+redaction.RedactString(citationJSON)+`"}`)
+			original, err := json.Marshal(&resp)
+			require.NoError(t, err)
+			require.Contains(t, string(original), "account-key-marker", "original must not be mutated")
+			require.Contains(t, string(original), "quote-marker", "original must not be mutated")
+		})
+	}
+}
+
 func TestRedactAnthropicBody_RefusalStopDetails(t *testing.T) {
 	const explanation = "explanation-marker"
 	for _, tc := range []struct {

@@ -1577,6 +1577,8 @@ type (
 		RedactedThinking    *RedactedThinkingBlock
 		ServerToolUse       *ServerToolUseBlock
 		WebSearchToolResult *WebSearchToolResultBlock
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// TextBlock represents a text content block in the response.
@@ -1672,8 +1674,8 @@ func (m *MessagesContentBlock) UnmarshalJSON(data []byte) error {
 		}
 		m.WebSearchToolResult = &contentBlock
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		m.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1696,6 +1698,9 @@ func (m *MessagesContentBlock) MarshalJSON() ([]byte, error) {
 	}
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)
+	}
+	if len(m.Unknown) > 0 {
+		return m.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block must have a defined type")
 }

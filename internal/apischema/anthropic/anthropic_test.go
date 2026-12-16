@@ -631,9 +631,9 @@ func TestMessagesContentBlock_UnmarshalJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown type",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type": "unknown"}`,
-			want:    MessagesContentBlock{},
+			want:    MessagesContentBlock{Unknown: json.RawMessage(`{"type": "unknown"}`)},
 		},
 		{
 			name:    "tool use block",
@@ -2480,6 +2480,18 @@ func TestMessagesRequest_UnknownVariantsRoundTrip(t *testing.T) {
 	var req MessagesRequest
 	require.NoError(t, json.Unmarshal([]byte(body), &req))
 	out, err := json.Marshal(&req)
+	require.NoError(t, err)
+	require.JSONEq(t, body, string(out))
+}
+
+// TestMessagesResponse_UnknownContentBlockRoundTrip verifies that a response content block whose type this package does not model marshals back to its original JSON.
+func TestMessagesResponse_UnknownContentBlockRoundTrip(t *testing.T) {
+	body := `{"id":"msg_1","type":"message","role":"assistant","model":"m","content":[` +
+		`{"type":"tool_search_tool_result","tool_use_id":"srvtoolu_1","content":{"type":"tool_search_tool_search_result","tool_references":[{"type":"tool_reference","tool_name":"mcp__srv__search"}]}},` +
+		`{"type":"text","text":"hi","citations":[{"type":"future_citation","data":"x"}]}]}`
+	var resp MessagesResponse
+	require.NoError(t, json.Unmarshal([]byte(body), &resp))
+	out, err := json.Marshal(&resp)
 	require.NoError(t, err)
 	require.JSONEq(t, body, string(out))
 }
