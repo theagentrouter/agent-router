@@ -48,17 +48,27 @@ func (h *HeaderMutator) Mutate(headers map[string]string, onRetry bool) (sets []
 		}
 	}
 
-	// Set the headers.
 	setHeadersSet := make(map[string]struct{})
 	if !skipSet {
-		for _, h := range h.headerMutations.Set {
-			key := h.Name
-			if shouldIgnoreHeader(key) {
+		values := make([]string, len(h.headerMutations.Set))
+		for i, set := range h.headerMutations.Set {
+			values[i] = set.Value
+			if set.ValueFromRequestHeader != "" {
+				sourceHeaders := h.originalHeaders
+				if sourceHeaders == nil {
+					sourceHeaders = headers
+				}
+				values[i] = sourceHeaders[set.ValueFromRequestHeader]
+			}
+		}
+		for i, set := range h.headerMutations.Set {
+			key := set.Name
+			if shouldIgnoreHeader(key) || (set.ValueFromRequestHeader != "" && values[i] == "") {
 				continue
 			}
 			setHeadersSet[key] = struct{}{}
-			headers[key] = h.Value
-			sets = append(sets, internalapi.Header{key, h.Value})
+			headers[key] = values[i]
+			sets = append(sets, internalapi.Header{key, values[i]})
 		}
 	}
 

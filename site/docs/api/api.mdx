@@ -3210,8 +3210,10 @@ MCPRouteList contains a list of MCPRoute.
 - [HTTPBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodyfield)
 - [HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodymutation)
 - [HTTPHeaderMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadermutation)
+- [HTTPHeaderSet](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheaderset)
 - [HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter)
 - [HTTPHeaderValueFilterMode](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefiltermode)
+- [HTTPHeaderValueSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluesource)
 - [JWKS](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwks)
 - [JWTSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwtsource)
 - [LLMRequestCost](#github-com-envoyproxy-ai-gateway-api-v1beta1-llmrequestcost)
@@ -4451,7 +4453,7 @@ HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to 
 
 <ApiField
   name="set"
-  type="[HTTPHeader](https://gateway-api.sigs.k8s.io/reference/spec/?h=httproutetimeouts#httpheader) array"
+  type="[HTTPHeaderSet](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheaderset) array"
   required="false"
   description="Set overwrites/adds the request with the given header (name, value)<br />before the action.<br />Input:<br />  GET /foo HTTP/1.1<br />  my-header: foo<br />Config:<br />  set:<br />  - name: `my-header`<br />    value: `bar`<br />Output:<br />  GET /foo HTTP/1.1<br />  my-header: bar"
 /><ApiField
@@ -4459,6 +4461,37 @@ HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to 
   type="string array"
   required="false"
   description="Remove the given header(s) from the HTTP request before the action. The<br />value of Remove is a list of HTTP header names. Note that the header<br />names are case-insensitive (see<br />https://datatracker.ietf.org/doc/html/rfc2616#section-4.2).<br />Input:<br />  GET /foo HTTP/1.1<br />  my-header1: foo<br />  my-header2: bar<br />  my-header3: baz<br />Config:<br />  remove: [`my-header1`, `my-header3`]<br />Output:<br />  GET /foo HTTP/1.1<br />  my-header2: bar"
+/>
+
+
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpheaderset">HTTPHeaderSet</a>
+
+
+
+**Appears in:**
+- [HTTPHeaderMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadermutation)
+
+HTTPHeaderSet sets a request header to a literal value or to the value of another request header.
+
+##### Fields
+
+
+
+<ApiField
+  name="name"
+  type="[HTTPHeaderName](#sigs-k8s-io-gateway-api-apis-v1-httpheadername)"
+  required="true"
+  description="Name is the name of the HTTP header to set."
+/><ApiField
+  name="value"
+  type="string"
+  required="false"
+  description="Value is the literal value of the header."
+/><ApiField
+  name="valueFrom"
+  type="[HTTPHeaderValueSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluesource)"
+  required="false"
+  description="ValueFrom sets the header to the value of another request header."
 />
 
 
@@ -4525,6 +4558,27 @@ HTTPHeaderValueFilterMode specifies the filtering semantics of an HTTPHeaderValu
   required="false"
   description="HTTPHeaderValueFilterModeAllowlist keeps only the values listed in Values, dropping everything<br />else. New values the gateway has not been configured for are dropped.<br />"
 />
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluesource">HTTPHeaderValueSource</a>
+
+
+
+**Appears in:**
+- [HTTPHeaderSet](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheaderset)
+
+HTTPHeaderValueSource is the source of an HTTP header value.
+
+##### Fields
+
+
+
+<ApiField
+  name="requestHeader"
+  type="[HTTPHeaderName](#sigs-k8s-io-gateway-api-apis-v1-httpheadername)"
+  required="true"
+  description="RequestHeader is the request header to copy. If it is absent or empty, the header is<br />not set. It is read before Remove applies, so set plus remove moves a header."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-jwks">JWKS</a>
 
 

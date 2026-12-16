@@ -87,4 +87,70 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 		require.Equal(t, "original", headers["only-in-original"])
 		require.Equal(t, "pikachu", headers["in-original-too-but-previous-attempt-set"])
 	})
+
+	t.Run("set from another request header", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			headers     map[string]string
+			wantSets    []internalapi.Header
+			wantRemoves []string
+			wantHeaders map[string]string
+		}{
+			{
+				name:        "copies the source and still removes it",
+				headers:     map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "abc"},
+				wantSets:    []internalapi.Header{{"x-request-id", "abc"}, {"x-copy", "envoy-uuid"}},
+				wantRemoves: []string{"x-correlation-id"},
+				wantHeaders: map[string]string{"x-request-id": "abc", "x-correlation-id": "abc", "x-copy": "envoy-uuid"},
+			},
+			{
+				name:        "leaves the header unchanged when the source is absent",
+				headers:     map[string]string{"x-request-id": "envoy-uuid"},
+				wantSets:    []internalapi.Header{{"x-copy", "envoy-uuid"}},
+				wantHeaders: map[string]string{"x-request-id": "envoy-uuid", "x-copy": "envoy-uuid"},
+			},
+			{
+				name:        "leaves the header unchanged when the source is empty",
+				headers:     map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": ""},
+				wantSets:    []internalapi.Header{{"x-copy", "envoy-uuid"}},
+				wantRemoves: []string{"x-correlation-id"},
+				wantHeaders: map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "", "x-copy": "envoy-uuid"},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				mutator := NewHeaderMutator(&filterapi.HTTPHeaderMutation{
+					Remove: []string{"x-correlation-id"},
+					Set: []filterapi.HTTPHeader{
+						{Name: "x-request-id", ValueFromRequestHeader: "x-correlation-id"},
+						{Name: "x-copy", ValueFromRequestHeader: "x-request-id"},
+					},
+				}, nil)
+				sets, removes := mutator.Mutate(tc.headers, false)
+				require.Equal(t, tc.wantSets, sets)
+				require.ElementsMatch(t, tc.wantRemoves, removes)
+				require.Equal(t, tc.wantHeaders, tc.headers)
+			})
+		}
+	})
+	t.Run("set from original header on retry", func(t *testing.T) {
+		originalHeaders := map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "abc"}
+		headers := map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "abc"}
+		mutator := NewHeaderMutator(&filterapi.HTTPHeaderMutation{
+			Remove: []string{"x-correlation-id"},
+			Set:    []filterapi.HTTPHeader{{Name: "x-request-id", ValueFromRequestHeader: "x-correlation-id"}},
+		}, originalHeaders)
+
+		sets, removes := mutator.Mutate(headers, false)
+		require.Equal(t, []internalapi.Header{{"x-request-id", "abc"}}, sets)
+		require.Equal(t, []string{"x-correlation-id"}, removes)
+		require.Equal(t, "abc", headers["x-request-id"])
+
+		delete(headers, "x-correlation-id")
+
+		sets, removes = mutator.Mutate(headers, true)
+		require.Equal(t, []internalapi.Header{{"x-request-id", "abc"}}, sets)
+		require.Empty(t, removes)
+		require.Equal(t, "abc", headers["x-request-id"])
+		require.Equal(t, "abc", headers["x-correlation-id"])
+	})
 }

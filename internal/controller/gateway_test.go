@@ -451,7 +451,7 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "apple", Namespace: gwNamespace},
 			Spec: aigv1b1.AIServiceBackendSpec{
 				BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend1", Namespace: ptr.To[gwapiv1.Namespace](gwNamespace)},
-				HeaderMutation: &aigv1b1.HTTPHeaderMutation{Set: []gwapiv1.HTTPHeader{
+				HeaderMutation: &aigv1b1.HTTPHeaderMutation{Set: []aigv1b1.HTTPHeaderSet{
 					// Header name should be normalized to lowercase in the filter config.
 					{Name: "X-Foo", Value: "foo"},
 				}, Remove: []string{"x-Bar"}},
@@ -4402,38 +4402,38 @@ func Test_mergeHeaderMutations(t *testing.T) {
 			name:       "route nil, backend has values",
 			routeLevel: nil,
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Backend-Header", Value: "backend-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Backend-Header", Value: "backend-value"}},
 				Remove: []string{"Backend-Remove"},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Backend-Header", Value: "backend-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Backend-Header", Value: "backend-value"}},
 				Remove: []string{"Backend-Remove"},
 			},
 		},
 		{
 			name: "route has values, backend nil",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Route-Header", Value: "route-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Route-Header", Value: "route-value"}},
 				Remove: []string{"Route-Remove"},
 			},
 			backendLevel: nil,
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Route-Header", Value: "route-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Route-Header", Value: "route-value"}},
 				Remove: []string{"Route-Remove"},
 			},
 		},
 		{
 			name: "no conflicts - different headers",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Route-Header", Value: "route-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Route-Header", Value: "route-value"}},
 				Remove: []string{"Route-Remove"},
 			},
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{{Name: "Backend-Header", Value: "backend-value"}},
+				Set:    []aigv1b1.HTTPHeaderSet{{Name: "Backend-Header", Value: "backend-value"}},
 				Remove: []string{"Backend-Remove"},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{
+				Set: []aigv1b1.HTTPHeaderSet{
 					{Name: "Backend-Header", Value: "backend-value"},
 					{Name: "Route-Header", Value: "route-value"},
 				},
@@ -4443,25 +4443,25 @@ func Test_mergeHeaderMutations(t *testing.T) {
 		{
 			name: "route overrides backend for same header name",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "X-Custom", Value: "route-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "X-Custom", Value: "route-value"}},
 			},
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "X-Custom", Value: "backend-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "X-Custom", Value: "backend-value"}},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "X-Custom", Value: "route-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "X-Custom", Value: "route-value"}},
 			},
 		},
 		{
 			name: "case insensitive header name conflicts",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "x-custom", Value: "route-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "x-custom", Value: "route-value"}},
 			},
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "X-CUSTOM", Value: "backend-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "X-CUSTOM", Value: "backend-value"}},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{{Name: "x-custom", Value: "route-value"}},
+				Set: []aigv1b1.HTTPHeaderSet{{Name: "x-custom", Value: "route-value"}},
 			},
 		},
 		{
@@ -4479,21 +4479,21 @@ func Test_mergeHeaderMutations(t *testing.T) {
 		{
 			name: "complex merge scenario",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{
+				Set: []aigv1b1.HTTPHeaderSet{
 					{Name: "X-Route-Only", Value: "route-only"},
 					{Name: "X-Override", Value: "route-wins"},
 				},
 				Remove: []string{"X-Route-Remove", "x-shared-remove"},
 			},
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{
+				Set: []aigv1b1.HTTPHeaderSet{
 					{Name: "X-Backend-Only", Value: "backend-only"},
 					{Name: "x-override", Value: "backend-loses"},
 				},
 				Remove: []string{"X-Backend-Remove", "X-SHARED-REMOVE"},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
-				Set: []gwapiv1.HTTPHeader{
+				Set: []aigv1b1.HTTPHeaderSet{
 					{Name: "X-Backend-Only", Value: "backend-only"},
 					{Name: "X-Override", Value: "route-wins"},
 					{Name: "X-Route-Only", Value: "route-only"},
@@ -4504,11 +4504,11 @@ func Test_mergeHeaderMutations(t *testing.T) {
 		{
 			name: "empty mutations",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{},
+				Set:    []aigv1b1.HTTPHeaderSet{},
 				Remove: []string{},
 			},
 			backendLevel: &aigv1b1.HTTPHeaderMutation{
-				Set:    []gwapiv1.HTTPHeader{},
+				Set:    []aigv1b1.HTTPHeaderSet{},
 				Remove: []string{},
 			},
 			expected: &aigv1b1.HTTPHeaderMutation{
@@ -4529,7 +4529,7 @@ func Test_mergeHeaderMutations(t *testing.T) {
 
 			require.NotNil(t, result)
 
-			if d := cmp.Diff(tt.expected, result, cmpopts.SortSlices(func(a, b gwapiv1.HTTPHeader) bool {
+			if d := cmp.Diff(tt.expected, result, cmpopts.SortSlices(func(a, b aigv1b1.HTTPHeaderSet) bool {
 				return a.Name < b.Name
 			}), cmpopts.SortSlices(func(a, b string) bool {
 				return a < b
@@ -4537,6 +4537,25 @@ func Test_mergeHeaderMutations(t *testing.T) {
 				t.Errorf("mergeHeaderMutations() mismatch (-expected +got):\n%s", d)
 			}
 		})
+	}
+}
+
+func Test_headerMutationToFilterAPI_valueFrom(t *testing.T) {
+	got := headerMutationToFilterAPI(&aigv1b1.HTTPHeaderMutation{
+		Set: []aigv1b1.HTTPHeaderSet{
+			{Name: "X-Request-ID", ValueFrom: &aigv1b1.HTTPHeaderValueSource{RequestHeader: "X-Correlation-ID"}},
+			{Name: "X-Static", Value: "Static"},
+		},
+	})
+	want := &filterapi.HTTPHeaderMutation{
+		Remove: []string{},
+		Set: []filterapi.HTTPHeader{
+			{Name: "x-request-id", ValueFromRequestHeader: "x-correlation-id"},
+			{Name: "x-static", Value: "Static"},
+		},
+	}
+	if d := cmp.Diff(want, got); d != "" {
+		t.Errorf("headerMutationToFilterAPI() mismatch (-want +got):\n%s", d)
 	}
 }
 

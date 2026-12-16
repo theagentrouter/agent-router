@@ -50,6 +50,24 @@ headerMutation:
       value: "bar"
 ```
 
+### Setting a Header from Another Request Header
+
+Use `valueFrom.requestHeader` instead of `value` to copy the value of another request header. Each entry sets exactly one of `value` or `valueFrom`. When the source header is absent or empty, the target header is left unchanged. The source is read before any header is set or removed, so a header can be moved by also listing its source in `remove`.
+
+For example, a gateway in front of Agent Router can pass its own correlation ID to the backend as `x-request-id`, which Envoy otherwise sets to its own UUID:
+
+```yaml
+headerMutation:
+  set:
+    - name: "x-request-id"
+      valueFrom:
+        requestHeader: "x-correlation-id"
+  remove:
+    - "x-correlation-id"
+```
+
+The mutation applies to the request sent to the backend, after routing. Envoy keeps using its own `x-request-id` for trace sampling before that.
+
 ### Removing Headers
 
 The `remove` field removes the specified headers from the request. Header names are **case-insensitive** (per [RFC 2616](https://datatracker.ietf.org/doc/html/rfc2616#section-4.2)). A maximum of 16 entries is allowed.
