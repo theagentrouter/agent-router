@@ -6,7 +6,6 @@
 package controller
 
 import (
-	"context"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +22,6 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
-	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
@@ -1244,107 +1242,6 @@ func Test_buildOAuthAuthServerMetadataJSON_explicitURL(t *testing.T) {
 			AuthorizationServerMetadataURL: ptr.To(server.URL + "/versioned/.well-known/openid-configuration"),
 		})
 		require.ErrorContains(t, err, "failed to fetch OAuth authorization server metadata")
-	})
-}
-
-// TestMCPRouteController_deletesSupersededProtectedResourceMetadataHRF covers the upgrade path:
-// a cluster reconciled by an older controller has an HTTPRouteFilter serving the protected
-// resource metadata as a static direct response. The document is now served by the MCP proxy, so
-// the stale filter must be removed rather than left dangling behind a route rule that no longer
-// references it.
-//
-// TODO: Remove after the v2.0 release, together with deleteOAuthProtectedResourceMetadataHRF.
-func TestMCPRouteController_deletesSupersededProtectedResourceMetadataHRF(t *testing.T) {
-	fakeClient := requireNewFakeClientWithIndexesForMCP(t)
-	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-	c := NewMCPRouteController(fakeClient, nil, logr.Discard(), eventCh.Ch)
-
-	mcpRoute := &aigv1b1.MCPRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default"},
-		Spec: aigv1b1.MCPRouteSpec{
-			SecurityPolicy: &aigv1b1.MCPRouteSecurityPolicy{
-				OAuth: &aigv1b1.MCPRouteOAuth{
-					Issuer: "https://auth.example.com",
-					JWKS: &aigv1b1.JWKS{
-						RemoteJWKS: &egv1a1.RemoteJWKS{URI: "https://auth.example.com/.well-known/jwks.json"},
-					},
-				},
-			},
-		},
-	}
-	require.NoError(t, fakeClient.Create(t.Context(), mcpRoute))
-
-	// Simulate what an older controller version left behind.
-	staleName := oauthProtectedResourceMetadataName(mcpRoute.Name)
-	require.NoError(t, fakeClient.Create(t.Context(), &egv1a1.HTTPRouteFilter{
-		ObjectMeta: metav1.ObjectMeta{Name: staleName, Namespace: mcpRoute.Namespace},
-	}))
-
-	requireSyncedSecurityPolicy(t, c, mcpRoute, "httproute-test-route")
-
-	err := fakeClient.Get(t.Context(), client.ObjectKey{Name: staleName, Namespace: mcpRoute.Namespace}, &egv1a1.HTTPRouteFilter{})
-	require.True(t, apierrors.IsNotFound(err), "superseded HTTPRouteFilter should be deleted, got %v", err)
-
-	// Reconciling again when nothing is left behind is a no-op.
-	requireSyncedSecurityPolicy(t, c, mcpRoute, "httproute-test-route")
-}
-
-// TODO: Remove after the v2.0 release, together with deleteOAuthProtectedResourceMetadataHRF.
-func TestMCPRouteController_deleteOAuthProtectedResourceMetadataHRF_errors(t *testing.T) {
-	mcpRoute := &aigv1b1.MCPRoute{
-		ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default"},
-		Spec: aigv1b1.MCPRouteSpec{
-			SecurityPolicy: &aigv1b1.MCPRouteSecurityPolicy{
-				OAuth: &aigv1b1.MCPRouteOAuth{
-					Issuer: "https://auth.example.com",
-					JWKS: &aigv1b1.JWKS{
-						RemoteJWKS: &egv1a1.RemoteJWKS{URI: "https://auth.example.com/.well-known/jwks.json"},
-					},
-				},
-			},
-		},
-	}
-	staleName := oauthProtectedResourceMetadataName(mcpRoute.Name)
-
-	t.Run("get error", func(t *testing.T) {
-		inner, ok := requireNewFakeClientWithIndexesForMCP(t).(client.WithWatch)
-		require.True(t, ok)
-		require.NoError(t, inner.Create(t.Context(), mcpRoute.DeepCopy()))
-		fakeClient := interceptor.NewClient(inner, interceptor.Funcs{
-			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
-				if _, isFilter := obj.(*egv1a1.HTTPRouteFilter); isFilter && key.Name == staleName {
-					return fmt.Errorf("simulated get failure")
-				}
-				return cl.Get(ctx, key, obj, opts...)
-			},
-		})
-		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-		c := NewMCPRouteController(fakeClient, nil, logr.Discard(), eventCh.Ch)
-		_, err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
-		require.ErrorContains(t, err, "failed to delete legacy HTTPRouteFilter")
-		require.ErrorContains(t, err, "failed to get HTTPRouteFilter")
-	})
-
-	t.Run("delete error", func(t *testing.T) {
-		inner, ok := requireNewFakeClientWithIndexesForMCP(t).(client.WithWatch)
-		require.True(t, ok)
-		require.NoError(t, inner.Create(t.Context(), mcpRoute.DeepCopy()))
-		require.NoError(t, inner.Create(t.Context(), &egv1a1.HTTPRouteFilter{
-			ObjectMeta: metav1.ObjectMeta{Name: staleName, Namespace: mcpRoute.Namespace},
-		}))
-		fakeClient := interceptor.NewClient(inner, interceptor.Funcs{
-			Delete: func(ctx context.Context, cl client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
-				if filter, isFilter := obj.(*egv1a1.HTTPRouteFilter); isFilter && filter.Name == staleName {
-					return fmt.Errorf("simulated delete failure")
-				}
-				return cl.Delete(ctx, obj, opts...)
-			},
-		})
-		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
-		c := NewMCPRouteController(fakeClient, nil, logr.Discard(), eventCh.Ch)
-		_, err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
-		require.ErrorContains(t, err, "failed to delete legacy HTTPRouteFilter")
-		require.ErrorContains(t, err, "failed to delete HTTPRouteFilter")
 	})
 }
 
