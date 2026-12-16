@@ -2317,3 +2317,18 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSurfaces
 	require.Error(t, sdkStream.Err())
 	assert.Contains(t, sdkStream.Err().Error(), "slow down")
 }
+
+func TestAnthropicToAWSBedrockTranslator_ResponseError_EmptyBodyHasDetail(t *testing.T) {
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").ResponseError(
+		map[string]string{
+			statusHeaderName:      "422",
+			contentTypeHeaderName: "application/json",
+		}, strings.NewReader(""),
+	)
+	require.NoError(t, err)
+
+	var got anthropicschema.ErrorResponse
+	require.NoError(t, json.Unmarshal(body, &got))
+	assert.NotEmpty(t, got.Error.Message)
+	assert.Contains(t, got.Error.Message, "empty error response")
+}
