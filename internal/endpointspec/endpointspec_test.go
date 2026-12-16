@@ -2092,6 +2092,47 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 		require.NotContains(t, out, marker2)
 		require.Contains(t, mustMarshal(t, req), marker1, "original must not be mutated")
 	})
+
+	// Clients send content types this package does not model, e.g. the tool_reference items that
+	// tool search returns inside a tool_result. Redaction must still produce a loggable request.
+	for _, spec := range []struct {
+		name   string
+		redact func(t *testing.T, body string) (redacted, original any)
+	}{
+		{name: "messages", redact: func(t *testing.T, body string) (any, any) {
+			_, req, _, _, err := MessagesEndpointSpec{}.ParseBody([]byte(body), false)
+			require.NoError(t, err)
+			redacted, err := MessagesEndpointSpec{}.RedactSensitiveInfoFromRequest(req)
+			require.NoError(t, err)
+			return redacted, req
+		}},
+		{name: "count_tokens", redact: func(t *testing.T, body string) (any, any) {
+			_, req, _, _, err := MessagesCountTokensEndpointSpec{}.ParseBody([]byte(body), false)
+			require.NoError(t, err)
+			redacted, err := MessagesCountTokensEndpointSpec{}.RedactSensitiveInfoFromRequest(req)
+			require.NoError(t, err)
+			return redacted, req
+		}},
+	} {
+		t.Run(spec.name+" content types this package does not model", func(t *testing.T) {
+			const toolNameMarker = "marker-referenced-tool"
+			const fileMarker = "marker-uploaded-file"
+			const textMarker = "marker-user-text"
+			body := `{"model":"m","max_tokens":10,"messages":[` +
+				`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"ToolSearch","input":{"query":"q"}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"` + toolNameMarker + `"}]},` +
+				`{"type":"container_upload","file_id":"` + fileMarker + `"},{"type":"text","text":"` + textMarker + `"}]}]}`
+			redacted, original := spec.redact(t, body)
+			out := mustMarshal(t, redacted)
+			require.NotContains(t, out, toolNameMarker)
+			require.NotContains(t, out, fileMarker)
+			require.NotContains(t, out, textMarker)
+			require.Contains(t, out, `"type":"tool_reference"`)
+			require.Contains(t, out, `"type":"container_upload"`)
+			require.Contains(t, out, redaction.RedactString(toolNameMarker))
+			require.Contains(t, mustMarshal(t, original), toolNameMarker, "original must not be mutated")
+		})
+	}
 }
 
 // TestRedactSensitiveInfoFromRequest_EndUserIdentifiers verifies that end-user identifiers and

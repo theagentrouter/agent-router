@@ -395,9 +395,9 @@ func TestContentBlockParam_UnmarshalJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown type",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type": "unknown", "text": "Hello"}`,
-			want:    ContentBlockParam{},
+			want:    ContentBlockParam{Unknown: json.RawMessage(`{"type": "unknown", "text": "Hello"}`)},
 		},
 	}
 
@@ -1233,9 +1233,9 @@ func TestCacheControl_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"persistent"}`,
-			want:    CacheControl{},
+			want:    CacheControl{Unknown: json.RawMessage(`{"type":"persistent"}`)},
 		},
 		{
 			name:    "missing type",
@@ -1329,9 +1329,9 @@ func TestImageSource_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"file","file_id":"file_123"}`,
-			want:    ImageSource{},
+			want:    ImageSource{Unknown: json.RawMessage(`{"type":"file","file_id":"file_123"}`)},
 		},
 		{
 			name:    "missing type",
@@ -1458,9 +1458,9 @@ func TestDocumentSource_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"file","file_id":"f_123"}`,
-			want:    DocumentSource{},
+			want:    DocumentSource{Unknown: json.RawMessage(`{"type":"file","file_id":"f_123"}`)},
 		},
 		{
 			name:    "missing type",
@@ -1681,9 +1681,9 @@ func TestContentBlockSourceItem_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"document","source":{"type":"url","url":"https://example.com/doc.pdf"}}`,
-			want:    ContentBlockSourceItem{},
+			want:    ContentBlockSourceItem{Unknown: json.RawMessage(`{"type":"document","source":{"type":"url","url":"https://example.com/doc.pdf"}}`)},
 		},
 		{
 			name:    "missing type",
@@ -1821,9 +1821,9 @@ func TestTextCitation_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"future_citation","data":"x"}`,
-			want:    TextCitation{},
+			want:    TextCitation{Unknown: json.RawMessage(`{"type":"future_citation","data":"x"}`)},
 		},
 		{
 			name:    "missing type",
@@ -2332,9 +2332,9 @@ func TestToolResultContentItem_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"thinking","thinking":"Let me think"}`,
-			want:    ToolResultContentItem{},
+			want:    ToolResultContentItem{Unknown: json.RawMessage(`{"type":"thinking","thinking":"Let me think"}`)},
 		},
 		{
 			name:    "missing type",
@@ -2461,4 +2461,22 @@ func TestToolResultContent_InToolResultBlockParam(t *testing.T) {
 // strPtr is a helper to create a pointer to a string literal.
 func strPtr(s string) *string {
 	return &s
+}
+
+// TestMessagesRequest_UnknownVariantsRoundTrip verifies that a variant whose type this package does not
+// model marshals back to its original JSON in every content union, instead of failing to marshal.
+func TestMessagesRequest_UnknownVariantsRoundTrip(t *testing.T) {
+	body := `{"model":"m","max_tokens":10,"messages":[{"role":"user","content":[` +
+		`{"type":"container_upload","file_id":"file_1"},` +
+		`{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"mcp__srv__search"}]},` +
+		`{"type":"text","text":"hi","cache_control":{"type":"persistent"},"citations":[{"type":"future_citation","data":"x"}]},` +
+		`{"type":"image","source":{"type":"file","file_id":"file_2"}},` +
+		`{"type":"document","source":{"type":"file","file_id":"file_3"}},` +
+		`{"type":"document","source":{"type":"content","content":[{"type":"future_item","value":"y"}]}}` +
+		`]}]}`
+	var req MessagesRequest
+	require.NoError(t, json.Unmarshal([]byte(body), &req))
+	out, err := json.Marshal(&req)
+	require.NoError(t, err)
+	require.JSONEq(t, body, string(out))
 }
