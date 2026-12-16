@@ -2120,6 +2120,8 @@ func TestResolveClusterRule(t *testing.T) {
 		"httproute/default/myroute/rule/-1",
 		"httproute/default/nonexistent/rule/0",
 		"httproute/default/myroute/rule/99",
+		"httproute/default/nonexistent/rule/0/backend/0",
+		"httproute/default/myroute/rule/99/backend/0",
 		// A cluster merged by Envoy Gateway MergeBackends does not belong to a rule.
 		"backend/default/backend-a/0",
 		"backend/default/backend-a/0/http",
