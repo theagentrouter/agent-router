@@ -2129,3 +2129,18 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
 }
+
+func TestAnthropicToAWSBedrockTranslator_ResponseError_EmptyBodyHasDetail(t *testing.T) {
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").ResponseError(
+		map[string]string{
+			statusHeaderName:      "422",
+			contentTypeHeaderName: "application/json",
+		}, strings.NewReader(""),
+	)
+	require.NoError(t, err)
+
+	var got anthropicschema.ErrorResponse
+	require.NoError(t, json.Unmarshal(body, &got))
+	assert.NotEmpty(t, got.Error.Message)
+	assert.Contains(t, got.Error.Message, "empty error response")
+}

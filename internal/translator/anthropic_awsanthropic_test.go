@@ -719,6 +719,11 @@ func TestAnthropicToAWSAnthropicTranslator_ResponseError(t *testing.T) {
 			wantType: "internal_server_error", wantMessage: `{}`,
 		},
 		{
+			name: "empty body", status: "400", contentType: "application/json",
+			body:     "",
+			wantType: "invalid_request_error", wantMessage: "AWS Bedrock returned an empty error response (HTTP 400)",
+		},
+		{
 			name: "non-JSON", status: "503", contentType: "text/plain",
 			body:     "Service Unavailable",
 			wantType: "service_unavailable_error", wantMessage: "Service Unavailable",
