@@ -46,6 +46,7 @@ type flags struct {
 	logFormat                      string
 	extProcEnableRedaction         bool
 	extProcFieldCoverage           string
+	extProcUpstreamRequestSummary  bool
 	extProcImage                   string
 	extProcImagePullPolicy         corev1.PullPolicy
 	enableLeaderElection           bool
@@ -180,6 +181,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcFieldCoverage",
 		internalapi.FieldCoverageOff,
 		`How the external processor handles request fields the backend translation does not support: "off", "report" or "strict".`,
+	)
+	extProcUpstreamRequestSummaryPtr := fs.Bool(
+		"extProcUpstreamRequestSummary",
+		false,
+		"Enable upstream request summary metadata in the external processor.",
 	)
 	extProcImagePtr := fs.String(
 		"extProcImage",
@@ -471,6 +477,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		logFormat:                              *logFormatPtr,
 		extProcEnableRedaction:                 *extProcEnableRedactionPtr,
 		extProcFieldCoverage:                   *extProcFieldCoveragePtr,
+		extProcUpstreamRequestSummary:          *extProcUpstreamRequestSummaryPtr,
 		extProcImage:                           *extProcImagePtr,
 		extProcImagePullPolicy:                 extProcPullPolicy,
 		enableLeaderElection:                   *enableLeaderElectionPtr,
@@ -611,6 +618,7 @@ func main() {
 		ExtProcLogFormat:                       parsedFlags.extProcLogFormat,
 		ExtProcEnableRedaction:                 parsedFlags.extProcEnableRedaction,
 		ExtProcFieldCoverage:                   parsedFlags.extProcFieldCoverage,
+		ExtProcUpstreamRequestSummary:          parsedFlags.extProcUpstreamRequestSummary,
 		EnableLeaderElection:                   parsedFlags.enableLeaderElection,
 		UDSPath:                                extProcUDSPath,
 		RequestHeaderAttributes:                parsedFlags.requestHeaderAttributes,

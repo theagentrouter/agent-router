@@ -61,6 +61,7 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		logFormat:                              options.ExtProcLogFormat,
 		enableRedaction:                        options.ExtProcEnableRedaction,
 		fieldCoverage:                          options.ExtProcFieldCoverage,
+		upstreamRequestSummary:                 options.ExtProcUpstreamRequestSummary,
 		udsPath:                                options.UDSPath,
 		requestHeaderAttributes:                options.RequestHeaderAttributes,
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
@@ -87,13 +88,14 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 // extProcBuilder holds the controller-global extproc configuration used by both
 // the mutating webhook and the gateway reconciler.
 type extProcBuilder struct {
-	image           string
-	imagePullPolicy corev1.PullPolicy
-	logLevel        string
-	logFormat       string
-	enableRedaction bool
-	fieldCoverage   string
-	udsPath         string
+	image                  string
+	imagePullPolicy        corev1.PullPolicy
+	logLevel               string
+	logFormat              string
+	enableRedaction        bool
+	fieldCoverage          string
+	upstreamRequestSummary bool
+	udsPath                string
 
 	requestHeaderAttributes        *string
 	spanRequestHeaderAttributes    *string
@@ -284,6 +286,7 @@ type extProcConfigDigest struct {
 	LogFormat                      string `json:",omitempty"`
 	EnableRedaction                bool
 	FieldCoverage                  string `json:",omitempty"`
+	UpstreamRequestSummary         bool   `json:",omitempty"`
 	UDSPath                        string
 	RequestHeaderAttributes        *string
 	SpanRequestHeaderAttributes    *string
@@ -312,6 +315,7 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		LogFormat:                      b.nonDefaultLogFormat(),
 		EnableRedaction:                b.enableRedaction,
 		FieldCoverage:                  b.nonDefaultFieldCoverage(),
+		UpstreamRequestSummary:         b.upstreamRequestSummary,
 		UDSPath:                        b.udsPath,
 		RequestHeaderAttributes:        b.requestHeaderAttributes,
 		SpanRequestHeaderAttributes:    b.spanRequestHeaderAttributes,
@@ -397,6 +401,9 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	}
 	if m := b.nonDefaultFieldCoverage(); m != "" {
 		args = append(args, "-fieldCoverage", m)
+	}
+	if b.upstreamRequestSummary {
+		args = append(args, "-upstreamRequestSummary")
 	}
 	return args
 }

@@ -134,6 +134,11 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 		b.fieldCoverage = internalapi.FieldCoverageStrict
 		return b
 	}())
+	assertDrifts("upstreamRequestSummary", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.upstreamRequestSummary = true
+		return b
+	}())
 	assertDrifts("maxRecvMsgSize", func() *extProcBuilder {
 		b := newTestBuilder()
 		b.maxRecvMsgSize = 42
@@ -325,6 +330,14 @@ func TestBuildExtProcBaseArgs_FieldCoverage(t *testing.T) {
 	i := slices.Index(args, "-fieldCoverage")
 	require.NotEqual(t, -1, i)
 	require.Equal(t, internalapi.FieldCoverageReport, args[i+1])
+}
+
+func TestBuildExtProcBaseArgs_UpstreamRequestSummary(t *testing.T) {
+	b := newTestBuilder()
+	require.NotContains(t, b.buildExtProcBaseArgs(false), "-upstreamRequestSummary")
+
+	b.upstreamRequestSummary = true
+	require.Contains(t, b.buildExtProcBaseArgs(false), "-upstreamRequestSummary")
 }
 
 // TestNewExtProcBuilder_MalformedInput covers the defensive parse-error log

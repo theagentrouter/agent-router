@@ -1207,6 +1207,9 @@ func Test_messagesProcessorUpstreamFilter_ProcessRequestHeaders_AWSAnthropicBeta
 // CONTINUE_AND_REPLACE, so a future refactor cannot quietly flip the contract
 // back.
 func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_BodyReplaceContract(t *testing.T) {
+	previous := UpstreamRequestSummary
+	UpstreamRequestSummary = true
+	t.Cleanup(func() { UpstreamRequestSummary = previous })
 	t.Run("no translator body, no mutator, no force -> CONTINUE", func(t *testing.T) {
 		someBody := bodyFromModel(t, "some-model", false, nil)
 		headers := map[string]string{
@@ -1263,9 +1266,9 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_BodyReplac
 		require.Equal(t, "mock-auth-handler", string(commonRes.HeaderMutation.SetHeaders[1].Header.RawValue))
 
 		// No body change -> no content-length restamp.
-		// buildRequestHeaderDynamicMetadata returns nil when LogRequestHeaderAttributes is empty.
-		require.Nil(t, resp.DynamicMetadata,
-			"buildContentLengthDynamicMetadataOnRequest must not be called when the body is not replaced")
+		fields := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields
+		require.Equal(t, "path=/v1/chat/completions", fields[upstreamRequestSummaryDynamicMetadataKey].GetStringValue())
+		require.NotContains(t, fields, "content_length")
 	})
 
 	t.Run("translator body present -> CONTINUE_AND_REPLACE", func(t *testing.T) {
@@ -2636,6 +2639,89 @@ func TestBuildDynamicMetadata_GlobalAndRouteScoped(t *testing.T) {
 				_, exists := ns[k]
 				require.False(t, exists, "key %q should be absent from metadata", k)
 			}
+		})
+	}
+}
+
+func TestProcessRequestHeadersEmitsUpstreamRequestSummary(t *testing.T) {
+	previous := UpstreamRequestSummary
+	UpstreamRequestSummary = true
+	t.Cleanup(func() { UpstreamRequestSummary = previous })
+	original := []byte(`{"model":"some-model","max_tokens":100}`)
+	var request openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(original, &request))
+
+	for _, tc := range []struct {
+		name       string
+		translated []byte
+		want       string
+	}{
+		{name: "continue uses original body", want: "path=/foo, max_tokens=100"},
+		{name: "replace uses translated body", translated: []byte(`{"max_tokens":200}`), want: "path=/foo, max_tokens=200"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processor := &chatCompletionProcessorUpstreamFilter{
+				parent: &chatCompletionProcessorRouterFilter{
+					config:                 &filterapi.RuntimeConfig{},
+					logger:                 slog.Default(),
+					originalRequestBodyRaw: original,
+					originalRequestBody:    &request,
+					originalModel:          "some-model",
+				},
+				requestHeaders: map[string]string{":path": "/foo"},
+				metrics:        &mockMetrics{},
+				logger:         slog.Default(),
+				translator: &mockTranslator{
+					t:               t,
+					expRequestBody:  &request,
+					retBodyMutation: tc.translated,
+				},
+			}
+			resp, err := processor.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			fields := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields
+			require.Equal(t, tc.want, fields[upstreamRequestSummaryDynamicMetadataKey].GetStringValue())
+		})
+	}
+}
+
+func TestProcessRequestHeadersSkipsUpstreamRequestSummaryWhenDisabled(t *testing.T) {
+	previous := UpstreamRequestSummary
+	UpstreamRequestSummary = false
+	t.Cleanup(func() { UpstreamRequestSummary = previous })
+	original := []byte(`{"model":"some-model","max_tokens":100}`)
+	var request openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(original, &request))
+
+	for _, tc := range []struct {
+		name       string
+		translated []byte
+	}{
+		{name: "continue"},
+		{name: "replace", translated: []byte(`{"max_tokens":200}`)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			processor := &chatCompletionProcessorUpstreamFilter{
+				parent: &chatCompletionProcessorRouterFilter{
+					config:                 &filterapi.RuntimeConfig{},
+					logger:                 slog.Default(),
+					originalRequestBodyRaw: original,
+					originalRequestBody:    &request,
+					originalModel:          "some-model",
+				},
+				requestHeaders: map[string]string{":path": "/foo"},
+				metrics:        &mockMetrics{},
+				logger:         slog.Default(),
+				translator: &mockTranslator{
+					t:               t,
+					expRequestBody:  &request,
+					retBodyMutation: tc.translated,
+				},
+			}
+			resp, err := processor.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			namespace := resp.GetDynamicMetadata().GetFields()[internalapi.AIGatewayFilterMetadataNamespace]
+			require.NotContains(t, namespace.GetStructValue().GetFields(), upstreamRequestSummaryDynamicMetadataKey)
 		})
 	}
 }

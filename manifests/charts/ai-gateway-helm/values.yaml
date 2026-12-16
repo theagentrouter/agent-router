@@ -124,6 +124,10 @@ controller:
   # output-contract fields with 400.
   fieldCoverage: "off"
 
+  # Write a content-free summary of each translated upstream request (path, generation settings, cache point
+  # and tool counts) to the io.envoy.ai_gateway:upstream_request_summary dynamic metadata for access logs.
+  upstreamRequestSummary: false
+
 
   # -- Service Account --
   serviceAccount:

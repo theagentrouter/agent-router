@@ -186,6 +186,23 @@ When a request is translated to another backend API, some fields have no equival
 ignored_fields: "%DYNAMIC_METADATA(io.envoy.ai_gateway:ignored_fields)%"
 ```
 
+### Upstream request summary
+
+To see which settings reached the backend after translation, set `controller.upstreamRequestSummary: true` in the Helm values.
+The external processor then writes `upstream_request_summary` to the same namespace: the upstream path, the generation settings
+(for example `max_tokens`, `reasoning_effort`, `thinking.type`, `cache_control.ttl`) with their values, and counts of cache points and tools.
+It never includes message text, tool names or schemas. It is off by default.
+
+```yaml
+upstream_request_summary: "%DYNAMIC_METADATA(io.envoy.ai_gateway:upstream_request_summary)%"
+```
+
+For an Anthropic Messages request translated to AWS Bedrock Converse the value looks like:
+
+```
+path=/model/anthropic.claude-v3/converse, cachePoint (2), cachePoint.ttl=1h (2), cachePoint.type=default (2), inferenceConfig.maxTokens=32000, toolConfig.tools[] (2)
+```
+
 ## MCP Metadata in Access Logs
 
 Agent Router automatically populates MCP information in the filter dynamic metadata under the `io.envoy.ai_gateway` namespace.

@@ -46,6 +46,10 @@ var LogRequestHeaderAttributes map[string]string
 // This is configured at the startup of the extproc server.
 var FieldCoverage = internalapi.FieldCoverageOff
 
+// UpstreamRequestSummary enables the upstream_request_summary dynamic metadata.
+// This is configured at the startup of the extproc server.
+var UpstreamRequestSummary bool
+
 // NewFactory creates a ProcessorFactory with the given parameters.
 //
 // Type Parameters:
@@ -502,10 +506,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 					},
 				},
 			},
-			DynamicMetadata: mergeDynamicMetadata(mergeDynamicMetadata(
+			DynamicMetadata: mergeDynamicMetadata(mergeDynamicMetadata(mergeDynamicMetadata(
 				buildBackendDynamicMetadata(u.backendName),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			), buildIgnoredFieldsDynamicMetadata(u.ignoredFields)),
+				buildUpstreamRequestSummaryDynamicMetadata(u.parent.originalRequestBodyRaw, u.requestHeaders[":path"]),
+			),
 		}, nil
 	}
 
@@ -516,6 +522,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
 	dm = mergeDynamicMetadata(dm, buildIgnoredFieldsDynamicMetadata(u.ignoredFields))
+	dm = mergeDynamicMetadata(dm, buildUpstreamRequestSummaryDynamicMetadata(bodyMutation.GetBody(), u.requestHeaders[":path"]))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
