@@ -2480,3 +2480,9 @@ func TestMessagesRequest_UnknownVariantsRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	require.JSONEq(t, body, string(out))
 }
+
+// TestUnknown_EmptyRawMessageIsNotAVariant verifies that an empty, non-nil Unknown reports the union's own error instead of emitting no bytes.
+func TestUnknown_EmptyRawMessageIsNotAVariant(t *testing.T) {
+	_, err := json.Marshal(&ContentBlockParam{Unknown: json.RawMessage{}})
+	require.ErrorContains(t, err, "content block param must have a defined type")
+}

@@ -421,7 +421,7 @@ func (m *ContentBlockParam) MarshalJSON() ([]byte, error) {
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)
 	}
-	if m.Unknown != nil {
+	if len(m.Unknown) > 0 {
 		return m.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block param must have a defined type")
@@ -501,7 +501,7 @@ func (item ToolResultContentItem) MarshalJSON() ([]byte, error) {
 	if item.Document != nil {
 		return json.Marshal(item.Document)
 	}
-	if item.Unknown != nil {
+	if len(item.Unknown) > 0 {
 		return item.Unknown, nil
 	}
 	return nil, fmt.Errorf("tool result content item must have a defined type")
@@ -549,7 +549,7 @@ func (c *CacheControl) MarshalJSON() ([]byte, error) {
 	if c.Ephemeral != nil {
 		return json.Marshal(c.Ephemeral)
 	}
-	if c.Unknown != nil {
+	if len(c.Unknown) > 0 {
 		return c.Unknown, nil
 	}
 	return nil, fmt.Errorf("cache control must have a defined type")
@@ -624,7 +624,7 @@ func (s ImageSource) MarshalJSON() ([]byte, error) {
 	if s.URL != nil {
 		return json.Marshal(s.URL)
 	}
-	if s.Unknown != nil {
+	if len(s.Unknown) > 0 {
 		return s.Unknown, nil
 	}
 	return nil, fmt.Errorf("image source must have a defined type")
@@ -757,7 +757,7 @@ func (s DocumentSource) MarshalJSON() ([]byte, error) {
 	if s.ContentBlock != nil {
 		return json.Marshal(s.ContentBlock)
 	}
-	if s.Unknown != nil {
+	if len(s.Unknown) > 0 {
 		return s.Unknown, nil
 	}
 	return nil, fmt.Errorf("document source must have a defined type")
@@ -821,7 +821,7 @@ func (item ContentBlockSourceItem) MarshalJSON() ([]byte, error) {
 	if item.Image != nil {
 		return json.Marshal(item.Image)
 	}
-	if item.Unknown != nil {
+	if len(item.Unknown) > 0 {
 		return item.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block source item must have a defined type")
@@ -1002,7 +1002,7 @@ func (c *TextCitation) MarshalJSON() ([]byte, error) {
 	if c.SearchResultLocation != nil {
 		return json.Marshal(c.SearchResultLocation)
 	}
-	if c.Unknown != nil {
+	if len(c.Unknown) > 0 {
 		return c.Unknown, nil
 	}
 	return nil, fmt.Errorf("text citation must have a defined type")
