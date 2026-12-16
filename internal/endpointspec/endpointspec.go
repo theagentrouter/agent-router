@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -691,28 +692,78 @@ func (MessagesEndpointSpec) RedactSensitiveInfoFromRequest(req *anthropic.Messag
 		}
 	}
 	redacted.Tools = redactAnthropicTools(req.Tools)
+	redacted.ToolChoice, redacted.Thinking = redactUnknownAnthropicConfig(req.ToolChoice, req.Thinking)
 	// Container (a container id and skills to load) and ContextManagement (context-editing config) are provider ids and config — kept as-is.
 	return &redacted, nil
 }
 
 // redactAnthropicMessagesAndSystem returns redacted copies of Anthropic messages and system prompt.
 // Message content (text or []ContentBlockParam) and the system prompt hold user/developer
-// text. They are JSON unions, so redact every nested string leaf generically.
+// text. They are JSON unions, so redact every nested string leaf generically, then collapse
+// every variant the anthropic package does not model (see [collapseUnknownVariants]).
 func redactAnthropicMessagesAndSystem(msgs []anthropic.MessageParam, system *anthropic.SystemPrompt) ([]anthropic.MessageParam, *anthropic.SystemPrompt) {
 	redactedMsgs := make([]anthropic.MessageParam, len(msgs))
 	for i, msg := range msgs {
 		redactedMsg := msg
 		redactedMsg.Content = redactUnionField(msg.Content)
+		// redactUnionField returns a freshly unmarshaled value, so collapsing in place leaves msg untouched.
+		collapseUnknownVariants(reflect.ValueOf(&redactedMsg.Content))
 		redactedMsgs[i] = redactedMsg
 	}
 	var redactedSystem *anthropic.SystemPrompt
 	if system != nil {
 		redactedSystem = ptr.To(redactUnionField(*system))
+		collapseUnknownVariants(reflect.ValueOf(redactedSystem))
 	}
 	return redactedMsgs, redactedSystem
 }
 
-// redactAnthropicTools returns a copy of the tool definitions with the web search tool's end-user location redacted. Every other tool definition is config and is kept.
+// rawMessageType is the type of the Unknown fields that anthropic unions use to keep a variant they do not model.
+var rawMessageType = reflect.TypeFor[json.RawMessage]()
+
+// collapseUnknownVariants replaces, in place, every non-empty Unknown field reachable from v with [redaction.RedactUnknownVariant] of its value. [redaction.RedactJSONTree] keeps object keys, numbers, booleans and every nested "type" value, which is safe only where the gateway knows the variant's fields; for a variant it does not model, any of those can be caller data. It walks the struct tree rather than naming each union, so an Unknown field added to the anthropic package later is collapsed by default. v must come from [redactUnionField], so the placeholder hashes the string-redacted JSON rather than the caller's original. Maps and interface values are not walked: no anthropic union is stored in one.
+func collapseUnknownVariants(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			collapseUnknownVariants(v.Elem())
+		}
+	case reflect.Slice:
+		if v.Type() == rawMessageType {
+			return
+		}
+		for i := range v.Len() {
+			collapseUnknownVariants(v.Index(i))
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			field := v.Field(i)
+			if !field.CanSet() {
+				continue
+			}
+			if v.Type().Field(i).Name == "Unknown" && field.Type() == rawMessageType {
+				if field.Len() > 0 {
+					field.Set(reflect.ValueOf(redaction.RedactUnknownVariant(field.Interface().(json.RawMessage))))
+				}
+				continue
+			}
+			collapseUnknownVariants(field)
+		}
+	}
+}
+
+// redactUnknownAnthropicConfig returns tool_choice and thinking with a variant the anthropic package does not model collapsed by [redaction.RedactUnknownVariant]. Modeled variants are config and are kept.
+func redactUnknownAnthropicConfig(toolChoice *anthropic.ToolChoice, thinking *anthropic.Thinking) (*anthropic.ToolChoice, *anthropic.Thinking) {
+	if toolChoice != nil && len(toolChoice.Unknown) > 0 {
+		toolChoice = &anthropic.ToolChoice{Unknown: redaction.RedactUnknownVariant(toolChoice.Unknown)}
+	}
+	if thinking != nil && len(thinking.Unknown) > 0 {
+		thinking = &anthropic.Thinking{Unknown: redaction.RedactUnknownVariant(thinking.Unknown)}
+	}
+	return toolChoice, thinking
+}
+
+// redactAnthropicTools returns a copy of the tool definitions with the web search tool's end-user location redacted and tool types the anthropic package does not model collapsed. Every other tool definition is config and is kept.
 func redactAnthropicTools(tools []anthropic.ToolUnion) []anthropic.ToolUnion {
 	if len(tools) == 0 {
 		return tools
@@ -724,8 +775,11 @@ func redactAnthropicTools(tools []anthropic.ToolUnion) []anthropic.ToolUnion {
 	return redacted
 }
 
-// redactAnthropicTool redacts the end user's location from a web search tool definition and keeps every other tool definition as-is.
+// redactAnthropicTool redacts the end user's location from a web search tool definition, collapses a tool type the anthropic package does not model with [redaction.RedactUnknownVariant], and keeps every other tool definition as-is.
 func redactAnthropicTool(tool *anthropic.ToolUnion) anthropic.ToolUnion {
+	if len(tool.Unknown) > 0 {
+		return anthropic.ToolUnion{Unknown: redaction.RedactUnknownVariant(tool.Unknown)}
+	}
 	if tool.WebSearchTool == nil || tool.WebSearchTool.UserLocation == nil {
 		return *tool
 	}
@@ -830,6 +884,7 @@ func (MessagesCountTokensEndpointSpec) RedactSensitiveInfoFromRequest(req *anthr
 	// Same message/system and tool shapes as /v1/messages.
 	redacted.Messages, redacted.System = redactAnthropicMessagesAndSystem(req.Messages, req.System)
 	redacted.Tools = redactAnthropicTools(req.Tools)
+	redacted.ToolChoice, redacted.Thinking = redactUnknownAnthropicConfig(req.ToolChoice, req.Thinking)
 	return &redacted, nil
 }
 

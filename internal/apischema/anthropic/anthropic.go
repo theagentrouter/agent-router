@@ -1100,6 +1100,8 @@ type (
 		TextEditorTool20250429 *TextEditorTool20250429
 		TextEditorTool20250728 *TextEditorTool20250728
 		WebSearchTool          *WebSearchTool
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// Tool represents a custom tool definition.
@@ -1224,8 +1226,8 @@ func (t *ToolUnion) UnmarshalJSON(data []byte) error {
 		}
 		t.WebSearchTool = &tool
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		t.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1249,6 +1251,9 @@ func (t *ToolUnion) MarshalJSON() ([]byte, error) {
 	if t.WebSearchTool != nil {
 		return json.Marshal(t.WebSearchTool)
 	}
+	if len(t.Unknown) > 0 {
+		return t.Unknown, nil
+	}
 	return nil, fmt.Errorf("tool union must have a defined type")
 }
 
@@ -1260,6 +1265,8 @@ type (
 		Any  *ToolChoiceAny
 		Tool *ToolChoiceTool
 		None *ToolChoiceNone
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// ToolChoiceAuto lets the model automatically decide whether to use tools.
@@ -1330,8 +1337,8 @@ func (tc *ToolChoice) UnmarshalJSON(data []byte) error {
 		}
 		tc.None = &toolChoice
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		tc.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1349,6 +1356,9 @@ func (tc *ToolChoice) MarshalJSON() ([]byte, error) {
 	if tc.None != nil {
 		return json.Marshal(tc.None)
 	}
+	if len(tc.Unknown) > 0 {
+		return tc.Unknown, nil
+	}
 	return nil, fmt.Errorf("tool choice must have a defined type")
 }
 
@@ -1361,6 +1371,8 @@ type (
 		Disabled     *ThinkingDisabled
 		Adaptive     *ThinkingAdaptive
 		BetweenTools *ThinkingBetweenTools
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// ThinkingEnabled enables extended thinking with a token budget.
@@ -1431,8 +1443,8 @@ func (t *Thinking) UnmarshalJSON(data []byte) error {
 		}
 		t.BetweenTools = &thinking
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		t.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1449,6 +1461,9 @@ func (t *Thinking) MarshalJSON() ([]byte, error) {
 	}
 	if t.BetweenTools != nil {
 		return json.Marshal(t.BetweenTools)
+	}
+	if len(t.Unknown) > 0 {
+		return t.Unknown, nil
 	}
 	return nil, fmt.Errorf("thinking config must have a defined type")
 }

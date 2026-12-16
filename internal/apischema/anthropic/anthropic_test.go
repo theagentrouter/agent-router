@@ -775,9 +775,9 @@ func TestToolUnion_UnmarshalJSON(t *testing.T) {
 			}},
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"future_tool","name":"x"}`,
-			want:    ToolUnion{},
+			want:    ToolUnion{Unknown: json.RawMessage(`{"type":"future_tool","name":"x"}`)},
 		},
 	}
 
@@ -886,9 +886,9 @@ func TestToolChoice_UnmarshalJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"future"}`,
-			want:    ToolChoice{},
+			want:    ToolChoice{Unknown: json.RawMessage(`{"type":"future"}`)},
 		},
 	}
 
@@ -996,9 +996,9 @@ func TestThinking_UnmarshalJSON(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name:    "unknown type ignored",
+			name:    "unknown type kept as raw JSON",
 			jsonStr: `{"type":"future"}`,
-			want:    Thinking{},
+			want:    Thinking{Unknown: json.RawMessage(`{"type":"future"}`)},
 		},
 	}
 
@@ -2464,9 +2464,12 @@ func strPtr(s string) *string {
 }
 
 // TestMessagesRequest_UnknownVariantsRoundTrip verifies that a variant whose type this package does not
-// model marshals back to its original JSON in every content union, instead of failing to marshal.
+// model marshals back to its original JSON in every request union, instead of failing to marshal.
 func TestMessagesRequest_UnknownVariantsRoundTrip(t *testing.T) {
-	body := `{"model":"m","max_tokens":10,"messages":[{"role":"user","content":[` +
+	body := `{"model":"m","max_tokens":10,` +
+		`"tools":[{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex"}],` +
+		`"tool_choice":{"type":"future_choice"},"thinking":{"type":"future_thinking"},` +
+		`"messages":[{"role":"user","content":[` +
 		`{"type":"container_upload","file_id":"file_1"},` +
 		`{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"mcp__srv__search"}]},` +
 		`{"type":"text","text":"hi","cache_control":{"type":"persistent"},"citations":[{"type":"future_citation","data":"x"}]},` +
@@ -2485,4 +2488,6 @@ func TestMessagesRequest_UnknownVariantsRoundTrip(t *testing.T) {
 func TestUnknown_EmptyRawMessageIsNotAVariant(t *testing.T) {
 	_, err := json.Marshal(&ContentBlockParam{Unknown: json.RawMessage{}})
 	require.ErrorContains(t, err, "content block param must have a defined type")
+	_, err = json.Marshal(&ToolUnion{Unknown: json.RawMessage{}})
+	require.ErrorContains(t, err, "tool union must have a defined type")
 }

@@ -2093,8 +2093,9 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 		require.Contains(t, mustMarshal(t, req), marker1, "original must not be mutated")
 	})
 
-	// Clients send content types this package does not model, e.g. the tool_reference items that
-	// tool search returns inside a tool_result. Redaction must still produce a loggable request.
+	// Clients send variants the anthropic package does not model, e.g. the tool search tools and the
+	// tool_reference items that tool search returns inside a tool_result. Redaction must still produce
+	// a loggable request that keeps each variant's type and nothing else.
 	for _, spec := range []struct {
 		name   string
 		redact func(t *testing.T, body string) (redacted, original any)
@@ -2118,19 +2119,35 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 			const toolNameMarker = "marker-referenced-tool"
 			const fileMarker = "marker-uploaded-file"
 			const textMarker = "marker-user-text"
-			body := `{"model":"m","max_tokens":10,"messages":[` +
+			// Keys, numbers and nested "type" values of an unknown variant can be caller data, so none of them may be logged.
+			const keyMarker = "marker-caller-key"
+			const typeMarker = "marker-caller-type"
+			const numberMarker = "987654321"
+			toolReference := `{"type":"tool_reference","tool_name":"` + toolNameMarker + `"}`
+			futureBlock := `{"type":"future_tool_call","input":{"type":"` + typeMarker + `","` + keyMarker + `":` + numberMarker + `}}`
+			toolSearchTool := `{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex","` + keyMarker + `":` + numberMarker + `}`
+			body := `{"model":"m","max_tokens":10,` +
+				`"tools":[` + toolSearchTool + `,{"type":"custom","name":"tool-kept","input_schema":{"type":"object"}}],` +
+				`"tool_choice":{"type":"future_choice","` + keyMarker + `":` + numberMarker + `},` +
+				`"thinking":{"type":"future_thinking","` + keyMarker + `":` + numberMarker + `},` +
+				`"messages":[` +
 				`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"ToolSearch","input":{"query":"q"}}]},` +
-				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"tool_reference","tool_name":"` + toolNameMarker + `"}]},` +
-				`{"type":"container_upload","file_id":"` + fileMarker + `"},{"type":"text","text":"` + textMarker + `"}]}]}`
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[` + toolReference + `]},` +
+				`{"type":"container_upload","file_id":"` + fileMarker + `"},` + futureBlock + `,` +
+				`{"type":"image","source":{"type":"future_source","` + keyMarker + `":` + numberMarker + `}},` +
+				`{"type":"text","text":"` + textMarker + `","cache_control":{"type":"future_cache","` + keyMarker + `":` + numberMarker + `}}]}]}`
 			redacted, original := spec.redact(t, body)
 			out := mustMarshal(t, redacted)
-			require.NotContains(t, out, toolNameMarker)
-			require.NotContains(t, out, fileMarker)
-			require.NotContains(t, out, textMarker)
-			require.Contains(t, out, `"type":"tool_reference"`)
-			require.Contains(t, out, `"type":"container_upload"`)
-			require.Contains(t, out, redaction.RedactString(toolNameMarker))
+			for _, marker := range []string{toolNameMarker, fileMarker, textMarker, keyMarker, typeMarker, numberMarker} {
+				require.NotContains(t, out, marker)
+			}
+			for _, kept := range []string{"tool_reference", "container_upload", "future_tool_call", "future_source", "future_cache", "tool_search_tool_regex_20251119", "future_choice", "future_thinking"} {
+				require.Contains(t, out, `"type":"`+kept+`"`)
+			}
+			require.Contains(t, out, `"name":"tool-kept"`, "modeled tool definitions are config and are kept")
+			require.Contains(t, out, `{"type":"tool_search_tool_regex_20251119","redacted":"`+redaction.RedactString(toolSearchTool)+`"}`, "an unknown tool is collapsed from the original JSON")
 			require.Contains(t, mustMarshal(t, original), toolNameMarker, "original must not be mutated")
+			require.Contains(t, mustMarshal(t, original), keyMarker, "original must not be mutated")
 		})
 	}
 }
