@@ -2345,11 +2345,6 @@ func TestRedactSensitiveInfoFromRequest_EndUserIdentifiers(t *testing.T) {
 		require.Contains(t, mustMarshal(t, req), tokenMarker, "original must not be mutated")
 	})
 
-	t.Run("responses unknown tool without a string type", func(t *testing.T) {
-		raw := json.RawMessage(`{"type":42,"secret":"unknown-tool-secret-marker"}`)
-		require.Equal(t, redactRawJSON(raw), redactUnknownTool(raw))
-	})
-
 	t.Run("anthropic messages mcp_servers", func(t *testing.T) {
 		const tokenMarker = "mcp-token-marker"
 		const urlMarker = "https://mcp.example.com/sse?key=url-marker"

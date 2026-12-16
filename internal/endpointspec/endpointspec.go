@@ -571,7 +571,7 @@ func redactResponseTool(tool *openai.ResponseToolUnion) openai.ResponseToolUnion
 		redactInPlace(&location.City, &location.Region, &location.Country, &location.Timezone)
 		return openai.ResponseToolUnion{OfWebSearchPreview: &webSearch}
 	case tool.OfUnknown != nil:
-		return openai.ResponseToolUnion{OfUnknown: redactUnknownTool(tool.OfUnknown)}
+		return openai.ResponseToolUnion{OfUnknown: redaction.RedactUnknownVariant(tool.OfUnknown)}
 	default:
 		return *tool
 	}
@@ -606,16 +606,16 @@ func (DecisionsEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 // retaining the model, question names, and discriminators needed for debugging.
 func (DecisionsEndpointSpec) RedactSensitiveInfoFromRequest(req *openai.DecisionRequest) (*openai.DecisionRequest, error) {
 	redacted := *req
-	redacted.Input = redactRawJSON(req.Input)
+	redacted.Input = redaction.RedactRawJSON(req.Input)
 	redacted.SafetyIdentifier = redaction.RedactString(req.SafetyIdentifier)
 	redacted.Questions = make([]openai.DecisionQuestion, len(req.Questions))
 	for i := range req.Questions {
 		q := req.Questions[i]
-		q.Instructions = redactRawJSON(q.Instructions)
+		q.Instructions = redaction.RedactRawJSON(q.Instructions)
 		q.Choices = make([]openai.DecisionChoiceOption, len(req.Questions[i].Choices))
 		for j := range req.Questions[i].Choices {
 			q.Choices[j] = openai.DecisionChoiceOption{
-				Value:       redactRawJSON(req.Questions[i].Choices[j].Value),
+				Value:       redaction.RedactRawJSON(req.Questions[i].Choices[j].Value),
 				Description: redaction.RedactString(req.Questions[i].Choices[j].Description),
 			}
 		}
@@ -904,40 +904,16 @@ func (SystemOneEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 // the model, question ids and question types are kept for debugging.
 func (SystemOneEndpointSpec) RedactSensitiveInfoFromRequest(req *typesafeschema.SystemOneRequest) (redactedReq *typesafeschema.SystemOneRequest, err error) {
 	redacted := *req
-	redacted.State = redactRawJSON(req.State)
+	redacted.State = redaction.RedactRawJSON(req.State)
 	if req.Questions != nil {
 		redacted.Questions = make(map[string]typesafeschema.SystemOneQuestion, len(req.Questions))
 		for id, q := range req.Questions {
-			q.Instructions = redactRawJSON(q.Instructions)
-			q.Criteria = redactRawJSON(q.Criteria)
+			q.Instructions = redaction.RedactRawJSON(q.Instructions)
+			q.Criteria = redaction.RedactRawJSON(q.Criteria)
 			redacted.Questions[id] = q
 		}
 	}
 	return &redacted, nil
-}
-
-// redactRawJSON collapses a raw JSON value into a JSON string placeholder
-// carrying only its length and hash. Unlike redactUnionField it does not keep
-// the JSON shape, because object keys (state fields, choice options) are user
-// content here. Empty values are left as they are.
-func redactRawJSON(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
-	}
-	placeholder, _ := json.Marshal(redaction.RedactString(string(raw)))
-	return placeholder
-}
-
-// redactUnknownTool redacts a Responses tool whose type the gateway does not recognize. The "type" value is kept so the log still shows which tool the caller sent; everything else is collapsed into one placeholder, because the gateway does not know which of the tool's fields are configuration and which are caller data. If the tool is not an object with a string "type", the whole value is collapsed like [redactRawJSON].
-func redactUnknownTool(raw json.RawMessage) json.RawMessage {
-	var tool struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &tool); err != nil || tool.Type == "" {
-		return redactRawJSON(raw)
-	}
-	redacted, _ := json.Marshal(map[string]string{"type": tool.Type, "redacted": redaction.RedactString(string(raw))})
-	return redacted
 }
 
 // ParseBody implements [EndpointSpec.ParseBody].
