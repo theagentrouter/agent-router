@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"log/slog"
 	"net"
 	"os"
 	"strings"
@@ -56,7 +57,8 @@ type (
 	}
 	// cmdRun corresponds to `aigw run` command.
 	cmdRun struct {
-		Debug         bool   `env:"AIGW_DEBUG" help:"Enable debug logging emitted to stderr."`
+		Debug           bool   `env:"AIGW_DEBUG" help:"Enable debug logging emitted to stderr."`
+		ExtProcLogLevel string `name:"extproc-log-level" env:"AIGW_EXTPROC_LOG_LEVEL" help:"Log level for the external processor (debug, info, warn, error). Defaults to debug when --debug is set, otherwise warn."`
 		Path          string `arg:"" name:"path" optional:"" help:"Path to the AI Gateway configuration yaml file. Defaults to $AIGW_CONFIG_HOME/config.yaml if exists, otherwise optional when at least OPENAI_API_KEY, AZURE_OPENAI_API_KEY or ANTHROPIC_API_KEY is set." type:"path"`
 		AdminPort     int    `help:"HTTP port for the admin server (serves /metrics and /health endpoints)." default:"1064"`
 		McpConfig     string `name:"mcp-config" help:"Path to MCP servers configuration file." type:"path"`
@@ -153,6 +155,13 @@ func (c *cmdRun) Validate() error {
 	}
 	if net.ParseIP(c.ListenAddress) == nil {
 		return fmt.Errorf("invalid listen-address %q: must be an IP address", c.ListenAddress)
+	}
+
+	if c.ExtProcLogLevel != "" {
+		var lvl slog.Level
+		if err := lvl.UnmarshalText([]byte(c.ExtProcLogLevel)); err != nil {
+			return fmt.Errorf("invalid extproc-log-level %q: %w", c.ExtProcLogLevel, err)
+		}
 	}
 
 	c.McpConfig = expandPath(c.McpConfig)
