@@ -54,6 +54,7 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
+	upstreamRequestSummary                 bool          // emit the upstream_request_summary dynamic metadata.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -135,6 +136,8 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
+	fs.BoolVar(&flags.upstreamRequestSummary, "upstreamRequestSummary", false,
+		"Emit a content-free summary of the translated upstream request.")
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
@@ -345,6 +348,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes)
 
 	extproc.LogRequestHeaderAttributes = logRequestHeaderAttributes
+	extproc.UpstreamRequestSummary = flags.upstreamRequestSummary
 
 	server, err := extproc.NewServer(l, flags.enableRedaction)
 	if err != nil {

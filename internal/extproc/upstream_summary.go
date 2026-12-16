@@ -1,0 +1,181 @@
+// Copyright Envoy AI Gateway Authors
+// SPDX-License-Identifier: Apache-2.0
+// The full text of the Apache license is available in the LICENSE file at
+// the root of the repo.
+
+package extproc
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/tidwall/gjson"
+	"google.golang.org/protobuf/types/known/structpb"
+
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+)
+
+const upstreamRequestSummaryDynamicMetadataKey = "upstream_request_summary"
+
+const maxUpstreamSummaryEntries = 32
+
+var upstreamSummarySettingKeys = map[string]struct{}{
+	"max_tokens": {}, "maxTokens": {}, "max_completion_tokens": {}, "max_output_tokens": {},
+	"effort": {}, "reasoning_effort": {}, "budget_tokens": {}, "ttl": {}, "temperature": {},
+	"top_p": {}, "topP": {}, "top_k": {}, "topK": {}, "stream": {}, "service_tier": {},
+	"parallel_tool_calls": {}, "disable_parallel_tool_use": {},
+}
+
+var upstreamSummaryTypeParents = map[string]struct{}{
+	"thinking": {}, "tool_choice": {}, "cache_control": {}, "cachePoint": {}, "reasoning": {},
+}
+
+var upstreamSummaryExcludedKeys = map[string]struct{}{
+	"inputSchema": {}, "input_schema": {}, "schema": {}, "json": {}, "parameters": {},
+	"properties": {}, "text": {},
+}
+
+func buildUpstreamRequestSummaryDynamicMetadata(body []byte, requestPath string) *structpb.Struct {
+	if !UpstreamRequestSummary {
+		return nil
+	}
+	summary := summarizeUpstreamRequest(body, requestPath)
+	if summary == "" {
+		return nil
+	}
+	return &structpb.Struct{Fields: map[string]*structpb.Value{
+		internalapi.AIGatewayFilterMetadataNamespace: structpb.NewStructValue(&structpb.Struct{Fields: map[string]*structpb.Value{
+			upstreamRequestSummaryDynamicMetadataKey: structpb.NewStringValue(summary),
+		}}),
+	}}
+}
+
+func summarizeUpstreamRequest(body []byte, requestPath string) string {
+	start := 0
+	for start < len(body) && strings.ContainsRune(" \t\n\r", rune(body[start])) {
+		start++
+	}
+	if start == len(body) || body[start] != '{' {
+		return ""
+	}
+	root := gjson.ParseBytes(body)
+	if !root.IsObject() {
+		return ""
+	}
+
+	counts := make(map[string]int)
+	add := func(entry string, count int) {
+		if count == 0 {
+			count = 1
+		}
+		counts[entry] += count
+	}
+	var walk func(gjson.Result, string, string)
+	walk = func(value gjson.Result, path, parent string) {
+		if !value.IsObject() {
+			return
+		}
+		value.ForEach(func(key, child gjson.Result) bool {
+			name := key.String()
+			if _, excluded := upstreamSummaryExcludedKeys[name]; excluded {
+				return true
+			}
+			childPath := name
+			if path != "" {
+				childPath = path + "." + name
+			}
+			if name == "system" || name == "messages" || name == "content" {
+				childPath = path
+			}
+			if name == "tools" && child.IsArray() {
+				add(childPath+"[]", len(child.Array()))
+				return true
+			}
+			if name == "cachePoint" || name == "cache_control" {
+				add(childPath, 1)
+			}
+			if (parent == "toolChoice" || parent == "tool_choice") && (name == "auto" || name == "any" || name == "tool") {
+				add(childPath, 1)
+			}
+			if name == "type" {
+				if _, allowed := upstreamSummaryTypeParents[parent]; allowed {
+					add(childPath+"="+summaryScalar(&child), 1)
+				}
+				return true
+			}
+			if _, allowed := upstreamSummarySettingKeys[name]; allowed {
+				if scalar, ok := summaryValue(&child); ok {
+					add(childPath+"="+scalar, 1)
+				}
+				return true
+			}
+			if child.IsObject() {
+				walk(child, childPath, name)
+			} else if child.IsArray() {
+				child.ForEach(func(_, item gjson.Result) bool {
+					if item.IsObject() {
+						walk(item, childPath, name)
+					}
+					return true
+				})
+			}
+			return true
+		})
+	}
+
+	walk(root, "", "")
+
+	entries := make([]string, 0, len(counts))
+	for entry, count := range counts {
+		if count > 1 {
+			entry = fmt.Sprintf("%s (%d)", entry, count)
+		}
+		entries = append(entries, entry)
+	}
+	sort.Strings(entries)
+	if len(entries) > maxUpstreamSummaryEntries {
+		more := len(entries) - maxUpstreamSummaryEntries
+		entries = entries[:maxUpstreamSummaryEntries]
+		entries = append(entries, fmt.Sprintf("and %d more", more))
+	}
+	if requestPath != "" {
+		entries = append([]string{"path=" + truncateSummaryValue(requestPath)}, entries...)
+	}
+	return strings.Join(entries, ", ")
+}
+
+func summaryValue(value *gjson.Result) (string, bool) {
+	if value.IsArray() {
+		return "[]", true
+	}
+	switch value.Type {
+	case gjson.String:
+		return truncateSummaryValue(value.String()), true
+	case gjson.Number, gjson.True, gjson.False, gjson.Null:
+		return truncateSummaryValue(value.Raw), true
+	default:
+		return "", false
+	}
+}
+
+func summaryScalar(value *gjson.Result) string {
+	if scalar, ok := summaryValue(value); ok {
+		return scalar
+	}
+	return ""
+}
+
+func truncateSummaryValue(value string) string {
+	runes, cutoff := 0, 0
+	for i := range value {
+		if runes == 63 {
+			cutoff = i
+		}
+		if runes == 64 {
+			return value[:cutoff] + "…"
+		}
+		runes++
+	}
+	return value
+}

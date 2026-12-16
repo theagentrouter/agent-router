@@ -60,6 +60,7 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		logLevel:                               options.ExtProcLogLevel,
 		logFormat:                              options.ExtProcLogFormat,
 		enableRedaction:                        options.ExtProcEnableRedaction,
+		upstreamRequestSummary:                 options.ExtProcUpstreamRequestSummary,
 		udsPath:                                options.UDSPath,
 		requestHeaderAttributes:                options.RequestHeaderAttributes,
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
@@ -86,12 +87,13 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 // extProcBuilder holds the controller-global extproc configuration used by both
 // the mutating webhook and the gateway reconciler.
 type extProcBuilder struct {
-	image           string
-	imagePullPolicy corev1.PullPolicy
-	logLevel        string
-	logFormat       string
-	enableRedaction bool
-	udsPath         string
+	image                  string
+	imagePullPolicy        corev1.PullPolicy
+	logLevel               string
+	logFormat              string
+	enableRedaction        bool
+	upstreamRequestSummary bool
+	udsPath                string
 
 	requestHeaderAttributes        *string
 	spanRequestHeaderAttributes    *string
@@ -281,6 +283,7 @@ type extProcConfigDigest struct {
 	// the same hash as before this field existed and are not rolled on upgrade.
 	LogFormat                      string `json:",omitempty"`
 	EnableRedaction                bool
+	UpstreamRequestSummary         bool `json:",omitempty"`
 	UDSPath                        string
 	RequestHeaderAttributes        *string
 	SpanRequestHeaderAttributes    *string
@@ -308,6 +311,7 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		LogLevel:                       b.logLevel,
 		LogFormat:                      b.nonDefaultLogFormat(),
 		EnableRedaction:                b.enableRedaction,
+		UpstreamRequestSummary:         b.upstreamRequestSummary,
 		UDSPath:                        b.udsPath,
 		RequestHeaderAttributes:        b.requestHeaderAttributes,
 		SpanRequestHeaderAttributes:    b.spanRequestHeaderAttributes,
@@ -390,6 +394,9 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	}
 	if b.enableRedaction {
 		args = append(args, "-enableRedaction")
+	}
+	if b.upstreamRequestSummary {
+		args = append(args, "-upstreamRequestSummary")
 	}
 	return args
 }
