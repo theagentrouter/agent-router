@@ -112,12 +112,24 @@ func Test_Examples_BackendQuotaCrossNamespace(t *testing.T) {
 			"expected quota-policy-hash present=%t", expectedPresent)
 	}
 
+	// assertQuotaNotEnforced polls until the route serves a 200, because the first
+	// request of the test can reach Envoy before it has the route's upstream endpoints
+	// and get 503 "remote connection failure". The first request after a flush is 200
+	// even when quota is enforced (usage is charged after the response), so the strict
+	// check is the second request: with quota enforced, the first request's 20 tokens
+	// exceed the 10-token limit and the second gets 429.
 	assertQuotaNotEnforced := func() {
 		t.Helper()
-		flushQuotaKeys(t)
+		require.Eventually(t, func() bool {
+			flushQuotaKeys(t)
+			status, body := doRequest(20)
+			if status != http.StatusOK {
+				t.Logf("waiting for the route to serve: status=%d body=%s", status, body)
+				return false
+			}
+			return true
+		}, 90*time.Second, 2*time.Second, "route did not serve a 200")
 		status, body := doRequest(20)
-		require.Equal(t, http.StatusOK, status, "body: %s", body)
-		status, body = doRequest(20)
 		require.Equal(t, http.StatusOK, status, "body: %s", body)
 	}
 
