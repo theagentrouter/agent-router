@@ -706,15 +706,21 @@ func TestDecisionsEndpointSpec(t *testing.T) {
 	})
 
 	t.Run("translator support", func(t *testing.T) {
-		_, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI}, "override")
-		require.NoError(t, err)
+		for _, schema := range []filterapi.APISchemaName{
+			filterapi.APISchemaOpenAI,
+			filterapi.APISchemaAzureOpenAI,
+			filterapi.APISchemaGCPVertexAI,
+		} {
+			_, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: schema}, "override")
+			require.NoError(t, err, "schema %s", schema)
+		}
 
 		unsupportedSchemas := []filterapi.APISchemaName{
 			filterapi.APISchemaAWSOpenAI,
 			filterapi.APISchemaTypeSafe,
 		}
 		for _, schema := range unsupportedSchemas {
-			_, err = spec.GetTranslator(filterapi.VersionedAPISchema{Name: schema}, "override")
+			_, err := spec.GetTranslator(filterapi.VersionedAPISchema{Name: schema}, "override")
 			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody, "schema %s", schema)
 		}
 	})

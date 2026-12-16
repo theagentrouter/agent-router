@@ -597,6 +597,8 @@ func (DecisionsEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 	case filterapi.APISchemaAzureOpenAI:
 		// Azure serves Decisions only on its v1 API: deployment name in the body, no api-version.
 		return translator.NewDecisionsOpenAIToOpenAITranslator("openai/v1", modelNameOverride), nil
+	case filterapi.APISchemaGCPVertexAI:
+		return translator.NewDecisionsOpenAIToGCPVertexAITranslator(modelNameOverride), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported API schema: backend=%s", internalapi.ErrInvalidRequestBody, schema)
 	}
