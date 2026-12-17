@@ -97,6 +97,9 @@ func (t *extensionServerTLS) load() (*tls.Config, error) {
 	cfg := &tls.Config{
 		MinVersion:   tls.VersionTLS12,
 		Certificates: []tls.Certificate{cert},
+		// The config returned by GetConfigForClient replaces the outer config for the handshake, so it must
+		// advertise HTTP/2 itself. Clients that enforce ALPN, like gRPC, reject connections without it.
+		NextProtos: []string{"h2"},
 	}
 	if t.clientCAFile != "" {
 		pool := x509.NewCertPool()

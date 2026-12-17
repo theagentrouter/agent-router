@@ -216,3 +216,29 @@ func TestNewExtensionServerTLSConfig_errors(t *testing.T) {
 		})
 	}
 }
+
+func TestExtensionServerTLS_alpn(t *testing.T) {
+	ca := newTestCA(t)
+	files := newTLSFiles(t)
+	files.writeServerCert(t, ca, ca)
+	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard())
+	require.NoError(t, err)
+
+	// The per-handshake config must advertise HTTP/2 on its own, without relying on gRPC to add it.
+	cfg, err := tlsConfig.GetConfigForClient(&tls.ClientHelloInfo{})
+	require.NoError(t, err)
+	require.Equal(t, []string{"h2"}, cfg.NextProtos)
+
+	roots := x509.NewCertPool()
+	roots.AddCert(ca.cert)
+	conn, err := tls.Dial("tcp", startTLSServer(t, tlsConfig), &tls.Config{
+		RootCAs:      roots,
+		ServerName:   "localhost",
+		Certificates: []tls.Certificate{ca.clientCert(t)},
+		NextProtos:   []string{"h2"},
+		MinVersion:   tls.VersionTLS12,
+	})
+	require.NoError(t, err)
+	defer func() { _ = conn.Close() }()
+	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
+}
