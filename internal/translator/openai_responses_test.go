@@ -1167,3 +1167,93 @@ type failingReader struct{}
 func (f *failingReader) Read([]byte) (int, error) {
 	return 0, io.ErrUnexpectedEOF
 }
+
+func TestResponsesViaChatCompletionTranslator_RequestBody_AWSBedrock(t *testing.T) {
+	translator := NewResponsesViaChatCompletionTranslator(NewChatCompletionOpenAIToAWSBedrockTranslator(""))
+
+	req := &openai.ResponseRequest{
+		Model: "anthropic.claude-3-sonnet-20240229-v1:0",
+		Input: openai.ResponseNewParamsInputUnion{
+			OfString: ptr.To("Hello from Bedrock responses!"),
+		},
+	}
+
+	headers, body, err := translator.RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.Len(t, headers, 2)
+	require.Equal(t, pathHeaderName, headers[0].Key())
+	require.Equal(t, "/model/anthropic.claude-3-sonnet-20240229-v1:0/converse", headers[0].Value())
+	require.JSONEq(t,
+		`{"inferenceConfig":{},"messages":[{"content":[{"text":"Hello from Bedrock responses!"}],"role":"user"}]}`,
+		string(body),
+	)
+}
+
+func TestResponsesViaChatCompletionTranslator_ResponseBody_AWSBedrock_NonStreaming(t *testing.T) {
+	translator := NewResponsesViaChatCompletionTranslator(NewChatCompletionOpenAIToAWSBedrockTranslator(""))
+
+	req := &openai.ResponseRequest{
+		Model: "anthropic.claude-3-sonnet-20240229-v1:0",
+		Input: openai.ResponseNewParamsInputUnion{
+			OfString: ptr.To("Hello from Bedrock responses!"),
+		},
+	}
+
+	_, _, err := translator.RequestBody(nil, req, false)
+	require.NoError(t, err)
+
+	_, err = translator.ResponseHeaders(map[string]string{"x-amzn-requestid": "bedrock-resp-123"})
+	require.NoError(t, err)
+
+	headers, body, tokenUsage, responseModel, err := translator.ResponseBody(nil, bytes.NewBufferString(`{
+		"output": {
+			"message": {
+				"content": [
+					{"text": "Hello from Bedrock!"},
+					{"toolUse": {"name": "get_weather", "toolUseId": "call_123", "input": {"city": "Berlin"}}}
+				],
+				"role": "assistant"
+			}
+		},
+		"stopReason": "tool_use",
+		"usage": {"inputTokens": 10, "outputTokens": 20, "totalTokens": 30}
+	}`), false, nil)
+	require.NoError(t, err)
+	require.Equal(t, req.Model, responseModel)
+	require.Len(t, headers, 1)
+	require.Equal(t, contentLengthHeaderName, headers[0].Key())
+	require.Equal(t, strconv.Itoa(len(body)), headers[0].Value())
+
+	inputTokens, ok := tokenUsage.InputTokens()
+	require.True(t, ok)
+	require.Equal(t, uint32(10), inputTokens)
+
+	outputTokens, ok := tokenUsage.OutputTokens()
+	require.True(t, ok)
+	require.Equal(t, uint32(20), outputTokens)
+
+	totalTokens, ok := tokenUsage.TotalTokens()
+	require.True(t, ok)
+	require.Equal(t, uint32(30), totalTokens)
+
+	var resp openai.Response
+	err = json.Unmarshal(body, &resp)
+	require.NoError(t, err)
+	require.Equal(t, "response", resp.Object)
+	require.Equal(t, "completed", resp.Status)
+	require.Equal(t, req.Model, resp.Model)
+	require.Equal(t, "bedrock-resp-123", resp.ID)
+	require.NotNil(t, resp.Usage)
+	require.Equal(t, int64(10), resp.Usage.InputTokens)
+	require.Equal(t, int64(20), resp.Usage.OutputTokens)
+	require.Equal(t, int64(30), resp.Usage.TotalTokens)
+	require.Len(t, resp.Output, 2)
+	require.NotNil(t, resp.Output[0].OfOutputMessage)
+	require.Equal(t, "assistant", resp.Output[0].OfOutputMessage.Role)
+	require.Len(t, resp.Output[0].OfOutputMessage.Content.OfContentArray, 1)
+	require.Equal(t, "Hello from Bedrock!", resp.Output[0].OfOutputMessage.Content.OfContentArray[0].OfOutputText.Text)
+	require.NotNil(t, resp.Output[1].OfFunctionCall)
+	require.Equal(t, "call_123", resp.Output[1].OfFunctionCall.CallID)
+	require.Equal(t, "get_weather", resp.Output[1].OfFunctionCall.Name)
+	require.JSONEq(t, `{"city":"Berlin"}`, resp.Output[1].OfFunctionCall.Arguments)
+}
