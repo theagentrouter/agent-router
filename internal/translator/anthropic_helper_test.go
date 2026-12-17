@@ -2305,6 +2305,20 @@ func TestMessageToChatCompletion_RefusalWithoutCategory(t *testing.T) {
 	require.Nil(t, resp.Choices[0].Message.RefusalCategory)
 }
 
+// TestMessageToChatCompletion_RefusalWithoutExplanationKeepsContent covers a refusal with generated text and null stop_details: the text stays in content, as the streaming parser sends it, and refusal stays nil because it carries only Anthropic's explanation.
+func TestMessageToChatCompletion_RefusalWithoutExplanationKeepsContent(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Partial answer"}],"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
+
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, openai.ChatCompletionChoicesFinishReasonContentFilter, resp.Choices[0].FinishReason)
+	require.Equal(t, ptr.To("Partial answer"), resp.Choices[0].Message.Content)
+	require.Nil(t, resp.Choices[0].Message.Refusal)
+	require.Nil(t, resp.Choices[0].Message.RefusalCategory)
+}
+
 // streamedDeltas returns the deltas of every choice in an OpenAI SSE stream that
 // carry assistant output, in order. Keep-alive chunks with empty deltas are skipped.
 func streamedDeltas(t *testing.T, body []byte) []*openai.ChatCompletionResponseChunkChoiceDelta {
