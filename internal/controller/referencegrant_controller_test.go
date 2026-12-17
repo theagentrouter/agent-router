@@ -7,7 +7,10 @@ package controller
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"testing"
+	"time"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
@@ -18,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	"sigs.k8s.io/controller-runtime/pkg/event"
 	"sigs.k8s.io/controller-runtime/pkg/reconcile"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
@@ -1168,4 +1172,189 @@ func TestReferenceGrantController_Reconcile_QuotaPolicyReferenceGrantChanges(t *
 	require.Len(t, quotaPolicyChan, 1)
 	eventObject = (<-quotaPolicyChan).Object.(*aigv1a1.QuotaPolicy)
 	require.Equal(t, "platform/remote", eventObject.Namespace+"/"+eventObject.Name)
+}
+
+// TestReferenceGrantController_FinalizerAndFanOut covers the order of the fan-out and this controller's finalizer.
+// A ReferenceGrant that is being deleted while another finalizer keeps it in place is not reconciled again once
+// this controller's finalizer is gone, so the finalizer must stay until every affected object was enqueued.
+func TestReferenceGrantController_FinalizerAndFanOut(t *testing.T) {
+	scheme := runtime.NewScheme()
+	require.NoError(t, gwapiv1b1.Install(scheme))
+	require.NoError(t, aigv1a1.AddToScheme(scheme))
+	require.NoError(t, aigv1b1.AddToScheme(scheme))
+
+	const grantNamespace, otherFinalizer = "shared", "example.com/other"
+	newRoute := func(name string) *aigv1b1.AIGatewayRoute {
+		return &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "app"},
+			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend", Namespace: ptr.To(gwapiv1.Namespace(grantNamespace))}},
+			}}},
+		}
+	}
+	bsp := &aigv1b1.BackendSecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bsp", Namespace: "app"},
+		Spec: aigv1b1.BackendSecurityPolicySpec{
+			Type: aigv1b1.BackendSecurityPolicyTypeAPIKey,
+			APIKey: &aigv1b1.BackendSecurityPolicyAPIKey{SecretRef: &gwapiv1.SecretObjectReference{
+				Name: "secret", Namespace: ptr.To(gwapiv1.Namespace(grantNamespace)),
+			}},
+		},
+	}
+	policy := &aigv1a1.QuotaPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "policy", Namespace: "app"},
+		Spec: aigv1a1.QuotaPolicySpec{TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{
+			Name: "backend", Namespace: ptr.To(gwapiv1.Namespace(grantNamespace)),
+		}}},
+	}
+	grantKey := client.ObjectKey{Name: "grant", Namespace: grantNamespace}
+
+	// newDeletedGrant returns a client holding the grant, marked for deletion, and the affected objects. Listing
+	// the kind of listFailure fails while listFailure is set.
+	newDeletedGrant := func(t *testing.T, listFailure *client.ObjectList, finalizers []string, objects ...client.Object) client.Client {
+		grant := &gwapiv1b1.ReferenceGrant{ObjectMeta: metav1.ObjectMeta{Name: grantKey.Name, Namespace: grantKey.Namespace, Finalizers: finalizers}}
+		base := fake.NewClientBuilder().WithScheme(scheme).
+			WithObjects(append(objects, grant)...).
+			WithIndex(&aigv1a1.QuotaPolicy{}, k8sClientIndexQuotaPolicyTargetNamespace, quotaPolicyTargetNamespaceIndexFunc).
+			Build()
+		require.NoError(t, base.Delete(t.Context(), grant))
+		return interceptor.NewClient(base, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if *listFailure != nil && fmt.Sprintf("%T", list) == fmt.Sprintf("%T", *listFailure) {
+				return errors.New("injected list error")
+			}
+			return c.List(ctx, list, opts...)
+		}})
+	}
+	finalizersOf := func(t *testing.T, c client.Client) []string {
+		var grant gwapiv1b1.ReferenceGrant
+		require.NoError(t, c.Get(t.Context(), grantKey, &grant))
+		return grant.Finalizers
+	}
+
+	for _, failing := range []client.ObjectList{&aigv1b1.AIGatewayRouteList{}, &aigv1b1.BackendSecurityPolicyList{}, &aigv1a1.QuotaPolicyList{}} {
+		t.Run(fmt.Sprintf("finalizer stays while listing %T fails", failing), func(t *testing.T) {
+			listFailure := failing
+			c := newDeletedGrant(t, &listFailure, []string{aiGatewayControllerFinalizer, otherFinalizer}, newRoute("route"), bsp, policy)
+			routeChan, bspChan, policyChan := make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10)
+			controller := NewReferenceGrantController(c, logr.Discard(), routeChan, bspChan, policyChan)
+
+			_, err := controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+			require.ErrorContains(t, err, "injected list error")
+			require.ElementsMatch(t, []string{aiGatewayControllerFinalizer, otherFinalizer}, finalizersOf(t, c))
+
+			listFailure = nil
+			_, err = controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+			require.NoError(t, err)
+			require.NotEmpty(t, routeChan)
+			require.NotEmpty(t, bspChan)
+			require.NotEmpty(t, policyChan)
+			require.Equal(t, []string{otherFinalizer}, finalizersOf(t, c))
+		})
+	}
+
+	t.Run("waits for room in a full channel", func(t *testing.T) {
+		var noFailure client.ObjectList
+		c := newDeletedGrant(t, &noFailure, []string{aiGatewayControllerFinalizer, otherFinalizer}, newRoute("route-1"), newRoute("route-2"), newRoute("route-3"))
+		routeChan := make(chan event.GenericEvent, 1)
+		controller := NewReferenceGrantController(c, logr.Discard(), routeChan, make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10))
+		received := make(chan []string, 1)
+		go func() {
+			var names []string
+			deadline := time.After(5 * time.Second)
+			for len(names) < 3 {
+				time.Sleep(10 * time.Millisecond) // a consumer that is behind the fan-out
+				select {
+				case ev := <-routeChan:
+					names = append(names, ev.Object.GetName())
+				case <-deadline:
+					received <- names
+					return
+				}
+			}
+			received <- names
+		}()
+
+		_, err := controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{"route-1", "route-2", "route-3"}, <-received)
+		require.Equal(t, []string{otherFinalizer}, finalizersOf(t, c))
+	})
+
+	t.Run("finalizer stays while the channel stays full", func(t *testing.T) {
+		var noFailure client.ObjectList
+		c := newDeletedGrant(t, &noFailure, []string{aiGatewayControllerFinalizer, otherFinalizer}, newRoute("route"))
+		routeChan := make(chan event.GenericEvent, 1)
+		routeChan <- event.GenericEvent{Object: newRoute("queued")}
+		controller := NewReferenceGrantController(c, logr.Discard(), routeChan, make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10))
+
+		_, err := controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+		require.ErrorContains(t, err, "AIGatewayRoute event channel buffer full while enqueueing app/route")
+		require.ElementsMatch(t, []string{aiGatewayControllerFinalizer, otherFinalizer}, finalizersOf(t, c))
+
+		// Once the consumer catches up, the retry completes the fan-out and releases the finalizer.
+		<-routeChan
+		_, err = controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+		require.NoError(t, err)
+		require.Equal(t, "route", (<-routeChan).Object.GetName())
+		require.Equal(t, []string{otherFinalizer}, finalizersOf(t, c))
+	})
+
+	t.Run("finalizer stays when the context ends during the wait", func(t *testing.T) {
+		var noFailure client.ObjectList
+		c := newDeletedGrant(t, &noFailure, []string{aiGatewayControllerFinalizer, otherFinalizer}, newRoute("route"))
+		routeChan := make(chan event.GenericEvent, 1)
+		routeChan <- event.GenericEvent{Object: newRoute("queued")}
+		controller := NewReferenceGrantController(c, logr.Discard(), routeChan, make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10))
+		ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+		defer cancel()
+
+		_, err := controller.Reconcile(ctx, reconcile.Request{NamespacedName: grantKey})
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ElementsMatch(t, []string{aiGatewayControllerFinalizer, otherFinalizer}, finalizersOf(t, c))
+	})
+
+	t.Run("live grant keeps a finalizer added during the fan-out", func(t *testing.T) {
+		// The patch that adds this controller's finalizer replaces the whole list. Sent after the fan-out, it would be
+		// built from a read taken before it and drop a finalizer added in the meantime.
+		grant := &gwapiv1b1.ReferenceGrant{ObjectMeta: metav1.ObjectMeta{Name: grantKey.Name, Namespace: grantKey.Namespace}}
+		base := fake.NewClientBuilder().WithScheme(scheme).WithObjects(grant, newRoute("route")).
+			WithIndex(&aigv1a1.QuotaPolicy{}, k8sClientIndexQuotaPolicyTargetNamespace, quotaPolicyTargetNamespaceIndexFunc).
+			Build()
+		added := false
+		c := interceptor.NewClient(base, interceptor.Funcs{List: func(ctx context.Context, c client.WithWatch, list client.ObjectList, opts ...client.ListOption) error {
+			if !added { // another controller adds its finalizer while the fan-out runs
+				added = true
+				var current gwapiv1b1.ReferenceGrant
+				if err := c.Get(ctx, grantKey, &current); err != nil {
+					return err
+				}
+				current.Finalizers = append(current.Finalizers, otherFinalizer)
+				if err := c.Update(ctx, &current); err != nil {
+					return err
+				}
+			}
+			return c.List(ctx, list, opts...)
+		}})
+		controller := NewReferenceGrantController(c, logr.Discard(), make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10))
+
+		_, err := controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{aiGatewayControllerFinalizer, otherFinalizer}, finalizersOf(t, c))
+	})
+
+	t.Run("grant without this controller's finalizer", func(t *testing.T) {
+		// For example, the grant was deleted before this controller added its finalizer: the API server does not
+		// let a finalizer be added to an object that is being deleted.
+		var noFailure client.ObjectList
+		c := newDeletedGrant(t, &noFailure, []string{otherFinalizer}, newRoute("route"), bsp, policy)
+		routeChan, bspChan, policyChan := make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10), make(chan event.GenericEvent, 10)
+		controller := NewReferenceGrantController(c, logr.Discard(), routeChan, bspChan, policyChan)
+
+		_, err := controller.Reconcile(t.Context(), reconcile.Request{NamespacedName: grantKey})
+		require.NoError(t, err)
+		require.Len(t, routeChan, 1)
+		require.Len(t, bspChan, 1)
+		require.Len(t, policyChan, 1)
+		require.Equal(t, []string{otherFinalizer}, finalizersOf(t, c))
+	})
 }
