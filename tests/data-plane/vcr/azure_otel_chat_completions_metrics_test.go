@@ -37,9 +37,7 @@ func TestOtelAzureOpenAIChatCompletions_metrics(t *testing.T) {
 	span := env.collector.TakeSpan()
 	require.NotNil(t, span)
 
-	expectedCount := 2 // token usage + request duration
-	allMetrics := env.collector.TakeMetrics(expectedCount)
-	metrics := requireScopeMetrics(t, allMetrics)
+	metrics := env.collector.TakeRequestMetrics(t)
 
 	originalModel := getInvocationModel(span.Attributes, "llm.invocation_parameters")
 	requestModel := originalModel

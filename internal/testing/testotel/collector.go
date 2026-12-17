@@ -12,15 +12,19 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
 	collectlogsv1 "go.opentelemetry.io/proto/otlp/collector/logs/v1"
 	collectmetricsv1 "go.opentelemetry.io/proto/otlp/collector/metrics/v1"
 	collecttracev1 "go.opentelemetry.io/proto/otlp/collector/trace/v1"
+	commonv1 "go.opentelemetry.io/proto/otlp/common/v1"
 	logsv1 "go.opentelemetry.io/proto/otlp/logs/v1"
 	metricsv1 "go.opentelemetry.io/proto/otlp/metrics/v1"
 	tracev1 "go.opentelemetry.io/proto/otlp/trace/v1"
 	"google.golang.org/grpc"
+	"google.golang.org/protobuf/encoding/protojson"
 )
 
 // otlpTimeout is the timeout for spans to read back.
@@ -190,44 +194,105 @@ func (o *OTLPCollector) DrainMetrics() *metricsv1.ResourceMetrics {
 	}
 }
 
-// TakeMetrics collects metrics until the expected count is reached or a timeout occurs.
-func (o *OTLPCollector) TakeMetrics(expectedCount int) []*metricsv1.ResourceMetrics {
-	var metrics []*metricsv1.ResourceMetrics
-	deadline := time.After(otlpTimeout)
+// metricsTimeout bounds TakeRequestMetrics. Metrics are exported every 100ms
+// (OTEL_METRIC_EXPORT_INTERVAL), but a slow CI runner can take longer than
+// otlpTimeout to deliver them. TakeRequestMetrics returns as soon as the metrics
+// arrive, so the longer bound only adds time when they never do.
+const metricsTimeout = 5 * time.Second
 
-	// Helper to count total metrics across all ResourceMetrics.
-	countMetrics := func() int {
-		total := 0
-		for _, rm := range metrics {
-			for _, sm := range rm.ScopeMetrics {
-				total += len(sm.Metrics)
-			}
-		}
-		return total
-	}
+// requestDurationMetric is the last metric the extproc records for a request.
+const requestDurationMetric = "gen_ai.server.request.duration"
 
+// TakeRequestMetrics returns the metrics exported for one request, merged into
+// one ScopeMetrics. The extproc records gen_ai.server.request.duration after the
+// token usage and streaming latency metrics of the same request, and exports
+// batches in order, so once the duration metric has arrived every metric of the
+// request has been exported. Batches that arrive within 50ms after it are
+// included. The test fails with a dump of the collected metrics when the
+// duration metric does not arrive within metricsTimeout.
+func (o *OTLPCollector) TakeRequestMetrics(t testing.TB) *metricsv1.ScopeMetrics {
+	t.Helper()
+	var batches []*metricsv1.ResourceMetrics
+	deadline := time.After(metricsTimeout)
 	for {
 		select {
 		case resourceMetrics := <-o.metricsCh:
-			metrics = append(metrics, resourceMetrics)
-			if countMetrics() >= expectedCount {
-				// Drain any additional metrics that arrive immediately after.
+			batches = append(batches, resourceMetrics)
+			if metrics := combineScopeMetrics(batches); hasMetric(metrics, requestDurationMetric) {
 				time.Sleep(50 * time.Millisecond)
-			drainLoop:
 				for {
 					select {
 					case rm := <-o.metricsCh:
-						metrics = append(metrics, rm)
+						batches = append(batches, rm)
 					default:
-						break drainLoop
+						return combineScopeMetrics(batches)
 					}
 				}
-				return metrics
 			}
 		case <-deadline:
-			return metrics
+			t.Fatalf("%s metric not received within %s; collected metrics:\n%s",
+				requestDurationMetric, metricsTimeout, formatMetrics(combineScopeMetrics(batches)))
+			return nil
 		}
 	}
+}
+
+// RequireTokenUsageMetric requires the gen_ai.client.token.usage data point of
+// tokenType to equal spanTokens, the count the request's span reports. A missing
+// data point is accepted only when spanTokens is zero, because the extproc records
+// only the token types the response reports.
+func RequireTokenUsageMetric(t testing.TB, metrics *metricsv1.ScopeMetrics, tokenType string, spanTokens int64) {
+	t.Helper()
+	got, found := findHistogramSum(metrics, "gen_ai.client.token.usage", "gen_ai.token.type", tokenType)
+	if !found && spanTokens != 0 {
+		t.Fatalf("span reports %d %s tokens, but no gen_ai.client.token.usage data point has gen_ai.token.type=%s; collected metrics:\n%s",
+			spanTokens, tokenType, tokenType, formatMetrics(metrics))
+	}
+	require.Equal(t, spanTokens, got, "gen_ai.client.token.usage{gen_ai.token.type=%s}", tokenType)
+}
+
+// combineScopeMetrics merges the metrics of every batch into one ScopeMetrics.
+func combineScopeMetrics(batches []*metricsv1.ResourceMetrics) *metricsv1.ScopeMetrics {
+	combined := &metricsv1.ScopeMetrics{
+		Scope: &commonv1.InstrumentationScope{Name: "envoyproxy/ai-gateway"},
+	}
+	for _, rm := range batches {
+		for _, sm := range rm.ScopeMetrics {
+			combined.Metrics = append(combined.Metrics, sm.Metrics...)
+		}
+	}
+	return combined
+}
+
+func hasMetric(metrics *metricsv1.ScopeMetrics, metricName string) bool {
+	for _, metric := range metrics.Metrics {
+		if metric.Name == metricName {
+			return true
+		}
+	}
+	return false
+}
+
+// findHistogramSum returns the sum of the first histogram data point of
+// metricName whose attrKey attribute equals attrValue, and whether one exists.
+func findHistogramSum(metrics *metricsv1.ScopeMetrics, metricName, attrKey, attrValue string) (int64, bool) {
+	for _, metric := range metrics.Metrics {
+		if metric.Name != metricName {
+			continue
+		}
+		for _, dp := range metric.GetHistogram().GetDataPoints() {
+			for _, attr := range dp.Attributes {
+				if attr.Key == attrKey && attr.Value.GetStringValue() == attrValue {
+					return int64(dp.GetSum()), true
+				}
+			}
+		}
+	}
+	return 0, false
+}
+
+func formatMetrics(metrics *metricsv1.ScopeMetrics) string {
+	return protojson.MarshalOptions{Multiline: true}.Format(metrics)
 }
 
 // TakeLog returns a single log entry or nil if none were recorded.
