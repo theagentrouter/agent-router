@@ -462,6 +462,15 @@ func TestResponsesEndpointSpec_ParseBody(t *testing.T) {
 		require.ErrorContains(t, err, "malformed request")
 	})
 
+	t.Run("non-object json_schema schema", func(t *testing.T) {
+		for _, schema := range []string{`"object"`, `[1]`, `true`} {
+			body := []byte(`{"model":"gpt-4o","input":"Hello","text":{"format":{"type":"json_schema","name":"answer","schema":` + schema + `}}}`)
+			_, _, _, _, err := spec.ParseBody(body, false)
+			require.ErrorIs(t, err, internalapi.ErrMalformedRequest, schema)
+			require.ErrorContains(t, err, "json_schema schema must be a JSON object", schema)
+		}
+	})
+
 	t.Run("success", func(t *testing.T) {
 		req := openai.ResponseRequest{Model: "gpt-4o", Input: openai.ResponseNewParamsInputUnion{
 			OfString: ptr.To("Hi"),

@@ -324,16 +324,6 @@ func TestResponsesBridge_PreservesSchemaPropertyOrder(t *testing.T) {
 	}
 }
 
-func TestResponsesBridge_RejectsNonObjectSchema(t *testing.T) {
-	for _, schema := range []string{`"object"`, `[1]`, `true`} {
-		var request openai.ResponseRequest
-		require.NoError(t, json.Unmarshal([]byte(`{"model":"model","input":"Hello","text":{"format":{"type":"json_schema","name":"answer","schema":`+schema+`}}}`), &request))
-		_, err := responsesRequestToChatCompletionRequest(&request, "model")
-		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody, schema)
-		require.ErrorContains(t, err, "invalid response format schema", schema)
-	}
-}
-
 func TestResponsesBridge_FunctionStrictDefaults(t *testing.T) {
 	const parameters = `{"type":"object","properties":{"location":{"type":"string"},"units":{"type":["string","null"]}},"required":["location"]}`
 	const normalized = `{"type":"object","properties":{"location":{"type":"string"},"units":{"type":["string","null"]}},"required":["location","units"],"additionalProperties":false}`

@@ -2694,6 +2694,32 @@ func TestResponseFormatTextConfigUnionParamUnmarshal(t *testing.T) {
 			},
 		},
 		{
+			name: "json_schema with null schema",
+			in:   []byte(`{"type": "json_schema", "name": "answer", "schema": null}`),
+			out: &ResponseFormatTextConfigUnionParam{
+				OfJSONSchema: &ResponseFormatTextJSONSchemaConfigParam{
+					Type:   "json_schema",
+					Name:   "answer",
+					Schema: json.RawMessage(`null`),
+				},
+			},
+		},
+		{
+			name:   "json_schema with array schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": [1]}`),
+			expErr: "json_schema schema must be a JSON object",
+		},
+		{
+			name:   "json_schema with string schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": "object"}`),
+			expErr: "json_schema schema must be a JSON object",
+		},
+		{
+			name:   "json_schema with boolean schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": true}`),
+			expErr: "json_schema schema must be a JSON object",
+		},
+		{
 			name:   "type not exist",
 			in:     []byte(`{}`),
 			expErr: "invalid format type in response format text config",

@@ -18,7 +18,6 @@ import (
 	"time"
 
 	openaisdk "github.com/openai/openai-go/v3"
-	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -687,15 +686,12 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 		f := format.OfJSONSchema
 		// Pass the caller's schema bytes through unchanged: decoding into a map and
 		// re-marshaling loses the property order, which the model follows when it
-		// generates the structured output.
-		schema := f.Schema
-		if parsed := gjson.ParseBytes(schema); parsed.Type != gjson.Null && !parsed.IsObject() {
-			return chatReq, fmt.Errorf("%w: invalid response format schema: schema must be a JSON object", internalapi.ErrInvalidRequestBody)
-		}
+		// generates the structured output. ResponseFormatTextConfigUnionParam.UnmarshalJSON
+		// has already rejected a schema that is not a JSON object.
 		chatReq.ResponseFormat = &openai.ChatCompletionResponseFormatUnion{OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
 			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
 			JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
-				Name: f.Name, Description: f.Description, Schema: schema, Strict: ptr.Deref(f.Strict, false),
+				Name: f.Name, Description: f.Description, Schema: f.Schema, Strict: ptr.Deref(f.Strict, false),
 			},
 		}}
 	case format.OfJSONObject != nil:

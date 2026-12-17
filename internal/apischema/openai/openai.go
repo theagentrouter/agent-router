@@ -2787,6 +2787,11 @@ func (r *ResponseFormatTextConfigUnionParam) UnmarshalJSON(data []byte) error {
 		if err := json.Unmarshal(data, &jsonSchemaParam); err != nil {
 			return err
 		}
+		// Schema is kept as raw bytes, so the object check that decoding into a map
+		// used to give happens here, on the parse path every backend shares.
+		if schema := gjson.ParseBytes(jsonSchemaParam.Schema); schema.Exists() && schema.Type != gjson.Null && !schema.IsObject() {
+			return errors.New("json_schema schema must be a JSON object")
+		}
 		r.OfJSONSchema = &jsonSchemaParam
 	case "json_object":
 		var jsonObjectParam ResponseFormatJSONObjectParam
