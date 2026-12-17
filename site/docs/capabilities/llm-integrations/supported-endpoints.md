@@ -83,6 +83,7 @@ curl -H "Content-Type: application/json" \
 - GCP Anthropic
 - AWS Anthropic
 - AWS Bedrock
+- GCP Vertex AI (Gemini models, via API translation)
 
 **Example:**
 
