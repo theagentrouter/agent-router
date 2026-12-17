@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 func TestRedactString(t *testing.T) {
@@ -89,4 +91,21 @@ func TestRedactJSONTree_ToolUseInput(t *testing.T) {
 		"nested": map[string]any{"type": RedactString("secret-nested-type")},
 	}, out["input"], "a type key inside tool arguments is an argument, not a discriminator")
 	require.Equal(t, "secret-type-argument", in["input"].(map[string]any)["type"], "input not mutated")
+}
+
+func TestRedactRawJSON(t *testing.T) {
+	require.Empty(t, RedactRawJSON(nil))
+	raw := json.RawMessage(`{"secret-key":12345}`)
+	require.JSONEq(t, `"`+RedactString(string(raw))+`"`, string(RedactRawJSON(raw)))
+}
+
+func TestRedactUnknownVariant(t *testing.T) {
+	t.Run("keeps the type and collapses the rest", func(t *testing.T) {
+		raw := json.RawMessage(`{"type":"vendor_tool","input":{"type":"secret-kind","account":12345}}`)
+		require.JSONEq(t, `{"type":"vendor_tool","redacted":"`+RedactString(string(raw))+`"}`, string(RedactUnknownVariant(raw)))
+	})
+	t.Run("without a string type", func(t *testing.T) {
+		raw := json.RawMessage(`{"type":42,"secret":"unknown-tool-secret-marker"}`)
+		require.Equal(t, RedactRawJSON(raw), RedactUnknownVariant(raw))
+	})
 }

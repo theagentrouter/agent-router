@@ -404,12 +404,17 @@ func redactAnthropicContent(content *anthropic.MessagesContentBlock) anthropic.M
 		redactedContent.WebSearchToolResult = &resultCopy
 	}
 
+	// A block type the anthropic package does not model: the gateway does not know which of its fields are model output, so everything but its type is collapsed.
+	if len(content.Unknown) > 0 {
+		redactedContent.Unknown = redaction.RedactUnknownVariant(content.Unknown)
+	}
+
 	// Note: tool_use_id and function names are metadata, not sensitive content
 
 	return redactedContent
 }
 
-// redactTextCitations redacts the cited text, titles, URLs and sources of text block citations. Cited text quotes the caller's documents or searched pages verbatim, and titles and URLs identify them. Locations, indices and the opaque encrypted index are kept.
+// redactTextCitations redacts the cited text, titles, URLs and sources of text block citations. Cited text quotes the caller's documents or searched pages verbatim, and titles and URLs identify them. Locations, indices and the opaque encrypted index are kept. A citation type the anthropic package does not model is collapsed except for its type.
 func redactTextCitations(citations []anthropic.TextCitation) []anthropic.TextCitation {
 	if citations == nil {
 		return nil
@@ -444,6 +449,9 @@ func redactTextCitations(citations []anthropic.TextCitation) []anthropic.TextCit
 			loc.Title = redaction.RedactString(loc.Title)
 			loc.Source = redaction.RedactString(loc.Source)
 			c.SearchResultLocation = &loc
+		case len(c.Unknown) > 0:
+			// A citation type the anthropic package does not model: everything but its type is collapsed.
+			c.Unknown = redaction.RedactUnknownVariant(c.Unknown)
 		}
 		redactedCitations[i] = c
 	}
