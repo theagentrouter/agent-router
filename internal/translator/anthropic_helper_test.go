@@ -281,6 +281,17 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 			},
 		},
 		{
+			name: "disable parallel tool calls without tool choice",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools:             openaiTestTool,
+				ParallelToolCalls: ptr.To(false),
+			},
+			expectedTools: anthropicTestTool,
+			expectedToolChoice: anthropic.ToolChoiceUnionParam{
+				OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: anthropic.Bool(true)},
+			},
+		},
+		{
 			name: "explicitly enable parallel tool calls",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools:             openaiTestTool,

@@ -46,7 +46,10 @@ type FieldCoverage struct {
 	MatchValuePrefixes []string
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
-	ModelGate  *ModelGate
+	// MatchUntyped also matches elements that omit type for the row's type segment, for union
+	// arms that decoding selects by default.
+	MatchUntyped bool
+	ModelGate    *ModelGate
 	// TranslatorRefuses marks a row whose requests the translator already fails with a user-facing error.
 	TranslatorRefuses bool
 }
@@ -131,6 +134,13 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(Content, "does not carry tool input examples", "tools[].custom.input_examples[]")
 	add(Hint, "has no deferred tool loading", "tools[].custom.defer_loading")
 	add(Hint, "has no eager tool input streaming", "tools[].custom.eager_input_streaming")
+	// A Messages tool without type decodes as a custom tool.
+	for path, row := range rows {
+		if strings.HasPrefix(path, "tools[].custom.") {
+			row.MatchUntyped = true
+			rows[path] = row
+		}
+	}
 	for prefix, blocks := range map[string]map[string][]string{
 		"messages[].content[].": {
 			"document":                               {"source", "title", "context", "citations"},
@@ -204,6 +214,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tool_choice.none":                                              {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use"},
 	},
 	{endpoint: "messages", schema: filterapi.APISchemaOpenAI}: {
+		"tools[].function":                                              {Decision: Unsupported, Class: Content, Reason: "Messages decoding drops tools of unknown type"},
 		"output_config.format":                                          {Decision: Mapped},
 		"output_config.effort":                                          {Decision: Mapped},
 		"thinking.adaptive.display":                                     {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat does not preserve the thinking display setting"},
@@ -225,6 +236,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAzureOpenAI}: {},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSAnthropic}: {
 		"stop":                             {Decision: Mapped},
+		"parallel_tool_calls":              {Decision: Mapped},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
 		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
@@ -245,6 +257,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: {
 		"stop":                             {Decision: Mapped},
+		"parallel_tool_calls":              {Decision: Mapped},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
 		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
@@ -266,9 +279,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}: {
 		"service_tier":                     {Decision: Mapped},
 		"tools[].custom.custom":            {Decision: Unsupported, Class: Content, Reason: "Converse does not support custom tools"},
-		"messages[].content[].file":        {Decision: Mapped},
-		"messages[].content[].input_audio": {Decision: Mapped},
+		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
+		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
+		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use", MatchValuePrefixes: []string{"none"}},
 		"response_format.json_schema":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply structured output"},
 		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply JSON output"},
 		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Converse ignores unconstrained text format"},
@@ -333,9 +347,9 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		if len(row.MatchRoles) > 0 {
 			scope = messagesWithRoles(request, row.MatchRoles)
 		}
-		matched := len(row.MatchValuePrefixes) == 0 && pathMatches(scope, strings.Split(path, "."), "")
+		matched := len(row.MatchValuePrefixes) == 0 && pathMatches(scope, strings.Split(path, "."), "", row.MatchUntyped)
 		for _, prefix := range row.MatchValuePrefixes {
-			matched = matched || pathMatches(scope, strings.Split(path, "."), prefix)
+			matched = matched || pathMatches(scope, strings.Split(path, "."), prefix, row.MatchUntyped)
 		}
 		if !matched {
 			continue
@@ -386,7 +400,7 @@ func messagesWithRoles(request any, roles []string) any {
 	return map[string]any{"messages": kept}
 }
 
-func pathMatches(value any, parts []string, matchPrefix string) bool {
+func pathMatches(value any, parts []string, matchPrefix string, matchUntyped bool) bool {
 	if len(parts) == 0 {
 		return value != nil
 	}
@@ -400,8 +414,11 @@ func pathMatches(value any, parts []string, matchPrefix string) bool {
 
 	child, hasChild := object[key]
 	if !hasChild {
+		if _, typed := object["type"]; !array && matchUntyped && !typed {
+			return pathMatches(object, parts[1:], matchPrefix, false)
+		}
 		return !array && (object["type"] == key || object["role"] == key) &&
-			pathMatches(object, parts[1:], matchPrefix)
+			pathMatches(object, parts[1:], matchPrefix, matchUntyped)
 	}
 	if array {
 		values, ok := child.([]any)
@@ -409,7 +426,7 @@ func pathMatches(value any, parts []string, matchPrefix string) bool {
 			return false
 		}
 		for _, item := range values {
-			if pathMatches(item, parts[1:], matchPrefix) {
+			if pathMatches(item, parts[1:], matchPrefix, matchUntyped) {
 				return true
 			}
 		}
@@ -427,10 +444,10 @@ func pathMatches(value any, parts []string, matchPrefix string) bool {
 			matched = strings.HasPrefix(text, matchPrefix)
 		}
 	} else {
-		matched = pathMatches(child, parts[1:], matchPrefix)
+		matched = pathMatches(child, parts[1:], matchPrefix, matchUntyped)
 	}
 	if object["type"] == key || object["role"] == key {
-		return pathMatches(object, parts[1:], matchPrefix) || matched
+		return pathMatches(object, parts[1:], matchPrefix, matchUntyped) || matched
 	}
 	return matched
 }

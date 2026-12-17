@@ -77,6 +77,13 @@ var inventoryArms = map[string]map[string]string{
 		"output_config.format.type=json_schema": `{"format":{"type":"json_schema","schema":{"type":"object"}}}`,
 		"metadata.user_id":                      `{"user_id":"u"}`, "cache_control": `{"type":"ephemeral"}`,
 		"messages[].content[].cache_control": `[{"role":"user","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]`,
+
+		// The SDK sampler builds these arms without their own fields, so no coverage row would match the dropped arm.
+		"messages[].content[].type=text_editor_code_execution_tool_result":    `[{"role":"user","content":[{"type":"text_editor_code_execution_tool_result","tool_use_id":"i","content":{"type":"text_editor_code_execution_view_result","content":"x","file_type":"text"}}]}]`,
+		"messages[].content[].type=tool_result.content[].type=browser_state":  `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":[{"type":"browser_state","tabs":[{"url":"https://example.invalid"}],"state_changes":[{"type":"x"}]}]}]}]`,
+		"messages[].content[].type=tool_result.content[].type=tool_reference": `[{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":[{"type":"tool_reference","tool_name":"f"}]}]}]`,
+		"tools[].type=browser_toolset_20260801":                               `[{"type":"browser_toolset_20260801","name":"browser"}]`,
+		"tools[].type=computer_toolset_20260801":                              `[{"type":"computer_toolset_20260801","name":"computer"}]`,
 	},
 	"openai_chat": {
 		"messages[].role=user": `[{"role":"user","content":"x"}]`, "messages[].role=assistant": `[{"role":"assistant","content":"x"}]`,
@@ -95,7 +102,7 @@ var inventoryArms = map[string]map[string]string{
 		"stream_options":              `{"include_usage":true}`, "modalities": `["text","audio"]`,
 		"audio": `{"voice":"alloy","format":"wav"}`, "prediction": `{"type":"content","content":"x"}`,
 		"user": `"u"`, "metadata": `{"k":"v"}`, "store": `true`, "service_tier": `"default"`,
-		"parallel_tool_calls": `true`, "logit_bias": `{"1":1}`, "logprobs": `true`, "top_logprobs": `1`,
+		"parallel_tool_calls": `false`, "logit_bias": `{"1":1}`, "logprobs": `true`, "top_logprobs": `1`,
 		"n": `1`, "seed": `1`, "stop": `["x"]`, "reasoning_effort": `"low"`, "web_search_options": `{"search_context_size":"low"}`,
 	},
 }
@@ -354,7 +361,7 @@ func buildArmFixture(schema, leaf, arm string) (string, error) {
 	}
 	field := strings.TrimSuffix(strings.Split(strings.Split(leaf, "=")[0], ".")[0], "[]")
 	root[field] = value
-	if strings.HasPrefix(leaf, "tool_choice") {
+	if strings.HasPrefix(leaf, "tool_choice") || leaf == "parallel_tool_calls" {
 		if schema == "anthropic_messages" {
 			root["tools"] = []any{map[string]any{"name": "f", "input_schema": map[string]any{"type": "object"}}}
 		} else {
@@ -900,7 +907,8 @@ func TestTranslatorFieldCoverageGuard(t *testing.T) {
 						newIgnored = newCoveragePaths(after.Ignored, before.Ignored)
 						declared = hasCoveragePathOrAncestor(after.Rejected, fixture.leaf) ||
 							hasCoveragePathOrAncestor(after.Ignored, fixture.leaf) ||
-							hasCoveragePathOrAncestor(after.Ignored, stripTypeSelectors(fixture.leaf))
+							hasCoveragePathOrAncestor(after.Ignored, stripTypeSelectors(fixture.leaf)) ||
+							hasCoveragePathOrDescendant(newRejected, fixture.leaf)
 					}
 					if observation := translatorObservation(outcome); observation != "" {
 						for _, path := range uniqueSorted(append(coveragePathAndAncestors(after.Rejected, fixture.leaf), newRejected...)) {
@@ -1152,7 +1160,82 @@ func sweepTranslator(raw string, fixtureBaseline []byte, leaf, model, input, sch
 		}
 		return "unchanged"
 	}
+	// A dropped arm still differs from its sibling arm, so also compare with the request that omits it.
+	if dropped := withoutArm(original, leaf); dropped != nil {
+		dropPath, dropOut, dropErr := translateBaseline(dropped, translate, decode)
+		if len(dropOut) == 0 {
+			dropOut = dropped
+		}
+		if dropErr == nil && bytes.Equal(path, dropPath) && bytes.Equal(normalizeJSON(out), normalizeJSON(dropOut)) {
+			return "unchanged"
+		}
+	}
 	return "changed"
+}
+
+// withoutArm removes the union arm a selector leaf names: matching array elements, or the field
+// holding that arm.
+func withoutArm(raw []byte, leaf string) []byte {
+	parts := strings.Split(leaf, ".")
+	key, selector, ok := strings.Cut(parts[len(parts)-1], "=")
+	if !ok {
+		return nil
+	}
+	var root any
+	if err := json.Unmarshal(raw, &root); err != nil {
+		return nil
+	}
+	dropArm(root, parts[:len(parts)-1], key, selector)
+	dropped, err := json.Marshal(root)
+	if err != nil || bytes.Equal(normalizeJSON(raw), normalizeJSON(dropped)) {
+		return nil
+	}
+	return dropped
+}
+
+func dropArm(value any, parts []string, key, selector string) {
+	if items, ok := value.([]any); ok {
+		for _, item := range items {
+			dropArm(item, parts, key, selector)
+		}
+		return
+	}
+	object, ok := value.(map[string]any)
+	if !ok {
+		return
+	}
+	if len(parts) == 0 {
+		if child := object[key]; child == selector || armDiscriminator(child) == selector {
+			delete(object, key)
+		}
+		return
+	}
+	if parentKey, parentSelector, hasSelector := strings.Cut(parts[0], "="); hasSelector {
+		if object[parentKey] == parentSelector {
+			dropArm(object, parts[1:], key, selector)
+		}
+		return
+	}
+	name, isArray := strings.CutSuffix(parts[0], "[]")
+	items, ok := object[name].([]any)
+	if len(parts) > 1 || !isArray || !ok {
+		dropArm(object[name], parts[1:], key, selector)
+		return
+	}
+	kept := make([]any, 0, len(items))
+	for _, item := range items {
+		if element, isObject := item.(map[string]any); !isObject || element[key] != selector {
+			kept = append(kept, item)
+		}
+	}
+	object[name] = kept
+}
+
+func armDiscriminator(value any) any {
+	if object, ok := value.(map[string]any); ok {
+		return object["type"]
+	}
+	return nil
 }
 
 func fixtureBaseline(raw, leaf, input string) ([]byte, string) {
@@ -1741,6 +1824,17 @@ func silentDropGroup(leaf string) string {
 
 func hasCoveragePathOrAncestor(paths []string, leaf string) bool {
 	return len(coveragePathAndAncestors(paths, leaf)) > 0
+}
+
+// hasCoveragePathOrDescendant reports a union arm whose block is rejected through its own field rows.
+func hasCoveragePathOrDescendant(paths []string, leaf string) bool {
+	path := runtimeCoveragePath(leaf)
+	for _, candidate := range paths {
+		if candidate == path || strings.HasPrefix(candidate, path+".") {
+			return true
+		}
+	}
+	return false
 }
 
 func coveragePathAndAncestors(paths []string, leaf string) []string {

@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 )
 
 func TestModelGatedStructuredOutputCoverage(t *testing.T) {
@@ -89,4 +91,59 @@ func TestAssessFieldCoverageStrictOnlyGatesFieldsTheTranslatorAccepts(t *testing
 	require.NoError(t, err)
 	require.Equal(t, []string{"messages[].content[].document", "tool_choice.none"}, result.Rejected)
 	require.Equal(t, []string{"thinking.type"}, result.Ignored)
+}
+
+func TestAssessFieldCoverageFixedRows(t *testing.T) {
+	tests := []struct {
+		name         string
+		endpoint     string
+		schema       filterapi.APISchemaName
+		body         string
+		wantRejected []string
+		wantIgnored  []string
+	}{
+		{
+			name:        "untyped Messages tool is a custom tool",
+			endpoint:    "messages",
+			schema:      filterapi.APISchemaAWSBedrock,
+			body:        `{"tools":[{"name":"f","input_schema":{"type":"object"},"defer_loading":true}]}`,
+			wantIgnored: []string{"tools[].custom.defer_loading"},
+		},
+		{
+			name:     "Anthropic chat backend maps parallel_tool_calls",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaAWSAnthropic,
+			body:     `{"parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"f"}}]}`,
+		},
+		{
+			name:         "Converse drops chat file and audio content",
+			endpoint:     "chat.completions",
+			schema:       filterapi.APISchemaAWSBedrock,
+			body:         `{"messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"x"}},{"type":"input_audio","input_audio":{"data":"x","format":"wav"}}]}]}`,
+			wantRejected: []string{"messages[].content[].file", "messages[].content[].input_audio"},
+		},
+		{
+			name:         "Converse cannot honor tool_choice none",
+			endpoint:     "chat.completions",
+			schema:       filterapi.APISchemaAWSBedrock,
+			body:         `{"tool_choice":"none","tools":[{"type":"function","function":{"name":"f"}}]}`,
+			wantRejected: []string{"tool_choice"},
+		},
+		{
+			name:     "Converse honors tool_choice auto",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaAWSBedrock,
+			body:     `{"tool_choice":"auto","tools":[{"type":"function","function":{"name":"f"}}]}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			rows, found := FieldCoverageFor(tt.endpoint, filterapi.VersionedAPISchema{Name: tt.schema})
+			require.True(t, found)
+			result, err := AssessFieldCoverage([]byte(tt.body), rows, "custom-model", true)
+			require.NoError(t, err)
+			require.Equal(t, tt.wantRejected, result.Rejected)
+			require.Equal(t, tt.wantIgnored, result.Ignored)
+		})
+	}
 }

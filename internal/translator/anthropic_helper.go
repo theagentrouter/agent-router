@@ -246,6 +246,10 @@ func translateOpenAItoAnthropicTools(openAITools []openai.Tool, openAIToolChoice
 		if err != nil {
 			return
 		}
+		// Anthropic takes disable_parallel_tool_use only on a tool choice, and auto is its default.
+		if openAIToolChoice == nil && parallelToolCalls != nil && !*parallelToolCalls {
+			toolChoice = anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: disableParallelToolUse}}
+		}
 
 	}
 	return
