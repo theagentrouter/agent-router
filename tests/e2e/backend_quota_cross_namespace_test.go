@@ -64,7 +64,8 @@ func Test_Examples_BackendQuotaCrossNamespace(t *testing.T) {
 	e2elib.RequireWaitForGatewayPodReady(t, gatewaySelector)
 	e2elib.RequireWaitForPodReady(t, backendNamespace, "app=cross-ns-quota-testupstream")
 
-	doRequest := func(totalTokens int) (int, string) {
+	// tryRequest returns transport errors instead of failing the test, so a poll can retry them.
+	tryRequest := func(totalTokens int) (int, string, error) {
 		t.Helper()
 		fwd := e2elib.RequireNewHTTPPortForwarder(t, e2elib.EnvoyGatewayNamespace, gatewaySelector, e2elib.EnvoyGatewayDefaultServicePort)
 		defer fwd.Kill()
@@ -82,12 +83,23 @@ func Test_Examples_BackendQuotaCrossNamespace(t *testing.T) {
 		req.Header.Set("Host", "openai.com")
 
 		resp, err := http.DefaultClient.Do(req)
-		require.NoError(t, err)
+		if err != nil {
+			return 0, "", err
+		}
 		defer func() { _ = resp.Body.Close() }()
 
 		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			return 0, "", err
+		}
+		return resp.StatusCode, string(body), nil
+	}
+
+	doRequest := func(totalTokens int) (int, string) {
+		t.Helper()
+		status, body, err := tryRequest(totalTokens)
 		require.NoError(t, err)
-		return resp.StatusCode, string(body)
+		return status, body
 	}
 
 	waitForQuotaPolicy := func(expectedType, expectedReason string) {
@@ -112,10 +124,25 @@ func Test_Examples_BackendQuotaCrossNamespace(t *testing.T) {
 			"expected quota-policy-hash present=%t", expectedPresent)
 	}
 
+	// assertQuotaNotEnforced first polls until Envoy answers without a transport error or a 5xx, because a request can reach Envoy before Envoy has the route's upstream endpoints (on the first request of the test, or after a config change) and get 503 "remote connection failure". A 429 or any other status ends the poll and fails the 200 check below with the response body.
 	assertQuotaNotEnforced := func() {
 		t.Helper()
-		flushQuotaKeys(t)
-		status, body := doRequest(20)
+		var status int
+		var body string
+		require.Eventually(t, func() bool {
+			flushQuotaKeys(t)
+			var err error
+			status, body, err = tryRequest(20)
+			if err != nil {
+				t.Logf("waiting for the route to serve: %v", err)
+				return false
+			}
+			if status >= http.StatusInternalServerError {
+				t.Logf("waiting for the route to serve: status=%d body=%s", status, body)
+				return false
+			}
+			return true
+		}, 90*time.Second, 2*time.Second, "route did not answer without a 5xx")
 		require.Equal(t, http.StatusOK, status, "body: %s", body)
 		status, body = doRequest(20)
 		require.Equal(t, http.StatusOK, status, "body: %s", body)
