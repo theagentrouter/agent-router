@@ -25,6 +25,7 @@ export const providers: Provider[] = [
   { name: 'Google Gemini', logoUrl: '/img/providers/google-gemini.svg', status: 'supported' },
   { name: 'Grok', logoUrl: '/img/providers/grok.svg', status: 'supported' },
   { name: 'Groq', logoUrl: '/img/providers/groq.svg', status: 'supported' },
+  { name: 'Helmcode', logoUrl: '/img/providers/helmcode.svg', status: 'supported' },
   { name: 'Hunyuan', logoUrl: '/img/providers/hunyuan.svg', status: 'supported' },
   { name: 'Lanseq', logoUrl: '/img/providers/lanseq.svg', status: 'supported' },
   { name: 'Mistral', logoUrl: '/img/providers/mistral.svg', status: 'supported' },
