@@ -88,7 +88,7 @@ func TestOtelOpenAICompletions_metrics(t *testing.T) {
 			responseModel := getSpanAttributeString(span.Attributes, "llm.model_name")
 
 			verifyTokenUsageMetricsWithOriginal(t, "completion", metrics, span, originalModel, requestModel, responseModel, tc.isError)
-			verifyRequestDurationMetricsWithOriginal(t, "completion", metrics, span, originalModel, requestModel, responseModel, tc.isError)
+			verifyRequestDurationMetricsWithOriginal(t, "completion", metrics, span, originalModel, requestModel, responseModel, tc.isError, resp.StatusCode)
 			if tc.isStreaming && !tc.isError {
 				verifyCompletionTimeToFirstTokenMetrics(t, metrics, originalModel, requestModel, responseModel)
 				verifyCompletionTimePerOutputTokenMetrics(t, metrics, span, originalModel, requestModel, responseModel)
@@ -133,7 +133,7 @@ func TestOtelOpenAICompletions_metrics_modelNameOverride(t *testing.T) {
 	responseModel := getSpanAttributeString(span.Attributes, "llm.model_name")
 
 	verifyTokenUsageMetricsWithProvider(t, "completion", "openai", "openai-completions-override", metrics, span, originalModel, requestModel, responseModel, false)
-	verifyRequestDurationMetricsWithProvider(t, "completion", "openai", "openai-completions-override", metrics, span, originalModel, requestModel, responseModel, false)
+	verifyRequestDurationMetricsWithProvider(t, "completion", "openai", "openai-completions-override", metrics, span, originalModel, requestModel, responseModel, false, resp.StatusCode)
 }
 
 // verifyCompletionTimeToFirstTokenMetrics verifies the gen_ai.server.time_to_first_token metric for completions.

@@ -110,7 +110,10 @@ type Metrics interface {
 	// after parsing the request body to determine the model and invoke the routing logic.
 	SetBackend(backend *filterapi.Backend)
 	// RecordRequestCompletion records the completion of the request, including success status.
-	RecordRequestCompletion(ctx context.Context, success bool, requestHeaders map[string]string)
+	//
+	// statusCode is the HTTP status of the response, or 0 if the request failed before one was known.
+	// It sets the error.type attribute of failed requests and is ignored for successful ones.
+	RecordRequestCompletion(ctx context.Context, success bool, statusCode int, requestHeaders map[string]string)
 	// RecordTokenUsage records token usage metrics.
 	//
 	// Depending on the endpoint, some token types are not available and should be passed as OptUint32None.

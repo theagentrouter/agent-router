@@ -21,9 +21,10 @@ for the full metric reference). It includes:
   cumulative totals, this shows the trend
 - Token consumption rate (tokens/sec by type) over time — a proxy for cost
   burn rate, since spend scales with tokens/sec
-- Error rate — share of requests where `gen_ai.error.type` was set. Note the
-  gateway currently only records a generic error marker for GenAI requests
-  (no granular reason code), unlike its richer MCP error taxonomy
+- Error rate — share of requests where `error.type` was set. It holds the HTTP
+  status of the error response (for example `429`, or `500` for 500, 502 and
+  503), or `_OTHER` for failures without an error status, so the rate can be
+  broken down by `error_type`
 - Success rate by model — useful for spotting one model degrading while
   others stay healthy. Grouped by `gen_ai_original_model` only, so if the
   same model name is served through more than one `AIServiceBackend`, this

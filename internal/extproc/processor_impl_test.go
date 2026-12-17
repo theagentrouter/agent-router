@@ -592,7 +592,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T
 		require.Len(t, commonRes.HeaderMutation.SetHeaders, 1)
 		require.Equal(t, "foo", commonRes.HeaderMutation.SetHeaders[0].Header.Key)
 		require.Equal(t, []byte("bar"), commonRes.HeaderMutation.SetHeaders[0].Header.RawValue)
-		mm.RequireRequestFailure(t)
+		mm.RequireRequestFailureStatus(t, 500)
 	})
 
 	// Verify the stale content-encoding header is removed when a compressed error body is replaced
@@ -759,7 +759,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
-	mm.RequireRequestFailure(t)
+	mm.RequireRequestFailureStatus(t, 422)
 	require.Zero(t, mm.inputTokenCount)
 	require.Equal(t, 1, span.endedOnErrorCount)
 	require.Equal(t, 422, span.errorStatusCode)
@@ -876,7 +876,8 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				// Internal errors should use the normal error path (nil response)
 				require.Nil(t, resp, "Response should be nil for internal errors")
 
-				mm.RequireRequestFailure(t)
+				// No upstream response exists, so no status is recorded.
+				mm.RequireRequestFailureStatus(t, 0)
 				require.Zero(t, mm.inputTokenCount)
 				// Verify models were set even though processing failed
 				require.Equal(t, "some-model", mm.originalModel)

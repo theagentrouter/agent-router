@@ -62,7 +62,6 @@ const (
 	genaiTokenTypeCachedInput        = "cached_input"
 	genaiTokenTypeCacheCreationInput = "cache_creation_input"
 	genaiTokenTypeReasoning          = "reasoning"
-	genaiErrorTypeFallback           = "_OTHER"
 )
 
 // GenAIOperation represents the type of generative AI operation i.e. the endpoint being called.
