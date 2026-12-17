@@ -94,23 +94,29 @@ Leaving this field unset, or setting it to `Responses`, keeps the native Respons
 
 Leave `responsesTranslation` unset for `AWSAnthropic`, `GCPVertexAI`, and `GCPAnthropic`. These schemas always use the bridge and reject explicit values, including `Responses`, because they have no native Responses API.
 
-The bridge supports only the features available through the selected Chat Completions backend. Hosted tools, `previous_response_id`, `conversation`, background execution, reusable `prompt` references, `store: true`, file inputs, and file-ID images are rejected. Send prior messages and tool results explicitly in `input` for multi-turn conversations. Image URL inputs are supported only in user messages.
+The bridge supports only the features available through the selected Chat Completions backend. Hosted tools, tool search, `previous_response_id`, `conversation`, background execution, reusable `prompt` references, `store: true`, file inputs, and file-ID images are rejected. Send prior messages and tool results explicitly in `input` for multi-turn conversations. Image URL inputs are supported only in user messages.
+
+The bridge translates namespaced functions and custom text tools to Chat Completions function tools and restores their original call types on the way back. Custom tool input is sent as a string argument. Grammar definitions are passed as instructions to the model, without constrained decoding.
 
 Readable reasoning history is preserved as assistant text. Other unsupported input item kinds are skipped, which can remove conversation context. Encrypted reasoning, compaction, and item references are rejected rather than silently dropped.
 
-Reasoning text is returned separately from the visible answer, as reasoning output items and streaming events. Model refusals are preserved as refusal content parts. `include` and `top_logprobs` requests are not supported by the bridge and are rejected.
+Reasoning text is returned separately from the visible answer, as reasoning output items and streaming events. Model refusals are preserved as refusal content parts. The bridge accepts `include: ["reasoning.encrypted_content"]` and `reasoning.summary: auto` without generating encrypted content or a separate summary. Other `include` values, explicit summary formats, and `top_logprobs` are rejected.
 
-Automatic truncation, `context_management`, reasoning-summary controls (`reasoning.summary` and `reasoning.generate_summary`), and `stream_options.include_obfuscation: true` are also rejected. Bridged streams do not include obfuscation padding. Provider in-stream errors are translated before the response stream is closed.
+Automatic truncation, `context_management`, `reasoning.generate_summary`, and `stream_options.include_obfuscation: true` are also rejected. Bridged streams do not include obfuscation padding. Provider in-stream errors are translated before the response stream is closed.
 
 Presence and frequency penalties, `text.verbosity`, and `service_tier` are forwarded to the Chat Completions backend. Support for these controls depends on the selected provider and model. Returned Responses objects include the requested penalties and the service tier reported by the backend, which can differ from the requested tier.
 
-The bridge forwards `user` and includes it with the requested tool configuration in returned Responses objects. `safety_identifier`, `prompt_cache_key`, and `prompt_cache_retention` are not supported and are rejected.
+The bridge forwards `user` and includes it with the requested tool configuration in returned Responses objects. It ignores `prompt_cache_key` and rejects `safety_identifier` and `prompt_cache_retention`.
 
 For Gemini Flash models that support thinking levels, `reasoning.effort: minimal` selects minimal thinking.
 
 For `AWSAnthropic` and `GCPAnthropic`, `text.format.type: json_object` is rejected. JSON schema output is accepted only for models supported by the selected backend, using the configured model override when present. See [Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
 
 `AWSAnthropic`, `GCPAnthropic`, and `GCPVertexAI` already use the bridge for Responses requests and do not need this setting.
+
+##### Use the bridge with Codex
+
+Point a [custom Codex provider](https://developers.openai.com/codex/config-reference/) with `wire_api = "responses"` at Agent Router. Set `web_search = "disabled"`, and use eager tools (tools listed directly in the request). If Codex declares `tool_search` for multi-agent or MCP tools, disable those deferred tool sources for this provider. Codex can compact locally by sending a regular Responses request for a summary. The bridge does not handle `/v1/responses/compact` or replay opaque compaction items.
 
 ### BackendSecurityPolicy
 
