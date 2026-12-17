@@ -9,9 +9,11 @@
 package mcpproxy
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -150,10 +152,8 @@ type requestDetails struct {
 	headerVersion string
 	// headerMethod is the mirrored Mcp-Method, empty if absent.
 	headerMethod string
-	// headerName is the mirrored Mcp-Name, empty if absent.
-	headerName string
-	// sessionID is the legacy Mcp-Session-Id, empty if absent.
-	sessionID string
+	// headerNames contains all Mcp-Name values so duplicate mirrors can be rejected.
+	headerNames []string
 	// method is the JSON-RPC method from the body, empty for responses.
 	method string
 	// params is the raw params object from the body.
@@ -191,8 +191,7 @@ func getRequestDetails(r *http.Request, msg jsonrpc.Message) requestDetails {
 	reqDetails := requestDetails{
 		headerVersion: r.Header.Get(mcpProtocolVersionHeader),
 		headerMethod:  r.Header.Get(mcpMethodHeader),
-		headerName:    r.Header.Get(mcpNameHeader),
-		sessionID:     r.Header.Get(sessionIDHeader),
+		headerNames:   r.Header.Values(mcpNameHeader),
 	}
 	if req, ok := msg.(*jsonrpc.Request); ok && req != nil {
 		reqDetails.method = req.Method
@@ -322,17 +321,17 @@ func validateModernRequest(requestDetails *requestDetails) eraDetection {
 	// Mcp-Method above.
 	if _, needsName := methodsRequiringMcpName[requestDetails.method]; needsName {
 		bodyName := extractNameForMethod(requestDetails.method, requestDetails.params)
-		if requestDetails.headerName == "" {
+		if len(requestDetails.headerNames) == 0 {
 			return eraDetection{err: &protocolError{
 				Code:       errCodeHeaderMismatch,
 				Message:    fmt.Sprintf("Header mismatch: %s is required for %s", mcpNameHeader, requestDetails.method),
 				HTTPStatus: http.StatusBadRequest,
 			}}
 		}
-		if requestDetails.headerName != bodyName {
+		if len(requestDetails.headerNames) != 1 || bodyName == "" || !matchesMCPName(requestDetails.headerNames[0], bodyName) {
 			return eraDetection{err: &protocolError{
 				Code:       errCodeHeaderMismatch,
-				Message:    fmt.Sprintf("Header mismatch: %s header value %q does not match body value %q", mcpNameHeader, requestDetails.headerName, bodyName),
+				Message:    fmt.Sprintf("Header mismatch: %s header value %q does not match body value %q", mcpNameHeader, requestDetails.headerNames, bodyName),
 				HTTPStatus: http.StatusBadRequest,
 			}}
 		}
@@ -351,17 +350,6 @@ func validateModernRequest(requestDetails *requestDetails) eraDetection {
 		return eraDetection{err: &protocolError{
 			Code:       errCodeInvalidRequest,
 			Message:    "Invalid Request: subscriptions/listen requires a request id",
-			HTTPStatus: http.StatusBadRequest,
-		}}
-	}
-
-	if requestDetails.sessionID != "" {
-		// Sessions were removed alongside the initialization handshake. A
-		// session ID here means the client is straddling two eras, and honoring
-		// it would reintroduce the sticky-routing requirement the spec removed.
-		return eraDetection{err: &protocolError{
-			Code:       errCodeHeaderMismatch,
-			Message:    fmt.Sprintf("%s is not valid in protocol version %s", sessionIDHeader, requestDetails.headerVersion),
 			HTTPStatus: http.StatusBadRequest,
 		}}
 	}
@@ -468,4 +456,26 @@ func validateHeaderVersion(reqDetails *requestDetails) eraDetection {
 		}}
 	}
 	return eraDetection{}
+}
+
+// Mcp-Name uses the Streamable HTTP Base64 sentinel for values that cannot
+// be represented literally in a header, including strings that resemble the sentinel.
+const mcpBase64Prefix = "=?base64?"
+
+func encodeMCPName(name string) string {
+	if strings.TrimSpace(name) != name || strings.ContainsFunc(name, func(r rune) bool { return r < 0x20 || r > 0x7e }) ||
+		(strings.HasPrefix(name, mcpBase64Prefix) && strings.HasSuffix(name, "?=")) {
+		return mcpBase64Prefix + base64.StdEncoding.EncodeToString([]byte(name)) + "?="
+	}
+	return name
+}
+
+func matchesMCPName(header, name string) bool {
+	if value, ok := strings.CutPrefix(header, mcpBase64Prefix); ok {
+		if value, ok = strings.CutSuffix(value, "?="); ok {
+			decoded, err := base64.StdEncoding.DecodeString(value)
+			return err == nil && string(decoded) == name
+		}
+	}
+	return header == name && encodeMCPName(name) == name
 }
