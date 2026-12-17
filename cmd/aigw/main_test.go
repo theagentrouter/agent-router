@@ -561,3 +561,28 @@ func TestCmdRun_ValidateListenAddress(t *testing.T) {
 		})
 	}
 }
+
+func TestCmdRun_ValidateExtProcLogLevel(t *testing.T) {
+	t.Setenv("OPENAI_API_KEY", "sk-test")
+	for _, tt := range []struct {
+		level         string
+		expectedError bool
+	}{
+		{level: ""},
+		{level: "debug"},
+		{level: "info"},
+		{level: "warn"},
+		{level: "error"},
+		{level: "invalid", expectedError: true},
+	} {
+		t.Run(tt.level, func(t *testing.T) {
+			cmd := cmdRun{ExtProcLogLevel: tt.level, RunID: "test-run-id", dirs: newTempDirectories(t)}
+			err := cmd.Validate()
+			if tt.expectedError {
+				require.ErrorContains(t, err, "invalid extproc-log-level")
+				return
+			}
+			require.NoError(t, err)
+		})
+	}
+}
