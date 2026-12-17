@@ -2188,10 +2188,13 @@ func Test_buildBackendDynamicMetadata(t *testing.T) {
 		require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
 	})
 
-	t.Run("omits model_name_override when there is no model", func(t *testing.T) {
+	t.Run("sets an empty model_name_override when there is no model", func(t *testing.T) {
+		// An empty value replaces the model of a previous attempt, which omitting the key would keep.
 		md := buildBackendDynamicMetadata("ns/backend", "")
 		require.NotNil(t, md)
-		require.NotContains(t, md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields, "model_name_override")
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Contains(t, inner.Fields, "model_name_override")
+		require.Empty(t, inner.Fields["model_name_override"].GetStringValue())
 	})
 }
 

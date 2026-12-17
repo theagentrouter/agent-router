@@ -881,17 +881,16 @@ func buildBackendDynamicMetadata(backendName, modelNameOverride string) *structp
 	if backendName == "" {
 		return nil
 	}
-	fields := map[string]*structpb.Value{
-		"backend_name": structpb.NewStringValue(backendName),
-	}
-	if modelNameOverride != "" {
-		fields["model_name_override"] = structpb.NewStringValue(modelNameOverride)
-	}
 	return &structpb.Struct{
 		Fields: map[string]*structpb.Value{
 			internalapi.AIGatewayFilterMetadataNamespace: {
 				Kind: &structpb.Value_StructValue{
-					StructValue: &structpb.Struct{Fields: fields},
+					StructValue: &structpb.Struct{
+						Fields: map[string]*structpb.Value{
+							"backend_name":        structpb.NewStringValue(backendName),
+							"model_name_override": structpb.NewStringValue(modelNameOverride),
+						},
+					},
 				},
 			},
 		},
