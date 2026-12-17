@@ -102,6 +102,13 @@ spec:
                   type: object
                 maxItems: 36
                 type: array
+              modelDisplayNames:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
+                  for the model listing endpoints. IDs are case-sensitive.
+                type: object
               parentRefs:
                 description: |-
                   ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
@@ -626,6 +633,13 @@ spec:
                   type: object
                 maxItems: 36
                 type: array
+              modelDisplayNames:
+                additionalProperties:
+                  type: string
+                description: |-
+                  ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
+                  for the model listing endpoints. IDs are case-sensitive.
+                type: object
               parentRefs:
                 description: |-
                   ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
