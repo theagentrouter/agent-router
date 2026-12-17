@@ -849,6 +849,98 @@ func TestGatewayController_reconcileFilterConfigSecret_HostnameScopedModels(t *t
 	require.Contains(t, backendNames, hiddenAliasBackendName)
 }
 
+func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	kube := fake2.NewClientset()
+	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	const (
+		namespace  = "ns"
+		publicID   = "gpt-6.3-astra"
+		opaqueID   = "Provider/Model:V2"
+		backendID  = "deployment-8f29ab"
+		firstHost  = "api.example.com"
+		secondHost = "other.example.com"
+	)
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "openai-backend", Namespace: namespace},
+	}))
+	matchModel := func(id string, typ *gwapiv1.HeaderMatchType) aigv1b1.AIGatewayRouteRuleMatch {
+		return aigv1b1.AIGatewayRouteRuleMatch{Headers: []gwapiv1.HTTPHeaderMatch{
+			{Name: internalapi.ModelNameHeaderKeyDefault, Value: id, Type: typ},
+		}}
+	}
+	routes := []aigv1b1.AIGatewayRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "astra", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames: []gwapiv1.Hostname{firstHost},
+				ModelDisplayNames: map[string]string{
+					publicID:            "  GPT-6.3 Astra  ",
+					opaqueID:            "Provider V2",
+					"empty-label":       " \t\n ",
+					"Provider/Model:v2": "Different Case",
+					"regex-.*":          "Regex",
+					"excluded-model":    "Excluded",
+					backendID:           "Backend Deployment",
+				},
+				Rules: []aigv1b1.AIGatewayRouteRule{
+					{
+						Matches: []aigv1b1.AIGatewayRouteRuleMatch{
+							matchModel(publicID, ptr.To(gwapiv1.HeaderMatchExact)),
+							matchModel(opaqueID, nil),
+							matchModel("empty-label", nil),
+							matchModel("regex-.*", ptr.To(gwapiv1.HeaderMatchRegularExpression)),
+						},
+						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+							{Name: "openai-backend", ModelNameOverride: backendID},
+						},
+					},
+					{ExcludeFromModelsEndpoint: true, Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel("excluded-model", nil)}},
+					{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, nil)}},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames:         []gwapiv1.Hostname{secondHost},
+				ModelDisplayNames: map[string]string{publicID: "Other App"},
+				Rules:             []aigv1b1.AIGatewayRouteRule{{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, nil)}}},
+			},
+		},
+	}
+	reconcile := func() filterapi.Config {
+		t.Helper()
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", namespace, namespace, routes, nil, "foouuid", nil, nil)
+		require.NoError(t, err)
+		require.True(t, effective)
+		return requireFilterConfigFromBundle(t, kube, namespace, "gw", namespace)
+	}
+	fc := reconcile()
+	astra := filterapi.Model{Name: publicID, DisplayName: "GPT-6.3 Astra", OwnedBy: defaultOwnedBy}
+	opaque := filterapi.Model{Name: opaqueID, DisplayName: "Provider V2", OwnedBy: defaultOwnedBy}
+	blank := filterapi.Model{Name: "empty-label", OwnedBy: defaultOwnedBy}
+	other := filterapi.Model{Name: publicID, DisplayName: "Other App", OwnedBy: defaultOwnedBy}
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, astra, other}, fc.Models)
+	require.Equal(t, map[string][]filterapi.Model{firstHost: {astra, opaque, blank, astra}, secondHost: {other}}, fc.ModelsByHost)
+	require.Empty(t, fc.UnscopedModels)
+	require.Len(t, fc.Backends, 1)
+	require.Equal(t, backendID, fc.Backends[0].ModelNameOverride)
+	require.Equal(t, "ns/openai-backend", fc.Backends[0].AIServiceBackendName)
+
+	// A label-only edit can update and remove labels in the same filter configuration bundle.
+	delete(routes[0].Spec.ModelDisplayNames, publicID)
+	routes[0].Spec.ModelDisplayNames[opaqueID] = "Updated Provider V2"
+	updated := reconcile()
+	astra.DisplayName = ""
+	opaque.DisplayName = "Updated Provider V2"
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, astra}, updated.ModelsByHost[firstHost])
+	require.Equal(t, fc.ModelsByHost[secondHost], updated.ModelsByHost[secondHost])
+	require.Equal(t, fc.Backends, updated.Backends)
+}
+
 // TestGatewayController_reconcileFilterConfigSecret_AllUnscopedRoutesLeaveUnscopedModelsEmpty
 // regression-locks the gate added to avoid duplicating Models into UnscopedModels when no route is
 // hostname-scoped. Without the gate, every existing golden YAML that didn't expect an

@@ -612,7 +612,22 @@ For OpenAI-compatible backends that natively support tokenization (e.g., vLLM), 
 
 - ✅ Returns models declared in AIGatewayRoute configurations
 - ✅ OpenAI-compatible response format
-- ✅ Model metadata (ID, owned_by, created timestamp)
+- ✅ Model metadata (ID, optional display name, owned_by, created timestamp)
+
+To show a friendly name in a model picker, add `modelDisplayNames` to the
+`AIGatewayRoute` spec. Each key is the case-sensitive public ID from an exact
+`x-ai-eg-model` match on that route. Adding a key does not publish a new model.
+
+```yaml
+spec:
+  modelDisplayNames:
+    gpt-4o-mini: "GPT-4o mini"
+```
+
+Clients still send `gpt-4o-mini` in requests. Agent Router trims surrounding
+whitespace and returns the label as `name` on `/v1/models` and `display_name`
+on `/anthropic/v1/models`. If the label is missing or blank, the OpenAI response
+omits `name` and the Anthropic response uses the ID as `display_name`.
 
 **Example:**
 
@@ -628,6 +643,7 @@ curl $GATEWAY_URL/v1/models
   "data": [
     {
       "id": "gpt-4o-mini",
+      "name": "GPT-4o mini",
       "object": "model",
       "created": 1677610602,
       "owned_by": "openai"

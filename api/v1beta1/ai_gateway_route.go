@@ -74,6 +74,12 @@ type AIGatewayRouteSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	Hostnames []gwapiv1.Hostname `json:"hostnames,omitempty"`
 
+	// ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
+	// for the model listing endpoints. IDs are case-sensitive. Empty or whitespace-only names
+	// and entries for models that are not listed are ignored.
+	// +optional
+	ModelDisplayNames map[string]string `json:"modelDisplayNames,omitempty"`
+
 	// Rules is the list of AIGatewayRouteRule that this AIGatewayRoute will match the traffic to.
 	// Each rule is a subset of the HTTPRoute in the Gateway API (https://gateway-api.sigs.k8s.io/api-types/httproute/).
 	//
