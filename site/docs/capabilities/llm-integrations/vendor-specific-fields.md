@@ -7,6 +7,8 @@ title: Extension Fields
 
 The AI Gateway supports extension fields that allow you to specify unified or backend-specific parameters directly as inline fields in your OpenAI-compatible requests. These fields are applied during the translation process to the target backend's native API format.
 
+For how standard request fields such as `reasoning_effort`, `tool_choice` and `response_format` are translated for each backend, see the [API Translation Reference](./translation/index.md).
+
 ## Overview
 
 Extension fields enable you to:
@@ -24,6 +26,7 @@ For thinking/reasoning capabilities, you can use a unified `thinking` field that
 
 - **GCP Vertex AI (Gemini)**: Translates to `generationConfig.thinkingConfig`
 - **GCP Anthropic**: Uses `thinking` field directly
+- **AWS Anthropic**: Uses `thinking` field directly
 - **AWS Bedrock**: Uses `thinking` field directly
 
 This unified approach allows you to write provider-agnostic requests while still leveraging thinking capabilities.
@@ -52,6 +55,8 @@ The following backends support extension fields:
 ### AWS Anthropic
 
 - **API Schema Name**: `AWSAnthropic`
+- **Supported Fields**:
+  - `thinking`: Configuration for enabling Claude's extended thinking. [Anthropic Docs](https://docs.anthropic.com/en/api/messages#body-thinking)
 - **Supported Tool Fields** (set on an entry of `tools[].function`):
   - `eager_input_streaming`: Stream a tool's input as the model generates it, instead of buffering and validating each parameter value first. [Anthropic Docs](https://platform.claude.com/docs/en/agents-and-tools/tool-use/fine-grained-tool-streaming)
 
@@ -88,7 +93,7 @@ The simplest way to enable thinking capabilities across all providers is to use 
 }
 ```
 
-This configuration will work with any provider that supports thinking, automatically translating to the correct backend format.
+This configuration will work with any provider that supports thinking, automatically translating to the correct backend format. `includeThoughts` is read only for Gemini (`GCPVertexAI`).
 
 ### Using Provider-Specific Fields
 
@@ -204,4 +209,4 @@ When using unified thinking configuration, the `thinking` field takes precedence
 
 ### Unsupported Fields/Backends
 
-Fields and Backends other than specified in [Supported Backends](#supported-backends) will be ignored.
+For translated backends, fields other than those listed in [Supported Backends](#supported-backends) are not sent to the backend. OpenAI-compatible backends (`OpenAI`, `AzureOpenAI`, `AWSOpenAI`) receive extra fields unchanged. See the [API Translation Reference](./translation/index.md) for each backend.
