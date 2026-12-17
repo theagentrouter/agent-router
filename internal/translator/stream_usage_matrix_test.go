@@ -175,8 +175,7 @@ func responsesClientUsage(b []byte) usage {
 	return u
 }
 
-// streamRun feeds one provider stream, already cut into reads, through a
-// fresh translator and returns what the client saw and the gateway's usage.
+// streamRun feeds pre-cut reads through a fresh translator.
 type streamRun func(reads [][]byte) (client []byte, internal metrics.TokenUsage, err error)
 
 func newStreamRun[ReqT any, SpanT any](s spec[ReqT, SpanT], schema filterapi.VersionedAPISchema, req string, respHeaders map[string]string) streamRun {
@@ -221,9 +220,6 @@ type splitPlan struct {
 	reads [][]byte
 }
 
-// splits cuts a stream of n events every way the harness checks: all in one
-// read, one event per read, each adjacent pair merged, and each event cut in
-// half at a byte boundary.
 func splits(events [][]byte) []splitPlan {
 	one := bytes.Join(events, nil)
 	plans := []splitPlan{{"all-in-one", [][]byte{one}}, {"one-per-read", events}}
