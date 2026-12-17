@@ -721,7 +721,7 @@ func redactAnthropicMessagesAndSystem(msgs []anthropic.MessageParam, system *ant
 // rawMessageType is the type of the Unknown fields that anthropic unions use to keep a variant they do not model.
 var rawMessageType = reflect.TypeFor[json.RawMessage]()
 
-// collapseUnknownVariants replaces, in place, every non-empty Unknown field reachable from v with [redaction.RedactUnknownVariant] of its value. [redaction.RedactJSONTree] keeps object keys, numbers, booleans and every nested "type" value, which is safe only where the gateway knows the variant's fields; for a variant it does not model, any of those can be caller data. It walks the struct tree rather than naming each union, so an Unknown field added to the anthropic package later is collapsed by default. v must come from [redactUnionField], so the placeholder hashes the string-redacted JSON rather than the caller's original. Maps and interface values are not walked: no anthropic union is stored in one.
+// collapseUnknownVariants replaces, in place, every non-empty Unknown field reachable from v with [redaction.RedactUnknownVariant] of its value. [redaction.RedactJSONTree] keeps object keys, numbers, booleans and every nested "type" value, which is safe only where the gateway knows the variant's fields; for a variant it does not model, any of those can be caller data. It walks the struct tree rather than naming each union, so an Unknown field added to the anthropic package later is collapsed by default. For message content and the system prompt, v must come from [redactUnionField], so the placeholder hashes the string-redacted JSON rather than the caller's original. Tool definitions are config, so a variant nested in one is hashed from the original JSON, like an unknown tool type. Maps and interface values are not walked: no anthropic union is stored in one.
 func collapseUnknownVariants(v reflect.Value) {
 	switch v.Kind() {
 	case reflect.Pointer:
@@ -775,19 +775,27 @@ func redactAnthropicTools(tools []anthropic.ToolUnion) []anthropic.ToolUnion {
 	return redacted
 }
 
-// redactAnthropicTool redacts the end user's location from a web search tool definition, collapses a tool type the anthropic package does not model with [redaction.RedactUnknownVariant], and keeps every other tool definition as-is.
+// redactAnthropicTool collapses a tool type the anthropic package does not model with [redaction.RedactUnknownVariant]. A modeled tool definition is config and is kept, except that the web search tool's end-user location is redacted and every unknown variant nested in the definition, such as a cache_control type, is collapsed by [collapseUnknownVariants].
 func redactAnthropicTool(tool *anthropic.ToolUnion) anthropic.ToolUnion {
 	if len(tool.Unknown) > 0 {
 		return anthropic.ToolUnion{Unknown: redaction.RedactUnknownVariant(tool.Unknown)}
 	}
-	if tool.WebSearchTool == nil || tool.WebSearchTool.UserLocation == nil {
-		return *tool
+	// The JSON round trip gives a deep copy, so collapsing and redacting in place leaves the request untouched.
+	// On error, nothing of the definition is logged.
+	var redacted anthropic.ToolUnion
+	b, err := json.Marshal(tool)
+	if err == nil {
+		err = json.Unmarshal(b, &redacted)
 	}
-	webSearch := *tool.WebSearchTool
-	location := *tool.WebSearchTool.UserLocation
-	redactInPlace(&location.City, &location.Region, &location.Country, &location.Timezone)
-	webSearch.UserLocation = &location
-	return anthropic.ToolUnion{WebSearchTool: &webSearch}
+	if err != nil {
+		placeholder, _ := json.Marshal(redaction.RedactString("redaction-error"))
+		return anthropic.ToolUnion{Unknown: placeholder}
+	}
+	collapseUnknownVariants(reflect.ValueOf(&redacted))
+	if ws := redacted.WebSearchTool; ws != nil && ws.UserLocation != nil {
+		redactInPlace(&ws.UserLocation.City, &ws.UserLocation.Region, &ws.UserLocation.Country, &ws.UserLocation.Timezone)
+	}
+	return redacted
 }
 
 // redactInPlace replaces each string with its redacted placeholder. Callers pass fields of a copy, never of the original request.

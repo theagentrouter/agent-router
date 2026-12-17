@@ -2126,8 +2126,11 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 			toolReference := `{"type":"tool_reference","tool_name":"` + toolNameMarker + `"}`
 			futureBlock := `{"type":"future_tool_call","input":{"type":"` + typeMarker + `","` + keyMarker + `":` + numberMarker + `}}`
 			toolSearchTool := `{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex","` + keyMarker + `":` + numberMarker + `}`
+			// A modeled tool definition is kept, but an unknown variant nested in it, such as a cache_control type, is collapsed.
+			toolWithFutureCache := `{"type":"custom","name":"tool-with-future-cache","input_schema":{"type":"object"},"cache_control":{"type":"future_tool_cache","` + keyMarker + `":` + numberMarker + `}}`
+			webSearchWithFutureCache := `{"type":"web_search_20250305","name":"web_search","user_location":{"type":"approximate","city":"Springfield"},"cache_control":{"type":"future_web_search_cache","` + keyMarker + `":` + numberMarker + `}}`
 			body := `{"model":"m","max_tokens":10,` +
-				`"tools":[` + toolSearchTool + `,{"type":"custom","name":"tool-kept","input_schema":{"type":"object"}}],` +
+				`"tools":[` + toolSearchTool + `,{"type":"custom","name":"tool-kept","input_schema":{"type":"object"}},` + toolWithFutureCache + `,` + webSearchWithFutureCache + `],` +
 				`"tool_choice":{"type":"future_choice","` + keyMarker + `":` + numberMarker + `},` +
 				`"thinking":{"type":"future_thinking","` + keyMarker + `":` + numberMarker + `},` +
 				`"messages":[` +
@@ -2141,13 +2144,17 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 			for _, marker := range []string{toolNameMarker, fileMarker, textMarker, keyMarker, typeMarker, numberMarker} {
 				require.NotContains(t, out, marker)
 			}
-			for _, kept := range []string{"tool_reference", "container_upload", "future_tool_call", "future_source", "future_cache", "tool_search_tool_regex_20251119", "future_choice", "future_thinking"} {
+			for _, kept := range []string{"tool_reference", "container_upload", "future_tool_call", "future_source", "future_cache", "tool_search_tool_regex_20251119", "future_choice", "future_thinking", "future_tool_cache", "future_web_search_cache"} {
 				require.Contains(t, out, `"type":"`+kept+`"`)
 			}
 			require.Contains(t, out, `"name":"tool-kept"`, "modeled tool definitions are config and are kept")
+			require.Contains(t, out, `"name":"tool-with-future-cache"`, "a modeled tool with an unknown cache_control is kept")
+			require.NotContains(t, out, "Springfield", "the web search user location is redacted")
 			require.Contains(t, out, `{"type":"tool_search_tool_regex_20251119","redacted":"`+redaction.RedactString(toolSearchTool)+`"}`, "an unknown tool is collapsed from the original JSON")
 			require.Contains(t, mustMarshal(t, original), toolNameMarker, "original must not be mutated")
 			require.Contains(t, mustMarshal(t, original), keyMarker, "original must not be mutated")
+			require.Contains(t, mustMarshal(t, original), `{"type":"future_tool_cache","`+keyMarker+`":`+numberMarker+`}`, "original tool cache_control must not be mutated")
+			require.Contains(t, mustMarshal(t, original), "Springfield", "original web search location must not be mutated")
 		})
 	}
 }
