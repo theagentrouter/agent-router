@@ -243,6 +243,10 @@ controller:
         targetPort: 18002
 
   mutatingWebhook:
+    # Keep Fail when gateway pods require the AI Gateway sidecar to serve traffic.
+    # Use Ignore on a shared gateway to let pods start when the webhook is unavailable.
+    # Without the sidecar, these pods can serve non-AI routes while AI routes may fail.
+    failurePolicy: Fail
     # The port on which the mutating webhook server listens. Must match the service port defined in service.ports.
     port: 9443
     # The secret that contains the CA certificate and the server certificate for the webhook server.
