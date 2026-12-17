@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"regexp"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -160,4 +162,16 @@ func TestHTTPHeaderLogValue(t *testing.T) {
 	attrs := logAttrs(h.LogValue())
 	require.Equal(t, "authorization", attrs["name"])
 	require.Equal(t, "[REDACTED]", attrs["value"])
+}
+
+func TestAllAPISchemaNamesMatchesCRDEnum(t *testing.T) {
+	src, err := os.ReadFile("../../api/v1beta1/shared_types.go")
+	require.NoError(t, err)
+	enum := regexp.MustCompile(`\+kubebuilder:validation:Enum=(OpenAI;\S+)`).FindSubmatch(src)
+	require.NotNil(t, enum)
+	var want []filterapi.APISchemaName
+	for _, name := range strings.Split(string(enum[1]), ";") {
+		want = append(want, filterapi.APISchemaName(name))
+	}
+	require.ElementsMatch(t, want, filterapi.AllAPISchemaNames())
 }

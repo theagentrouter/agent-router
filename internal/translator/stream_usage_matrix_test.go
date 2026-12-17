@@ -276,17 +276,9 @@ func assertStreamingTranslatorRegistryCovered(t *testing.T, cases []streamCase) 
 	msg := endpointspec.MessagesEndpointSpec{}
 	chat := endpointspec.ChatCompletionsEndpointSpec{}
 	resp := endpointspec.ResponsesEndpointSpec{}
-	schemas := []filterapi.VersionedAPISchema{
-		{Name: filterapi.APISchemaOpenAI},
-		{Name: filterapi.APISchemaCohere},
-		{Name: filterapi.APISchemaAWSBedrock},
-		{Name: filterapi.APISchemaAzureOpenAI, Version: "2024-10-21"},
-		{Name: filterapi.APISchemaGCPVertexAI},
-		{Name: filterapi.APISchemaGCPAnthropic, Version: "vertex-2023-10-16"},
-		{Name: filterapi.APISchemaAnthropic},
-		{Name: filterapi.APISchemaAWSAnthropic},
-		{Name: filterapi.APISchemaAWSOpenAI},
-		{Name: filterapi.APISchemaTypeSafe},
+	versions := map[filterapi.APISchemaName]string{
+		filterapi.APISchemaAzureOpenAI:  "2024-10-21",
+		filterapi.APISchemaGCPAnthropic: "vertex-2023-10-16",
 	}
 	_, _, messageStreams, _, err := msg.ParseBody([]byte(msgStreamReq), false)
 	if err != nil || !messageStreams {
@@ -300,7 +292,8 @@ func assertStreamingTranslatorRegistryCovered(t *testing.T, cases []streamCase) 
 	if err != nil || !responseStreams {
 		t.Fatalf("Responses stream request: streaming=%t, err=%v", responseStreams, err)
 	}
-	for _, schema := range schemas {
+	for _, name := range filterapi.AllAPISchemaNames() {
+		schema := filterapi.VersionedAPISchema{Name: name, Version: versions[name]}
 		if _, err := msg.GetTranslator(schema, ""); err == nil {
 			pair := "messages->" + string(schema.Name)
 			if !rows[pair] {
@@ -427,8 +420,6 @@ func wrapAnthropicEvents(events [][]byte) [][]byte {
 	return out
 }
 
-func mustJSON(v any) string { b, _ := json.Marshal(v); return string(b) }
-
 var (
 	bedrockEvents = [][]byte{
 		ebEvent("messageStart", `{"role":"assistant"}`),
@@ -507,8 +498,6 @@ func TestStreamUsageAcrossReadBoundaries(t *testing.T) {
 	})
 	runStreamCases(t, cases)
 }
-
-var _ = mustJSON
 
 var anthropicEventsOutputOnlyDelta = func() [][]byte {
 	ev := append([][]byte{}, anthropicEvents...)
