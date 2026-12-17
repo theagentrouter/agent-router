@@ -317,6 +317,8 @@ func convertContentPartsToAnthropic(parts []openai.ChatCompletionContentPartUser
 			return nil, fmt.Errorf("input audio content not supported yet")
 		case contentPart.OfFile != nil:
 			return nil, fmt.Errorf("file content not supported yet")
+		case contentPart.OfPromptEmbeds != nil:
+			return nil, fmt.Errorf("%w: prompt_embeds content is only supported by OpenAI-compatible backends", internalapi.ErrInvalidRequestBody)
 		}
 	}
 	return resultContent, nil

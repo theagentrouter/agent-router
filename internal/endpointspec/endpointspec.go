@@ -1219,6 +1219,30 @@ func redactUserContentPart(part openai.ChatCompletionContentPartUserUnionParam) 
 		redacted.OfFile = &redactedFile
 	}
 
+	// Redact prompt embeddings (an opaque, typically base64-encoded tensor).
+	if part.OfPromptEmbeds != nil {
+		redacted.OfPromptEmbeds = &openai.ChatCompletionContentPartPromptEmbedsParam{
+			Type: openai.ChatCompletionContentPartPromptEmbedsTypePromptEmbeds,
+			Raw:  redactPromptEmbedsRaw(part.OfPromptEmbeds.Raw),
+		}
+	}
+
+	return redacted
+}
+
+// redactPromptEmbedsRaw redacts a raw prompt_embeds content part. Only the type discriminator is kept:
+// every other top-level value, whatever its JSON kind, is replaced by a single redacted placeholder.
+func redactPromptEmbedsRaw(raw []byte) []byte {
+	fields := map[string]string{}
+	gjson.ParseBytes(raw).ForEach(func(key, value gjson.Result) bool {
+		fields[key.String()] = redaction.RedactString(value.Raw)
+		return true
+	})
+	fields["type"] = string(openai.ChatCompletionContentPartPromptEmbedsTypePromptEmbeds)
+	redacted, err := json.Marshal(fields)
+	if err != nil {
+		return nil
+	}
 	return redacted
 }
 
