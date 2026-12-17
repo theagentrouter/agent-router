@@ -382,8 +382,8 @@ curl -H "Content-Type: application/json" \
 - GCP Vertex AI (`gemini-decision-2`, Preview), translated to the [Vertex AI Decisions API](https://docs.cloud.google.com/gemini/platform/models/capabilities/decisions/developer-guide). Vertex AI serves Decisions only on the `global`, `us`, and `eu` locations: set the `GCPCredentials` region to one of them and point the backend at the matching host (`aiplatform.googleapis.com`, `aiplatform.us.rep.googleapis.com`, or `aiplatform.eu.rep.googleapis.com`). The translation differs from OpenAI as follows:
   - `predicate` questions are sent as Vertex AI `noul` questions; choice values become option IDs (`true` and `false` for boolean values) and are returned as the original values; score levels are sent as `<label>: <description>`.
   - Unnamed questions are sent under a generated key and their answers come back without a `name`, in request order.
-  - `input` accepts a string or `user` messages only, because Vertex AI input has no roles. Question `instructions` accept text only. Image URLs without a recognizable file extension are sent as `image/jpeg`, and the image `detail` setting is not translated.
-  - When Vertex AI input safety filtering blocks a request, every question gets a `refusal` answer. `safety_identifier` is not forwarded.
+  - `input` accepts a string or `user` messages only, because Vertex AI input has no roles. Question `instructions` accept text only. Image URLs without a recognizable file extension are sent as `image/jpeg`. The image `detail` setting becomes the Vertex AI image `resolution`: `low` and `high` keep their names, `original` becomes `ultra_high`, and `auto` leaves the resolution to Vertex AI.
+  - When Vertex AI input safety filtering blocks a request, every question gets a `refusal` answer. `safety_identifier`, `prompt_cache_key`, and `prompt_cache_options` are not forwarded, because the Vertex AI Decisions request has no matching fields.
 
 **Example:**
 

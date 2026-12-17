@@ -88,6 +88,7 @@ type openAIDecisionContentPart struct {
 	Type     string          `json:"type"`
 	Text     string          `json:"text,omitempty"`
 	ImageURL string          `json:"image_url,omitempty"`
+	Detail   string          `json:"detail,omitempty"`
 	Data     json.RawMessage `json:"data,omitempty"`
 }
 
@@ -169,7 +170,7 @@ func openAIDecisionContentToVertex(content json.RawMessage, allowMedia bool) ([]
 		case part.Type == openAIDecisionPartJSON && allowMedia:
 			blocks = append(blocks, gcp.DecisionContent{Type: gcp.DecisionContentTypeText, Text: string(part.Data)})
 		case part.Type == openAIDecisionPartImage && allowMedia:
-			block, err := openAIDecisionImageToVertex(part.ImageURL)
+			block, err := openAIDecisionImageToVertex(part.ImageURL, part.Detail)
 			if err != nil {
 				return nil, err
 			}
@@ -185,8 +186,12 @@ func openAIDecisionContentToVertex(content json.RawMessage, allowMedia bool) ([]
 // openAIDecisionImageToVertex converts an image_url, a base64 data URL or an HTTP(S)
 // URL, to a Vertex AI image block. Vertex AI requires mime_type on every media block;
 // for URLs it is taken from the file extension and defaults to JPEG, as the Gemini
-// chat translator does.
-func openAIDecisionImageToVertex(imageURL string) (gcp.DecisionContent, error) {
+// chat translator does. detail becomes the block's resolution.
+func openAIDecisionImageToVertex(imageURL, detail string) (gcp.DecisionContent, error) {
+	resolution, err := openAIDecisionDetailToVertexResolution(detail)
+	if err != nil {
+		return gcp.DecisionContent{}, err
+	}
 	parsed, err := url.Parse(imageURL)
 	if err != nil || imageURL == "" {
 		return gcp.DecisionContent{}, fmt.Errorf("%w: invalid image_url", internalapi.ErrInvalidRequestBody)
@@ -196,13 +201,32 @@ func openAIDecisionImageToVertex(imageURL string) (gcp.DecisionContent, error) {
 		if len(matches) != 3 || matches[1] == "" || matches[2] == "" {
 			return gcp.DecisionContent{}, fmt.Errorf("%w: image data URL must be data:<mime type>;base64,<data>", internalapi.ErrInvalidRequestBody)
 		}
-		return gcp.DecisionContent{Type: gcp.DecisionContentTypeImage, Data: imageURL[len(matches[0]):], MimeType: matches[1]}, nil
+		return gcp.DecisionContent{Type: gcp.DecisionContentTypeImage, Data: imageURL[len(matches[0]):], MimeType: matches[1], Resolution: resolution}, nil
 	}
 	mimeType := mimeTypeImageJPEG
 	if mt := mime.TypeByExtension(path.Ext(parsed.Path)); mt != "" {
 		mimeType = mt
 	}
-	return gcp.DecisionContent{Type: gcp.DecisionContentTypeImage, URI: imageURL, MimeType: mimeType}, nil
+	return gcp.DecisionContent{Type: gcp.DecisionContentTypeImage, URI: imageURL, MimeType: mimeType, Resolution: resolution}, nil
+}
+
+// openAIDecisionDetailToVertexResolution maps the OpenAI image detail to the Vertex AI
+// image resolution. auto, the OpenAI default, leaves the resolution unset so Vertex AI
+// applies its default. original, which asks OpenAI not to downscale the image, maps to
+// the highest Vertex AI resolution.
+func openAIDecisionDetailToVertexResolution(detail string) (string, error) {
+	switch detail {
+	case "", "auto":
+		return "", nil
+	case "low":
+		return gcp.MediaResolutionLow, nil
+	case "high":
+		return gcp.MediaResolutionHigh, nil
+	case "original":
+		return gcp.MediaResolutionUltraHigh, nil
+	default:
+		return "", fmt.Errorf("%w: unsupported image detail %q (supported: low, high, auto, original)", internalapi.ErrInvalidRequestBody, detail)
+	}
 }
 
 // openAIDecisionQuestionsToVertex converts the OpenAI question array to the Vertex AI

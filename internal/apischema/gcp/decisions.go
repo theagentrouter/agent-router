@@ -49,14 +49,24 @@ type DecisionQuestion struct {
 
 // DecisionContent is one input or instruction content block. Media blocks
 // (image, audio, video, document) need MimeType and either base64 Data or a URI.
+// Resolution applies to image blocks only.
 // SDK: https://github.com/googleapis/go-genai/blob/v1.83.0/interactions/models/interactions/imagecontent.go
 type DecisionContent struct {
-	Type     string `json:"type"`
-	Text     string `json:"text,omitempty"`
-	Data     string `json:"data,omitempty"`
-	URI      string `json:"uri,omitempty"`
-	MimeType string `json:"mime_type,omitempty"`
+	Type       string `json:"type"`
+	Text       string `json:"text,omitempty"`
+	Data       string `json:"data,omitempty"`
+	URI        string `json:"uri,omitempty"`
+	MimeType   string `json:"mime_type,omitempty"`
+	Resolution string `json:"resolution,omitempty"`
 }
+
+// Vertex AI image resolutions.
+// SDK: https://github.com/googleapis/go-genai/blob/v1.83.0/interactions/models/interactions/mediaresolution.go
+const (
+	MediaResolutionLow       = "low"
+	MediaResolutionHigh      = "high"
+	MediaResolutionUltraHigh = "ultra_high"
+)
 
 // DecisionResponse is the response body of the Vertex AI Decisions API.
 // Answers is keyed by the question key of the request. A request blocked by

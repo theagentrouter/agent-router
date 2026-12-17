@@ -70,10 +70,19 @@ func TestDecisionsOpenAIToGCPVertexAITranslator_RequestBody(t *testing.T) {
 				{"type":"text","text":"Claim note."},
 				{"type":"text","text":"Photo:"},
 				{"type":"image","data":"AAAA","mime_type":"image/png"},
-				{"type":"image","uri":"https://example.com/a/photo.webp?sig=1","mime_type":"image/webp"},
+				{"type":"image","uri":"https://example.com/a/photo.webp?sig=1","mime_type":"image/webp","resolution":"high"},
 				{"type":"image","uri":"https://example.com/photo","mime_type":"image/jpeg"},
 				{"type":"text","text":"{\"order\":{\"charges\":[49,49]}}"}],
 				"questions":{"damage":{"type":"noul","instructions":[{"type":"text","text":"Visible damage?"},{"type":"text","text":"Ignore glare."}]}}}`,
+		},
+		{
+			name:    "image detail levels",
+			reqBody: `{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"low"},{"type":"input_image","image_url":"data:image/png;base64,BBBB","detail":"auto"},{"type":"input_image","image_url":"data:image/png;base64,CCCC","detail":"original"}]}],"questions":[{"type":"predicate","name":"q","instructions":"x"}]}`,
+			expBody: `{"model":"m","input":[
+				{"type":"image","data":"AAAA","mime_type":"image/png","resolution":"low"},
+				{"type":"image","data":"BBBB","mime_type":"image/png"},
+				{"type":"image","data":"CCCC","mime_type":"image/png","resolution":"ultra_high"}],
+				"questions":{"q":{"type":"noul","instructions":"x"}}}`,
 		},
 	}
 	for _, tc := range tests {
@@ -118,6 +127,11 @@ func TestDecisionsOpenAIToGCPVertexAITranslator_RequestBody_Errors(t *testing.T)
 			name:    "image data URL without base64",
 			reqBody: `{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png,AAAA"}]}],"questions":[{"type":"predicate","name":"q","instructions":"x"}]}`,
 			expErr:  "image data URL must be data:<mime type>;base64,<data>",
+		},
+		{
+			name:    "unknown image detail",
+			reqBody: `{"model":"m","input":[{"role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,AAAA","detail":"medium"}]}],"questions":[{"type":"predicate","name":"q","instructions":"x"}]}`,
+			expErr:  `unsupported image detail "medium" (supported: low, high, auto, original)`,
 		},
 		{
 			name:    "unknown question type",
