@@ -17,6 +17,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf16"
 
 	"github.com/google/uuid"
 	"google.golang.org/genai"
@@ -859,6 +860,9 @@ func geminiCandidatesToOpenAIChoices(candidates []*genai.Candidate, responseMode
 			}
 			// Extract thought summary and text from parts.
 			thoughtSummary, content, signature := extractTextAndThoughtSummaryFromGeminiParts(candidate.Content.Parts, responseMode)
+			if responseMode == responseModeRegex && content != "" {
+				content = decodeGeminiRegexText(content)
+			}
 			if thoughtSummary != "" {
 				message.ReasoningContent = &openai.ReasoningContentUnion{Value: thoughtSummary}
 			}
@@ -974,14 +978,6 @@ func extractTextAndThoughtSummaryFromGeminiParts(parts []*genai.Part, responseMo
 			if part.Thought {
 				thoughtBuilder.WriteString(part.Text)
 			} else {
-				if responseMode == responseModeRegex {
-					// GCP doesn't natively support REGEX response modes, so we instead express them as json schema.
-					// This causes the response to be wrapped in double-quotes.
-					// E.g. `"positive"` (the double-quotes at the start and end are unwanted)
-					// Here we remove the wrapping double-quotes.
-					part.Text = strings.TrimPrefix(part.Text, "\"")
-					part.Text = strings.TrimSuffix(part.Text, "\"")
-				}
 				if responseMode == responseModeEnum {
 					// GCP's ENUM response mode is expected to return  exactly one of the provided enum values.
 					//  However, sometimes, gemini models can emit surrounding whitespace (e.g. ` negative`
@@ -998,6 +994,170 @@ func extractTextAndThoughtSummaryFromGeminiParts(parts []*genai.Part, responseMo
 		}
 	}
 	return thoughtBuilder.String(), textBuilder.String(), signatureBuilder.String()
+}
+
+// GCP has no REGEX response mode, so guided_regex is sent as a STRING schema with a pattern and the
+// application/json MIME type. Gemini then returns the match as a JSON string literal, e.g. the match
+// `He said "hi"` arrives as `"He said \"hi\""`. The functions below turn that literal back into the
+// matched text.
+
+// decodeGeminiRegexText decodes the complete text of a non-streaming REGEX response. Text that is not
+// a JSON string literal only has one wrapping double-quote removed from each end.
+func decodeGeminiRegexText(text string) string {
+	var decoded string
+	if err := json.Unmarshal([]byte(text), &decoded); err == nil {
+		return decoded
+	}
+	return strings.TrimSuffix(strings.TrimPrefix(text, "\""), "\"")
+}
+
+type geminiRegexTextState int
+
+const (
+	// geminiRegexTextBeforeString: only whitespace has been seen so far.
+	geminiRegexTextBeforeString geminiRegexTextState = iota
+	// geminiRegexTextInString: the opening quote has been seen; text is decoded until the closing quote.
+	geminiRegexTextInString
+	// geminiRegexTextAfterString: the closing quote has been seen; whitespace is dropped, other text is kept as is.
+	geminiRegexTextAfterString
+	// geminiRegexTextVerbatim: the text did not start with a quote, so it is not a JSON string and is kept as is.
+	geminiRegexTextVerbatim
+)
+
+// geminiRegexTextDecoder decodes the JSON string literal of a streaming REGEX response chunk by chunk.
+// A chunk boundary can fall anywhere, including inside an escape sequence, so an incomplete escape is
+// held back until the next chunk completes it. Use one decoder per candidate.
+type geminiRegexTextDecoder struct {
+	state geminiRegexTextState
+	// leadingSpace holds whitespace seen before the first other character; it is emitted only when the
+	// text turns out not to be a JSON string.
+	leadingSpace strings.Builder
+	// escape holds an escape sequence that starts with '\' and is not complete yet.
+	escape []byte
+}
+
+// decode returns the decoded text of chunk that can be emitted now.
+func (d *geminiRegexTextDecoder) decode(chunk string) string {
+	var out strings.Builder
+	for i := 0; i < len(chunk); i++ {
+		c := chunk[i]
+		switch d.state {
+		case geminiRegexTextBeforeString:
+			switch {
+			case c == '"':
+				d.state = geminiRegexTextInString
+			case isJSONWhitespace(c):
+				d.leadingSpace.WriteByte(c)
+			default:
+				d.state = geminiRegexTextVerbatim
+				out.WriteString(d.leadingSpace.String())
+				out.WriteString(chunk[i:])
+				return out.String()
+			}
+		case geminiRegexTextInString:
+			if len(d.escape) > 0 || c == '\\' {
+				d.escape = append(d.escape, c)
+				d.drainEscape(&out)
+				continue
+			}
+			if c == '"' {
+				d.state = geminiRegexTextAfterString
+				continue
+			}
+			out.WriteByte(c)
+		case geminiRegexTextAfterString:
+			if !isJSONWhitespace(c) {
+				out.WriteString(chunk[i:])
+				return out.String()
+			}
+		case geminiRegexTextVerbatim:
+			out.WriteString(chunk[i:])
+			return out.String()
+		}
+	}
+	return out.String()
+}
+
+// flush returns the text held back at the end of the stream: an escape sequence that never completed.
+func (d *geminiRegexTextDecoder) flush() string {
+	if len(d.escape) == 0 {
+		return ""
+	}
+	text := decodeJSONEscape(d.escape)
+	d.escape = nil
+	return text
+}
+
+// drainEscape writes every complete escape sequence held in d.escape to out.
+func (d *geminiRegexTextDecoder) drainEscape(out *strings.Builder) {
+	for len(d.escape) > 0 {
+		n := jsonEscapeLen(d.escape)
+		if n == 0 {
+			return
+		}
+		out.WriteString(decodeJSONEscape(d.escape[:n]))
+		rest := d.escape[n:]
+		d.escape = nil
+		if len(rest) == 0 {
+			return
+		}
+		// jsonEscapeLen stops early only when a high surrogate is not followed by `\u`. What follows
+		// is either a new escape sequence starting with '\' or one ordinary byte.
+		if rest[0] == '\\' {
+			d.escape = append([]byte(nil), rest...)
+			continue
+		}
+		if rest[0] == '"' {
+			d.state = geminiRegexTextAfterString
+		} else {
+			out.WriteByte(rest[0])
+		}
+		return
+	}
+}
+
+// jsonEscapeLen returns the length of the complete escape sequence at the start of esc (which starts
+// with '\'), or 0 when more bytes are needed. A `\uXXXX` high surrogate waits for the `\uXXXX` low
+// surrogate that should follow it, so the pair decodes to one character.
+func jsonEscapeLen(esc []byte) int {
+	switch {
+	case len(esc) < 2:
+		return 0
+	case esc[1] != 'u':
+		return 2
+	case len(esc) < 6:
+		return 0
+	}
+	codeUnit, err := strconv.ParseUint(string(esc[2:6]), 16, 16)
+	if err != nil || !utf16.IsSurrogate(rune(codeUnit)) || codeUnit >= 0xDC00 {
+		return 6
+	}
+	switch {
+	case len(esc) == 6:
+		return 0
+	case esc[6] != '\\':
+		return 6
+	case len(esc) == 7:
+		return 0
+	case esc[7] != 'u':
+		return 6
+	case len(esc) < 12:
+		return 0
+	}
+	return 12
+}
+
+// decodeJSONEscape decodes one JSON escape sequence (or surrogate pair). An invalid sequence is kept as is.
+func decodeJSONEscape(esc []byte) string {
+	var decoded string
+	if err := json.Unmarshal([]byte(`"`+string(esc)+`"`), &decoded); err != nil {
+		return string(esc)
+	}
+	return decoded
+}
+
+func isJSONWhitespace(c byte) bool {
+	return c == ' ' || c == '\t' || c == '\n' || c == '\r'
 }
 
 // extractToolCallsFromGeminiParts extracts tool calls and thought signature from Gemini parts.
