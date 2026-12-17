@@ -16,13 +16,18 @@ type HeaderMutator struct {
 	// originalHeaders is a map of original headers inherited from the router processor.
 	originalHeaders map[string]string
 
+	// sourceHeaders holds the first upstream attempt's headers before any mutation, the values
+	// valueFrom reads. Nil means the headers passed to Mutate.
+	sourceHeaders map[string]string
+
 	// headerMutations is a list of header mutations to apply.
 	headerMutations *filterapi.HTTPHeaderMutation
 }
 
-func NewHeaderMutator(headerMutations *filterapi.HTTPHeaderMutation, originalHeaders map[string]string) *HeaderMutator {
+func NewHeaderMutator(headerMutations *filterapi.HTTPHeaderMutation, originalHeaders, sourceHeaders map[string]string) *HeaderMutator {
 	return &HeaderMutator{
 		originalHeaders: originalHeaders,
+		sourceHeaders:   sourceHeaders,
 		headerMutations: headerMutations,
 	}
 }
@@ -50,14 +55,14 @@ func (h *HeaderMutator) Mutate(headers map[string]string, onRetry bool) (sets []
 
 	setHeadersSet := make(map[string]struct{})
 	if !skipSet {
+		sourceHeaders := h.sourceHeaders
+		if sourceHeaders == nil {
+			sourceHeaders = headers
+		}
 		values := make([]string, len(h.headerMutations.Set))
 		for i, set := range h.headerMutations.Set {
 			values[i] = set.Value
 			if set.ValueFromRequestHeader != "" {
-				sourceHeaders := h.originalHeaders
-				if sourceHeaders == nil {
-					sourceHeaders = headers
-				}
 				values[i] = sourceHeaders[set.ValueFromRequestHeader]
 			}
 		}

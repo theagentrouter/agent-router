@@ -284,7 +284,7 @@ func TestBatches_Upstream_AppliesBackendHeaderMutation(t *testing.T) {
 	up := newCreateUpstreamPair(t, &fakeBatchCreateTranslator{newBody: []byte(`{"x":1}`)}, "/v1/embeddings")
 	up.requestHeaders = map[string]string{":path": "/v1/batches", "x-aigw-api-key": "client-key"}
 	up.handler = credentialOverrideAuthHandler{}
-	up.headerMutator = headermutator.NewHeaderMutator(credentialOverrideMutation, up.requestHeaders)
+	up.headerMutator = headermutator.NewHeaderMutator(credentialOverrideMutation, up.requestHeaders, nil)
 	resp, err := up.ProcessRequestHeaders(context.Background(), nil)
 	require.NoError(t, err)
 	requireBackendHeaderMutationApplied(t, resp)

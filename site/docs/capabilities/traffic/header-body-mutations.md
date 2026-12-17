@@ -52,7 +52,7 @@ headerMutation:
 
 ### Setting a Header from Another Request Header
 
-Use `valueFrom.requestHeader` instead of `value` to copy the value of another request header. Each entry sets exactly one of `value` or `valueFrom`. When the source header is absent or empty, the target header is left unchanged. The source is read before any header is set or removed, so a header can be moved by also listing its source in `remove`.
+Use `valueFrom.requestHeader` instead of `value` to copy the value of another request header. Each entry sets exactly one of `value` or `valueFrom`. When the source header is absent or empty, the target header is left unchanged. The source is read from the request sent to the backend, including headers the gateway adds such as `traceparent`, before any header is set or removed, so a header can be moved by also listing its source in `remove`. Retries reuse the values read for the first attempt.
 
 For example, a gateway in front of Agent Router can pass its own correlation ID to the backend as `x-request-id`, which Envoy otherwise sets to its own UUID:
 

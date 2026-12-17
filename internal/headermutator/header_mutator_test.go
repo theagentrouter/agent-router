@@ -6,6 +6,7 @@
 package headermutator
 
 import (
+	"maps"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -25,7 +26,7 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 			Remove: []string{"authorization", "x-api-key"},
 			Set:    []filterapi.HTTPHeader{{Name: "x-new-header", Value: "newval"}},
 		}
-		mutator := NewHeaderMutator(mutations, nil)
+		mutator := NewHeaderMutator(mutations, nil, nil)
 		sets, removes := mutator.Mutate(headers, false)
 
 		require.ElementsMatch(t, []string{"authorization", "x-api-key"}, removes)
@@ -63,7 +64,7 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 			Remove: []string{"authorization"},
 			Set:    []filterapi.HTTPHeader{},
 		}
-		mutator := NewHeaderMutator(mutations, originalHeaders)
+		mutator := NewHeaderMutator(mutations, originalHeaders, nil)
 		sets, removes := mutator.Mutate(headers, true)
 
 		require.ElementsMatch(t, []string{"authorization", "only-set-previously"}, removes)
@@ -124,7 +125,7 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 						{Name: "x-request-id", ValueFromRequestHeader: "x-correlation-id"},
 						{Name: "x-copy", ValueFromRequestHeader: "x-request-id"},
 					},
-				}, nil)
+				}, nil, nil)
 				sets, removes := mutator.Mutate(tc.headers, false)
 				require.Equal(t, tc.wantSets, sets)
 				require.ElementsMatch(t, tc.wantRemoves, removes)
@@ -132,13 +133,13 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 			})
 		}
 	})
-	t.Run("set from original header on retry", func(t *testing.T) {
+	t.Run("set from first upstream headers on retry", func(t *testing.T) {
 		originalHeaders := map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "abc"}
 		headers := map[string]string{"x-request-id": "envoy-uuid", "x-correlation-id": "abc"}
 		mutator := NewHeaderMutator(&filterapi.HTTPHeaderMutation{
 			Remove: []string{"x-correlation-id"},
 			Set:    []filterapi.HTTPHeader{{Name: "x-request-id", ValueFromRequestHeader: "x-correlation-id"}},
-		}, originalHeaders)
+		}, originalHeaders, maps.Clone(headers))
 
 		sets, removes := mutator.Mutate(headers, false)
 		require.Equal(t, []internalapi.Header{{"x-request-id", "abc"}}, sets)
@@ -152,5 +153,18 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 		require.Empty(t, removes)
 		require.Equal(t, "abc", headers["x-request-id"])
 		require.Equal(t, "abc", headers["x-correlation-id"])
+	})
+	t.Run("set from a header added after the router snapshot", func(t *testing.T) {
+		originalHeaders := map[string]string{"traceparent": "00-inbound-01"}
+		headers := map[string]string{"traceparent": "00-gateway-01"}
+		mutator := NewHeaderMutator(&filterapi.HTTPHeaderMutation{
+			Set: []filterapi.HTTPHeader{
+				{Name: "x-trace", ValueFromRequestHeader: "traceparent"},
+				{Name: "x-route-tenant", ValueFromRequestHeader: "x-tenant"},
+			},
+		}, originalHeaders, map[string]string{"traceparent": "00-gateway-01", "x-tenant": "t1"})
+
+		sets, _ := mutator.Mutate(headers, false)
+		require.Equal(t, []internalapi.Header{{"x-trace", "00-gateway-01"}, {"x-route-tenant", "t1"}}, sets)
 	})
 }

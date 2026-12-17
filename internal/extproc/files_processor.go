@@ -12,6 +12,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"mime"
 	"mime/multipart"
 	"net/http"
@@ -98,6 +99,8 @@ type filesProcessor struct {
 	requestHeaders   map[string]string
 	logger           *slog.Logger
 	isUpstreamFilter bool
+	// firstUpstreamHeaders are the first upstream attempt's request headers; set only by SetBackend.
+	firstUpstreamHeaders map[string]string
 
 	// Router-side state, established during request processing and consumed during response
 	// processing (which is handled at the router filter level).
@@ -596,7 +599,10 @@ func (p *filesProcessor) SetBackend(_ context.Context, backend *filterapi.Runtim
 	}
 	p.routeProcessor = rp
 	p.handler = backend.Handler
-	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
+	if rp.firstUpstreamHeaders == nil {
+		rp.firstUpstreamHeaders = maps.Clone(p.requestHeaders)
+	}
+	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders, rp.firstUpstreamHeaders)
 	return nil
 }
 
