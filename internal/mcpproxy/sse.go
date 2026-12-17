@@ -103,7 +103,9 @@ func (s *sseEventParser) next() (*sseEvent, error) {
 	}
 }
 
-// parseEvent parses one normalized chunk into an sseEvent.
+// parseEvent parses one normalized chunk into an sseEvent. It returns nil when
+// the chunk carries no event name, event ID, or JSON-RPC message, such as a
+// comment-only heartbeat or a leftover blank chunk.
 func (s *sseEventParser) parseEvent(chunk []byte) (*sseEvent, error) {
 	ret := &sseEvent{backend: s.backend}
 
@@ -128,6 +130,9 @@ func (s *sseEventParser) parseEvent(chunk []byte) (*sseEvent, error) {
 		}
 	}
 
+	if ret.event == "" && ret.id == "" && len(ret.messages) == 0 {
+		return nil, nil
+	}
 	return ret, nil
 }
 
@@ -165,16 +170,25 @@ func sseChunkHasMessage(chunk []byte) bool {
 	return false
 }
 
-// extractEvent tries to find a complete event (double newline) in remainder.
+// extractEvent tries to find a complete event (double newline) in remainder,
+// skipping chunks that parse to no event.
 func (s *sseEventParser) extractEvent() (*sseEvent, bool, error) {
-	// Search for double newline "\n\n"
-	if idx := bytes.Index(s.buf, sseLFLF); idx >= 0 {
+	for {
+		// Search for double newline "\n\n"
+		idx := bytes.Index(s.buf, sseLFLF)
+		if idx < 0 {
+			return nil, false, nil
+		}
 		chunk := s.buf[:idx]
 		s.buf = s.buf[idx+2:] // retain after separator
 		event, err := s.parseEvent(chunk)
-		return event, true, err
+		if err != nil {
+			return nil, false, err
+		}
+		if event != nil {
+			return event, true, nil
+		}
 	}
-	return nil, false, nil
 }
 
 // normalizeNewlines converts all CR/LF variants to '\n'.
