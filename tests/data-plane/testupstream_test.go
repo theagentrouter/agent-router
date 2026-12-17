@@ -1296,6 +1296,28 @@ data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCoun
 `,
 		},
 		{
+			name:           "aws-anthropic - /anthropic/v1/messages - streaming exception",
+			backend:        "aws-anthropic",
+			path:           "/anthropic/v1/messages",
+			method:         http.MethodPost,
+			responseType:   "aws-event-stream",
+			requestBody:    `{"model":"anthropic.claude-3-haiku-20240307-v1:0","max_tokens":150,"messages":[{"role":"user","content":[{"type":"text","text":"Tell me a joke"}]}],"stream":true}`,
+			expRequestBody: `{"max_tokens":150,"messages":[{"role":"user","content":[{"type":"text","text":"Tell me a joke"}]}],"anthropic_version":"bedrock-2023-05-31"}`,
+			expPath:        "/model/anthropic.claude-3-haiku-20240307-v1:0/invoke-with-response-stream",
+			responseStatus: strconv.Itoa(http.StatusOK),
+			responseBody: `{"bytes":"eyJ0eXBlIjoiY29udGVudF9ibG9ja19zdGFydCIsImluZGV4IjowLCJjb250ZW50X2Jsb2NrIjp7InR5cGUiOiJ0ZXh0IiwidGV4dCI6IiJ9fQ==","p":"abcdefghijklmnopqrstuvwxy"}
+{"exception":"throttlingException","message":"Too many tokens, please wait before trying again."}
+`,
+			expStatus: http.StatusOK,
+			expResponseBody: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: error
+data: {"error":{"message":"Too many tokens, please wait before trying again.","type":"rate_limit_error"},"request_id":"","type":"error"}
+
+`,
+		},
+		{
 			name:            "aws-anthropic - /anthropic/v1/messages - error response",
 			backend:         "aws-anthropic",
 			path:            "/anthropic/v1/messages",

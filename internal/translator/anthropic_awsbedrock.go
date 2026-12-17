@@ -676,7 +676,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 				},
 			},
 		}
-		a.writeSSEEvent("message_start", msgStart, out)
+		writeSSEEvent("message_start", msgStart, out)
 
 	case awsbedrock.ConverseStreamEventTypeContentBlockStart.String():
 		if event.Start != nil && event.Start.ToolUse != nil {
@@ -691,7 +691,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 					"input": map[string]any{},
 				},
 			}
-			a.writeSSEEvent("content_block_start", cbStart, out)
+			writeSSEEvent("content_block_start", cbStart, out)
 		} else {
 			// Bedrock doesn't distinguish text vs thinking at block start time,
 			// so we defer emitting content_block_start until the first delta.
@@ -714,7 +714,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 					"text": *event.Delta.Text,
 				},
 			}
-			a.writeSSEEvent("content_block_delta", cbDelta, out)
+			writeSSEEvent("content_block_delta", cbDelta, out)
 		case event.Delta.ToolUse != nil:
 			cbDelta := map[string]any{
 				"type":  "content_block_delta",
@@ -724,7 +724,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 					"partial_json": event.Delta.ToolUse.Input,
 				},
 			}
-			a.writeSSEEvent("content_block_delta", cbDelta, out)
+			writeSSEEvent("content_block_delta", cbDelta, out)
 		case event.Delta.ReasoningContent != nil:
 			a.flushPendingBlockStart("thinking", out)
 			rc := event.Delta.ReasoningContent
@@ -737,7 +737,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 						"thinking": rc.Text,
 					},
 				}
-				a.writeSSEEvent("content_block_delta", cbDelta, out)
+				writeSSEEvent("content_block_delta", cbDelta, out)
 			}
 			if rc.Signature != "" {
 				cbDelta := map[string]any{
@@ -748,7 +748,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 						"signature": rc.Signature,
 					},
 				}
-				a.writeSSEEvent("content_block_delta", cbDelta, out)
+				writeSSEEvent("content_block_delta", cbDelta, out)
 			}
 		}
 
@@ -757,7 +757,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 			"type":  "content_block_stop",
 			"index": event.ContentBlockIndex,
 		}
-		a.writeSSEEvent("content_block_stop", cbStop, out)
+		writeSSEEvent("content_block_stop", cbStop, out)
 
 	case awsbedrock.ConverseStreamEventTypeMessageStop.String():
 		if event.StopReason == nil {
@@ -778,11 +778,11 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 				"output_tokens": outputTokens,
 			},
 		}
-		a.writeSSEEvent("message_delta", msgDelta, out)
+		writeSSEEvent("message_delta", msgDelta, out)
 		msgStop := map[string]any{
 			"type": "message_stop",
 		}
-		a.writeSSEEvent("message_stop", msgStop, out)
+		writeSSEEvent("message_stop", msgStop, out)
 
 	case awsbedrock.ConverseStreamEventTypeMetadata.String():
 		if event.Usage != nil {
@@ -809,10 +809,11 @@ func (a *anthropicToAWSBedrockTranslator) flushPendingBlockStart(blockType strin
 		"index":         a.pendingBlockStartIdx,
 		"content_block": contentBlock,
 	}
-	a.writeSSEEvent("content_block_start", cbStart, out)
+	writeSSEEvent("content_block_start", cbStart, out)
 }
 
-func (a *anthropicToAWSBedrockTranslator) writeSSEEvent(eventType string, data any, out *[]byte) {
+// writeSSEEvent appends data, marshaled to JSON, to out as a server-sent event of the given type.
+func writeSSEEvent(eventType string, data any, out *[]byte) {
 	jsonData, err := json.Marshal(data)
 	if err != nil {
 		return
@@ -868,14 +869,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 // anthropicErrorResponse builds an Anthropic error envelope for an upstream error, with the error type derived
 // from the HTTP status, and the headers for the new body.
 func anthropicErrorResponse(statusCode, message string) (newHeaders []internalapi.Header, mutatedBody []byte, err error) {
-	anthropicError := anthropicschema.ErrorResponse{
-		Type: "error",
-		Error: anthropicschema.ErrorResponseMessage{
-			Type:    httpStatusToAnthropicErrorType(statusCode),
-			Message: message,
-		},
-	}
-	mutatedBody, err = json.Marshal(anthropicError)
+	mutatedBody, err = json.Marshal(newAnthropicError(statusCode, message))
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal error body: %w", err)
 	}
@@ -884,6 +878,18 @@ func anthropicErrorResponse(statusCode, message string) (newHeaders []internalap
 		{contentLengthHeaderName, strconv.Itoa(len(mutatedBody))},
 	}
 	return
+}
+
+// newAnthropicError builds the Anthropic error envelope for an upstream error, with the error type derived from the
+// HTTP status.
+func newAnthropicError(statusCode, message string) anthropicschema.ErrorResponse {
+	return anthropicschema.ErrorResponse{
+		Type: "error",
+		Error: anthropicschema.ErrorResponseMessage{
+			Type:    httpStatusToAnthropicErrorType(statusCode),
+			Message: message,
+		},
+	}
 }
 
 // httpStatusToAnthropicErrorType maps an upstream HTTP status code to the Anthropic error type.

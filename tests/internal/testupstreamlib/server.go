@@ -351,6 +351,22 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				s.Logger.Println("failed to decode the response body")
 			}
+			if exceptionType, ok := bedrockStreamEvent["exception"].(string); ok {
+				delete(bedrockStreamEvent, "exception")
+				payload, _ := json.Marshal(bedrockStreamEvent)
+				if err = e.Encode(w, eventstream.Message{
+					Headers: eventstream.Headers{
+						{Name: ":message-type", Value: eventstream.StringValue("exception")},
+						{Name: ":exception-type", Value: eventstream.StringValue(exceptionType)},
+					},
+					Payload: payload,
+				}); err != nil {
+					s.Logger.Println("failed to encode the response body")
+				}
+				w.(http.Flusher).Flush()
+				s.Logger.Println("response exception sent:", string(line))
+				continue
+			}
 			var eventType string
 			if _, ok := bedrockStreamEvent["role"]; ok {
 				eventType = "messageStart"
