@@ -191,7 +191,7 @@ ignored_fields: "%DYNAMIC_METADATA(io.envoy.ai_gateway:ignored_fields)%"
 To see which settings reached the backend after translation, set `controller.upstreamRequestSummary: true` in the Helm values.
 The external processor then writes `upstream_request_summary` to the same namespace: the upstream path, the generation settings
 (for example `max_tokens`, `reasoning_effort`, `thinking.type`, `cache_control.ttl`) with their values, and counts of cache points and tools.
-It never includes message text, tool names or schemas. It is off by default.
+It never includes message text, tool names, schemas, tool-call arguments or request metadata. It is off by default.
 
 ```yaml
 upstream_request_summary: "%DYNAMIC_METADATA(io.envoy.ai_gateway:upstream_request_summary)%"

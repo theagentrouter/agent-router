@@ -35,6 +35,42 @@ func TestSummarizeUpstreamRequest(t *testing.T) {
 			path: "/v1/chat/completions",
 			want: "path=/v1/chat/completions, max_completion_tokens=99, parallel_tool_calls=true, reasoning_effort=high, tools[], top_p=0.5",
 		},
+		{
+			name: "OpenAI chat scalar tool choice",
+			body: `{"tool_choice":"none","tools":[{"type":"function","function":{"name":"lookup"}}]}`,
+			path: "/v1/chat/completions",
+			want: "path=/v1/chat/completions, tool_choice=none, tools[]",
+		},
+		{
+			name: "tool call payloads are not settings",
+			body: `{"max_tokens":5,"messages":[{"role":"assistant","content":[{"type":"tool_use","name":"lookup","input":{"ttl":"secret ttl","temperature":"secret temperature"}}]}],"contents":[{"parts":[{"functionCall":{"name":"lookup","args":{"ttl":"secret"}}},{"functionResponse":{"name":"lookup","response":{"stream":"secret"}}}]}]}`,
+			path: "/v1/messages",
+			want: "path=/v1/messages, max_tokens=5",
+		},
+		{
+			name: "OpenAI metadata is not a setting",
+			body: `{"max_completion_tokens":5,"metadata":{"ttl":"secret ttl","temperature":"secret temperature"}}`,
+			path: "/v1/chat/completions",
+			want: "path=/v1/chat/completions, max_completion_tokens=5",
+		},
+		{
+			name: "Converse request metadata is not a setting",
+			body: `{"inferenceConfig":{"maxTokens":5},"requestMetadata":{"ttl":"secret ttl","stream":"secret stream","cachePoint":{"type":"secret type"}}}`,
+			path: "/model/m/converse",
+			want: "path=/model/m/converse, inferenceConfig.maxTokens=5",
+		},
+		{
+			name: "Converse cached tool",
+			body: `{"toolConfig":{"tools":[{"toolSpec":{"name":"lookup","description":"secret"}},{"cachePoint":{"type":"default","ttl":"1h"}}]}}`,
+			path: "/model/m/converse",
+			want: "path=/model/m/converse, toolConfig.tools[], toolConfig.tools[].cachePoint, toolConfig.tools[].cachePoint.ttl=1h, toolConfig.tools[].cachePoint.type=default",
+		},
+		{
+			name: "Anthropic cached tool",
+			body: `{"tools":[{"name":"lookup","input_schema":{"properties":{"secret":{}}},"cache_control":{"type":"ephemeral","ttl":"1h"}},{"name":"another"}]}`,
+			path: "/v1/messages",
+			want: "path=/v1/messages, tools[] (2), tools[].cache_control, tools[].cache_control.ttl=1h, tools[].cache_control.type=ephemeral",
+		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
