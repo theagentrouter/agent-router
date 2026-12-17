@@ -122,6 +122,30 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		require.Contains(t, body, "malformed request: failed to parse JSON for /v1/chat/completions:")
 	})
 
+	t.Run("model name with invalid characters", func(t *testing.T) {
+		for _, model := range []string{"gpt-4\n", "gpt-4\r", "gpt-4\x00", "gpt\n-4", "\rgpt\n-4", "gpt-4\x0b", "gpt-4\x1f", "gpt-4\x7f"} {
+			p := &chatCompletionProcessorRouterFilter{
+				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				config:         &filterapi.RuntimeConfig{},
+				requestHeaders: map[string]string{":path": "/foo"},
+				logger:         slog.Default(),
+			}
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, model, false, nil)})
+			require.NoError(t, err, "Should not return error when returning immediate response")
+			require.NotNil(t, resp, "Response should not be nil")
+
+			immediateResp, ok := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+			require.True(t, ok, "Response should be an immediate response")
+			require.Equal(t, typev3.StatusCode(400), immediateResp.ImmediateResponse.Status.Code)
+			body := string(immediateResp.ImmediateResponse.Body)
+			require.Contains(t, body, `"type":"error"`)
+			require.Contains(t, body, `"type":"BadRequest"`)
+			require.Contains(t, body, `"code":"400"`)
+			require.Contains(t, string(immediateResp.ImmediateResponse.Body),
+				"malformed request: model name contains invalid characters")
+		}
+	})
+
 	t.Run("ok", func(t *testing.T) {
 		headers := map[string]string{":path": "/foo"}
 		p := &chatCompletionProcessorRouterFilter{
@@ -138,19 +162,17 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		require.NotNil(t, re)
 		require.NotNil(t, re.RequestBody)
 		setHeaders := re.RequestBody.GetResponse().GetHeaderMutation().SetHeaders
-		require.Len(t, setHeaders, 3)
+		require.Len(t, setHeaders, 2)
 		require.Equal(t, internalapi.ModelNameHeaderKeyDefault, setHeaders[0].Header.Key)
 		require.Equal(t, "some-model", string(setHeaders[0].Header.RawValue))
 		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[0].AppendAction)
 		require.Equal(t, internalapi.OriginalPathHeader, setHeaders[1].Header.Key)
 		require.Equal(t, "/foo", string(setHeaders[1].Header.RawValue))
-		require.Equal(t, internalapi.EnvoyOriginalPathHeader, setHeaders[2].Header.Key)
-		require.Equal(t, "/foo", string(setHeaders[2].Header.RawValue))
 	})
 
-	t.Run("original path headers overwrite pre-existing values", func(t *testing.T) {
+	t.Run("original path header overwrites pre-existing value and reserved header is not set", func(t *testing.T) {
 		// A client-supplied or pre-existing original-path header must not shadow the
-		// gateway's own value: extproc is the authoritative writer of these headers.
+		// gateway's own value: extproc is the authoritative writer of this header.
 		headers := map[string]string{
 			":path":                             "/foo",
 			internalapi.OriginalPathHeader:      "/client-supplied",
@@ -167,15 +189,18 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		re, ok := resp.Response.(*extprocv3.ProcessingResponse_RequestBody)
 		require.True(t, ok)
 		setHeaders := re.RequestBody.GetResponse().GetHeaderMutation().SetHeaders
-		require.Len(t, setHeaders, 3)
+		require.Len(t, setHeaders, 2)
 		require.Equal(t, internalapi.OriginalPathHeader, setHeaders[1].Header.Key)
 		require.Equal(t, "/foo", string(setHeaders[1].Header.RawValue))
 		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[1].AppendAction)
-		require.Equal(t, internalapi.EnvoyOriginalPathHeader, setHeaders[2].Header.Key)
-		require.Equal(t, "/foo", string(setHeaders[2].Header.RawValue))
-		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[2].AppendAction)
-		// The in-place request header map is updated too, not just the mutation.
-		require.Equal(t, "/foo", headers[internalapi.EnvoyOriginalPathHeader])
+		for _, h := range setHeaders {
+			require.NotEqual(t, internalapi.EnvoyOriginalPathHeader, h.Header.Key,
+				"extproc must not set the reserved x-envoy-original-path header")
+		}
+		// The in-place request header map is updated for the extproc-owned header,
+		// while the reserved header is left exactly as the client sent it.
+		require.Equal(t, "/foo", headers[internalapi.OriginalPathHeader])
+		require.Equal(t, "/client-supplied", headers[internalapi.EnvoyOriginalPathHeader])
 	})
 
 	t.Run("model header overwrites pre-existing value", func(t *testing.T) {
@@ -373,34 +398,42 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders(t *testin
 func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T) {
 	const overloadEvent = "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
 
-	t.Run("overload as first response event", func(t *testing.T) {
-		inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
-		mm := &mockMetrics{}
-		mt := &mockTranslator{
-			t:               t,
-			expResponseBody: inBody,
-			retBodyMutation: []byte(overloadEvent),
-			retErr:          &translator.StreamOverloadedError{Err: errors.New("overloaded")},
-		}
-		p := &chatCompletionProcessorUpstreamFilter{
-			translator:      mt,
-			metrics:         mm,
-			parent:          &chatCompletionProcessorRouterFilter{stream: true},
-			responseHeaders: map[string]string{":status": "200"},
-		}
+	for _, tc := range []struct {
+		name, event string
+		err         error
+	}{
+		{"overload", overloadEvent, &translator.StreamOverloadedError{Err: errors.New("overloaded")}},
+		{"api error", "data: {\"error\":{\"type\":\"api_error\",\"message\":\"failed\"}}\n\n", &translator.StreamResponseError{Err: errors.New("failed")}},
+	} {
+		t.Run(tc.name+" as first response event", func(t *testing.T) {
+			inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
+			mm := &mockMetrics{}
+			mt := &mockTranslator{
+				t:               t,
+				expResponseBody: inBody,
+				retBodyMutation: []byte(tc.event),
+				retErr:          tc.err,
+			}
+			p := &chatCompletionProcessorUpstreamFilter{
+				translator:      mt,
+				metrics:         mm,
+				parent:          &chatCompletionProcessorRouterFilter{stream: true},
+				responseHeaders: map[string]string{":status": "200"},
+			}
 
-		res, err := p.ProcessResponseBody(t.Context(), inBody)
-		require.NoError(t, err)
-		require.Nil(t, res.GetImmediateResponse())
-		require.Equal(t, overloadEvent, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
-		require.True(t, p.responseStreamTerminated)
-		mm.RequireRequestFailure(t)
+			res, err := p.ProcessResponseBody(t.Context(), inBody)
+			require.NoError(t, err)
+			require.Nil(t, res.GetImmediateResponse())
+			require.Equal(t, tc.event, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
+			require.True(t, p.responseStreamTerminated)
+			mm.RequireRequestFailure(t)
 
-		res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
-		require.NoError(t, err)
-		require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
-		mm.RequireRequestFailure(t)
-	})
+			res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
+			require.NoError(t, err)
+			require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
+			mm.RequireRequestFailure(t)
+		})
+	}
 
 	t.Run("overload after response content", func(t *testing.T) {
 		firstBody := &extprocv3.HttpBody{Body: []byte("first")}
@@ -723,7 +756,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	immediateResp, ok := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
 	require.True(t, ok)
 	require.Equal(t, typev3.StatusCode(422), immediateResp.ImmediateResponse.Status.Code)
-	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0 }"}}`,
+	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
 	mm.RequireRequestFailure(t)
