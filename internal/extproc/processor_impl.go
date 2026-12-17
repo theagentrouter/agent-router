@@ -971,6 +971,8 @@ func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs 
 		in, _ := costs.InputTokens()
 		cachedIn, _ := costs.CachedInputTokens()
 		cacheCreation, _ := costs.CacheCreationInputTokens()
+		cacheCreation5m, _ := costs.CacheCreation5mInputTokens()
+		cacheCreation1h, _ := costs.CacheCreation1hInputTokens()
 		out, _ := costs.OutputTokens()
 		total, _ := costs.TotalTokens()
 		reasoning, _ := costs.ReasoningTokens()
@@ -982,6 +984,8 @@ func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs 
 			in,
 			cachedIn,
 			cacheCreation,
+			cacheCreation5m,
+			cacheCreation1h,
 			out,
 			total,
 			reasoning,
@@ -1003,6 +1007,28 @@ func evalRuntimeGlobalRequestCost(rc *filterapi.RuntimeGlobalRequestCost, costs 
 // evalRuntimeRequestCost computes the cost value for a single route-scoped runtime cost rule.
 func evalRuntimeRequestCost(rc *filterapi.RuntimeRequestCost, costs *metrics.TokenUsage, requestHeaders map[string]string, backendName, routeName string) (uint64, error) {
 	return evalCost(rc.Type, rc.CELProg, costs, requestHeaders, backendName, routeName)
+}
+
+// buildCacheDetails returns the cache token counts that were set on costs, or nil if none were set.
+func buildCacheDetails(costs *metrics.TokenUsage) *structpb.Struct {
+	fields := make(map[string]*structpb.Value, 4)
+	for _, d := range []struct {
+		key    string
+		getter func() (uint32, bool)
+	}{
+		{"cache_read_input_tokens", costs.CachedInputTokens},
+		{"cache_creation_input_tokens", costs.CacheCreationInputTokens},
+		{"cache_creation_5m_input_tokens", costs.CacheCreation5mInputTokens},
+		{"cache_creation_1h_input_tokens", costs.CacheCreation1hInputTokens},
+	} {
+		if v, ok := d.getter(); ok {
+			fields[d.key] = structpb.NewNumberValue(float64(v))
+		}
+	}
+	if len(fields) == 0 {
+		return nil
+	}
+	return &structpb.Struct{Fields: fields}
 }
 
 // buildDynamicMetadata creates metadata for rate limiting and cost tracking.
@@ -1072,6 +1098,15 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 			return nil, err
 		}
 		metadata[rc.MetadataKey] = &structpb.Value{Kind: &structpb.Value_NumberValue{NumberValue: float64(cost)}}
+	}
+
+	// cache_details carries the raw cache token counts, since a single cost value collapses the
+	// cache read and the per-TTL cache write tokens. Only counts the translator set are emitted.
+	// A configured cost may already own this key; preserve its numeric value for downstream consumers.
+	if _, exists := metadata["cache_details"]; !exists {
+		if cacheDetails := buildCacheDetails(costs); cacheDetails != nil {
+			metadata["cache_details"] = structpb.NewStructValue(cacheDetails)
+		}
 	}
 
 	metadata["model_name_override"] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: actualModel}}

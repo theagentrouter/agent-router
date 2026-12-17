@@ -505,10 +505,12 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T
 		mt.retUsedToken.SetInputTokens(1)
 		mt.retUsedToken.SetCachedInputTokens(1)
 		mt.retUsedToken.SetCacheCreationInputTokens(3)
+		mt.retUsedToken.SetCacheCreation5mInputTokens(2)
+		mt.retUsedToken.SetCacheCreation1hInputTokens(1)
 
 		celProgInt, err := llmcostcel.NewProgram("54321")
 		require.NoError(t, err)
-		celProgUint, err := llmcostcel.NewProgram("uint(9999)")
+		celProgUint, err := llmcostcel.NewProgram("cache_creation_5m_input_tokens * 100u + cache_creation_1h_input_tokens * 1000u")
 		require.NoError(t, err)
 		p := &chatCompletionProcessorUpstreamFilter{
 			translator: mt,
@@ -561,7 +563,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T
 			GetStructValue().Fields["cache_creation_input_token_usage"].GetNumberValue())
 		require.Equal(t, float64(54321), md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
 			GetStructValue().Fields["cel_int"].GetNumberValue())
-		require.Equal(t, float64(9999), md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
+		require.Equal(t, float64(1200), md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
 			GetStructValue().Fields["cel_uint"].GetNumberValue())
 		require.Equal(t, "ai_gateway_llm", md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["model_name_override"].GetStringValue())
 		require.Equal(t, "some_backend", md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["ai_service_backend_name"].GetStringValue())
@@ -2171,6 +2173,93 @@ func Test_buildDynamicMetadata(t *testing.T) {
 		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
 		// model_name_override should still be present, just with empty value.
 		require.Empty(t, inner.Fields["model_name_override"].GetStringValue())
+	})
+
+	t.Run("cache_details carries all cache token counts", func(t *testing.T) {
+		costs := &metrics.TokenUsage{}
+		costs.SetCachedInputTokens(200)
+		costs.SetCacheCreationInputTokens(1005)
+		costs.SetCacheCreation5mInputTokens(5)
+		costs.SetCacheCreation1hInputTokens(1000)
+
+		md, err := buildDynamicMetadata(nil, []filterapi.RuntimeRequestCost{}, costs, map[string]string{}, "", "", "")
+		require.NoError(t, err)
+
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		details := inner.Fields["cache_details"].GetStructValue()
+		require.NotNil(t, details)
+		require.Equal(t, map[string]any{
+			"cache_read_input_tokens":        float64(200),
+			"cache_creation_input_tokens":    float64(1005),
+			"cache_creation_5m_input_tokens": float64(5),
+			"cache_creation_1h_input_tokens": float64(1000),
+		}, details.AsMap())
+	})
+
+	t.Run("cache_details only includes set cache token counts", func(t *testing.T) {
+		costs := &metrics.TokenUsage{}
+		costs.SetCachedInputTokens(0)
+
+		md, err := buildDynamicMetadata(nil, []filterapi.RuntimeRequestCost{}, costs, map[string]string{}, "", "", "")
+		require.NoError(t, err)
+
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Equal(t, map[string]any{"cache_read_input_tokens": float64(0)}, inner.Fields["cache_details"].GetStructValue().AsMap())
+	})
+
+	t.Run("cache_details omitted when no cache token counts are set", func(t *testing.T) {
+		costs := &metrics.TokenUsage{}
+		costs.SetInputTokens(10)
+
+		md, err := buildDynamicMetadata(nil, []filterapi.RuntimeRequestCost{}, costs, map[string]string{}, "", "", "")
+		require.NoError(t, err)
+
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.NotContains(t, inner.Fields, "cache_details")
+	})
+
+	t.Run("cache_details preserves configured cost values", func(t *testing.T) {
+		for _, tc := range []struct {
+			name         string
+			global       bool
+			route        bool
+			outputTokens uint32
+			cacheTokens  uint32
+		}{
+			{name: "global", global: true, outputTokens: 17, cacheTokens: 5},
+			{name: "route", route: true, outputTokens: 17, cacheTokens: 5},
+			{name: "route overrides global", global: true, route: true, outputTokens: 17, cacheTokens: 5},
+			{name: "zero cost", global: true, cacheTokens: 5},
+			{name: "zero cache count", global: true, outputTokens: 17},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				costs := &metrics.TokenUsage{}
+				costs.SetOutputTokens(tc.outputTokens)
+				costs.SetInputTokens(99)
+				costs.SetCacheCreation1hInputTokens(tc.cacheTokens)
+				var global []filterapi.RuntimeGlobalRequestCost
+				var route []filterapi.RuntimeRequestCost
+				if tc.global {
+					costType := filterapi.LLMRequestCostTypeOutputToken
+					if tc.route {
+						costType = filterapi.LLMRequestCostTypeInputToken
+					}
+					global = []filterapi.RuntimeGlobalRequestCost{{
+						GlobalLLMRequestCost: &filterapi.GlobalLLMRequestCost{Type: costType, MetadataKey: "cache_details"},
+					}}
+				}
+				if tc.route {
+					route = []filterapi.RuntimeRequestCost{{
+						LLMRequestCost: &filterapi.LLMRequestCost{Type: filterapi.LLMRequestCostTypeOutputToken, MetadataKey: "cache_details", RouteName: "route-a"},
+					}}
+				}
+				md, err := buildDynamicMetadata(global, route, costs, nil, "", "route-a", "")
+				require.NoError(t, err)
+				value := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["cache_details"]
+				require.IsType(t, &structpb.Value_NumberValue{}, value.Kind)
+				require.Equal(t, float64(tc.outputTokens), value.GetNumberValue())
+			})
+		}
 	})
 }
 
