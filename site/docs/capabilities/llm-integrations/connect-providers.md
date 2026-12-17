@@ -98,6 +98,8 @@ The bridge supports only the features available through the selected Chat Comple
 
 The bridge translates namespaced functions and custom text tools to Chat Completions function tools and restores their original call types on the way back. Custom tool input is sent as a string argument. Grammar definitions are passed as instructions to the model, without constrained decoding.
 
+If the output limit cuts off a custom tool call, the bridge omits it from `response.incomplete`. Later items can then move to an earlier position in `response.output`. Match streamed items to the final response by item ID, not by `output_index`.
+
 Readable reasoning history is preserved as assistant text. Other unsupported input item kinds are skipped, which can remove conversation context. Encrypted reasoning, compaction, and item references are rejected rather than silently dropped.
 
 Reasoning text is returned separately from the visible answer, as reasoning output items and streaming events. Model refusals are preserved as refusal content parts. The bridge accepts `include: ["reasoning.encrypted_content"]` and `reasoning.summary: auto` without generating encrypted content or a separate summary. Other `include` values, explicit summary formats, and `top_logprobs` are rejected.
