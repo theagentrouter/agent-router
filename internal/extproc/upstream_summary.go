@@ -31,9 +31,13 @@ var upstreamSummaryTypeParents = map[string]struct{}{
 	"thinking": {}, "tool_choice": {}, "cache_control": {}, "cachePoint": {}, "reasoning": {},
 }
 
-var upstreamSummaryExcludedKeys = map[string]struct{}{
-	"inputSchema": {}, "input_schema": {}, "schema": {}, "json": {}, "parameters": {},
-	"properties": {}, "text": {},
+// upstreamSummaryContainerKeys lists the only objects the walk descends into. Anything else
+// (metadata, tool-call payloads, schemas) can hold arbitrary keys that collide with the
+// setting allowlist.
+var upstreamSummaryContainerKeys = map[string]struct{}{
+	"system": {}, "messages": {}, "content": {}, "toolConfig": {}, "toolChoice": {}, "tool_choice": {},
+	"thinking": {}, "reasoning": {}, "output_config": {}, "cache_control": {}, "cachePoint": {},
+	"inferenceConfig": {}, "additionalModelRequestFields": {}, "generationConfig": {},
 }
 
 func buildUpstreamRequestSummaryDynamicMetadata(body []byte, requestPath string) *structpb.Struct {
@@ -78,9 +82,6 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 		}
 		value.ForEach(func(key, child gjson.Result) bool {
 			name := key.String()
-			if _, excluded := upstreamSummaryExcludedKeys[name]; excluded {
-				return true
-			}
 			childPath := name
 			if path != "" {
 				childPath = path + "." + name
@@ -89,7 +90,34 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 				childPath = path
 			}
 			if name == "tools" && child.IsArray() {
-				add(childPath+"[]", len(child.Array()))
+				items, tools := 0, 0
+				child.ForEach(func(_, item gjson.Result) bool {
+					items++
+					cacheKeys, otherKeys := 0, 0
+					item.ForEach(func(itemKey, itemValue gjson.Result) bool {
+						switch k := itemKey.String(); k {
+						case "cachePoint", "cache_control":
+							cacheKeys++
+							add(childPath+"[]."+k, 1)
+							walk(itemValue, childPath+"[]."+k, k)
+						default:
+							otherKeys++
+						}
+						return true
+					})
+					// Converse marks a tool cache point as its own tools element.
+					if cacheKeys == 0 || otherKeys > 0 {
+						tools++
+					}
+					return true
+				})
+				if tools > 0 || items == 0 {
+					add(childPath+"[]", tools)
+				}
+				return true
+			}
+			if (name == "tool_choice" || name == "toolChoice") && child.Type == gjson.String {
+				add(childPath+"="+summaryScalar(&child), 1)
 				return true
 			}
 			if name == "cachePoint" || name == "cache_control" {
@@ -108,6 +136,9 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 				if scalar, ok := summaryValue(&child); ok {
 					add(childPath+"="+scalar, 1)
 				}
+				return true
+			}
+			if _, container := upstreamSummaryContainerKeys[name]; !container {
 				return true
 			}
 			if child.IsObject() {
