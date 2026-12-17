@@ -703,7 +703,7 @@ func modelContainsAny(model internalapi.RequestModel, identifiers []string) bool
 // See: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
 
 // awsOutputConfigModels lists model identifiers that support structured outputs
-// on AWS Bedrock via the InvokeModel API: Claude Opus 4.6, Claude Sonnet 4.6,
+// on AWS Bedrock via the InvokeModel and Converse APIs: Claude Opus 4.6, Claude Sonnet 4.6,
 // Claude Sonnet 4.5, Claude Opus 4.5, and Claude Haiku 4.5.
 var awsOutputConfigModels = []string{
 	"opus-4-5",   // Claude Opus 4.5
@@ -711,6 +711,18 @@ var awsOutputConfigModels = []string{
 	"haiku-4-5",  // Claude Haiku 4.5
 	"opus-4-6",   // Claude Opus 4.6
 	"sonnet-4-6", // Claude Sonnet 4.6
+}
+
+// awsAutomaticCacheModels lists model identifiers that accept a top-level cache_control on AWS Bedrock.
+// See: https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
+var awsAutomaticCacheModels = []string{
+	"haiku-4-5",  // Claude Haiku 4.5
+	"sonnet-4-6", // Claude Sonnet 4.6
+	"opus-4-7",   // Claude Opus 4.7
+	"opus-4-8",   // Claude Opus 4.8
+	"opus-5",     // Claude Opus 5 and 5.5
+	"sonnet-5",   // Claude Sonnet 5 and 5.5
+	"haiku-5-5",  // Claude Haiku 5.5
 }
 
 // gcpOutputConfigModels lists model identifiers that support structured outputs
@@ -740,7 +752,7 @@ func outputConfigAvailable(apiSchema filterapi.APISchemaName, model internalapi.
 	switch apiSchema {
 	case filterapi.APISchemaGCPAnthropic:
 		return modelContainsAny(model, gcpOutputConfigModels)
-	case filterapi.APISchemaAWSAnthropic:
+	case filterapi.APISchemaAWSAnthropic, filterapi.APISchemaAWSBedrock:
 		return modelContainsAny(model, awsOutputConfigModels)
 	default:
 		return false

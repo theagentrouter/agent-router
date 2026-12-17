@@ -89,7 +89,10 @@ type MessagesRequest struct {
 	TopP *float64 `json:"top_p,omitempty"`
 
 	// TopK is the number of highest probability vocabulary tokens to keep for top-k-filtering.
-	TopK         *int          `json:"top_k,omitempty"`
+	TopK *int `json:"top_k,omitempty"`
+
+	// CacheControl enables automatic caching, which places the breakpoint on the last cacheable block.
+	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching#automatic-caching
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
 

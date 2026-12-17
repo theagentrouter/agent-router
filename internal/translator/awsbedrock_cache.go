@@ -5,6 +5,8 @@
 
 package translator
 
+// bedrockCacheTTL forwards only "1h", the one TTL Converse takes explicitly; "5m" and unknown
+// values return nil and fall through to the Bedrock 5-minute default.
 func bedrockCacheTTL(ttl string) *string {
 	if ttl == "1h" {
 		return &ttl

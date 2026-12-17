@@ -19,6 +19,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
@@ -110,27 +111,32 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		bedrockReq.System = a.convertSystemPrompt(systemPrompt)
 	}
 
-	var outputErr error
-	bedrockReq.OutputConfig, outputErr = anthropicOutputConfigToBedrock(body.OutputConfig)
-	if outputErr != nil {
-		return nil, nil, outputErr
+	if body.OutputConfig != nil && outputConfigAvailable(filterapi.APISchemaAWSBedrock, a.requestModel) {
+		var outputErr error
+		bedrockReq.OutputConfig, outputErr = anthropicOutputFormatToBedrock(body.OutputConfig.Format)
+		if outputErr != nil {
+			return nil, nil, outputErr
+		}
 	}
 	// AWS Claude guide: on Converse, effort goes in additionalModelRequestFields.output_config.
-	if body.OutputConfig != nil && body.OutputConfig.Effort != "" {
+	if body.OutputConfig != nil && body.OutputConfig.Effort != "" && effortAvailable(a.requestModel) {
+		if err = validateOutputConfigEffort(body.OutputConfig.Effort); err != nil {
+			return nil, nil, err
+		}
 		if bedrockReq.AdditionalModelRequestFields == nil {
 			bedrockReq.AdditionalModelRequestFields = make(map[string]interface{})
 		}
 		bedrockReq.AdditionalModelRequestFields["output_config"] = map[string]any{"effort": body.OutputConfig.Effort}
 	}
-
-	// Convert inference configuration.
-	if body.CacheControl != nil && body.CacheControl.Ephemeral != nil {
+	// Other models reject a top-level cache_control on Converse with a ValidationException.
+	if body.CacheControl != nil && body.CacheControl.Ephemeral != nil && modelContainsAny(a.requestModel, awsAutomaticCacheModels) {
 		if bedrockReq.AdditionalModelRequestFields == nil {
 			bedrockReq.AdditionalModelRequestFields = make(map[string]interface{})
 		}
 		bedrockReq.AdditionalModelRequestFields["cache_control"] = body.CacheControl.Ephemeral
 	}
 
+	// Convert inference configuration.
 	bedrockReq.InferenceConfig = &awsbedrock.InferenceConfiguration{}
 	maxTokens := int64(body.MaxTokens)
 	bedrockReq.InferenceConfig.MaxTokens = &maxTokens
@@ -794,32 +800,33 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 	}
 }
 
-func anthropicOutputConfigToBedrock(config *anthropicschema.OutputConfig) (*awsbedrock.OutputConfig, error) {
-	if config == nil {
-		return nil, nil
-	}
-	switch config.Effort {
-	case "", anthropicschema.OutputConfigEffortLow, anthropicschema.OutputConfigEffortMedium,
+func validateOutputConfigEffort(effort anthropicschema.OutputConfigEffort) error {
+	switch effort {
+	case anthropicschema.OutputConfigEffortLow, anthropicschema.OutputConfigEffortMedium,
 		anthropicschema.OutputConfigEffortHigh, anthropicschema.OutputConfigEffortXhigh,
 		anthropicschema.OutputConfigEffortMax:
+		return nil
 	default:
-		return nil, fmt.Errorf("%w: unsupported output_config.effort %q", internalapi.ErrInvalidRequestBody, config.Effort)
+		return fmt.Errorf("%w: unsupported output_config.effort %q", internalapi.ErrInvalidRequestBody, effort)
 	}
-	if config.Format == nil {
+}
+
+func anthropicOutputFormatToBedrock(format *anthropicschema.JSONOutputFormat) (*awsbedrock.OutputConfig, error) {
+	if format == nil {
 		return nil, nil
 	}
-	if config.Format.Type != "json_schema" {
-		return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, config.Format.Type)
+	if format.Type != "json_schema" {
+		return nil, fmt.Errorf("%w: unsupported output_config.format.type %q (supported: json_schema)", internalapi.ErrInvalidRequestBody, format.Type)
 	}
 	var schema map[string]any
-	if err := json.Unmarshal(config.Format.Schema, &schema); err != nil || schema == nil {
+	if err := json.Unmarshal(format.Schema, &schema); err != nil || schema == nil {
 		return nil, fmt.Errorf("%w: output_config.format.schema must be a JSON object", internalapi.ErrInvalidRequestBody)
 	}
 	return &awsbedrock.OutputConfig{TextFormat: &awsbedrock.OutputFormat{
 		Type: "json_schema",
 		Structure: &awsbedrock.OutputFormatStructure{
 			JSONSchema: &awsbedrock.JSONSchemaDefinition{
-				Name: "structured_output", Schema: string(config.Format.Schema),
+				Name: "structured_output", Schema: string(format.Schema),
 			},
 		},
 	}}, nil

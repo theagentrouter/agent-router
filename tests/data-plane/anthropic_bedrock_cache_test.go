@@ -65,7 +65,7 @@ func fakeBedrockUpstream(t testing.TB, _ io.Writer, ports map[string]int) {
 	go func() { _ = srv.Serve(l) }()
 }
 
-const cacheRequest = `{"model":"anthropic.claude-sonnet-4-5","max_tokens":100,
+const cacheRequest = `{"model":"anthropic.claude-sonnet-4-6","max_tokens":100,
 "output_config":{"effort":"high","format":{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"string"}}}}},
 "cache_control":{"type":"ephemeral","ttl":"1h"},
 "system":[{"type":"text","text":"LONG STABLE POLICY","cache_control":{"type":"ephemeral","ttl":"1h"}}],
@@ -337,6 +337,13 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 		require.Equal(t, "structured_output", gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.name").String())
 		require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`,
 			gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.schema").String())
+	})
+	t.Run("aws-bedrock converse drops fields the model does not support", func(t *testing.T) {
+		body := strings.Replace(cacheRequest, "anthropic.claude-sonnet-4-6", "anthropic.claude-3-5-haiku-20241022-v1:0", 1)
+		got := send(t, "aws-bedrock", body)
+		require.False(t, gjson.GetBytes(got.body, "additionalModelRequestFields.output_config").Exists(), "effort")
+		require.False(t, gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control").Exists(), "top-level cache_control")
+		require.False(t, gjson.GetBytes(got.body, "outputConfig").Exists(), "structured output")
 	})
 	t.Run("aws-bedrock converse accepts cache_control without ttl", func(t *testing.T) {
 		body := strings.Replace(cacheRequest, `"cache_control":{"type":"ephemeral","ttl":"1h"},`, `"cache_control":{"type":"ephemeral"},`, 1)

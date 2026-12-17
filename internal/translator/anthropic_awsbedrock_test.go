@@ -70,10 +70,51 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	require.NotNil(t, bedrockReq.InferenceConfig)
 	assert.Equal(t, int64(1024), *bedrockReq.InferenceConfig.MaxTokens)
 	assert.Equal(t, float64(4), bedrockReq.AdditionalModelRequestFields["top_k"])
+	// Claude 3 Sonnet supports none of automatic caching, effort or structured outputs.
+	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "cache_control")
+	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "output_config")
+	assert.Nil(t, bedrockReq.OutputConfig)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFields(t *testing.T) {
+	req := &anthropicschema.MessagesRequest{
+		Model:     "us.anthropic.claude-sonnet-4-6",
+		MaxTokens: 1024,
+		CacheControl: &anthropicschema.CacheControl{
+			Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"},
+		},
+		OutputConfig: &anthropicschema.OutputConfig{
+			Effort: anthropicschema.OutputConfigEffortHigh,
+			Format: &anthropicschema.JSONOutputFormat{
+				Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`),
+			},
+		},
+		Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}}},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+	var bedrockReq awsbedrock.ConverseInput
+	require.NoError(t, json.Unmarshal(body, &bedrockReq))
 	assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["cache_control"])))
 	assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["output_config"])))
 	assert.JSONEq(t, `{"textFormat":{"type":"json_schema","structure":{"jsonSchema":{"name":"structured_output","schema":"{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"}}}}`,
 		string(mustJSON(t, bedrockReq.OutputConfig)))
+
+	t.Run("model without structured outputs on Bedrock", func(t *testing.T) {
+		r := *req
+		r.Model = "global.anthropic.claude-opus-4-7"
+		raw, err := json.Marshal(&r)
+		require.NoError(t, err)
+		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &r, false)
+		require.NoError(t, err)
+		var got awsbedrock.ConverseInput
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, got.AdditionalModelRequestFields["output_config"])))
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, got.AdditionalModelRequestFields["cache_control"])))
+		assert.Nil(t, got.OutputConfig)
+	})
 }
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelNameOverride(t *testing.T) {
