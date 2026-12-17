@@ -681,10 +681,6 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 			return
 		}
 		a.role = *event.Role
-		inputTokens := 0
-		if usage := a.streamUsage.Usage(); usage != nil {
-			inputTokens = int(usage.InputTokens)
-		}
 		msgStart := map[string]any{
 			"type": "message_start",
 			"message": map[string]any{
@@ -696,7 +692,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 				"stop_reason":   nil,
 				"stop_sequence": nil,
 				"usage": map[string]any{
-					"input_tokens":  inputTokens,
+					"input_tokens":  0,
 					"output_tokens": 0,
 				},
 			},
