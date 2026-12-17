@@ -566,6 +566,32 @@ func TestResponsesBridge_CustomToolArguments(t *testing.T) {
 	}
 }
 
+func TestResponsesBridge_IncompleteNamespacedCallSkipsDoneEvents(t *testing.T) {
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"read"}]}]}`), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, _, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"workspace__read","arguments":"{\"path\":"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+`
+	span := &responsesRecordingSpan{}
+	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(stream), true, span)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "event: response.function_call_arguments.done")
+	require.NotContains(t, string(body), "event: response.output_item.done")
+	incomplete := span.events[len(span.events)-1].OfResponseIncomplete
+	require.NotNil(t, incomplete)
+	require.Len(t, incomplete.Response.Output, 1)
+	call := incomplete.Response.Output[0].OfFunctionCall
+	require.NotNil(t, call)
+	require.Equal(t, "workspace", call.Namespace)
+	require.Equal(t, "incomplete", call.Status)
+	require.Equal(t, `{"path":`, call.Arguments)
+}
+
 func TestResponsesBridge_IncompleteCustomToolIsNotEmitted(t *testing.T) {
 	var req openai.ResponseRequest
 	require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"}]}`), &req))

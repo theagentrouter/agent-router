@@ -591,6 +591,10 @@ func (c *chatCompletionStreamToResponsesConverter) appendOutputDoneEvents(output
 				SequenceNumber: c.nextSeq(), Type: "response.custom_tool_call_input.done",
 			})...)
 		} else if tool := item.OfFunctionCall; tool != nil {
+			// Codex dispatches calls on output_item.done even when the arguments are incomplete.
+			if tool.Namespace != "" && tool.Status == "incomplete" {
+				continue
+			}
 			output = append(output, c.marshalSSEEvent("response.function_call_arguments.done", openai.ResponseFunctionCallArgumentsDoneEvent{
 				Arguments:      tool.Arguments,
 				ItemID:         tool.ID,
