@@ -399,7 +399,7 @@ func TestResponsesBridge_CodexToolTurn(t *testing.T) {
 			{"type":"custom","name":"apply_patch","description":"Apply a patch",
 			 "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}},
 			{"type":"namespace","name":"workspace","description":"Workspace tools","tools":[
-				{"type":"function","name":"read_file","parameters":{"type":"object"}}
+				{"name":"read_file","parameters":{"type":"object"}}
 			]}
 		]
 	}`
@@ -449,6 +449,7 @@ data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_toke
 	require.NotNil(t, completed)
 	require.NotNil(t, completed.Response.Usage)
 	require.Equal(t, int64(11), completed.Response.Usage.TotalTokens)
+	require.Equal(t, "function", completed.Response.Tools[1].OfNamespace.Tools[0].OfFunction.Type)
 	output := completed.Response.Output
 	require.Len(t, output, 2)
 	require.Equal(t, &openai.ResponseCustomToolCall{ID: "call_patch", CallID: "call_patch", Name: "apply_patch", Input: "patch text\n", Type: "custom_tool_call"}, output[1].OfCustomToolCall)
@@ -521,6 +522,7 @@ func roundTripNamespacedTool(t *testing.T, original, other string) string {
 	require.NoError(t, err)
 	var resp openai.Response
 	require.NoError(t, json.Unmarshal(body, &resp))
+	require.Equal(t, "function", resp.Tools[0].OfNamespace.Tools[0].OfFunction.Type)
 	require.Len(t, resp.Output, 1)
 	call := resp.Output[0].OfFunctionCall
 	require.NotNil(t, call)
