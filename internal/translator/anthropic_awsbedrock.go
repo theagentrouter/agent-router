@@ -44,7 +44,7 @@ type anthropicToAWSBedrockTranslator struct {
 	// defer emitting content_block_start until the first delta tells us the actual type.
 	pendingBlockStart    bool
 	pendingBlockStartIdx int
-	streamUsage          streamUsage[awsbedrock.TokenUsage]
+	streamUsage          streamUsage
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -540,7 +540,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 
 		for i := range a.events {
 			event := &a.events[i]
-			if usage := event.Usage; usage != nil {
+			if event.Usage != nil {
+				a.streamUsage.Observe(*event.Usage)
+				usage := a.streamUsage.Usage()
 				tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
 			}
@@ -680,7 +682,7 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		}
 		a.role = *event.Role
 		inputTokens := 0
-		if usage, ok := a.streamUsage.Usage(); ok {
+		if usage := a.streamUsage.Usage(); usage != nil {
 			inputTokens = int(usage.InputTokens)
 		}
 		msgStart := map[string]any{
@@ -785,15 +787,12 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 	case awsbedrock.ConverseStreamEventTypeMessageStop.String():
 		if event.StopReason != nil {
 			stopReason := a.bedrockStopReasonToAnthropicStopReason(*event.StopReason)
-			a.streamUsage.Defer(func(usage awsbedrock.TokenUsage) []byte {
+			a.streamUsage.Defer(func(usage *awsbedrock.TokenUsage) []byte {
 				return a.messageEndFrame(string(stopReason), usage)
 			})
 		}
 
 	case awsbedrock.ConverseStreamEventTypeMetadata.String():
-		if event.Usage != nil {
-			a.streamUsage.Observe(*event.Usage, mergeBedrockUsage)
-		}
 		for _, frame := range a.streamUsage.Flush(false) {
 			*out = append(*out, frame...)
 		}
@@ -832,28 +831,6 @@ func anthropicOutputFormatToBedrock(format *anthropicschema.JSONOutputFormat) (*
 	}}, nil
 }
 
-func mergeBedrockUsage(previous, next awsbedrock.TokenUsage) awsbedrock.TokenUsage {
-	if next.InputTokens != 0 {
-		previous.InputTokens = next.InputTokens
-	}
-	if next.OutputTokens != 0 {
-		previous.OutputTokens = next.OutputTokens
-	}
-	if next.TotalTokens != 0 {
-		previous.TotalTokens = next.TotalTokens
-	}
-	if next.CacheReadInputTokens != nil {
-		previous.CacheReadInputTokens = next.CacheReadInputTokens
-	}
-	if next.CacheWriteInputTokens != nil {
-		previous.CacheWriteInputTokens = next.CacheWriteInputTokens
-	}
-	if len(next.CacheDetails) != 0 {
-		previous.CacheDetails = next.CacheDetails
-	}
-	return previous
-}
-
 func cacheCreationFromBedrock(details []awsbedrock.CacheDetail) *anthropicschema.CacheCreation {
 	if len(details) == 0 {
 		return nil
@@ -870,19 +847,21 @@ func cacheCreationFromBedrock(details []awsbedrock.CacheDetail) *anthropicschema
 	return cacheCreation
 }
 
-func (a *anthropicToAWSBedrockTranslator) messageEndFrame(stopReason string, u awsbedrock.TokenUsage) []byte {
-	usage := map[string]any{
-		"input_tokens":  u.InputTokens,
-		"output_tokens": u.OutputTokens,
-	}
-	if u.CacheReadInputTokens != nil {
-		usage["cache_read_input_tokens"] = *u.CacheReadInputTokens
-	}
-	if u.CacheWriteInputTokens != nil {
-		usage["cache_creation_input_tokens"] = *u.CacheWriteInputTokens
-	}
-	if cacheCreation := cacheCreationFromBedrock(u.CacheDetails); cacheCreation != nil {
-		usage["cache_creation"] = cacheCreation
+func (a *anthropicToAWSBedrockTranslator) messageEndFrame(stopReason string, u *awsbedrock.TokenUsage) []byte {
+	// message_delta.usage.output_tokens is required by the Anthropic stream schema, so it stays even without usage.
+	usage := map[string]any{"output_tokens": 0}
+	if u != nil {
+		usage["input_tokens"] = u.InputTokens
+		usage["output_tokens"] = u.OutputTokens
+		if u.CacheReadInputTokens != nil {
+			usage["cache_read_input_tokens"] = *u.CacheReadInputTokens
+		}
+		if u.CacheWriteInputTokens != nil {
+			usage["cache_creation_input_tokens"] = *u.CacheWriteInputTokens
+		}
+		if cacheCreation := cacheCreationFromBedrock(u.CacheDetails); cacheCreation != nil {
+			usage["cache_creation"] = cacheCreation
+		}
 	}
 	msgDelta := map[string]any{
 		"type": "message_delta",

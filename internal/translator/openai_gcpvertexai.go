@@ -88,7 +88,6 @@ type openAIToGCPVertexAITranslatorV1ChatCompletion struct {
 	// longer carries the functionCall part, so the finish_reason must be derived
 	// from the whole stream, not just the current chunk.
 	streamedToolCall bool
-	streamUsage      streamUsage[metrics.TokenUsage]
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -100,7 +99,6 @@ type openAIToGCPVertexAITranslatorV1ChatCompletion struct {
 func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) RequestBody(_ []byte, openAIReq *openai.ChatCompletionRequest, _ bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
-	o.streamUsage = streamUsage[metrics.TokenUsage]{}
 	o.requestModel = openAIReq.Model
 	if o.modelNameOverride != "" {
 		// Use modelName override if set.
@@ -155,12 +153,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) ResponseBody(_ map[strin
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
 ) {
 	if o.stream {
-		newHeaders, newBody, tokenUsage, responseModel, err = o.handleStreamingResponse(body, endOfStream, span)
-		if !tokenUsage.IsZero() {
-			o.streamUsage.Observe(tokenUsage, mergeTokenUsage)
-		}
-		tokenUsage, _ = o.streamUsage.Usage()
-		return newHeaders, newBody, tokenUsage, responseModel, err
+		return o.handleStreamingResponse(body, endOfStream, span)
 	}
 
 	// Non-streaming logic.

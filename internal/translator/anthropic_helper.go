@@ -953,6 +953,7 @@ type anthropicStreamParser struct {
 	activeToolCalls    map[int64]*streamingToolCall
 	toolIndex          int64
 	tokenUsage         metrics.TokenUsage
+	usageChange        usageChange
 	stopReason         anthropic.StopReason
 	refusalExplanation string
 	refusalCategory    string
@@ -1182,7 +1183,7 @@ func (p *anthropicStreamParser) Process(body io.Reader, endOfStream bool, span t
 		newBody = append(newBody, sseDoneMessage...)
 		newBody = append(newBody, '\n', '\n')
 	}
-	tokenUsage = p.tokenUsage
+	tokenUsage = p.usageChange.Next(p.tokenUsage)
 	return
 }
 

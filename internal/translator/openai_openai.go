@@ -59,7 +59,6 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 	streamingResponseModel internalapi.ResponseModel
 	stream                 bool
 	buffered               []byte
-	streamUsage            streamUsage[metrics.TokenUsage]
 	// The path of the chat completions endpoint to be used for the request. It is prefixed with the OpenAI path prefix.
 	path string
 	// Redaction configuration for debug logging
@@ -72,8 +71,9 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 func (o *openAIToOpenAITranslatorV1ChatCompletion) RequestBody(original []byte, req *openai.ChatCompletionRequest, forceBodyMutation bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
-	o.stream = req.Stream
-	o.streamUsage = streamUsage[metrics.TokenUsage]{}
+	if req.Stream {
+		o.stream = true
+	}
 	// Store the request model to use as fallback for response model
 	o.requestModel = req.Model
 	if o.modelNameOverride != "" {
@@ -152,11 +152,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 			return nil, nil, tokenUsage, o.requestModel, fmt.Errorf("failed to read body: %w", err)
 		}
 		o.buffered = append(o.buffered, buf...)
-		observed := o.extractUsageFromBufferEvent(span)
-		if !observed.IsZero() {
-			o.streamUsage.Observe(observed, mergeTokenUsage)
-		}
-		tokenUsage, _ = o.streamUsage.Usage()
+		tokenUsage = o.extractUsageFromBufferEvent(span)
 		// Use stored streaming response model, fallback to request model for non-compliant backends
 		responseModel = cmp.Or(o.streamingResponseModel, o.requestModel)
 		return

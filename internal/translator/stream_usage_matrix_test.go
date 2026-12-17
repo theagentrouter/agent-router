@@ -175,43 +175,46 @@ func responsesClientUsage(b []byte) usage {
 	return u
 }
 
-// streamRun feeds pre-cut reads through a fresh translator.
-type streamRun func(reads [][]byte) (client []byte, internal metrics.TokenUsage, err error)
+// streamRun feeds pre-cut reads through a fresh translator. internal folds the reads with
+// Override like the processor does; perRead keeps each raw translator return.
+type streamRun func(reads [][]byte) (client []byte, internal metrics.TokenUsage, perRead []metrics.TokenUsage, err error)
 
 func newStreamRun[ReqT any, SpanT any](s spec[ReqT, SpanT], schema filterapi.VersionedAPISchema, req string, respHeaders map[string]string) streamRun {
-	return func(reads [][]byte) ([]byte, metrics.TokenUsage, error) {
+	return func(reads [][]byte) ([]byte, metrics.TokenUsage, []metrics.TokenUsage, error) {
 		var internal metrics.TokenUsage
 		_, parsed, _, _, err := s.ParseBody([]byte(req), false)
 		if err != nil {
-			return nil, internal, err
+			return nil, internal, nil, err
 		}
 		tr, err := s.GetTranslator(schema, "")
 		if err != nil {
-			return nil, internal, err
+			return nil, internal, nil, err
 		}
 		if hs, ok := any(tr).(translator.RequestHeadersSetter); ok {
 			hs.SetRequestHeaders(map[string]string{})
 		}
 		if _, _, err = tr.RequestBody([]byte(req), parsed, false); err != nil {
-			return nil, internal, err
+			return nil, internal, nil, err
 		}
 		if _, err = tr.ResponseHeaders(respHeaders); err != nil {
-			return nil, internal, err
+			return nil, internal, nil, err
 		}
 		var client bytes.Buffer
 		var span SpanT
+		perRead := make([]metrics.TokenUsage, 0, len(reads))
 		for i, r := range reads {
 			_, body, u, _, err := tr.ResponseBody(respHeaders, bytes.NewReader(r), i == len(reads)-1, span)
 			if err != nil {
-				return nil, internal, err
+				return nil, internal, nil, err
 			}
 			if body == nil {
 				body = r
 			}
 			client.Write(body)
 			internal.Override(u)
+			perRead = append(perRead, u)
 		}
-		return client.Bytes(), internal, nil
+		return client.Bytes(), internal, perRead, nil
 	}
 }
 
@@ -325,10 +328,25 @@ func runStreamCases(t *testing.T, cases []streamCase) {
 		t.Run(c.name, func(t *testing.T) {
 			var first string
 			for _, plan := range splits(c.events) {
-				client, internal, err := c.run(plan.reads)
+				client, internal, perRead, err := c.run(plan.reads)
 				if err != nil {
 					t.Errorf("%s: %v", plan.name, err)
 					continue
+				}
+				// Without the processor's Override: a read returns usage only when it changed,
+				// and the last usage returned is the complete total.
+				var last metrics.TokenUsage
+				for i, u := range perRead {
+					if u.IsZero() {
+						continue
+					}
+					if u == last {
+						t.Errorf("%s: read %d repeated unchanged usage %s", plan.name, i, internalUsage(u))
+					}
+					last = u
+				}
+				if bad := match(internalUsage(last), c.wantInt); len(bad) > 0 {
+					t.Errorf("%s: last translator usage %s; %s", plan.name, internalUsage(last), strings.Join(bad, ", "))
 				}
 				clientUsage := c.client(client)
 				gatewayUsage := internalUsage(internal)
@@ -575,7 +593,7 @@ func runNonStream(t *testing.T, cases []streamCase) {
 	for i := range cases {
 		c := &cases[i]
 		t.Run(c.name, func(t *testing.T) {
-			client, internal, err := c.run(c.events)
+			client, internal, _, err := c.run(c.events)
 			if err != nil {
 				t.Fatal(err)
 			}

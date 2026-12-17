@@ -41,7 +41,6 @@ type anthropicToAWSAnthropicTranslator struct {
 	anthropicBetas   []string
 	betaFilterMode   string
 	betaFilterValues []string
-	streamUsage      streamUsage[metrics.TokenUsage]
 	// betaFilterSet reports whether the backend configured a headerValueFilters entry for
 	// anthropic-beta. When false, awsBedrockSupportedAnthropicBetas is applied instead.
 	betaFilterSet bool
@@ -198,7 +197,6 @@ func (a *anthropicToAWSAnthropicTranslator) RequestBody(rawBody []byte, body *an
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
 	a.stream = body.Stream
-	a.streamUsage = streamUsage[metrics.TokenUsage]{}
 	a.requestModel = cmp.Or(a.modelNameOverride, body.Model)
 
 	newBody, err = sjson.SetBytesOptions(rawBody, anthropicVersionKey, a.apiVersion, sjsonOptions)
@@ -281,9 +279,7 @@ func (a *anthropicToAWSAnthropicTranslator) ResponseBody(_ map[string]string, bo
 		// Recalculate total tokens before returning
 		a.updateTotalTokens()
 	}
-	a.streamUsage.Observe(a.streamingTokenUsage, mergeTokenUsage)
-	tokenUsage, _ = a.streamUsage.Usage()
-	return nil, newBody, tokenUsage, cmp.Or(a.streamingResponseModel, a.requestModel), nil
+	return nil, newBody, a.usageChange.Next(a.streamingTokenUsage), cmp.Or(a.streamingResponseModel, a.requestModel), nil
 }
 
 func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonEventStreamEvent(out *[]byte, span tracingapi.MessageSpan) {

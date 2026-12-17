@@ -218,7 +218,9 @@ func TestBedrockConverseStreamingEdgeCases(t *testing.T) {
 		body, readErr := io.ReadAll(resp.Body)
 		require.NoError(t, readErr)
 		require.Equal(t, http.StatusOK, resp.StatusCode)
-		require.Contains(t, string(body), "event: message_delta")
+		delta := regexp.MustCompile(`event: message_delta\ndata: (.*)\n`).FindSubmatch(body)
+		require.NotNil(t, delta, "message_delta event")
+		require.JSONEq(t, `{"output_tokens":0}`, gjson.GetBytes(delta[1], "usage").Raw, "no fabricated usage")
 		require.Contains(t, string(body), "event: message_stop")
 	})
 
