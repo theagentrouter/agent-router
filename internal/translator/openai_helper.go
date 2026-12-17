@@ -151,9 +151,19 @@ func anthropicThinkingToOpenAI(t *anthropic.Thinking) *openai.ThinkingUnion {
 func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCompletionMessageParamUnion {
 	var messages []openai.ChatCompletionMessageParamUnion
 
+	// Only the system messages before the first non-system message are promoted into the system
+	// prompt, so clients that send the system prompt as leading messages do not have it dropped.
+	// Later system messages must stay in place: promoting them would rewrite the first message of
+	// the conversation on every turn and invalidate the provider's prompt prefix cache.
+	leading := leadingAnthropicSystemMessages(body.Messages)
+	_, systemPrompt := promoteAnthropicSystemMessagesToParam(&anthropic.MessagesRequest{
+		System:   body.System,
+		Messages: body.Messages[:leading],
+	})
+
 	// Prepend the system prompt as an OpenAI system message.
-	if body.System != nil {
-		systemText := anthropicSystemPromptToText(body.System)
+	if systemPrompt != nil {
+		systemText := anthropicSystemPromptToText(systemPrompt)
 		if systemText != "" {
 			messages = append(messages, openai.ChatCompletionMessageParamUnion{
 				OfSystem: &openai.ChatCompletionSystemMessageParam{
@@ -164,15 +174,75 @@ func anthropicMessagesToOpenAI(body *anthropic.MessagesRequest) []openai.ChatCom
 		}
 	}
 
-	for _, msg := range body.Messages {
+	var reminders []anthropic.MessageParam
+	awaitingToolResults := map[string]struct{}{}
+	for _, msg := range body.Messages[leading:] {
 		switch msg.Role {
 		case anthropic.MessageRoleUser:
-			messages = appendAnthropicUserMessage(messages, msg)
+			if len(awaitingToolResults) == 0 {
+				messages = appendAnthropicInlineSystemMessages(messages, reminders)
+				reminders = nil
+			}
+			messages = appendAnthropicToolResults(messages, msg)
+			for _, block := range msg.Content.Array {
+				if block.ToolResult != nil {
+					delete(awaitingToolResults, block.ToolResult.ToolUseID)
+				}
+			}
+			if len(awaitingToolResults) == 0 {
+				messages = appendAnthropicInlineSystemMessages(messages, reminders)
+				reminders = nil
+			}
+			messages = appendAnthropicUserContent(messages, msg)
 		case anthropic.MessageRoleAssistant:
+			messages = appendAnthropicInlineSystemMessages(messages, reminders)
+			reminders = nil
+			clear(awaitingToolResults)
 			messages = appendAnthropicAssistantMessage(messages, msg)
+			for _, block := range msg.Content.Array {
+				if block.ToolUse != nil {
+					awaitingToolResults[block.ToolUse.ID] = struct{}{}
+				}
+			}
+		case "system":
+			reminders = append(reminders, msg)
 		}
 	}
 
+	// A reminder emitted while tool results are still outstanding must move behind
+	// those results when they are appended later. Don't drop it from this request to
+	// make prefixes strict in that case. Prefix stability applies to completed tool
+	// turns: requests with no outstanding tool results.
+	return appendAnthropicInlineSystemMessages(messages, reminders)
+}
+
+// leadingAnthropicSystemMessages returns the number of role: "system" messages at the start of
+// the conversation.
+func leadingAnthropicSystemMessages(msgs []anthropic.MessageParam) int {
+	n := 0
+	for n < len(msgs) && msgs[n].Role == "system" {
+		n++
+	}
+	return n
+}
+
+// appendAnthropicInlineSystemMessages converts mid-conversation system messages into user
+// reminders, wrapped as in agentgateway's Bedrock conversion (#3764). Unlike Converse, OpenAI
+// permits consecutive user messages. Keeping them separate lets completed prefixes stay
+// unchanged when later system messages are appended, and avoids splitting tool messages.
+func appendAnthropicInlineSystemMessages(messages []openai.ChatCompletionMessageParamUnion, reminders []anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
+	for _, msg := range reminders {
+		text := anthropicContentToText(msg.Content)
+		if text == "" {
+			continue
+		}
+		messages = append(messages, openai.ChatCompletionMessageParamUnion{
+			OfUser: &openai.ChatCompletionUserMessageParam{
+				Content: openai.StringOrUserRoleContentUnion{Value: "<system-reminder>\n" + text + "\n</system-reminder>"},
+				Role:    openai.ChatMessageRoleUser,
+			},
+		})
+	}
 	return messages
 }
 
@@ -254,9 +324,14 @@ func appendAnthropicAssistantMessage(messages []openai.ChatCompletionMessagePara
 // text and image content as a user message. When image blocks are present,
 // structured content parts are used instead of plain string content.
 func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
-	// Emit tool-role messages for each tool_result block first, since OpenAI
-	// expects tool results to immediately follow the assistant message that
-	// generated the tool calls.
+	messages = appendAnthropicToolResults(messages, msg)
+	return appendAnthropicUserContent(messages, msg)
+}
+
+// appendAnthropicToolResults converts tool_result blocks to OpenAI tool messages.
+// They are emitted first because OpenAI expects tool results to immediately follow
+// the assistant message that generated the tool calls.
+func appendAnthropicToolResults(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
 	for _, block := range msg.Content.Array {
 		if block.ToolResult == nil {
 			continue
@@ -270,7 +345,11 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 			},
 		})
 	}
+	return messages
+}
 
+// appendAnthropicUserContent converts a user's text and image content to OpenAI format.
+func appendAnthropicUserContent(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
 	// Build structured content parts in a single pass. If image blocks are present,
 	// use the structured array format; otherwise, fall back to plain string for compatibility.
 	var parts []openai.ChatCompletionContentPartUserUnionParam
