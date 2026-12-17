@@ -6,6 +6,7 @@
 package dataplane
 
 import (
+	"bufio"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -2060,6 +2061,75 @@ func TestLocalReplyIsNotReprocessedAsUpstreamResponse(t *testing.T) {
 
 			// One completion per request, not one per response-path pass.
 			require.Equal(t, requests, requestCompletionCount(t, env.ExtProcAdminPort(), tc.backend))
+		})
+	}
+}
+
+func TestLocalReplyBackendMetadata(t *testing.T) {
+	config := &filterapi.Config{
+		Version: version.Parse(),
+		Backends: []filterapi.Backend{
+			testUpstreamAWSAnthropicBackend,
+			testUpstreamOpenAIRequiringPerRequestCredential,
+			alwaysFailingBackend, // a fallback endpoint of the openai cluster.
+		},
+	}
+	configBytes, err := yaml.Marshal(config)
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name       string
+		backend    string
+		model      string
+		expStatus  int
+		expBackend string
+	}{
+		{
+			name:       "translation rejects the request body",
+			backend:    "aws-anthropic",
+			model:      "anthropic.claude-3-sonnet-20240229-v1:0",
+			expStatus:  http.StatusUnprocessableEntity,
+			expBackend: testUpstreamAWSAnthropicBackend.Name,
+		},
+		{
+			name:       "the per-request credential is missing",
+			backend:    "openai",
+			model:      "something",
+			expStatus:  http.StatusUnauthorized,
+			expBackend: testUpstreamOpenAIRequiringPerRequestCredential.Name,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// A fresh Envoy per case: only the first access log line is flushed without waiting
+			// for the file flush interval.
+			env := startTestEnvironment(t, string(configBytes), true, false)
+			body := fmt.Sprintf(`{"model":%q,"temperature":2.0,"messages":[{"role":"user","content":"hi"}]}`, tc.model)
+			req, err := http.NewRequest(http.MethodPost,
+				fmt.Sprintf("http://localhost:%d/v1/chat/completions", env.EnvoyListenerPort()),
+				strings.NewReader(body))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-test-backend", tc.backend)
+
+			resp, err := http.DefaultClient.Do(req)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, tc.expStatus, resp.StatusCode)
+
+			var line map[string]any
+			require.Eventually(t, func() bool {
+				scanner := bufio.NewScanner(strings.NewReader(env.EnvoyStdout()))
+				for scanner.Scan() {
+					if json.Unmarshal(scanner.Bytes(), &line) == nil {
+						if _, ok := line["backend_name"]; ok {
+							return true
+						}
+					}
+				}
+				return false
+			}, 15*time.Second, 500*time.Millisecond)
+			require.Equal(t, tc.expBackend, line["backend_name"])
+			require.Equal(t, tc.model, line["model_name_override"])
 		})
 	}
 }
