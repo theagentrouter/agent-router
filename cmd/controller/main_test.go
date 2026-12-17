@@ -76,6 +76,8 @@ func Test_parseAndValidateFlags(t *testing.T) {
 		require.Equal(t, "text", f.extProcLogFormat)
 		require.Equal(t, "text", f.logFormat)
 		require.False(t, f.extProcEnableRedaction)
+		require.Empty(t, f.extProcRedactionExemptHeader)
+		require.Empty(t, f.extProcRedactionExemptHeaderValues)
 		require.Equal(t, "docker.io/envoyproxy/ai-gateway-extproc:latest", f.extProcImage)
 		require.Equal(t, corev1.PullIfNotPresent, f.extProcImagePullPolicy)
 		require.True(t, f.enableLeaderElection)
@@ -107,6 +109,8 @@ func Test_parseAndValidateFlags(t *testing.T) {
 					tc.dash + "extProcLogFormat=json",
 					tc.dash + "logFormat=json",
 					tc.dash + "extProcEnableRedaction=true",
+					tc.dash + "extProcRedactionExemptHeader=x-principal",
+					tc.dash + "extProcRedactionExemptHeaderValues=svc-a,svc-b",
 					tc.dash + "extProcImage=example.com/extproc:latest",
 					tc.dash + "extProcImagePullPolicy=Always",
 					tc.dash + "enableLeaderElection=false",
@@ -134,6 +138,8 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.Equal(t, "json", f.extProcLogFormat)
 				require.Equal(t, "json", f.logFormat)
 				require.True(t, f.extProcEnableRedaction)
+				require.Equal(t, "x-principal", f.extProcRedactionExemptHeader)
+				require.Equal(t, "svc-a,svc-b", f.extProcRedactionExemptHeaderValues)
 				require.Equal(t, "example.com/extproc:latest", f.extProcImage)
 				require.Equal(t, corev1.PullAlways, f.extProcImagePullPolicy)
 				require.False(t, f.enableLeaderElection)
@@ -222,6 +228,16 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				name:   "invalid endpointPrefixes - missing colon",
 				flags:  []string{"--endpointPrefixes=openai"},
 				expErr: "invalid endpoint prefixes",
+			},
+			{
+				name:   "redaction exempt header without values",
+				flags:  []string{"--extProcRedactionExemptHeader=x-principal"},
+				expErr: "extProcRedactionExemptHeader and extProcRedactionExemptHeaderValues must be set together",
+			},
+			{
+				name:   "redaction exempt values without header",
+				flags:  []string{"--extProcRedactionExemptHeaderValues=svc-a"},
+				expErr: "extProcRedactionExemptHeader and extProcRedactionExemptHeaderValues must be set together",
 			},
 			{
 				name:   "invalid log format",

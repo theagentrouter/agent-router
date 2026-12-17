@@ -54,6 +54,8 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
+	redactionExemptHeader                  string        // request header whose value exempts a request from body redaction.
+	redactionExemptHeaderValues            string        // comma-separated values of redactionExemptHeader that exempt a request from body redaction.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -135,6 +137,11 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
+	fs.StringVar(&flags.redactionExemptHeader, "redactionExemptHeader", "",
+		"Request header that exempts a request from body redaction in debug logs when its value is one of -redactionExemptHeaderValues. "+
+			"Only takes effect with -enableRedaction. Credential headers stay redacted. The header must be set by a trusted filter in front of the external processor.")
+	fs.StringVar(&flags.redactionExemptHeaderValues, "redactionExemptHeaderValues", "",
+		"Comma-separated values of -redactionExemptHeader that exempt a request from body redaction in debug logs. Format: svc-a,svc-b.")
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
@@ -220,6 +227,9 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 			errs = append(errs, fmt.Errorf("failed to parse access log header mapping: %w", err))
 		}
 	}
+	if (flags.redactionExemptHeader == "") != (len(parseRedactionExemptHeaderValues(flags.redactionExemptHeaderValues)) == 0) {
+		errs = append(errs, fmt.Errorf("redactionExemptHeader and redactionExemptHeaderValues must be set together"))
+	}
 	if flags.endpointPrefixes != "" {
 		if _, err := internalapi.ParseEndpointPrefixes(flags.endpointPrefixes); err != nil {
 			errs = append(errs, fmt.Errorf("failed to parse endpoint prefixes: %w", err))
@@ -227,6 +237,18 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	}
 
 	return flags, errors.Join(errs...)
+}
+
+// parseRedactionExemptHeaderValues splits the comma-separated -redactionExemptHeaderValues flag, trimming spaces and
+// dropping empty entries.
+func parseRedactionExemptHeaderValues(raw string) []string {
+	var values []string
+	for _, v := range strings.Split(raw, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			values = append(values, v)
+		}
+	}
+	return values
 }
 
 // Main is a main function for the external processor exposed
@@ -350,6 +372,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create external processor server: %w", err)
 	}
+	server.SetRedactionExemption(flags.redactionExemptHeader, parseRedactionExemptHeaderValues(flags.redactionExemptHeaderValues))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/chat/completions"), extproc.NewFactory(
 		chatCompletionMetricsFactory, tracing.ChatCompletionTracer(), endpointspec.ChatCompletionsEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/completions"), extproc.NewFactory(

@@ -77,6 +77,10 @@ spec:
             {{- if .Values.extProc.enableRedaction }}
             - --extProcEnableRedaction=true
             {{- end }}
+            {{- if .Values.extProc.redactionExemptHeader }}
+            - --extProcRedactionExemptHeader={{ .Values.extProc.redactionExemptHeader }}
+            - --extProcRedactionExemptHeaderValues={{ join "," .Values.extProc.redactionExemptHeaderValues }}
+            {{- end }}
             {{- with (include "ai-gateway-helm.extProc.imagePullSecretsString" .) }}
             - --extProcImagePullSecrets={{ . }}
             {{- end }}
