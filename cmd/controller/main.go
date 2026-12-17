@@ -45,6 +45,7 @@ type flags struct {
 	extProcLogFormat               string
 	logFormat                      string
 	extProcEnableRedaction         bool
+	extProcFieldCoverage           string
 	extProcImage                   string
 	extProcImagePullPolicy         corev1.PullPolicy
 	enableLeaderElection           bool
@@ -174,6 +175,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcEnableRedaction",
 		false,
 		"Enable redaction of sensitive information in debug logs for the external processor.",
+	)
+	extProcFieldCoveragePtr := fs.String(
+		"extProcFieldCoverage",
+		internalapi.FieldCoverageOff,
+		`How the external processor handles request fields the backend translation does not support: "off", "report" or "strict".`,
 	)
 	extProcImagePtr := fs.String(
 		"extProcImage",
@@ -369,6 +375,9 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 	if err := internalapi.ValidateLogFormat(*extProcLogFormatPtr); err != nil {
 		return nil, fmt.Errorf("external processor: %w", err)
 	}
+	if err := internalapi.ValidateFieldCoverage(*extProcFieldCoveragePtr); err != nil {
+		return nil, fmt.Errorf("external processor: %w", err)
+	}
 
 	extProcPullPolicy, err := parsePullPolicy(*extProcImagePullPolicyPtr)
 	if err != nil {
@@ -461,6 +470,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		extProcLogFormat:                       *extProcLogFormatPtr,
 		logFormat:                              *logFormatPtr,
 		extProcEnableRedaction:                 *extProcEnableRedactionPtr,
+		extProcFieldCoverage:                   *extProcFieldCoveragePtr,
 		extProcImage:                           *extProcImagePtr,
 		extProcImagePullPolicy:                 extProcPullPolicy,
 		enableLeaderElection:                   *enableLeaderElectionPtr,
@@ -600,6 +610,7 @@ func main() {
 		ExtProcLogLevel:                        parsedFlags.extProcLogLevel,
 		ExtProcLogFormat:                       parsedFlags.extProcLogFormat,
 		ExtProcEnableRedaction:                 parsedFlags.extProcEnableRedaction,
+		ExtProcFieldCoverage:                   parsedFlags.extProcFieldCoverage,
 		EnableLeaderElection:                   parsedFlags.enableLeaderElection,
 		UDSPath:                                extProcUDSPath,
 		RequestHeaderAttributes:                parsedFlags.requestHeaderAttributes,

@@ -171,6 +171,21 @@ You can deploy the example to quickly try the access log configuration against a
 
 Once everything is applied you can send requests to the gateway and see the access logs in the gateway pod logs.
 
+### Ignored request fields
+
+When a request is translated to another backend API, some fields have no equivalent and are dropped (for example
+`top_k` on an OpenAI backend, or `metadata.user_id` on AWS Bedrock Converse). Set `controller.fieldCoverage` in the Helm values to see them:
+
+| Value | Behavior |
+|---|---|
+| `off` (default) | Fields are not checked. |
+| `report` | The external processor writes the dropped fields to `ignored_fields` in the same namespace, adds the first three to the `x-ai-eg-ignored-fields` response header, and answers 400 `unsupported_field` for fields the translation refuses anyway. |
+| `strict` | As `report`, and dropped fields that change the content or the output contract (for example a document block, or `response_format` with `json_schema` on a backend that cannot enforce it) are rejected with 400 instead of being dropped. |
+
+```yaml
+ignored_fields: "%DYNAMIC_METADATA(io.envoy.ai_gateway:ignored_fields)%"
+```
+
 ## MCP Metadata in Access Logs
 
 Agent Router automatically populates MCP information in the filter dynamic metadata under the `io.envoy.ai_gateway` namespace.

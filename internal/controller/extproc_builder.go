@@ -60,6 +60,7 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		logLevel:                               options.ExtProcLogLevel,
 		logFormat:                              options.ExtProcLogFormat,
 		enableRedaction:                        options.ExtProcEnableRedaction,
+		fieldCoverage:                          options.ExtProcFieldCoverage,
 		udsPath:                                options.UDSPath,
 		requestHeaderAttributes:                options.RequestHeaderAttributes,
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
@@ -91,6 +92,7 @@ type extProcBuilder struct {
 	logLevel        string
 	logFormat       string
 	enableRedaction bool
+	fieldCoverage   string
 	udsPath         string
 
 	requestHeaderAttributes        *string
@@ -281,6 +283,7 @@ type extProcConfigDigest struct {
 	// the same hash as before this field existed and are not rolled on upgrade.
 	LogFormat                      string `json:",omitempty"`
 	EnableRedaction                bool
+	FieldCoverage                  string `json:",omitempty"`
 	UDSPath                        string
 	RequestHeaderAttributes        *string
 	SpanRequestHeaderAttributes    *string
@@ -308,6 +311,7 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		LogLevel:                       b.logLevel,
 		LogFormat:                      b.nonDefaultLogFormat(),
 		EnableRedaction:                b.enableRedaction,
+		FieldCoverage:                  b.nonDefaultFieldCoverage(),
 		UDSPath:                        b.udsPath,
 		RequestHeaderAttributes:        b.requestHeaderAttributes,
 		SpanRequestHeaderAttributes:    b.spanRequestHeaderAttributes,
@@ -391,7 +395,17 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	if b.enableRedaction {
 		args = append(args, "-enableRedaction")
 	}
+	if m := b.nonDefaultFieldCoverage(); m != "" {
+		args = append(args, "-fieldCoverage", m)
+	}
 	return args
+}
+
+func (b *extProcBuilder) nonDefaultFieldCoverage() string {
+	if b.fieldCoverage == internalapi.FieldCoverageOff {
+		return ""
+	}
+	return b.fieldCoverage
 }
 
 // extProcUDSVolumeName is the name of the volume backing the extproc UDS socket,
