@@ -117,22 +117,31 @@ func passThroughResponseBody() *extprocv3.ProcessingResponse {
 	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseBody{}}
 }
 
-// decodeResponseBody returns the decompressed upstream response body and whether it was encoded.
-// Upstreams may compress responses (gzip or br) and Envoy does not decompress them before ext_proc,
-// so id rewriting must work on the decoded JSON.
+// decodeResponseBody returns the decompressed upstream response body and whether the response
+// carried a content-encoding. Upstreams may compress responses (gzip or br) and Envoy does not
+// decompress them before ext_proc, so id rewriting must work on the decoded JSON.
+//
+// An empty body has nothing to decompress, but it is still reported as encoded when the response
+// declares a supported content-encoding: a body synthesized in its place (for example the GCP
+// Vertex AI cancel response) is plain JSON, so the encoding header must be removed with it.
 func decodeResponseBody(body []byte, contentEncoding string) ([]byte, bool, error) {
 	res, err := decodeContentIfNeeded(body, contentEncoding)
 	if err != nil {
 		return nil, false, err
 	}
 	if !res.isEncoded {
-		return body, false, nil
+		return body, len(body) == 0 && isSupportedContentEncoding(contentEncoding), nil
 	}
 	decoded, err := io.ReadAll(res.reader)
 	if err != nil {
 		return nil, false, fmt.Errorf("failed to decompress %s body: %w", contentEncoding, err)
 	}
 	return decoded, true, nil
+}
+
+// isSupportedContentEncoding reports whether decodeContentIfNeeded decompresses contentEncoding.
+func isSupportedContentEncoding(contentEncoding string) bool {
+	return contentEncoding == "gzip" || contentEncoding == "br"
 }
 
 // withDecodedBody removes content-encoding from a response whose body was replaced with a
