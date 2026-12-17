@@ -205,11 +205,29 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_ParallelSameNameToolUse(t 
 	var gcpReq gcp.GenerateContentRequest
 	require.NoError(t, json.Unmarshal(body, &gcpReq))
 	require.Len(t, gcpReq.Contents, 2)
+	require.Len(t, gcpReq.Contents[0].Parts, 2)
+	// Gemini signs only the first function call of a turn.
+	assert.Equal(t, dummyThoughtSignature, gcpReq.Contents[0].Parts[0].ThoughtSignature)
+	assert.Nil(t, gcpReq.Contents[0].Parts[1].ThoughtSignature)
 	require.Len(t, gcpReq.Contents[1].Parts, 2)
 	for _, part := range gcpReq.Contents[1].Parts {
 		require.NotNil(t, part.FunctionResponse)
 		assert.Equal(t, "search", part.FunctionResponse.Name)
 	}
+}
+
+func TestAnthropicToolsToGeminiTools_KeepsFullSchema(t *testing.T) {
+	tools, err := anthropicToolsToGeminiTools([]anthropicschema.ToolUnion{
+		{Tool: &anthropicschema.Tool{Name: "locate", InputSchema: json.RawMessage(
+			`{"properties":{"where":{"$ref":"#/$defs/location"}},"$defs":{"location":{"type":"string"}},"additionalProperties":false}`)}},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, map[string]any{
+		"type":                 "object",
+		"properties":           map[string]any{"where": map[string]any{"$ref": "#/$defs/location"}},
+		"$defs":                map[string]any{"location": map[string]any{"type": "string"}},
+		"additionalProperties": false,
+	}, tools[0].FunctionDeclarations[0].ParametersJsonSchema)
 }
 
 func TestAnthropicToGCPVertexAITranslator_RequestBody_Image(t *testing.T) {
@@ -537,6 +555,79 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingBuffersIncomplet
 		"message_stop",
 	}, names)
 	assert.Equal(t, "Hello", anthropicSSETextDeltas(t, append(body1, body2...)))
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingKeepsSpaceAtSplit(t *testing.T) {
+	full := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"Hello world"}]},"finishReason":"STOP"}]}
+
+`
+	split := strings.Index(full, "Hello ") + len("Hello ")
+	translator := NewAnthropicToGCPVertexAITranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "gemini-2.5-flash",
+		MaxTokens: 100,
+		Stream:    true,
+		Messages:  []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "hi"}}},
+	}
+	rawBody, _ := json.Marshal(req)
+	_, _, _ = translator.RequestBody(rawBody, req, false)
+
+	_, body1, _, _, err := translator.ResponseBody(nil, strings.NewReader(full[:split]), false, nil)
+	require.NoError(t, err)
+	_, body2, _, _, err := translator.ResponseBody(nil, strings.NewReader(full[split:]), true, nil)
+	require.NoError(t, err)
+	assert.Equal(t, "Hello world", anthropicSSETextDeltas(t, append(body1, body2...)))
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_CachedTokensSplit(t *testing.T) {
+	const usageJSON = `"usageMetadata":{"promptTokenCount":15,"cachedContentTokenCount":10,"candidatesTokenCount":2,"totalTokenCount":17}`
+	newTranslator := func(stream bool) AnthropicMessagesTranslator {
+		translator := NewAnthropicToGCPVertexAITranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "gemini-2.5-flash",
+			MaxTokens: 100,
+			Stream:    stream,
+			Messages:  []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "hi"}}},
+		}
+		rawBody, _ := json.Marshal(req)
+		_, _, _ = translator.RequestBody(rawBody, req, false)
+		return translator
+	}
+
+	t.Run("non-streaming", func(t *testing.T) {
+		resp := `{"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],` + usageJSON + `}`
+		_, body, _, _, err := newTranslator(false).ResponseBody(nil, strings.NewReader(resp), true, nil)
+		require.NoError(t, err)
+		var anthropicResp anthropicschema.MessagesResponse
+		require.NoError(t, json.Unmarshal(body, &anthropicResp))
+		require.NotNil(t, anthropicResp.Usage)
+		assert.Equal(t, float64(5), anthropicResp.Usage.InputTokens)
+		assert.Equal(t, float64(10), anthropicResp.Usage.CacheReadInputTokens)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		sse := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],` + usageJSON + "}\n\n"
+		_, body, _, _, err := newTranslator(true).ResponseBody(nil, strings.NewReader(sse), true, nil)
+		require.NoError(t, err)
+		var usage map[string]any
+		for _, line := range strings.Split(string(body), "\n") {
+			data, ok := strings.CutPrefix(line, "data: ")
+			if !ok {
+				continue
+			}
+			var event struct {
+				Type  string         `json:"type"`
+				Usage map[string]any `json:"usage"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(data), &event))
+			if event.Type == "message_delta" {
+				usage = event.Usage
+			}
+		}
+		require.NotNil(t, usage)
+		assert.Equal(t, float64(5), usage["input_tokens"])
+		assert.Equal(t, float64(10), usage["cache_read_input_tokens"])
+	})
 }
 
 func TestAnthropicToGCPVertexAITranslator_ResponseHeaders(t *testing.T) {

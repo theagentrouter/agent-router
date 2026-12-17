@@ -154,6 +154,7 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 		return []*genai.Part{genai.NewPartFromText(content.Text)}, nil
 	}
 	parts := make([]*genai.Part, 0, len(content.Array))
+	signed := false
 	for i := range content.Array {
 		block := &content.Array[i]
 		switch {
@@ -170,7 +171,14 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 			parts = append(parts, genai.NewPartFromBytes(decoded, block.Image.Source.Base64.MediaType))
 		case block.ToolUse != nil:
 			toolUseIDToName[block.ToolUse.ID] = block.ToolUse.Name
-			parts = append(parts, genai.NewPartFromFunctionCall(block.ToolUse.Name, block.ToolUse.Input))
+			callPart := genai.NewPartFromFunctionCall(block.ToolUse.Name, block.ToolUse.Input)
+			// Gemini 3 requires a signature on a turn's first function call, and Anthropic clients
+			// cannot echo the one Gemini sent.
+			if !signed {
+				callPart.ThoughtSignature = dummyThoughtSignature
+				signed = true
+			}
+			parts = append(parts, callPart)
 		case block.ToolResult != nil:
 			parts = append(parts, anthropicToolResultToGeminiPart(block.ToolResult, toolUseIDToName))
 		case block.Thinking != nil:
@@ -243,25 +251,20 @@ func anthropicToolsToGeminiTools(tools []anthropicschema.ToolUnion) ([]genai.Too
 			Name:        tool.Name,
 			Description: tool.Description,
 		}
-		var inputSchema struct {
-			Type       string         `json:"type"`
-			Properties map[string]any `json:"properties"`
-			Required   []string       `json:"required"`
-		}
+		var schema map[string]any
 		if len(tool.InputSchema) > 0 {
-			if err := json.Unmarshal(tool.InputSchema, &inputSchema); err != nil {
+			if err := json.Unmarshal(tool.InputSchema, &schema); err != nil {
 				return nil, fmt.Errorf("%w: invalid input_schema in tool %s: %w", internalapi.ErrInvalidRequestBody, tool.Name, err)
 			}
 		}
-		schemaMap := map[string]any{"type": cmp.Or(inputSchema.Type, "object")}
-		if inputSchema.Properties != nil {
-			schemaMap["properties"] = inputSchema.Properties
+		if schema == nil {
+			schema = map[string]any{}
 		}
-		if len(inputSchema.Required) > 0 {
-			schemaMap["required"] = inputSchema.Required
+		if _, ok := schema["type"]; !ok {
+			schema["type"] = "object"
 		}
 		// Every supported Gemini model accepts JSON Schema as is.
-		functionDecl.ParametersJsonSchema = schemaMap
+		functionDecl.ParametersJsonSchema = schema
 		functionDecls = append(functionDecls, functionDecl)
 	}
 	return []genai.Tool{{FunctionDeclarations: functionDecls}}, nil
@@ -448,15 +451,26 @@ func (a *anthropicToGCPVertexAITranslator) geminiResponseToAnthropicMessage(gcpR
 	anthropicResp.StopReason = &stopReason
 
 	if usage := gcpResp.UsageMetadata; usage != nil {
+		uncached, cached := geminiPromptTokens(usage)
 		anthropicResp.Usage = &anthropicschema.Usage{
-			InputTokens:  float64(usage.PromptTokenCount),
+			InputTokens:  float64(uncached),
 			OutputTokens: float64(usage.CandidatesTokenCount + usage.ThoughtsTokenCount),
 		}
-		if usage.CachedContentTokenCount > 0 {
-			anthropicResp.Usage.CacheReadInputTokens = float64(usage.CachedContentTokenCount)
+		if cached > 0 {
+			anthropicResp.Usage.CacheReadInputTokens = float64(cached)
 		}
 	}
 	return anthropicResp
+}
+
+// geminiPromptTokens splits promptTokenCount, which includes the cached tokens, into the
+// uncached input_tokens and cache_read_input_tokens Anthropic reports separately.
+func geminiPromptTokens(usage *genai.GenerateContentResponseUsageMetadata) (uncached, cached int32) {
+	cached = usage.CachedContentTokenCount
+	if cached > usage.PromptTokenCount {
+		cached = 0
+	}
+	return usage.PromptTokenCount - cached, cached
 }
 
 func geminiFinishReasonToAnthropicStopReason(reason genai.FinishReason, sawToolUse bool) anthropicschema.StopReason {
@@ -539,7 +553,8 @@ func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Re
 	}
 
 	for _, part := range parts {
-		part = bytes.TrimSpace(part)
+		// Trailing whitespace can belong to a JSON string cut at a chunk boundary.
+		part = bytes.TrimLeft(part, " \t\r\n")
 		if len(part) == 0 {
 			continue
 		}
@@ -697,7 +712,11 @@ func (a *anthropicToGCPVertexAITranslator) finalizeAnthropicSSE(out *[]byte) {
 	if a.streamUsage != nil {
 		usage["output_tokens"] = int(a.streamUsage.CandidatesTokenCount + a.streamUsage.ThoughtsTokenCount)
 		// promptTokenCount only arrives in the final chunk.
-		usage["input_tokens"] = int(a.streamUsage.PromptTokenCount)
+		uncached, cached := geminiPromptTokens(a.streamUsage)
+		usage["input_tokens"] = int(uncached)
+		if cached > 0 {
+			usage["cache_read_input_tokens"] = int(cached)
+		}
 	}
 	a.writeSSEEvent("message_delta", map[string]any{
 		"type": "message_delta",
