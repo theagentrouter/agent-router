@@ -2938,7 +2938,6 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 	})
 }
 
-// The metadata Envoy holds once a request completes must not depend on the estimates written before.
 func TestUpstreamProcessor_StreamCostEstimate_CompletedMetadataUnchanged(t *testing.T) {
 	usage := metrics.ExtractTokenUsageFromExplicitCaching(12, 34, ptr(int64(1000)), ptr(int64(200)))
 	type chunk struct {
