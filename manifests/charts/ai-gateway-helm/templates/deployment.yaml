@@ -89,6 +89,9 @@ spec:
             {{- if .Values.controller.metricsRequestHeaderAttributes }}
             - --metricsRequestHeaderAttributes={{ .Values.controller.metricsRequestHeaderAttributes }}
             {{- end }}
+            {{- if .Values.controller.mcpMetricsToolNameAttribute }}
+            - --mcpMetricsToolNameAttribute=true
+            {{- end }}
             {{- if ne .Values.controller.logRequestHeaderAttributes nil }}
             - --logRequestHeaderAttributes={{ .Values.controller.logRequestHeaderAttributes }}
             {{- end }}

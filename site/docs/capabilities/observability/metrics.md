@@ -56,6 +56,18 @@ You can enrich the metrics with custom labels extracted from HTTP request header
 
 :::
 
+### MCP metrics
+
+For MCP routes, the Agent Router records the following metrics:
+
+- **`mcp.method.count`**: Number of MCP methods invoked, with the attributes `mcp.method.name`, `status` (`success`, `failed` or `error`) and `mcp.backend`.
+- **`mcp.request.duration`**: Duration of MCP requests, with the attributes `mcp.backend` and, on failure, `error.type`.
+- **`mcp.initialization.duration`**, **`mcp.capabilities.negotiated`** and **`mcp.progress.notifications`**: Session initialization, negotiated capabilities and progress notifications.
+
+`mcp.method.count` does not carry the tool name by default. To count `tools/call` requests per tool, set `controller.mcpMetricsToolNameAttribute: true` in the Helm values (the `-mcpMetricsToolNameAttribute` flag of the external processor). `tools/call` counts then carry `gen_ai.tool.name`, as defined by the [OpenTelemetry MCP semantic conventions](https://opentelemetry.io/docs/specs/semconv/gen-ai/mcp/). Other methods are not affected. The value is the tool name exposed by the backend, without the `<backend>__` prefix, so use it together with `mcp.backend`.
+
+The attribute is only set after the gateway has resolved the backend and applied the route's tool selectors and authorization, so tool names rejected by the gateway never become series. A backend without a tool selector receives any tool name the client sends; restrict the exposed tools with a tool selector on that backend if you enable the attribute.
+
 ## Trying it out
 
 Before you begin, you'll need to complete the basic setup from the [Basic Usage](/docs/getting-started/basic-usage) guide.

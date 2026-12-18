@@ -58,6 +58,7 @@ type flags struct {
 	spanRequestHeaderAttributes    *string
 	metricsRequestHeaderAttributes *string
 	logRequestHeaderAttributes     *string
+	mcpMetricsToolNameAttribute    bool
 	endpointPrefixes               string
 	rootPrefix                     string
 	extProcExtraEnvVars            string
@@ -174,6 +175,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcEnableRedaction",
 		false,
 		"Enable redaction of sensitive information in debug logs for the external processor.",
+	)
+	mcpMetricsToolNameAttributePtr := fs.Bool(
+		"mcpMetricsToolNameAttribute",
+		false,
+		"Record the gen_ai.tool.name attribute on the mcp.method.count metric for tools/call requests in the external processor. Adds one series per tool and backend.",
 	)
 	extProcImagePtr := fs.String(
 		"extProcImage",
@@ -474,6 +480,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		spanRequestHeaderAttributes:            spanRequestHeaderAttributes,
 		metricsRequestHeaderAttributes:         metricsRequestHeaderAttributes,
 		logRequestHeaderAttributes:             logRequestHeaderAttributes,
+		mcpMetricsToolNameAttribute:            *mcpMetricsToolNameAttributePtr,
 		endpointPrefixes:                       *endpointPrefixes,
 		rootPrefix:                             *rootPrefix,
 		extProcExtraEnvVars:                    *extProcExtraEnvVars,
@@ -606,6 +613,7 @@ func main() {
 		TracingRequestHeaderAttributes:         parsedFlags.spanRequestHeaderAttributes,
 		MetricsRequestHeaderAttributes:         parsedFlags.metricsRequestHeaderAttributes,
 		LogRequestHeaderAttributes:             parsedFlags.logRequestHeaderAttributes,
+		MCPMetricsToolNameAttribute:            parsedFlags.mcpMetricsToolNameAttribute,
 		EndpointPrefixes:                       parsedFlags.endpointPrefixes,
 		RootPrefix:                             parsedFlags.rootPrefix,
 		ExtProcExtraEnvVars:                    parsedFlags.extProcExtraEnvVars,

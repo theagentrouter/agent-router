@@ -31,6 +31,7 @@ const (
 	// Dimensions:
 	// - mcp.method.name
 	// - status
+	// - gen_ai.tool.name (only for tools/call, when enabled)
 	mcpMethodCount = "mcp.method.count"
 	// MCP Initialization Duration is a histogram metric that records the duration of MCP initialization.
 	mcpInitializationDuration = "mcp.initialization.duration"
@@ -54,6 +55,11 @@ const (
 	mcpAttributeCapabilitySide = "capability.side"
 	// MCP backend attribute, which identifies the upstream MCP backend that handled the request.
 	mcpAttributeBackend = "mcp.backend"
+	// MCP tool name attribute, following the OpenTelemetry MCP semantic conventions.
+	// Only recorded on tools/call when enabled, as tool names add series per backend.
+	mcpAttributeToolName = "gen_ai.tool.name"
+	// mcpMethodToolsCall is the JSON-RPC method that carries the tool name attribute.
+	mcpMethodToolsCall = "tools/call"
 )
 
 // MCPErrorType defines the type of error that occurred during an MCP request.
@@ -115,6 +121,9 @@ type MCPMetrics interface {
 	// WithBackend returns a new MCPMetrics instance with the backend attribute set.
 	// This allows metrics to be filtered/sorted by the upstream MCP backend that handled the request.
 	WithBackend(backend string) MCPMetrics
+	// WithToolName returns a new MCPMetrics instance that records the given tool name on
+	// tools/call method counts. It has no effect unless the tool name attribute is enabled.
+	WithToolName(toolName string) MCPMetrics
 	// RecordRequestDuration records the duration of a success MCP request.
 	RecordRequestDuration(ctx context.Context, startAt time.Time, meta mcpsdk.Params)
 	// RecordRequestErrorDuration records the duration of an MCP request that resulted in an error.
@@ -141,12 +150,19 @@ type mcp struct {
 	progressNotifications         metric.Float64Counter
 	requestHeaderAttributeMapping map[string]string // maps HTTP headers to metric attribute names.
 	defaultAttributes             []attribute.KeyValue
+	// toolNameAttributeEnabled enables the gen_ai.tool.name attribute on tools/call method counts.
+	toolNameAttributeEnabled bool
+	toolName                 string
 }
 
 // NewMCP creates a new mcp metrics instance.
-func NewMCP(meter metric.Meter, requestHeaderAttributeMapping map[string]string) MCPMetrics {
+//
+// When toolNameAttributeEnabled is true, mcp.method.count records gen_ai.tool.name for tools/call
+// requests whose tool name was set with [MCPMetrics.WithToolName].
+func NewMCP(meter metric.Meter, requestHeaderAttributeMapping map[string]string, toolNameAttributeEnabled bool) MCPMetrics {
 	return &mcp{
 		requestHeaderAttributeMapping: requestHeaderAttributeMapping,
+		toolNameAttributeEnabled:      toolNameAttributeEnabled,
 		requestDuration: mustRegisterHistogram(meter,
 			mcpRequestDuration,
 			metric.WithDescription("Duration of MCP requests"),
@@ -184,6 +200,8 @@ func (m *mcp) WithBackend(backend string) MCPMetrics {
 		capabilitiesNegotiated:        m.capabilitiesNegotiated,
 		progressNotifications:         m.progressNotifications,
 		requestHeaderAttributeMapping: m.requestHeaderAttributeMapping,
+		toolNameAttributeEnabled:      m.toolNameAttributeEnabled,
+		toolName:                      m.toolName,
 		defaultAttributes: append(
 			slices.Clone(m.defaultAttributes),
 			attribute.String(mcpAttributeBackend, backend),
@@ -202,6 +220,8 @@ func (m *mcp) WithRequestAttributes(req *http.Request) MCPMetrics {
 		capabilitiesNegotiated:        m.capabilitiesNegotiated,
 		progressNotifications:         m.progressNotifications,
 		requestHeaderAttributeMapping: m.requestHeaderAttributeMapping,
+		toolNameAttributeEnabled:      m.toolNameAttributeEnabled,
+		toolName:                      m.toolName,
 	}
 
 	for headerName, attrName := range m.requestHeaderAttributeMapping {
@@ -216,28 +236,35 @@ func (m *mcp) WithRequestAttributes(req *http.Request) MCPMetrics {
 	return withAttrs
 }
 
+// WithToolName implements [MCPMetrics.WithToolName].
+func (m *mcp) WithToolName(toolName string) MCPMetrics {
+	withToolName := *m
+	withToolName.toolName = toolName
+	return &withToolName
+}
+
 // RecordMethodCount implements [MCPMetrics.RecordMethodCount].
 func (m *mcp) RecordMethodCount(ctx context.Context, methodName string, params mcpsdk.Params) {
-	if methodName == "" {
-		return
-	}
-	m.methodCount.Add(ctx, 1,
-		m.withDefaultAttributes(params,
-			attribute.Key(mcpAttributeMethodName).String(methodName),
-			attribute.String(mcpAttributeStatusName, string(MCPStatusSuccess)),
-		))
+	m.recordMethodCount(ctx, methodName, params, MCPStatusSuccess)
 }
 
 // RecordMethodErrorCount implements [MCPMetrics.RecordMethodErrorCount].
 func (m *mcp) RecordMethodErrorCount(ctx context.Context, methodName string, params mcpsdk.Params, status MCPStatusType) {
+	m.recordMethodCount(ctx, methodName, params, status)
+}
+
+func (m *mcp) recordMethodCount(ctx context.Context, methodName string, params mcpsdk.Params, status MCPStatusType) {
 	if methodName == "" {
 		return
 	}
-	m.methodCount.Add(ctx, 1,
-		m.withDefaultAttributes(params,
-			attribute.Key(mcpAttributeMethodName).String(methodName),
-			attribute.String(mcpAttributeStatusName, string(status)),
-		))
+	attrs := []attribute.KeyValue{
+		attribute.Key(mcpAttributeMethodName).String(methodName),
+		attribute.String(mcpAttributeStatusName, string(status)),
+	}
+	if m.toolNameAttributeEnabled && methodName == mcpMethodToolsCall && m.toolName != "" {
+		attrs = append(attrs, attribute.String(mcpAttributeToolName, m.toolName))
+	}
+	m.methodCount.Add(ctx, 1, m.withDefaultAttributes(params, attrs...))
 }
 
 // RecordRequestDuration implements [MCPMetrics.RecordRequestDuration].

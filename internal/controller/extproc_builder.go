@@ -65,6 +65,7 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
 		metricsRequestHeaderAttributes:         options.MetricsRequestHeaderAttributes,
 		logRequestHeaderAttributes:             options.LogRequestHeaderAttributes,
+		mcpMetricsToolNameAttribute:            options.MCPMetricsToolNameAttribute,
 		rootPrefix:                             options.RootPrefix,
 		endpointPrefixes:                       options.EndpointPrefixes,
 		extraEnvVars:                           parsedEnvVars,
@@ -97,6 +98,7 @@ type extProcBuilder struct {
 	spanRequestHeaderAttributes    *string
 	metricsRequestHeaderAttributes *string
 	logRequestHeaderAttributes     *string
+	mcpMetricsToolNameAttribute    bool
 
 	rootPrefix       string
 	endpointPrefixes string
@@ -298,6 +300,8 @@ type extProcConfigDigest struct {
 	// fixed at creation, so a change must roll the pods or writes beyond the old count are
 	// invisible to them. Omitted at the default so existing deployments keep their hash.
 	BundleMaxSlots int `json:",omitempty"`
+	// MCPMetricsToolNameAttribute is omitted when disabled so existing deployments keep their hash.
+	MCPMetricsToolNameAttribute bool `json:",omitempty"`
 }
 
 // extProcContainerHash returns a stable hash of the extproc injection inputs.
@@ -313,6 +317,7 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		SpanRequestHeaderAttributes:    b.spanRequestHeaderAttributes,
 		MetricsRequestHeaderAttributes: b.metricsRequestHeaderAttributes,
 		LogRequestHeaderAttributes:     b.logRequestHeaderAttributes,
+		MCPMetricsToolNameAttribute:    b.mcpMetricsToolNameAttribute,
 		RootPrefix:                     b.rootPrefix,
 		EndpointPrefixes:               b.endpointPrefixes,
 		ExtraEnvVars:                   b.extraEnvVars,
@@ -390,6 +395,9 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	}
 	if b.enableRedaction {
 		args = append(args, "-enableRedaction")
+	}
+	if b.mcpMetricsToolNameAttribute {
+		args = append(args, "-mcpMetricsToolNameAttribute")
 	}
 	return args
 }
