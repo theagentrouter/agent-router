@@ -118,6 +118,66 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_ModelNameOverride(t *testi
 	assert.Equal(t, "publishers/google/models/gemini-2.5-pro:generateContent", headers[0].Value())
 }
 
+func TestAnthropicToGCPVertexAITranslator_RequestBody_ToolResultFollowupStartsNewTurn(t *testing.T) {
+	translator := NewAnthropicToGCPVertexAITranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "gemini-2.5-flash",
+		MaxTokens: 100,
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+				{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t1", Name: "search", Input: map[string]any{"q": "a"}}},
+				{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t2", Name: "search", Input: map[string]any{"q": "b"}}},
+			}}},
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+				{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "before results"}},
+				{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t1", Content: &anthropicschema.ToolResultContent{Text: "result a"}}},
+				{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t2", Content: &anthropicschema.ToolResultContent{Text: "result b"}}},
+				{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "continue"}},
+			}}},
+		},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	var gcpReq gcp.GenerateContentRequest
+	require.NoError(t, json.Unmarshal(body, &gcpReq))
+	require.Len(t, gcpReq.Contents, 4)
+	require.Len(t, gcpReq.Contents[1].Parts, 1)
+	require.Equal(t, "before results", gcpReq.Contents[1].Parts[0].Text)
+	require.Len(t, gcpReq.Contents[2].Parts, 2)
+	require.NotNil(t, gcpReq.Contents[2].Parts[0].FunctionResponse)
+	require.NotNil(t, gcpReq.Contents[2].Parts[1].FunctionResponse)
+	require.Len(t, gcpReq.Contents[3].Parts, 1)
+	require.Equal(t, "continue", gcpReq.Contents[3].Parts[0].Text)
+}
+
+func TestAnthropicToGCPVertexAITranslator_RequestBody_JsonSchema(t *testing.T) {
+	translator := NewAnthropicToGCPVertexAITranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "gemini-2.5-flash",
+		MaxTokens: 100,
+		OutputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{
+			Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}},"required":["answer"]}`),
+		}},
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "answer as JSON"}},
+		},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	var gcpReq gcp.GenerateContentRequest
+	require.NoError(t, json.Unmarshal(body, &gcpReq))
+	require.Equal(t, "application/json", gcpReq.GenerationConfig.ResponseMIMEType)
+	require.Equal(t, map[string]any{
+		"type": "object", "properties": map[string]any{"answer": map[string]any{"type": "string"}}, "required": []any{"answer"},
+	}, gcpReq.GenerationConfig.ResponseJsonSchema)
+}
+
 func TestAnthropicToGCPVertexAITranslator_RequestBody_ToolUseRoundTrip(t *testing.T) {
 	translator := NewAnthropicToGCPVertexAITranslator("")
 
@@ -262,6 +322,25 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_Image(t *testing.T) {
 	assert.Equal(t, "image/png", inlineData.MIMEType)
 	// "AAAA" base64-decodes to three zero bytes.
 	assert.Equal(t, []byte{0, 0, 0}, inlineData.Data)
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_NullAndStreamingNull(t *testing.T) {
+	t.Run("non-streaming", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash"}
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("null"), false, nil)
+		require.NoError(t, err)
+		var response anthropicschema.MessagesResponse
+		require.NoError(t, json.Unmarshal(body, &response))
+		require.Equal(t, "gemini-2.5-flash", response.Model)
+		require.Empty(t, response.Content)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash", stream: true}
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: null\n\n"), true, nil)
+		require.NoError(t, err)
+		require.Contains(t, string(body), "event: message_stop")
+	})
 }
 
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_NonStreamingText(t *testing.T) {

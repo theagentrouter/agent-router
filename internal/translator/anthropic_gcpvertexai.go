@@ -92,11 +92,21 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 		return nil, fmt.Errorf("invalid tools: %w", err)
 	}
 
+	generationConfig := anthropicReqToGeminiGenerationConfig(body, gcpFeatureModel(a.requestModel))
+	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Format != nil && outputConfig.Format.Type == "json_schema" {
+		var schema map[string]any
+		if err := json.Unmarshal(outputConfig.Format.Schema, &schema); err != nil || schema == nil {
+			return nil, fmt.Errorf("%w: invalid output_config.format.schema", internalapi.ErrInvalidRequestBody)
+		}
+		generationConfig.ResponseMIMEType = mimeTypeApplicationJSON
+		generationConfig.ResponseJsonSchema = schema
+	}
+
 	gcr := &gcp.GenerateContentRequest{
 		Contents:          contents,
 		Tools:             tools,
 		ToolConfig:        anthropicToolChoiceToGeminiToolConfig(body.ToolChoice),
-		GenerationConfig:  anthropicReqToGeminiGenerationConfig(body, gcpFeatureModel(a.requestModel)),
+		GenerationConfig:  generationConfig,
 		SystemInstruction: anthropicSystemToGeminiInstruction(body.System),
 	}
 	return gcr, nil
@@ -142,6 +152,21 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 		}
 		if len(parts) == 0 {
 			// Gemini rejects contents without parts, e.g. only redacted_thinking.
+			continue
+		}
+		if role == genai.RoleUser {
+			var turnParts []*genai.Part
+			hasFunctionResponse := false
+			for _, part := range parts {
+				isFunctionResponse := part.FunctionResponse != nil
+				if len(turnParts) > 0 && isFunctionResponse != hasFunctionResponse {
+					contents = append(contents, genai.Content{Role: role, Parts: turnParts})
+					turnParts = nil
+				}
+				turnParts = append(turnParts, part)
+				hasFunctionResponse = isFunctionResponse
+			}
+			contents = append(contents, genai.Content{Role: role, Parts: turnParts})
 			continue
 		}
 		contents = append(contents, genai.Content{Role: role, Parts: parts})
@@ -376,9 +401,12 @@ func (a *anthropicToGCPVertexAITranslator) ResponseBody(_ map[string]string, bod
 		return a.handleStreamingResponse(body, endOfStream)
 	}
 
-	gcpResp := &genai.GenerateContentResponse{}
-	if err = json.NewDecoder(body).Decode(gcpResp); err != nil {
+	var gcpResp *genai.GenerateContentResponse
+	if err = json.NewDecoder(body).Decode(&gcpResp); err != nil {
 		return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("error decoding GCP response: %w", err)
+	}
+	if gcpResp == nil {
+		gcpResp = &genai.GenerateContentResponse{}
 	}
 
 	// Vertex AI maps models deterministically, so the request model is a safe fallback.
@@ -562,9 +590,11 @@ func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Re
 		if !ok {
 			line = part
 		}
-		var chunk genai.GenerateContentResponse
+		var chunk *genai.GenerateContentResponse
 		if err := json.Unmarshal(line, &chunk); err == nil {
-			chunks = append(chunks, chunk)
+			if chunk != nil {
+				chunks = append(chunks, *chunk)
+			}
 			a.bufferedBody = nil
 		} else {
 			// Failed to parse, buffer it for the next call.
