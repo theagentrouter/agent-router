@@ -7,6 +7,7 @@ package openinference
 
 import (
 	"testing"
+	"unsafe"
 
 	"github.com/stretchr/testify/require"
 )
@@ -17,7 +18,8 @@ func TestStringView(t *testing.T) {
 	b := []byte("hello")
 	s := StringView(b)
 	require.Equal(t, "hello", s)
-	// StringView aliases the slice: an in-place edit is visible through s.
-	b[0] = 'H'
-	require.Equal(t, "Hello", s)
+	// StringView aliases the slice's backing array without copying. Verify the
+	// data pointers are identical rather than mutating b while s is live, which
+	// would violate Go's unsafe.String contract.
+	require.Same(t, unsafe.SliceData(b), unsafe.StringData(s))
 }
