@@ -42,8 +42,10 @@ var upstreamSummaryContainerKeys = map[string]struct{}{
 }
 
 var upstreamSummarySettingPaths = map[string]struct{}{
-	"generationConfig.thinkingConfig.thinkingLevel": {},
-	"toolConfig.functionCallingConfig.mode":         {},
+	"additionalModelRequestFields.reasoning_config":  {},
+	"generationConfig.thinkingConfig.thinkingBudget": {},
+	"generationConfig.thinkingConfig.thinkingLevel":  {},
+	"toolConfig.functionCallingConfig.mode":          {},
 }
 
 func buildUpstreamRequestSummaryDynamicMetadata(body []byte, requestPath string) *structpb.Struct {
@@ -102,7 +104,7 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 				items, tools := 0, 0
 				child.ForEach(func(_, item gjson.Result) bool {
 					items++
-					cacheKeys, otherKeys := 0, 0
+					cacheKeys, otherKeys, toolCount := 0, 0, 1
 					item.ForEach(func(itemKey, itemValue gjson.Result) bool {
 						switch k := itemKey.String(); k {
 						case "cachePoint", "cache_control":
@@ -111,12 +113,15 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 							walk(itemValue, childPath+"[]."+k, k)
 						default:
 							otherKeys++
+							if childPath == "tools" && k == "functionDeclarations" {
+								toolCount = max(1, int(itemValue.Get("#").Int()))
+							}
 						}
 						return true
 					})
 					// Converse marks a tool cache point as its own tools element.
 					if cacheKeys == 0 || otherKeys > 0 {
-						tools++
+						tools += toolCount
 					}
 					return true
 				})
