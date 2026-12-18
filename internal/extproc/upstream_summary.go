@@ -38,6 +38,12 @@ var upstreamSummaryContainerKeys = map[string]struct{}{
 	"system": {}, "messages": {}, "content": {}, "toolConfig": {}, "toolChoice": {}, "tool_choice": {},
 	"thinking": {}, "reasoning": {}, "output_config": {}, "cache_control": {}, "cachePoint": {},
 	"inferenceConfig": {}, "additionalModelRequestFields": {}, "generationConfig": {},
+	"thinkingConfig": {}, "functionCallingConfig": {},
+}
+
+var upstreamSummarySettingPaths = map[string]struct{}{
+	"generationConfig.thinkingConfig.thinkingLevel": {},
+	"toolConfig.functionCallingConfig.mode":         {},
 }
 
 func buildUpstreamRequestSummaryDynamicMetadata(body []byte, requestPath string) *structpb.Struct {
@@ -132,6 +138,12 @@ func summarizeUpstreamRequest(body []byte, requestPath string) string {
 			if name == "type" {
 				if _, allowed := upstreamSummaryTypeParents[parent]; allowed {
 					add(childPath+"="+summaryScalar(&child), 1)
+				}
+				return true
+			}
+			if _, allowed := upstreamSummarySettingPaths[childPath]; allowed {
+				if scalar, ok := summaryValue(&child); ok {
+					add(childPath+"="+scalar, 1)
 				}
 				return true
 			}

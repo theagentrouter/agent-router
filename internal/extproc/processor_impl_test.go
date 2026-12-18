@@ -2644,7 +2644,7 @@ func TestProcessRequestHeadersEmitsUpstreamRequestSummary(t *testing.T) {
 		want       string
 	}{
 		{name: "continue omits body settings it cannot observe", want: "path=/foo"},
-		{name: "replace uses translated body", translated: []byte(`{"max_tokens":200}`), want: "path=/foo, max_tokens=200"},
+		{name: "replace uses translated body", translated: []byte(`{"max_tokens":200,"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"ANY"}}}`), want: "path=/foo, generationConfig.thinkingConfig.thinkingLevel=HIGH, max_tokens=200, toolConfig.functionCallingConfig.mode=ANY"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			processor := &chatCompletionProcessorUpstreamFilter{

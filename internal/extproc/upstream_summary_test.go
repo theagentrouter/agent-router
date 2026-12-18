@@ -60,6 +60,12 @@ func TestSummarizeUpstreamRequest(t *testing.T) {
 			want: "path=/v1/messages, generationConfig.maxOutputTokens=128",
 		},
 		{
+			name: "Gemini reasoning settings without request payload",
+			body: `{"generationConfig":{"thinkingConfig":{"thinkingLevel":"HIGH"}},"toolConfig":{"functionCallingConfig":{"mode":"ANY"},"tools":[{"functionDeclarations":[{"name":"secret_tool","description":"secret tool"}]}]},"messages":[{"content":[{"mode":"secret mode","text":"secret prompt"}]}],"metadata":{"mode":"secret metadata"}}`,
+			path: "/v1beta/models/m:generateContent",
+			want: "path=/v1beta/models/m:generateContent, generationConfig.thinkingConfig.thinkingLevel=HIGH, toolConfig.functionCallingConfig.mode=ANY, toolConfig.tools[]",
+		},
+		{
 			name: "Converse request metadata is not a setting",
 			body: `{"inferenceConfig":{"maxTokens":5},"requestMetadata":{"ttl":"secret ttl","stream":"secret stream","cachePoint":{"type":"secret type"}}}`,
 			path: "/model/m/converse",
