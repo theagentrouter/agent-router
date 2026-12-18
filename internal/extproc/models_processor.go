@@ -189,14 +189,10 @@ func selectModelsForHost(host string, cfg *filterapi.RuntimeConfig) []filterapi.
 			continue
 		}
 		suffix := strings.TrimPrefix(pattern, "*.")
-		// Per the Gateway API spec, a wildcard label matches exactly one DNS label, not multiple.
-		// "*.bentoml.com" matches "api.bentoml.com" but NOT "foo.api.bentoml.com", "bentoml.com",
-		// or "evilbentoml.com". Verify both the label boundary and that the prefix is a single label.
+		// Per the Gateway API spec, a wildcard hostname is a suffix match on a label boundary.
+		// "*.bentoml.com" matches "api.bentoml.com" and "foo.api.bentoml.com", but NOT
+		// "bentoml.com" or "evilbentoml.com". This is also how Envoy matches the route.
 		if !strings.HasSuffix(host, "."+suffix) {
-			continue
-		}
-		prefix := strings.TrimSuffix(host, "."+suffix)
-		if strings.Contains(prefix, ".") {
 			continue
 		}
 		if len(suffix) > bestMatchLength {
