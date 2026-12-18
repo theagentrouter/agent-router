@@ -96,20 +96,36 @@ func (o *openAIToOpenAITranslatorV1Transcription) ResponseBody(respHeaders map[s
 		return
 	}
 
-	if span != nil {
-		data, readErr := io.ReadAll(body)
-		if readErr == nil {
-			var resp openai.TranscriptionResponse
-			if jsonErr := json.Unmarshal(data, &resp); jsonErr == nil {
-				span.RecordResponse(&resp)
-			} else {
-				span.RecordResponse(&openai.TranscriptionResponse{
-					Text: string(data),
-				})
+	data, readErr := io.ReadAll(body)
+	if readErr == nil {
+		var resp openai.TranscriptionResponse
+		if jsonErr := json.Unmarshal(data, &resp); jsonErr == nil {
+			if seconds, ok := inputAudioSeconds(resp.Usage, resp.Duration); ok {
+				tokenUsage.SetInputAudioSeconds(seconds)
 			}
+			if span != nil {
+				span.RecordResponse(&resp)
+			}
+		} else if span != nil {
+			span.RecordResponse(&openai.TranscriptionResponse{
+				Text: string(data),
+			})
 		}
 	}
 	return
+}
+
+// inputAudioSeconds returns the input audio duration of a transcription or translation response.
+// It prefers the "usage" object and falls back to the top-level "duration" that
+// response_format=verbose_json reports. Plain json responses of whisper-1 carry neither.
+func inputAudioSeconds(usage *openai.TranscriptionUsage, duration float64) (float64, bool) {
+	if usage != nil && usage.Seconds > 0 {
+		return usage.Seconds, true
+	}
+	if duration > 0 {
+		return duration, true
+	}
+	return 0, false
 }
 
 // recordTranscriptionStreamChunks scans o.sseBuffer for complete SSE `data:` lines and forwards
