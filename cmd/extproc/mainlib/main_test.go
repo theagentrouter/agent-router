@@ -414,20 +414,21 @@ func TestExtProcNotReadyBeforeFirstConfigLoad(t *testing.T) {
 	t.Cleanup(func() { _ = os.RemoveAll(socketTempDir) })
 	require.NoError(t, os.MkdirAll(socketTempDir, 0o700))
 	mcpSocketPath := filepath.Join(socketTempDir, "mcp.sock")
-	adminPort := internaltesting.RequireRandomPorts(t, 1)[0]
+	adminLis := internaltesting.RequireListeners(t, 1)[0]
+	adminPort := internaltesting.ListenerPort(adminLis)
 	t.Setenv(pprof.DisableEnvVarKey, "true")
 
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- Main(ctx, []string{
+		errCh <- MainWithListeners(ctx, []string{
 			"-configBundlePath", configBundlePath,
 			"-extProcAddr", "unix://" + filepath.Join(socketTempDir, "extproc.sock"),
 			"-adminPort", strconv.Itoa(adminPort),
 			"-mcpAddr", "unix://" + mcpSocketPath,
 			"-logLevel", "info",
-		}, io.Discard)
+		}, io.Discard, Listeners{Admin: adminLis})
 	}()
 
 	var healthStatus int

@@ -8,6 +8,7 @@ package dataplanemcp
 import (
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"strings"
 	"testing"
@@ -55,7 +56,7 @@ func TestPublicMCPServers(t *testing.T) {
 	require.NoError(t, err)
 
 	env := dataplaneenv.StartTestEnvironment(t,
-		func(_ testing.TB, _ io.Writer, _ map[string]int) {}, map[string]int{"backend_listener": 9999},
+		func(_ testing.TB, _ io.Writer, _ map[string]net.Listener) {}, map[string]int{"backend_listener": 9999}, []string{"backend_listener"},
 		string(config), nil, envoyConfig, true, true, 120*time.Second,
 	)
 

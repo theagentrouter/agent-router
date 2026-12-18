@@ -2253,7 +2253,7 @@ func TestRequestsBeforeTheFirstConfigLoad(t *testing.T) {
 			tc.start(t, bundlePath)
 
 			// The last -configBundlePath wins, so the external processor reads this bundle instead of the harness's own.
-			env := dataplaneenv.StartTestEnvironment(t, requireUpstream, map[string]int{"upstream": 8080}, string(configBytes), nil,
+			env := dataplaneenv.StartTestEnvironment(t, requireUpstream, map[string]int{"upstream": 8080}, nil, string(configBytes), nil,
 				envoyConfig, true, false, 120*time.Second, "-configBundlePath", bundlePath)
 			listenerAddress := fmt.Sprintf("http://localhost:%d", env.EnvoyListenerPort())
 			health := func() int {

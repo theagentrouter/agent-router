@@ -52,8 +52,10 @@ func setupBenchmark(b *testing.B) []MCPBenchCase {
 	b.Helper() // Treat this as a helper function
 
 	// setup MCP server
+	mcpLis, err := net.Listen("tcp", fmt.Sprintf(":%d", mcpServerPort))
+	require.NoError(b, err)
 	mcpServer, _ := testmcp.NewServer(&testmcp.Options{
-		Port:              mcpServerPort,
+		Listener:          mcpLis,
 		ForceJSONResponse: false,
 		DumbEchoServer:    true,
 		WriteTimeout:      writeTimeout,

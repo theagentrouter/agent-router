@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 )
 
 func TestAudioTranscriptionCassettes(t *testing.T) {
@@ -22,7 +24,8 @@ func TestAudioTranslationCassettes(t *testing.T) {
 }
 
 func TestNewRequestAudioTranscription(t *testing.T) {
-	server, err := NewServer(os.Stdout, 0)
+	lis := internaltesting.RequireListener(t)
+	server, err := NewServer(os.Stdout, lis)
 	require.NoError(t, err)
 	defer server.Close()
 
@@ -43,7 +46,8 @@ func TestNewRequestAudioTranscription(t *testing.T) {
 }
 
 func TestNewRequestAudioTranslation(t *testing.T) {
-	server, err := NewServer(os.Stdout, 0)
+	lis := internaltesting.RequireListener(t)
+	server, err := NewServer(os.Stdout, lis)
 	require.NoError(t, err)
 	defer server.Close()
 
