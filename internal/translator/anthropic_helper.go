@@ -1108,10 +1108,15 @@ func (p *anthropicStreamParser) Process(body io.Reader, endOfStream bool, span t
 		}
 	}
 
-	if endOfStream {
-		inputTokens, _ := p.tokenUsage.InputTokens()
-		outputTokens, _ := p.tokenUsage.OutputTokens()
+	// Dynamic metadata can be built from this chunk's usage before end of stream is observed,
+	// so keep the total current whenever usage is known, not only at end of stream.
+	inputTokens, inputSet := p.tokenUsage.InputTokens()
+	outputTokens, outputSet := p.tokenUsage.OutputTokens()
+	if endOfStream || inputSet || outputSet {
 		p.tokenUsage.SetTotalTokens(inputTokens + outputTokens)
+	}
+
+	if endOfStream {
 		totalTokens, _ := p.tokenUsage.TotalTokens()
 		cachedTokens, _ := p.tokenUsage.CachedInputTokens()
 		cacheCreationTokens, _ := p.tokenUsage.CacheCreationInputTokens()

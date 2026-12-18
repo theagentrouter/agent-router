@@ -1227,6 +1227,45 @@ data: {"type":"message_stop"}
 	assert.Equal(t, uint32(4), reasoningTokens, "later no-usage message_delta must not zero out reasoning tokens")
 }
 
+func TestAnthropicStreamParserTokenUsage_TotalTokensBeforeEndOfStream(t *testing.T) {
+	// The usage-carrying events can arrive in a body chunk before Envoy delivers end of stream in a
+	// later, empty one. Dynamic metadata is also built from that earlier chunk's usage, so the total
+	// must already be accurate there rather than only once end of stream is observed.
+	parser := newAnthropicStreamParser("test-model")
+
+	sseStream := `event: message_start
+data: {"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-5-5", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 25, "output_tokens": 1}}}
+
+event: content_block_start
+data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
+
+event: content_block_delta
+data: {"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "Hello"}}
+
+event: content_block_stop
+data: {"type": "content_block_stop", "index": 0}
+
+event: message_delta
+data: {"type": "message_delta", "delta": {"stop_reason": "end_turn", "stop_sequence":null}, "usage": {"output_tokens": 15}}
+
+event: message_stop
+data: {"type": "message_stop"}
+
+`
+
+	_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), false, nil)
+	require.NoError(t, err)
+	totalTokens, totalSet := tokenUsage.TotalTokens()
+	require.True(t, totalSet, "total tokens should be set before end of stream")
+	require.Equal(t, uint32(40), totalTokens)
+
+	_, _, tokenUsage, _, err = parser.Process(strings.NewReader(""), true, nil)
+	require.NoError(t, err)
+	totalTokens, totalSet = tokenUsage.TotalTokens()
+	require.True(t, totalSet)
+	require.Equal(t, uint32(40), totalTokens)
+}
+
 func TestAnthropicStreamParserTokenUsage_MessageDeltaCacheWhenInputAlreadyHasCache(t *testing.T) {
 	// Test the case where message_start has cache tokens and input_tokens,
 	// and message_delta provides cache tokens but NOT input_tokens.
