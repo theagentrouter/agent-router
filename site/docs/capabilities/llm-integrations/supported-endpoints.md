@@ -788,7 +788,9 @@ client.converse(
 
 This sends `POST /aws-bedrock/model/<model>/converse`. Other AWS SDKs and the AWS CLI have an equivalent endpoint override setting.
 
-**Errors:** errors produced by the gateway itself (HTTP 400 invalid JSON, 404 unsupported path or method, 422 non-Bedrock backend) are not shaped like AWS errors, so SDKs report them as unknown errors. Errors returned by Bedrock are passed through untouched.
+**Errors:** errors produced by the gateway itself (HTTP 400 invalid JSON, 404 unsupported path or method, 422 unsupported backend schema) are not shaped like AWS errors, so SDKs report them as unknown errors. Errors returned by Bedrock are passed through untouched.
+
+An exception that Bedrock sends inside a streaming response that already started with HTTP 200, such as `ModelStreamErrorException`, also reaches the client unchanged, and the SDK reports it as an error. The gateway does not treat it as a failure: the request is not marked as failed in the metrics or on the trace span. HTTP error statuses, such as 429, are recorded as errors.
 
 **Backend credentials:** every backend needs a `BackendSecurityPolicy`, with AWS credentials (the request is signed with SigV4) or with a Bedrock API key (type `APIKey`, sent as a bearer token). It replaces the client's `Authorization` header, and the client's `x-amz-security-token` and `x-amz-content-sha256` headers are dropped. Without a policy, the client's `Authorization` header is forwarded to AWS as is: a client signature then fails, because it covers the original path, and a client bearer token is used as the Bedrock API key.
 
