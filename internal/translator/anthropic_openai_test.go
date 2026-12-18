@@ -18,6 +18,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
 func TestAnthropicToOpenAITranslator_RequestBody(t *testing.T) {
@@ -330,6 +331,89 @@ func TestAnthropicToOpenAITranslator_ResponseBody_NonStreaming(t *testing.T) {
 	})
 }
 
+// translateNonStreaming sends one non-streaming request through the
+// translator and returns the token usage and the Anthropic response for an
+// OpenAI answer with the given usage.
+func translateNonStreaming(t *testing.T, usage openai.Usage) (metrics.TokenUsage, anthropic.MessagesResponse) {
+	t.Helper()
+	translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+	reqBody := &anthropic.MessagesRequest{
+		Model:     "claude-3-haiku",
+		MaxTokens: 100,
+		Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+	}
+	_, _, err := translator.RequestBody(nil, reqBody, false)
+	require.NoError(t, err)
+
+	content := "Hello"
+	respBytes, err := json.Marshal(openai.ChatCompletionResponse{
+		Model: "gpt-4o",
+		Choices: []openai.ChatCompletionResponseChoice{{
+			FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+			Message:      openai.ChatCompletionResponseChoiceMessage{Content: &content, Role: "assistant"},
+		}},
+		Usage: usage,
+	})
+	require.NoError(t, err)
+
+	_, body, tokenUsage, _, err := translator.ResponseBody(
+		map[string]string{"content-type": "application/json"}, bytes.NewReader(respBytes), true, nil)
+	require.NoError(t, err)
+
+	var got anthropic.MessagesResponse
+	require.NoError(t, json.Unmarshal(body, &got))
+	require.NotNil(t, got.Usage)
+	return tokenUsage, got
+}
+
+func TestAnthropicToOpenAITranslator_ResponseBody_NonStreaming_CachedTokens(t *testing.T) {
+	tokenUsage, got := translateNonStreaming(t, openai.Usage{
+		PromptTokens:        100,
+		CompletionTokens:    20,
+		PromptTokensDetails: &openai.PromptTokensDetails{CachedTokens: 60, CacheWriteTokens: 30},
+	})
+
+	// The usage that request costs and quotas are computed from: the whole
+	// prompt as input, with the cache read and the cache write known.
+	input, ok := tokenUsage.InputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(100), input)
+	cached, ok := tokenUsage.CachedInputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(60), cached)
+	written, ok := tokenUsage.CacheCreationInputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(30), written)
+	total, ok := tokenUsage.TotalTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(120), total)
+
+	// The client sees the cache read and the cache write next to the
+	// uncached input.
+	assert.Equal(t, float64(10), got.Usage.InputTokens)
+	assert.Equal(t, float64(60), got.Usage.CacheReadInputTokens)
+	assert.Equal(t, float64(30), got.Usage.CacheCreationInputTokens)
+}
+
+func TestAnthropicToOpenAITranslator_ResponseBody_NonStreaming_NoTokenDetails(t *testing.T) {
+	// A backend that sends no prompt_tokens_details, such as vLLM without
+	// --enable-prompt-tokens-details, says nothing about a cache. The cache
+	// counts stay unset, so the metrics record no cache samples for it.
+	tokenUsage, got := translateNonStreaming(t, openai.Usage{PromptTokens: 100, CompletionTokens: 20})
+
+	input, ok := tokenUsage.InputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(100), input)
+	_, ok = tokenUsage.CachedInputTokens()
+	assert.False(t, ok, "cache read must stay unset without prompt_tokens_details")
+	_, ok = tokenUsage.CacheCreationInputTokens()
+	assert.False(t, ok, "cache write must stay unset without prompt_tokens_details")
+
+	assert.Equal(t, float64(100), got.Usage.InputTokens)
+	assert.Zero(t, got.Usage.CacheReadInputTokens)
+	assert.Zero(t, got.Usage.CacheCreationInputTokens)
+}
+
 func TestAnthropicToOpenAITranslator_ResponseBody_Streaming(t *testing.T) {
 	translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "claude-3-haiku")
 
@@ -385,7 +469,7 @@ func TestAnthropicToOpenAITranslator_ResponseBody_Streaming(t *testing.T) {
 
 	// Spot-check specific event data.
 	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello!"}}`, events[2].data)
-	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}`, events[4].data)
+	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":10,"output_tokens":5}}`, events[4].data)
 	require.JSONEq(t, `{"type":"message_stop"}`, events[5].data)
 }
 
@@ -427,6 +511,13 @@ func TestAnthropicToOpenAITranslator_ResponseError(t *testing.T) {
 			name:        "JSON error from OpenAI backend",
 			headers:     map[string]string{contentTypeHeaderName: "application/json"},
 			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Bad request"}}`,
+			wantErrType: "invalid_request_error",
+			wantErrMsg:  "Bad request",
+		},
+		{
+			name:        "JSON error with numeric code from OpenAI-compatible backend",
+			headers:     map[string]string{contentTypeHeaderName: "application/json"},
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Bad request","param":null,"code":400}}`,
 			wantErrType: "invalid_request_error",
 			wantErrMsg:  "Bad request",
 		},

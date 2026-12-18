@@ -33,7 +33,7 @@ graph TB
     end
     style UserAppliedResources fill:none,stroke-dasharray:5
 
-    AIGateway((Envoy AI Gateway
+    AIGateway((Agent Router
                     Controller)):::aiGatewayStyle
     EnvoyGateway((Envoy Gateway
                     Controller)):::envoyGatewayStyle
@@ -74,16 +74,16 @@ graph TB
 
 The control plane operates through a chain of components that work together to manage the configuration:
 
-1. The Envoy AI Gateway controller watches AI Gateway Custom Resources (CRs)
+1. The Agent Router controller watches AI Gateway Custom Resources (CRs)
 2. When changes are detected, it updates/generates the Envoy Gateway configuration
-3. The Envoy Gateway communicates with the Envoy AI Gateway controller via the [Envoy Gateway Extension server] protocol, and the Envoy AI Gateway controller then fine-tunes the xDS configuration before the Envoy Gateway applies it to the Envoy Proxy.
+3. The Envoy Gateway communicates with the Agent Router controller via the [Envoy Gateway Extension server] protocol, and the Agent Router controller then fine-tunes the xDS configuration before the Envoy Gateway applies it to the Envoy Proxy.
 4. The data plane (Envoy Proxy) processes AI traffic based on this configuration where the AI Gateway ExtProc runs as a sidecar to handle AI-specific processing. The sidecar container is inserted by the AI Gateway controller into the Envoy Proxy Pod.
 
 This architecture ensures a clear separation of concerns, where the AI Gateway controller focuses on AI-specific configuration while leveraging Envoy Gateway for general proxy management.
 
 ## Components
 
-### 1. Envoy AI Gateway Controller
+### 1. Agent Router Controller
 
 The AI Gateway Controller manages AI-specific components and configurations:
 
@@ -116,7 +116,6 @@ The AI Gateway Controller manages AI-specific components and configurations:
 
 - As explained, [Envoy Gateway Extension server] is used for fine-tuning the xDS configuration to implement our features. This allows us to leverage Envoy Gateway for core proxy management while still customizing the configuration for AI-specific needs.
   - For example, upstream filters (HTTP filter attached per Backend) is not supported in Envoy Gateway, so the AI Gateway controller uses the extension server to achieve this, which is essential to implement per-model priority routing.
-  - Another example is that backendRef level priority configuration is not supported in Gateway API or Envoy Gateway, so the AI Gateway controller uses the extension server to insert this configuration into the xDS.
 - Delegating core proxy management to Envoy Gateway allows us to focus on AI-specific features and configurations, reducing duplication of effort and leveraging the strengths of both controllers.
   - For example, we don't need to re-implement Gateway API resource translation, service discovery, load balancing, and TLS management.
 - Inserting the ExtProc as a sidecar container brings the following benefits:

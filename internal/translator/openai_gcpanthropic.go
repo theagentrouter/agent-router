@@ -17,6 +17,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
@@ -56,7 +57,7 @@ type openAIToGCPAnthropicTranslatorV1ChatCompletion struct {
 func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, openAIReq *openai.ChatCompletionRequest, _ bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
-	params, err := buildAnthropicParams(openAIReq, "GCPAnthropic", o.modelNameOverride)
+	params, err := buildAnthropicParams(openAIReq, filterapi.APISchemaGCPAnthropic, o.modelNameOverride)
 	if err != nil {
 		return
 	}
@@ -83,7 +84,10 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, o
 		o.streamParser = newAnthropicStreamParser(o.requestModel)
 	}
 
-	path := buildGCPModelPathSuffix(gcpModelPublisherAnthropic, o.requestModel, specifier)
+	path, err := buildGCPModelPathSuffix(gcpModelPublisherAnthropic, o.requestModel, specifier)
+	if err != nil {
+		return nil, nil, err
+	}
 	// b. Set the "anthropic_version" key in the JSON body
 	// Using same logic as anthropic go SDK: https://github.com/anthropics/anthropic-sdk-go/blob/e252e284244755b2b2f6eef292b09d6d1e6cd989/bedrock/bedrock.go#L167
 	anthropicVersion := anthropicVertex.DefaultVersion
@@ -187,6 +191,10 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RedactBody(resp *openai
 // that has been converted to OpenAI format.
 func redactGCPAnthropicResponseMessage(msg *openai.ChatCompletionResponseChoiceMessage) openai.ChatCompletionResponseChoiceMessage {
 	redactedMsg := *msg
+	if msg.Refusal != nil {
+		refusal := redaction.RedactString(*msg.Refusal)
+		redactedMsg.Refusal = &refusal
+	}
 
 	// Redact message content (AI-generated text)
 	if msg.Content != nil {
@@ -217,6 +225,8 @@ func redactGCPAnthropicResponseMessage(msg *openai.ChatCompletionResponseChoiceM
 	if msg.ReasoningContent != nil {
 		redactedMsg.ReasoningContent = redactReasoningContent(msg.ReasoningContent)
 	}
+	redactedMsg.ThinkingBlocks = redactThinkingBlocks(msg.ThinkingBlocks)
+	redactRefusalAndSources(msg, &redactedMsg)
 
 	return redactedMsg
 }

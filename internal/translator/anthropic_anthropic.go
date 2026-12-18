@@ -39,6 +39,7 @@ func NewAnthropicToAnthropicTranslator(prefix string, modelNameOverride internal
 type anthropicToAnthropicTranslator struct {
 	modelNameOverride      internalapi.ModelNameOverride
 	path                   string
+	rawQuery               string
 	requestModel           internalapi.RequestModel
 	stream                 bool
 	buffered               []byte
@@ -67,15 +68,23 @@ func (a *anthropicToAnthropicTranslator) RequestBody(original []byte, body *anth
 		a.requestModel = a.modelNameOverride
 	}
 
-	if forceBodyMutation && len(newBody) == 0 {
-		newBody = original
-	}
+	newBody = forceOriginalBodyIfEmpty(forceBodyMutation, newBody, original)
 
-	newHeaders = []internalapi.Header{{pathHeaderName, a.path}}
+	newPath := a.path
+	if a.rawQuery != "" {
+		newPath += "?" + a.rawQuery
+	}
+	newHeaders = []internalapi.Header{{pathHeaderName, newPath}}
 	if len(newBody) > 0 {
 		newHeaders = append(newHeaders, internalapi.Header{contentLengthHeaderName, strconv.Itoa(len(newBody))})
 	}
 	return
+}
+
+// SetRequestHeaders implements [RequestHeadersSetter].
+// It keeps the query string of the original request so that it is forwarded with the rewritten path.
+func (a *anthropicToAnthropicTranslator) SetRequestHeaders(headers map[string]string) {
+	_, a.rawQuery, _ = strings.Cut(headers[internalapi.OriginalPathHeader], "?")
 }
 
 // ResponseHeaders implements [AnthropicMessagesTranslator.ResponseHeaders].
@@ -117,13 +126,16 @@ func (a *anthropicToAnthropicTranslator) ResponseBody(_ map[string]string, body 
 		}
 	}
 
-	usage := anthropicResp.Usage
-	tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
-		int64(usage.InputTokens),
-		int64(usage.OutputTokens),
-		ptr.To(int64(usage.CacheReadInputTokens)),
-		ptr.To(int64(usage.CacheCreationInputTokens)),
-	)
+	// Usage is optional in the schema. A response without it (including a JSON `null` or `{}`
+	// body, which decodes without an error) reports no usage, as the streaming path does.
+	if usage := anthropicResp.Usage; usage != nil {
+		tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
+			int64(usage.InputTokens),
+			int64(usage.OutputTokens),
+			ptr.To(int64(usage.CacheReadInputTokens)),
+			ptr.To(int64(usage.CacheCreationInputTokens)),
+		)
+	}
 	if span != nil {
 		span.RecordResponse(anthropicResp)
 	}
@@ -143,11 +155,12 @@ func (a *anthropicToAnthropicTranslator) extractUsageFromBufferEvent(s tracingap
 		}
 		line := a.buffered[:i]
 		a.buffered = a.buffered[i+1:]
-		if !bytes.HasPrefix(line, sseDataPrefix) {
+		data, ok := cutSSEDataPrefix(line)
+		if !ok {
 			continue
 		}
 		eventUnion := &anthropic.MessagesStreamChunk{}
-		if err := json.Unmarshal(bytes.TrimPrefix(line, sseDataPrefix), eventUnion); err != nil {
+		if err := json.Unmarshal(data, eventUnion); err != nil {
 			continue
 		}
 		if s != nil {
@@ -178,10 +191,43 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 		}
 	case eventUnion.MessageDelta != nil:
 		u := eventUnion.MessageDelta.Usage
-		// message_delta events provide final counts for specific token types
-		// Update output tokens from message_delta (final count)
+		// message_delta carries the final counts. Standard Anthropic only reports output_tokens
+		// here, but some Anthropic-compatible backends report the final input/cache counts on
+		// message_delta instead of message_start. See https://github.com/envoyproxy/ai-gateway/issues/2290.
+		//
+		// output_tokens is always the final value on message_delta, so take it unconditionally.
 		if u.OutputTokens >= 0 {
 			a.streamingTokenUsage.SetOutputTokens(uint32(u.OutputTokens)) //nolint:gosec
+		}
+		// Merge the input/cache counts per field rather than replacing the whole usage snapshot:
+		// a delta may report only the fields that apply (the rest arrive as zero), so overwriting
+		// every field would clobber values already set on message_start. We can only treat a field
+		// as "present" when it is non-zero, since the upstream usage fields are not pointers.
+		if u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+			// The unified input_tokens is the sum of raw input + cache-read + cache-creation, so
+			// recover the latest known value of each component and overwrite only the ones present
+			// on this delta before recomputing the sum.
+			cacheRead, _ := a.streamingTokenUsage.CachedInputTokens()
+			cacheCreation, _ := a.streamingTokenUsage.CacheCreationInputTokens()
+			unifiedInput, _ := a.streamingTokenUsage.InputTokens()
+			var rawInput uint32
+			if unifiedInput >= cacheRead+cacheCreation {
+				rawInput = unifiedInput - cacheRead - cacheCreation
+			}
+
+			if u.InputTokens > 0 {
+				rawInput = uint32(u.InputTokens) //nolint:gosec
+			}
+			if u.CacheReadInputTokens > 0 {
+				cacheRead = uint32(u.CacheReadInputTokens) //nolint:gosec
+			}
+			if u.CacheCreationInputTokens > 0 {
+				cacheCreation = uint32(u.CacheCreationInputTokens) //nolint:gosec
+			}
+
+			a.streamingTokenUsage.SetCachedInputTokens(cacheRead)
+			a.streamingTokenUsage.SetCacheCreationInputTokens(cacheCreation)
+			a.streamingTokenUsage.SetInputTokens(rawInput + cacheRead + cacheCreation)
 		}
 	}
 }
@@ -288,7 +334,20 @@ func (a *anthropicToAnthropicTranslator) RedactAnthropicBody(resp *anthropic.Mes
 			redacted.Content[i] = redactAnthropicContent(&resp.Content[i])
 		}
 	}
+	redacted.StopDetails = redactRefusalStopDetails(resp.StopDetails)
 
+	return &redacted
+}
+
+// redactRefusalStopDetails redacts the explanation of a refusal, which is model-generated text that can repeat the request. The type and policy category are kept so the log still shows why the model refused.
+func redactRefusalStopDetails(details *anthropic.RefusalStopDetails) *anthropic.RefusalStopDetails {
+	if details == nil {
+		return nil
+	}
+	redacted := *details
+	if details.Explanation != nil {
+		redacted.Explanation = ptr.To(redaction.RedactString(*details.Explanation))
+	}
 	return &redacted
 }
 
@@ -300,6 +359,7 @@ func redactAnthropicContent(content *anthropic.MessagesContentBlock) anthropic.M
 	if content.Text != nil {
 		textCopy := *content.Text
 		textCopy.Text = redaction.RedactString(content.Text.Text)
+		textCopy.Citations = redactTextCitations(content.Text.Citations)
 		redactedContent.Text = &textCopy
 	}
 
@@ -320,7 +380,80 @@ func redactAnthropicContent(content *anthropic.MessagesContentBlock) anthropic.M
 		redactedContent.Tool = &toolCopy
 	}
 
+	// Redact server tool input: for web search it is the query, which is derived from the request.
+	if content.ServerToolUse != nil {
+		serverToolCopy := *content.ServerToolUse
+		serverToolCopy.Input = map[string]any{
+			"redacted": redaction.RedactString(fmt.Sprintf("%v", content.ServerToolUse.Input)),
+		}
+		redactedContent.ServerToolUse = &serverToolCopy
+	}
+
+	// Redact web search results: the page titles, URLs and content come from a search driven by the request. The error variant only carries an error code and is kept.
+	if content.WebSearchToolResult != nil {
+		resultCopy := *content.WebSearchToolResult
+		if results := content.WebSearchToolResult.Content.Results; results != nil {
+			resultCopy.Content.Results = make([]anthropic.WebSearchResult, len(results))
+			for i, r := range results {
+				r.Title = redaction.RedactString(r.Title)
+				r.URL = redaction.RedactString(r.URL)
+				r.EncryptedContent = redaction.RedactString(r.EncryptedContent)
+				resultCopy.Content.Results[i] = r
+			}
+		}
+		redactedContent.WebSearchToolResult = &resultCopy
+	}
+
 	// Note: tool_use_id and function names are metadata, not sensitive content
 
 	return redactedContent
+}
+
+// redactTextCitations redacts the cited text, titles, URLs and sources of text block citations. Cited text quotes the caller's documents or searched pages verbatim, and titles and URLs identify them. Locations, indices and the opaque encrypted index are kept.
+func redactTextCitations(citations []anthropic.TextCitation) []anthropic.TextCitation {
+	if citations == nil {
+		return nil
+	}
+	redactedCitations := make([]anthropic.TextCitation, len(citations))
+	for i, c := range citations {
+		switch {
+		case c.CharLocation != nil:
+			loc := *c.CharLocation
+			loc.CitedText = redaction.RedactString(loc.CitedText)
+			loc.DocumentTitle = redactOptionalString(loc.DocumentTitle)
+			c.CharLocation = &loc
+		case c.PageLocation != nil:
+			loc := *c.PageLocation
+			loc.CitedText = redaction.RedactString(loc.CitedText)
+			loc.DocumentTitle = redactOptionalString(loc.DocumentTitle)
+			c.PageLocation = &loc
+		case c.ContentBlockLocation != nil:
+			loc := *c.ContentBlockLocation
+			loc.CitedText = redaction.RedactString(loc.CitedText)
+			loc.DocumentTitle = redactOptionalString(loc.DocumentTitle)
+			c.ContentBlockLocation = &loc
+		case c.WebSearchResultLocation != nil:
+			loc := *c.WebSearchResultLocation
+			loc.CitedText = redaction.RedactString(loc.CitedText)
+			loc.Title = redaction.RedactString(loc.Title)
+			loc.URL = redaction.RedactString(loc.URL)
+			c.WebSearchResultLocation = &loc
+		case c.SearchResultLocation != nil:
+			loc := *c.SearchResultLocation
+			loc.CitedText = redaction.RedactString(loc.CitedText)
+			loc.Title = redaction.RedactString(loc.Title)
+			loc.Source = redaction.RedactString(loc.Source)
+			c.SearchResultLocation = &loc
+		}
+		redactedCitations[i] = c
+	}
+	return redactedCitations
+}
+
+// redactOptionalString redacts *s, keeping nil as nil.
+func redactOptionalString(s *string) *string {
+	if s == nil {
+		return nil
+	}
+	return ptr.To(redaction.RedactString(*s))
 }

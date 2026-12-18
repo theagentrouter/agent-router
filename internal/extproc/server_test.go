@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
+	"net/http"
 	"testing"
 	"time"
 
@@ -18,14 +20,18 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 func requireNewServerWithMockProcessor(t *testing.T) (*Server, *mockProcessor) {
@@ -34,9 +40,9 @@ func requireNewServerWithMockProcessor(t *testing.T) (*Server, *mockProcessor) {
 	})), false)
 	require.NoError(t, err)
 	require.NotNil(t, s)
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 
-	m := newMockProcessor(s.config, s.logger)
+	m := newMockProcessor(s.config.Load(), s.logger)
 	s.Register("/", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		return m, nil
 	})
@@ -49,7 +55,7 @@ func TestServer_LoadConfig(t *testing.T) {
 	s := &Server{}
 	err := s.LoadConfig(t.Context(), config)
 	require.NoError(t, err)
-	require.NotNil(t, s.config)
+	require.NotNil(t, s.config.Load())
 }
 
 func TestServer_Check(t *testing.T) {
@@ -59,6 +65,164 @@ func TestServer_Check(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, res)
 	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, res.Status)
+}
+
+func TestServer_Check_BeforeFirstConfigLoad(t *testing.T) {
+	s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	require.NoError(t, err)
+
+	// The config bundle watcher tolerates an incomplete bundle on the initial load and retries on the next tick, so the
+	// server can be up before it has any config. Until then it must not report SERVING: the readiness probe relies on it.
+	res, err := s.Check(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, res.Status)
+
+	require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{}))
+	res, err = s.Check(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, res.Status)
+}
+
+func TestServer_List_BeforeFirstConfigLoad(t *testing.T) {
+	s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	require.NoError(t, err)
+
+	res, err := s.List(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, res.Statuses["extproc"].Status)
+
+	require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{}))
+	res, err = s.List(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, res.Statuses["extproc"].Status)
+}
+
+func TestServer_Check_ConfigLoadedConcurrently(t *testing.T) {
+	// The config bundle watcher loads the config on its own goroutine while the readiness probe calls Check.
+	s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	require.NoError(t, err)
+	res, err := s.Check(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_NOT_SERVING, res.Status)
+
+	loaded := make(chan error, 1)
+	go func() { loaded <- s.LoadConfig(context.Background(), &filterapi.Config{}) }()
+	require.Eventually(t, func() bool {
+		res, err := s.Check(t.Context(), nil)
+		return err == nil && res.Status == grpc_health_v1.HealthCheckResponse_SERVING
+	}, 5*time.Second, time.Millisecond)
+	require.NoError(t, <-loaded)
+}
+
+func TestServer_Process_UnsupportedPathBeforeFirstConfigLoad(t *testing.T) {
+	// Processors are registered at startup, so a path without one is reported as unsupported even before the first
+	// config load, rather than as a 503 that a retry cannot fix.
+	s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), false)
+	require.NoError(t, err)
+	headers := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+		RequestHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+			{Key: ":path", Value: "/unknown"},
+			{Key: "x-request-id", Value: "original-req-id"},
+		}}},
+	}}
+	stream := &scriptedProcessingStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{headers}}
+	err = s.Process(stream)
+	require.Equal(t, codes.NotFound, status.Code(err), "error: %v", err)
+	require.Len(t, stream.sent, 1)
+	require.Equal(t, typev3.StatusCode_NotFound, stream.sent[0].GetImmediateResponse().GetStatus().GetCode())
+}
+
+// scriptedProcessingStream replays the given requests in order, then returns io.EOF, and records what the server sends.
+type scriptedProcessingStream struct {
+	grpc.ServerStream
+	ctx  context.Context
+	reqs []*extprocv3.ProcessingRequest
+	sent []*extprocv3.ProcessingResponse
+}
+
+func (s *scriptedProcessingStream) Context() context.Context { return s.ctx }
+
+func (s *scriptedProcessingStream) Send(r *extprocv3.ProcessingResponse) error {
+	s.sent = append(s.sent, r)
+	return nil
+}
+
+func (s *scriptedProcessingStream) Recv() (*extprocv3.ProcessingRequest, error) {
+	if len(s.reqs) == 0 {
+		return nil, io.EOF
+	}
+	r := s.reqs[0]
+	s.reqs = s.reqs[1:]
+	return r, nil
+}
+
+func TestServer_Process_BeforeFirstConfigLoad(t *testing.T) {
+	// The config bundle watcher tolerates an incomplete bundle on the initial load and retries on the next tick, so
+	// streams can arrive before any config is loaded. They must be answered with a 503, not crash the process.
+	routerHeaders := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+		{Key: ":path", Value: "/v1/chat/completions"},
+		{Key: ":method", Value: "POST"},
+		{Key: "content-type", Value: "application/json"},
+		{Key: "x-request-id", Value: "original-req-id"},
+	}}
+	body := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: &extprocv3.HttpBody{
+		Body:        []byte(`{"model":"some-model","messages":[{"role":"user","content":"Hi."}]}`),
+		EndOfStream: true,
+	}}}
+	expResponse := createUserFacingErrorResponse(http.StatusServiceUnavailable, "ServiceUnavailable",
+		"the filter config is not loaded yet, retry the request")
+	expResponse.GetImmediateResponse().GrpcStatus.Status = uint32(codes.Unavailable)
+
+	// The upstream filter's stream carries the original path in a header and the backend in the attributes.
+	upstreamHeaders := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+		{Key: originalPathHeader, Value: "/v1/chat/completions"},
+		{Key: internalReqIDHeader, Value: "original-req-id-1"},
+		{Key: "x-request-id", Value: "original-req-id"},
+	}}
+	upstreamAttributes := map[string]*structpb.Struct{"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+		internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue("some-backend"),
+	}}}
+	// The Files API is registered by prefix (see RegisterPrefix).
+	prefixRouterHeaders := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+		{Key: ":path", Value: "/v1/files"},
+		{Key: ":method", Value: "GET"},
+		{Key: "x-request-id", Value: "original-req-id"},
+	}}
+	prefixUpstreamHeaders := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+		{Key: originalPathHeader, Value: "/v1/files"},
+		{Key: internalReqIDHeader, Value: "original-req-id-1"},
+		{Key: "x-request-id", Value: "original-req-id"},
+	}}
+
+	for _, tc := range []struct {
+		name       string
+		logLevel   slog.Level
+		headers    *corev3.HeaderMap
+		attributes map[string]*structpb.Struct
+	}{
+		{name: "info logging", logLevel: slog.LevelInfo, headers: routerHeaders},
+		{name: "debug logging", logLevel: slog.LevelDebug, headers: routerHeaders},
+		{name: "upstream filter", logLevel: slog.LevelInfo, headers: upstreamHeaders, attributes: upstreamAttributes},
+		{name: "prefix processor", logLevel: slog.LevelInfo, headers: prefixRouterHeaders},
+		{name: "prefix processor upstream filter", logLevel: slog.LevelInfo, headers: prefixUpstreamHeaders, attributes: upstreamAttributes},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{Level: tc.logLevel})), false)
+			require.NoError(t, err)
+			s.Register("/v1/chat/completions", NewFactory(&mockMetricsFactory{}, tracingapi.NoopChatCompletionTracer{},
+				endpointspec.ChatCompletionsEndpointSpec{}))
+			s.RegisterPrefix("/v1/files", NewFilesProcessorFactory(newTestCodec()))
+
+			headers := &extprocv3.ProcessingRequest{
+				Request:    &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: tc.headers}},
+				Attributes: tc.attributes,
+			}
+			stream := &scriptedProcessingStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{headers, body}}
+			err = s.Process(stream)
+			require.Equal(t, codes.Unavailable, status.Code(err), "error: %v", err)
+			require.Equal(t, []*extprocv3.ProcessingResponse{expResponse}, stream.sent)
+		})
+	}
 }
 
 func TestServer_Watch(t *testing.T) {
@@ -275,6 +439,25 @@ func TestServer_Process(t *testing.T) {
 		err := s.Process(ms)
 		require.ErrorContains(t, err, `missing backend name in attributes at path: xds.upstream_host_metadata.filter_metadata['aigateway.envoy.io']['per_route_rule_backend_name']`)
 	})
+	t.Run("foreign route on a merged cluster is passed through", func(t *testing.T) {
+		s, _ := requireNewServerWithMockProcessor(t)
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		// No internal request ID: the request did not pass through the router filter.
+		hm := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", Value: "/"}}}
+		req := &extprocv3.ProcessingRequest{
+			Attributes: map[string]*structpb.Struct{
+				"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+					internalapi.XDSClusterMetadataMergedBackendPath: structpb.NewStringValue("default/openai/0"),
+				}},
+			},
+			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
+		}
+		expResponse, err := passThroughProcessor{}.ProcessRequestHeaders(ctx, hm)
+		require.NoError(t, err)
+		ms := &mockExternalProcessingStream{t: t, ctx: ctx, retRecv: req, expResponseOnSend: expResponse}
+		require.ErrorContains(t, s.Process(ms), "context deadline exceeded")
+	})
 	t.Run("ok", func(t *testing.T) {
 		s, p := requireNewServerWithMockProcessor(t)
 
@@ -312,7 +495,7 @@ func TestServer_Process(t *testing.T) {
 
 func TestServer_setBackend(t *testing.T) {
 	s, _ := requireNewServerWithMockProcessor(t)
-	s.config.Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
+	s.config.Load().Backends = map[string]*filterapi.RuntimeBackend{"openai": {Backend: &filterapi.Backend{Name: "openai"}}}
 	mockProc := &mockProcessor{}
 
 	for _, isEndpointPicker := range []bool{true, false} {
@@ -385,6 +568,32 @@ func TestResolveBackendName(t *testing.T) {
 			isEndpointPicker: true,
 			expectedErr:      "rpc error: code = Internal desc = missing backend name in attributes at path: xds.cluster_metadata.filter_metadata['aigateway.envoy.io']['per_route_rule_backend_name']",
 		},
+		{
+			name: "merged cluster resolves from the route's index",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath:    structpb.NewStringValue("default/openai/0"),
+				internalapi.XDSRouteMetadataMergedBackendNamesPath: structpb.NewStringValue("default/anthropic/0=x;default/openai/0=" + backendName),
+				// Endpoint metadata on a shared cluster is never used.
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue("default/other/route/b/rule/0/ref/0"),
+			},
+			expected: backendName,
+		},
+		{
+			name: "merged cluster missing from the index fails closed",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath:    structpb.NewStringValue("default/openai/0"),
+				internalapi.XDSRouteMetadataMergedBackendNamesPath: structpb.NewStringValue("default/anthropic/0=x"),
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue(backendName),
+			},
+			expectedErr: `rpc error: code = Internal desc = no backend for merged backend "default/openai/0" in the route's index`,
+		},
+		{
+			name: "merged cluster without an index fails closed",
+			attributes: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: structpb.NewStringValue("default/openai/0"),
+			},
+			expectedErr: `rpc error: code = Internal desc = no backend for merged backend "default/openai/0" in the route's index`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			actual, err := resolveBackendName(
@@ -397,6 +606,36 @@ func TestResolveBackendName(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.expected, actual)
+		})
+	}
+}
+
+func TestOnForeignRouteOnMergedCluster(t *testing.T) {
+	merged := structpb.NewStringValue("default/openai/0")
+	for _, tc := range []struct {
+		name       string
+		attributes *structpb.Struct
+		exp        bool
+	}{
+		{name: "nil attributes"},
+		{name: "not a merged cluster", attributes: &structpb.Struct{Fields: map[string]*structpb.Value{}}},
+		{
+			name: "AI Gateway route on a merged cluster",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: merged,
+				internalapi.XDSRouteMetadataRouteNamePath:       structpb.NewStringValue("default/route"),
+			}},
+		},
+		{
+			name: "foreign route on a merged cluster",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSClusterMetadataMergedBackendPath: merged,
+			}},
+			exp: true,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.exp, onForeignRouteOnMergedCluster(tc.attributes))
 		})
 	}
 }
@@ -415,12 +654,62 @@ func TestResolveRouteName(t *testing.T) {
 	require.Empty(t, actual)
 }
 
+func TestSetAWSSigningAttributes(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		seed       map[string]string // headers already present (e.g. spoofed by a downstream client)
+		attributes *structpb.Struct
+		wantHost   string
+	}{
+		{
+			name: "host from metadata",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSUpstreamHostMetadataUpstreamHostPath: structpb.NewStringValue("vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com"),
+			}},
+			wantHost: "vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com",
+		},
+		{
+			name:       "missing metadata",
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{}},
+		},
+		{
+			name: "nil metadata",
+		},
+		{
+			// Client-spoofed header must not survive when xDS supplies no metadata.
+			name:       "client-supplied host is cleared when no xDS metadata",
+			seed:       map[string]string{internalapi.UpstreamHostHeader: "attacker.example.com"},
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{}},
+		},
+		{
+			// Trusted xDS metadata must overwrite any client-supplied value.
+			name: "xDS metadata overrides client-supplied host",
+			seed: map[string]string{internalapi.UpstreamHostHeader: "attacker.example.com"},
+			attributes: &structpb.Struct{Fields: map[string]*structpb.Value{
+				internalapi.XDSUpstreamHostMetadataUpstreamHostPath: structpb.NewStringValue("vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com"),
+			}},
+			wantHost: "vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{}
+			maps.Copy(headers, tc.seed)
+			setUpstreamHostAttributes(headers, tc.attributes)
+			if tc.wantHost == "" {
+				require.NotContains(t, headers, internalapi.UpstreamHostHeader)
+			} else {
+				require.Equal(t, tc.wantHost, headers[internalapi.UpstreamHostHeader])
+			}
+		})
+	}
+}
+
 func TestServer_ProcessorSelection(t *testing.T) {
 	s, err := NewServer(slog.Default(), false)
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 	s.Register("/one", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		// Returning nil guarantees that the test will fail if this processor is selected.
 		return nil, nil
@@ -521,6 +810,38 @@ func Test_filterSensitiveHeadersForLogging(t *testing.T) {
 	require.Contains(t, hm.Headers, &corev3.HeaderValue{Key: "authorization", Value: "sensitive"})
 }
 
+func Test_isSensitiveHeader(t *testing.T) {
+	for _, tc := range []struct {
+		key  string
+		want bool
+	}{
+		{"authorization", true},
+		{"Authorization", true},
+		{"x-api-key", true},
+		// Azure API key and AWS SigV4 session token set by the backendauth handlers.
+		{"api-key", true},
+		{"Api-Key", true},
+		{"X-Amz-Security-Token", true},
+		{"X-Amz-Date", false},
+		// x-aigw- headers carry per-request credential overrides.
+		{"x-aigw-api-key", true},
+		{"x-aigw-aws-secret-access-key", true},
+		// The prefix is configurable, so keeping an existing injector's names must not lose
+		// redaction. Match on the credential-part suffix.
+		{"x-aws-secret-access-key", true},
+		{"x-aws-access-key-id", true},
+		{"x-aws-session-token", true},
+		{"X-Tenant-AWS-Secret-Access-Key", true},
+		{"content-type", false},
+		{"x-request-id", false},
+		{"user-agent", false},
+	} {
+		t.Run(tc.key, func(t *testing.T) {
+			require.Equal(t, tc.want, isSensitiveHeader(tc.key, sensitiveHeaderKeys))
+		})
+	}
+}
+
 func Test_filterRequestBodyResponseHeaders(t *testing.T) {
 	buf := internaltesting.CaptureOutput("test")[0]
 	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
@@ -570,6 +891,196 @@ func Test_filterRequestBodyResponseHeaders(t *testing.T) {
 		filtered := redactRequestBodyResponse(nil, logger, []string{"authorization"}, false)
 		require.NotNil(t, filtered)
 		require.Equal(t, &extprocv3.ProcessingResponse_RequestBody{}, filtered)
+	})
+}
+
+func Test_redactProcessingResponseRequestHeaders(t *testing.T) {
+	buf := internaltesting.CaptureOutput("test")[0]
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+	resp := &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_RequestHeaders{
+			RequestHeaders: &extprocv3.HeadersResponse{
+				Response: &extprocv3.CommonResponse{
+					HeaderMutation: &extprocv3.HeaderMutation{
+						SetHeaders: []*corev3.HeaderValueOption{
+							{Header: &corev3.HeaderValue{
+								Key:      ":path",
+								RawValue: []byte("/v1/chat/completions"),
+							}},
+							{Header: &corev3.HeaderValue{
+								Key:      "Authorization",
+								RawValue: []byte("Bearer secret-backend-key"),
+							}},
+						},
+						RemoveHeaders: []string{"x-envoy-original-path"},
+					},
+					BodyMutation: &extprocv3.BodyMutation{
+						Mutation: &extprocv3.BodyMutation_Body{
+							Body: []byte(`{"prompt":"secret prompt"}`),
+						},
+					},
+					ClearRouteCache: true,
+				},
+			},
+		},
+	}
+	rh := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders)
+
+	t.Run("redactBody=false redacts headers only", func(t *testing.T) {
+		filtered := redactProcessingResponseRequestHeaders(rh, logger, []string{"authorization"}, false)
+		require.NotNil(t, filtered)
+		filteredMutation := filtered.RequestHeaders.Response.GetHeaderMutation()
+		require.Equal(t, []string{"x-envoy-original-path"}, filteredMutation.GetRemoveHeaders())
+		// The injected backend credential must be redacted even with redactBody off.
+		require.Equal(t, []*corev3.HeaderValueOption{
+			{Header: &corev3.HeaderValue{Key: ":path", RawValue: []byte("/v1/chat/completions")}},
+			{Header: &corev3.HeaderValue{Key: "Authorization", RawValue: []byte("[REDACTED]")}},
+		}, filteredMutation.GetSetHeaders())
+		require.NotContains(t, buf.String(), "secret-backend-key")
+
+		// Body stays raw when redactBody is false.
+		require.JSONEq(t, `{"prompt":"secret prompt"}`, string(filtered.RequestHeaders.Response.GetBodyMutation().GetBody()))
+		// ClearRouteCache is preserved.
+		require.True(t, filtered.RequestHeaders.Response.GetClearRouteCache())
+
+		// Original response is not modified.
+		originalMutation := rh.RequestHeaders.Response.GetHeaderMutation()
+		require.Equal(t, []*corev3.HeaderValueOption{
+			{Header: &corev3.HeaderValue{Key: ":path", RawValue: []byte("/v1/chat/completions")}},
+			{Header: &corev3.HeaderValue{Key: "Authorization", RawValue: []byte("Bearer secret-backend-key")}},
+		}, originalMutation.GetSetHeaders())
+	})
+
+	t.Run("redactBody=true redacts headers and body", func(t *testing.T) {
+		filtered := redactProcessingResponseRequestHeaders(rh, logger, []string{"authorization"}, true)
+		require.NotNil(t, filtered)
+		filteredMutation := filtered.RequestHeaders.Response.GetHeaderMutation()
+		require.Equal(t, []*corev3.HeaderValueOption{
+			{Header: &corev3.HeaderValue{Key: ":path", RawValue: []byte("/v1/chat/completions")}},
+			{Header: &corev3.HeaderValue{Key: "Authorization", RawValue: []byte("[REDACTED]")}},
+		}, filteredMutation.GetSetHeaders())
+
+		bodyStr := string(filtered.RequestHeaders.Response.GetBodyMutation().GetBody())
+		require.Contains(t, bodyStr, "[REDACTED LENGTH=")
+		require.NotContains(t, bodyStr, "secret prompt")
+
+		// Original body still unmodified.
+		require.JSONEq(t, `{"prompt":"secret prompt"}`, string(rh.RequestHeaders.Response.GetBodyMutation().GetBody()))
+	})
+
+	t.Run("handle nil response", func(t *testing.T) {
+		filtered := redactProcessingResponseRequestHeaders(nil, logger, []string{"authorization"}, false)
+		require.NotNil(t, filtered)
+		require.Equal(t, &extprocv3.ProcessingResponse_RequestHeaders{}, filtered)
+	})
+}
+
+// TestServer_processMsg_RedactsCredentialMutation asserts that a backend
+// credential injected via the request-headers header mutation is redacted in the
+// "request headers processed" debug log even when enableRedaction is false —
+// header/credential redaction must be independent of the body-content redaction
+// flag.
+func TestServer_processMsg_RedactsCredentialMutation(t *testing.T) {
+	buf := internaltesting.CaptureOutput("test")[0]
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+	s, err := NewServer(logger, false) // enableRedaction=false, debug on
+	require.NoError(t, err)
+	s.config.Store(&filterapi.RuntimeConfig{})
+	m := newMockProcessor(s.config.Load(), s.logger).(*mockProcessor)
+	s.Register("/", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
+		return m, nil
+	})
+
+	hm := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: "foo", Value: "bar"}}}
+	expResponse := &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_RequestHeaders{
+			RequestHeaders: &extprocv3.HeadersResponse{
+				Response: &extprocv3.CommonResponse{
+					HeaderMutation: &extprocv3.HeaderMutation{
+						SetHeaders: []*corev3.HeaderValueOption{{
+							Header: &corev3.HeaderValue{Key: "Authorization", RawValue: []byte("Bearer secret-backend-key")},
+						}},
+					},
+				},
+			},
+		},
+	}
+	m.t = t
+	m.expHeaderMap = hm
+	m.retProcessingResponse = expResponse
+
+	ctx := context.WithValue(t.Context(), loggerContextKey, logger)
+	req := &extprocv3.ProcessingRequest{
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
+	}
+	// Upstream filter path is where the backend Authorization is injected.
+	resp, err := s.processMsg(ctx, m, req, "test-req-id", true)
+	require.NoError(t, err)
+	require.NotNil(t, resp)
+
+	// The actual response sent to Envoy is unchanged.
+	require.Equal(t, []byte("Bearer secret-backend-key"),
+		resp.GetRequestHeaders().GetResponse().GetHeaderMutation().GetSetHeaders()[0].Header.RawValue)
+	// But the debug log must not leak the credential.
+	require.Contains(t, buf.String(), "[REDACTED]")
+	require.NotContains(t, buf.String(), "secret-backend-key")
+}
+
+func Test_redactImmediateResponse(t *testing.T) {
+	buf := internaltesting.CaptureOutput("test")[0]
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{
+		Level: slog.LevelDebug,
+	}))
+
+	t.Run("nil", func(t *testing.T) {
+		require.Equal(t, &extprocv3.ProcessingResponse_ImmediateResponse{}, redactImmediateResponse(nil, logger, sensitiveHeaderKeys))
+		require.Equal(t, &extprocv3.ProcessingResponse_ImmediateResponse{},
+			redactImmediateResponse(&extprocv3.ProcessingResponse_ImmediateResponse{}, logger, sensitiveHeaderKeys))
+	})
+
+	t.Run("no headers", func(t *testing.T) {
+		resp := &extprocv3.ProcessingResponse_ImmediateResponse{
+			ImmediateResponse: &extprocv3.ImmediateResponse{
+				Status:  &typev3.HttpStatus{Code: typev3.StatusCode_BadRequest},
+				Body:    []byte("malformed request"),
+				Details: "bad_request",
+			},
+		}
+		filtered := redactImmediateResponse(resp, logger, sensitiveHeaderKeys)
+		require.Nil(t, filtered.ImmediateResponse.GetHeaders())
+		require.Equal(t, typev3.StatusCode_BadRequest, filtered.ImmediateResponse.GetStatus().GetCode())
+		require.Equal(t, []byte("malformed request"), filtered.ImmediateResponse.GetBody())
+		require.Equal(t, "bad_request", filtered.ImmediateResponse.GetDetails())
+	})
+
+	t.Run("redacts sensitive headers", func(t *testing.T) {
+		resp := &extprocv3.ProcessingResponse_ImmediateResponse{
+			ImmediateResponse: &extprocv3.ImmediateResponse{
+				Status: &typev3.HttpStatus{Code: typev3.StatusCode_Unauthorized},
+				Headers: &extprocv3.HeaderMutation{
+					SetHeaders: []*corev3.HeaderValueOption{
+						{Header: &corev3.HeaderValue{Key: "content-type", RawValue: []byte("text/plain")}},
+						{Header: &corev3.HeaderValue{Key: "api-key", RawValue: []byte("secret-azure-key")}},
+					},
+					RemoveHeaders: []string{"x-foo"},
+				},
+				Body: []byte("unauthorized"),
+			},
+		}
+		filtered := redactImmediateResponse(resp, logger, sensitiveHeaderKeys)
+		require.Equal(t, []*corev3.HeaderValueOption{
+			{Header: &corev3.HeaderValue{Key: "content-type", RawValue: []byte("text/plain")}},
+			{Header: &corev3.HeaderValue{Key: "api-key", RawValue: []byte("[REDACTED]")}},
+		}, filtered.ImmediateResponse.GetHeaders().GetSetHeaders())
+		require.Equal(t, []string{"x-foo"}, filtered.ImmediateResponse.GetHeaders().GetRemoveHeaders())
+		require.Equal(t, []byte("unauthorized"), filtered.ImmediateResponse.GetBody())
+		// The original response sent to Envoy must not be modified.
+		require.Equal(t, []byte("secret-azure-key"), resp.ImmediateResponse.Headers.SetHeaders[1].Header.RawValue)
+		require.NotContains(t, buf.String(), "secret-azure-key")
 	})
 }
 
@@ -852,7 +1363,7 @@ func TestServer_ProcessorForPath_QueryParameterStripping(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, s)
 
-	s.config = &filterapi.RuntimeConfig{}
+	s.config.Store(&filterapi.RuntimeConfig{})
 
 	// Register processors for different base paths.
 	mockProc := &mockProcessor{}
@@ -973,4 +1484,103 @@ func TestServer_ProcessorForPath_QueryParameterStripping(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestServer_ProcessorForPath_Prefix(t *testing.T) {
+	s, err := NewServer(slog.Default(), false)
+	require.NoError(t, err)
+	s.config.Store(&filterapi.RuntimeConfig{})
+
+	exactProc, filesProc, nestedProc := &mockProcessor{}, &mockProcessor{}, &mockProcessor{}
+	factory := func(p Processor) ProcessorFactory {
+		return func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
+			return p, nil
+		}
+	}
+	s.Register("/v1/files/special", factory(exactProc))
+	s.RegisterPrefix("/v1/files", factory(filesProc))
+	// A longer, nested prefix registered after a shorter one must still win.
+	s.RegisterPrefix("/v1/files/batch", factory(nestedProc))
+
+	tests := []struct {
+		name       string
+		headers    map[string]string
+		isUpstream bool
+		exp        Processor
+	}{
+		{name: "prefix itself", headers: map[string]string{":path": "/v1/files"}, exp: filesProc},
+		{name: "prefix with trailing slash", headers: map[string]string{":path": "/v1/files/"}, exp: filesProc},
+		{name: "nested id", headers: map[string]string{":path": "/v1/files/file-abc"}, exp: filesProc},
+		{name: "nested id content", headers: map[string]string{":path": "/v1/files/file-abc/content"}, exp: filesProc},
+		{name: "query stripped", headers: map[string]string{":path": "/v1/files?model=m1&after=x"}, exp: filesProc},
+		{name: "exact registration wins over prefix", headers: map[string]string{":path": "/v1/files/special"}, exp: exactProc},
+		{name: "longest prefix wins", headers: map[string]string{":path": "/v1/files/batch/file-1"}, exp: nestedProc},
+		{name: "longest prefix exact", headers: map[string]string{":path": "/v1/files/batch"}, exp: nestedProc},
+		{name: "segment boundary is respected", headers: map[string]string{":path": "/v1/files/batchx"}, exp: filesProc},
+		{
+			name:       "upstream filter uses original path",
+			headers:    map[string]string{":path": "/v1/files/native-1", originalPathHeader: "/v1/files/file-gw?x=1"},
+			isUpstream: true,
+			exp:        filesProc,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p, pErr := s.processorForPath(tt.headers, tt.isUpstream, slog.Default())
+			require.NoError(t, pErr)
+			require.Same(t, tt.exp, p)
+		})
+	}
+
+	// Paths that merely share the prefix string, but not on a segment boundary, do not match.
+	for _, path := range []string{"/v1/filesx", "/v1/file", "/v2/files", "/prefix/v1/filesx/1"} {
+		t.Run("no match "+path, func(t *testing.T) {
+			p, pErr := s.processorForPath(map[string]string{":path": path}, false, slog.Default())
+			require.ErrorIs(t, pErr, errNoProcessor)
+			require.Nil(t, p)
+		})
+	}
+
+	// The upstream filter must not fall back to :path when the original path header is absent.
+	p, err := s.processorForPath(map[string]string{":path": "/v1/files"}, true, slog.Default())
+	require.ErrorIs(t, err, errNoProcessor)
+	require.Nil(t, p)
+}
+
+func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
+	s, err := NewServer(slog.Default(), false)
+	require.NoError(t, err)
+	s.config.Store(&filterapi.RuntimeConfig{})
+	codec, err := idcodec.NewCodec("server-test-seed", 4096, "", 0)
+	require.NoError(t, err)
+	s.RegisterPrefix("/root/v1/files", NewFilesProcessorFactory(codec))
+	s.RegisterPrefix("/root/v1/batches", NewBatchesProcessorFactory(codec))
+
+	for _, tc := range []struct {
+		path     string
+		wantType Processor
+	}{
+		{"/root/v1/files", &filesProcessor{}},
+		{"/root/v1/files/file-x/content", &filesProcessor{}},
+		{"/root/v1/batches", &batchesProcessor{}},
+		{"/root/v1/batches?model=m&limit=2", &batchesProcessor{}},
+		{"/root/v1/batches/batch-x", &batchesProcessor{}},
+		{"/root/v1/batches/batch-x/cancel", &batchesProcessor{}},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			p, pErr := s.processorForPath(map[string]string{":path": tc.path}, false, slog.Default())
+			require.NoError(t, pErr)
+			require.IsType(t, tc.wantType, p)
+		})
+	}
+
+	// Upstream filter resolves the batches processor from the original (gateway) path.
+	p, err := s.processorForPath(map[string]string{
+		":path": "/root/v1/batches/batch_native", originalPathHeader: "/root/v1/batches/batch-gw",
+	}, true, slog.Default())
+	require.NoError(t, err)
+	require.IsType(t, &batchesProcessor{}, p)
+
+	_, err = s.processorForPath(map[string]string{":path": "/root/v1/batchesx"}, false, slog.Default())
+	require.ErrorIs(t, err, errNoProcessor)
 }

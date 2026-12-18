@@ -24,17 +24,17 @@ type GenerateContentRequest struct {
 	// This config is shared for all tools provided in the request.
 	//
 	// https://github.com/googleapis/go-genai/blob/6a8184fcaf8bf15f0c566616a7b356560309be9b/types.go#L1466
-	ToolConfig *genai.ToolConfig `json:"tool_config,omitempty"`
+	ToolConfig *genai.ToolConfig `json:"toolConfig,omitempty"`
 	// Optional. Generation config.
 	// You can find API default values and more details at https://cloud.google.com/vertex-ai/generative-ai/docs/model-reference/inference#generationconfig
 	// and https://cloud.google.com/vertex-ai/generative-ai/docs/multimodal/content-generation-parameters.
-	GenerationConfig *genai.GenerationConfig `json:"generation_config,omitempty"`
+	GenerationConfig *genai.GenerationConfig `json:"generationConfig,omitempty"`
 	// Optional. Instructions for the model to steer it toward better performance.
 	// For example, "Answer as concisely as possible" or "Don't use technical
 	// terms in your response".
 	//
 	// https://github.com/googleapis/go-genai/blob/6a8184fcaf8bf15f0c566616a7b356560309be9b/types.go#L858
-	SystemInstruction *genai.Content `json:"system_instruction,omitempty"`
+	SystemInstruction *genai.Content `json:"systemInstruction,omitempty"`
 	// Optional: Safety settings in the request to block unsafe content in the response.
 	//
 	// https://github.com/googleapis/go-genai/blob/6a8184fcaf8bf15f0c566616a7b356560309be9b/types.go#L1057
@@ -106,4 +106,85 @@ type Prediction struct {
 // https://github.com/googleapis/python-aiplatform/blob/30e41d01f3fd0ef08da6ad6eb7f83df34476105e/google/cloud/aiplatform_v1/types/prediction_service.py#L117
 type PredictResponse struct {
 	Predictions []*Prediction `json:"predictions"`
+}
+
+// EmbedContentRequest is the request body for the embedContent endpoint used by newer embedding models
+// (e.g. gemini-embedding-2-*).
+// It embeds one Content; multiple parts in that Content are merged into a single embedding. We drop deprecated
+// top-level fields (taskType, outputDimensionality, etc.) in favor of embedContentConfig.
+//
+// See https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/embedContent
+type EmbedContentRequest struct {
+	Content genai.Content       `json:"content"`
+	Config  *EmbedContentConfig `json:"embedContentConfig,omitempty"`
+}
+
+// EmbedContentConfig contains optional parameters for the embedContent method.
+// https://github.com/googleapis/go-genai/blob/v1.54.0/models.go#L727
+type EmbedContentConfig struct {
+	TaskType             openai.EmbeddingTaskType `json:"taskType,omitempty"`
+	Title                string                   `json:"title,omitempty"`
+	OutputDimensionality int                      `json:"outputDimensionality,omitempty"`
+	AutoTruncate         *bool                    `json:"autoTruncate,omitempty"`
+}
+
+// EmbedContentResponse is the response from the embedContent endpoint.
+// The REST API returns a single embedding (not an array), plus usage metadata.
+// https://docs.cloud.google.com/vertex-ai/docs/reference/rest/v1/projects.locations.publishers.models/embedContent
+type EmbedContentResponse struct {
+	// The embedding generated from the input content (singular object, not an array).
+	Embedding *EmbedContentEmbedding `json:"embedding,omitempty"`
+	// Usage metadata about the response.
+	UsageMetadata *EmbedContentUsageMetadata `json:"usageMetadata,omitempty"`
+	// Whether the input content was truncated before generating the embedding.
+	Truncated bool `json:"truncated,omitempty"`
+}
+
+// EmbedContentEmbedding represents the embedding values from the embedContent response.
+type EmbedContentEmbedding struct {
+	// The embedding values.
+	Values []float32 `json:"values,omitempty"`
+}
+
+// EmbedContentUsageMetadata contains token usage from the embedContent response.
+type EmbedContentUsageMetadata struct {
+	PromptTokenCount int `json:"promptTokenCount,omitempty"`
+	TotalTokenCount  int `json:"totalTokenCount,omitempty"`
+}
+
+// BatchEmbedContentsRequest is the request body for the batchEmbedContents endpoint, which embeds multiple
+// independent contents in one call and returns one embedding per request entry. All entries must have the
+// same outputDimensionality and autoTruncate.
+//
+// See https://googleapis.github.io/google-api-python-client/docs/dyn/aiplatform_v1.projects.locations.publishers.models.html#batchEmbedContents
+// and https://github.com/googleapis/go-genai/blob/v1.78.0/models.go (EmbeddingAPITypeBatchEmbedContents).
+type BatchEmbedContentsRequest struct {
+	Requests []EmbedContentRequest `json:"requests"`
+}
+
+// BatchEmbedContentsResponse is the response from the batchEmbedContents endpoint.
+// Embeddings are returned in request order. Token usage is reported once for the whole batch.
+type BatchEmbedContentsResponse struct {
+	Embeddings    []*EmbedContentEmbedding   `json:"embeddings,omitempty"`
+	UsageMetadata *EmbedContentUsageMetadata `json:"usageMetadata,omitempty"`
+}
+
+// CountTokenRequest represents the Vertex AI CountTokens API request.
+// The Vertex AI API expects a flat structure (not nested config).
+// The request-body fields (contents, tools, systemInstruction, generationConfig) are
+// documented as optional in the REST API reference:
+// https://cloud.google.com/vertex-ai/generative-ai/docs/reference/rest/v1/projects.locations.publishers.models/countTokens
+type CountTokenRequest struct {
+	// The content to count tokens for.
+	// https://github.com/googleapis/go-genai/blob/6a8184fcaf8bf15f0c566616a7b356560309be9b/types.go#L858
+	Contents []genai.Content `json:"contents"`
+
+	// Optional. Instructions for the model to steer it toward better performance.
+	SystemInstruction *genai.Content `json:"systemInstruction,omitempty"`
+
+	// Optional. Code that enables the system to interact with external systems.
+	Tools []genai.Tool `json:"tools,omitempty"`
+
+	// Optional. Configuration that the model uses to generate the response.
+	GenerationConfig *genai.GenerationConfig `json:"generationConfig,omitempty"`
 }

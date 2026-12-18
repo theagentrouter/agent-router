@@ -8,7 +8,6 @@ package translator
 import (
 	"fmt"
 	"io"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -41,8 +40,12 @@ func (o *openAIToAWSBedrockTranslatorV1Embedding) RequestBody(_ []byte, req *ope
 	}
 	o.requestModel = model
 
+	if req.OfCompletion == nil {
+		return nil, nil, fmt.Errorf("%w: AWS Bedrock Titan requires an input-based embedding request (messages not supported)", internalapi.ErrInvalidRequestBody)
+	}
+
 	var inputText string
-	switch v := req.Input.Value.(type) {
+	switch v := req.OfCompletion.Input.Value.(type) {
 	case string:
 		inputText = v
 	case []string:
@@ -52,7 +55,7 @@ func (o *openAIToAWSBedrockTranslatorV1Embedding) RequestBody(_ []byte, req *ope
 		}
 		inputText = v[0]
 	default:
-		return nil, nil, fmt.Errorf("%w: unsupported input type %T", internalapi.ErrInvalidRequestBody, req.Input.Value)
+		return nil, nil, fmt.Errorf("%w: unsupported input type %T", internalapi.ErrInvalidRequestBody, req.OfCompletion.Input.Value)
 	}
 
 	bedrockReq := awsbedrock.TitanEmbeddingRequest{
@@ -65,7 +68,10 @@ func (o *openAIToAWSBedrockTranslatorV1Embedding) RequestBody(_ []byte, req *ope
 		return nil, nil, fmt.Errorf("failed to marshal body: %w", err)
 	}
 
-	encodedModel := url.PathEscape(model)
+	encodedModel, err := modelPathSegment(model)
+	if err != nil {
+		return nil, nil, err
+	}
 	newHeaders = []internalapi.Header{
 		{pathHeaderName, fmt.Sprintf("/model/%s/invoke", encodedModel)},
 		{contentLengthHeaderName, strconv.Itoa(len(mutatedBody))},

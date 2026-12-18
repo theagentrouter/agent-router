@@ -11,7 +11,6 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
-	"net/url"
 	"strconv"
 	"strings"
 
@@ -62,53 +61,54 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		pathTemplate = "/model/%s/converse"
 	}
 
-	encodedModelName := url.PathEscape(a.requestModel)
+	encodedModelName, err := modelPathSegment(a.requestModel)
+	if err != nil {
+		return nil, nil, err
+	}
 
 	var bedrockReq awsbedrock.ConverseInput
 
+	// Promote any role: "system" messages from the messages array to the top-level system field.
+	// This handles clients (e.g. Claude Code with mid-conversation-system beta) that send
+	// system prompts as messages rather than the top-level parameter.
+	messages, systemPrompt := promoteAnthropicSystemMessagesToParam(body)
+
 	// Convert messages.
-	bedrockReq.Messages = make([]*awsbedrock.Message, 0, len(body.Messages))
-	msgLen := len(body.Messages)
+	bedrockReq.Messages = make([]*awsbedrock.Message, 0, len(messages))
+	msgLen := len(messages)
 	for i := 0; i < msgLen; {
-		msg := &body.Messages[i]
+		msg := &messages[i]
 		switch msg.Role {
 		case anthropicschema.MessageRoleUser:
-			bedrockMsg, convErr := a.convertUserMessage(msg)
-			if convErr != nil {
-				return nil, nil, convErr
-			}
-			bedrockReq.Messages = append(bedrockReq.Messages, bedrockMsg)
-			i++
-		case anthropicschema.MessageRoleAssistant:
-			bedrockMsg, convErr := a.convertAssistantMessage(msg)
-			if convErr != nil {
-				return nil, nil, convErr
-			}
-			bedrockReq.Messages = append(bedrockReq.Messages, bedrockMsg)
-			i++
-		default:
-			// Check for tool_result content blocks (these come as "user" role in Anthropic
-			// but we handle them specially).
-			if hasToolResult(msg) {
+			if isOnlyToolResult(msg) {
 				bedrockMsg := a.convertToolResultMessage(msg)
-				// Coalesce consecutive tool result messages.
-				for i+1 < msgLen && hasToolResult(&body.Messages[i+1]) {
-					nextMsg := &body.Messages[i+1]
+				// Coalesce consecutive tool-result-only messages.
+				for i+1 < msgLen && isOnlyToolResult(&messages[i+1]) {
+					nextMsg := &messages[i+1]
 					nextBedrockMsg := a.convertToolResultMessage(nextMsg)
 					bedrockMsg.Content = append(bedrockMsg.Content, nextBedrockMsg.Content...)
 					i++
 				}
 				bedrockReq.Messages = append(bedrockReq.Messages, bedrockMsg)
 			} else {
-				return nil, nil, fmt.Errorf("%w: unexpected role: %s", internalapi.ErrInvalidRequestBody, msg.Role)
+				bedrockMsg, convErr := a.convertUserMessage(msg)
+				if convErr != nil {
+					return nil, nil, convErr
+				}
+				bedrockReq.Messages = append(bedrockReq.Messages, bedrockMsg)
 			}
 			i++
+		case anthropicschema.MessageRoleAssistant:
+			bedrockReq.Messages = append(bedrockReq.Messages, a.convertAssistantMessage(msg))
+			i++
+		default:
+			return nil, nil, fmt.Errorf("%w: unexpected role: %s", internalapi.ErrInvalidRequestBody, msg.Role)
 		}
 	}
 
 	// Convert system prompt.
-	if body.System != nil {
-		bedrockReq.System = a.convertSystemPrompt(body.System)
+	if systemPrompt != nil {
+		bedrockReq.System = a.convertSystemPrompt(systemPrompt)
 	}
 
 	// Convert inference configuration.
@@ -134,14 +134,25 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		if bedrockReq.AdditionalModelRequestFields == nil {
 			bedrockReq.AdditionalModelRequestFields = make(map[string]interface{})
 		}
-		if body.Thinking.Enabled != nil {
+		switch {
+		case body.Thinking.Enabled != nil:
 			bedrockReq.AdditionalModelRequestFields["thinking"] = map[string]any{
 				"type":          "enabled",
 				"budget_tokens": body.Thinking.Enabled.BudgetTokens,
 			}
-		} else if body.Thinking.Disabled != nil {
+		case body.Thinking.Disabled != nil:
 			bedrockReq.AdditionalModelRequestFields["thinking"] = map[string]any{
 				"type": "disabled",
+			}
+		case body.Thinking.Adaptive != nil:
+			thinkingMap := map[string]any{"type": "adaptive"}
+			if body.Thinking.Adaptive.Display != "" {
+				thinkingMap["display"] = body.Thinking.Adaptive.Display
+			}
+			bedrockReq.AdditionalModelRequestFields["thinking"] = thinkingMap
+		case body.Thinking.BetweenTools != nil:
+			bedrockReq.AdditionalModelRequestFields["thinking"] = map[string]any{
+				"type": "between_tools",
 			}
 		}
 	}
@@ -162,16 +173,96 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 	return
 }
 
-func hasToolResult(msg *anthropicschema.MessageParam) bool {
+// promoteAnthropicSystemMessagesToParam promotes role: "system" messages from the messages
+// array to the top-level system parameter. It returns the filtered messages (without the system
+// messages) and the effective system prompt, which is nil when the request had none.
+// This handles clients (e.g. Claude Code with mid-conversation-system beta) that send
+// system prompts as messages rather than the top-level parameter.
+//
+// Neither body.Messages nor body.System is mutated: the same parsed body is translated again on
+// every retry or backend fallback, so merging in place would re-append the promoted blocks. The
+// returned prompt aliases body.System when there is nothing to promote, so treat it as read-only.
+//
+// Each system message becomes its own text block so per-block fields like cache_control survive
+// promotion and convertSystemPrompt can emit the corresponding cache points.
+func promoteAnthropicSystemMessagesToParam(body *anthropicschema.MessagesRequest) ([]anthropicschema.MessageParam, *anthropicschema.SystemPrompt) {
+	var promoted []anthropicschema.TextBlockParam
+	var filtered []anthropicschema.MessageParam
+	for _, msg := range body.Messages {
+		if msg.Role == "system" {
+			if msg.Content.Text != "" {
+				promoted = append(promoted, anthropicschema.TextBlockParam{Type: "text", Text: msg.Content.Text})
+			}
+			for i := range msg.Content.Array {
+				// Copy the whole block, not just its text, so cache_control survives.
+				if t := msg.Content.Array[i].Text; t != nil && t.Text != "" {
+					promoted = append(promoted, *t)
+				}
+			}
+		} else {
+			filtered = append(filtered, msg)
+		}
+	}
+	if len(promoted) == 0 {
+		return filtered, body.System
+	}
+
+	// Keep any existing system prompt rather than replacing it: a request may legitimately set both.
+	// Top-level blocks come first, then the promoted messages in conversation order.
+	merged := &anthropicschema.SystemPrompt{}
+	if body.System != nil {
+		// The string form is folded into the block list because convertSystemPrompt returns early
+		// on it, which would otherwise drop the promoted blocks.
+		if body.System.Text != "" {
+			merged.Texts = append(merged.Texts, anthropicschema.TextBlockParam{Type: "text", Text: body.System.Text})
+		}
+		merged.Texts = append(merged.Texts, body.System.Texts...)
+	}
+	merged.Texts = append(merged.Texts, promoted...)
+	return filtered, merged
+}
+
+// isOnlyToolResult returns true if the message is a user message whose content
+// array consists entirely of tool_result blocks. This is used to decide whether
+// the message should go through the tool-result coalescing path.
+// Mixed-content messages (e.g. text + tool_result) are handled by
+// convertUserMessage, which preserves all block types.
+func isOnlyToolResult(msg *anthropicschema.MessageParam) bool {
 	if msg.Role != anthropicschema.MessageRoleUser {
 		return false
 	}
+	// Simple text-only content is never a tool-result-only message.
+	if msg.Content.Text != "" {
+		return false
+	}
+	if len(msg.Content.Array) == 0 {
+		return false
+	}
 	for i := range msg.Content.Array {
-		if msg.Content.Array[i].ToolResult != nil {
-			return true
+		if msg.Content.Array[i].ToolResult == nil {
+			return false
 		}
 	}
-	return false
+	return true
+}
+
+// anthropicCachePoint returns a Bedrock cache point block when the Anthropic cache_control field
+// asks for one, otherwise nil. Bedrock only has a single ephemeral cache point type, so the
+// ephemeral TTL is not representable and is dropped.
+func anthropicCachePoint(cacheControl *anthropicschema.CacheControl) *awsbedrock.CachePointBlock {
+	if cacheControl == nil || cacheControl.Ephemeral == nil {
+		return nil
+	}
+	return &awsbedrock.CachePointBlock{Type: "default"}
+}
+
+// appendCachePoint appends a standalone cache point content block when cacheControl asks for one.
+// Bedrock's ContentBlock is a union, so the cache point cannot ride on the block it follows.
+func appendCachePoint(blocks []*awsbedrock.ContentBlock, cacheControl *anthropicschema.CacheControl) []*awsbedrock.ContentBlock {
+	if cachePoint := anthropicCachePoint(cacheControl); cachePoint != nil {
+		return append(blocks, &awsbedrock.ContentBlock{CachePoint: cachePoint})
+	}
+	return blocks
 }
 
 func (a *anthropicToAWSBedrockTranslator) convertUserMessage(msg *anthropicschema.MessageParam) (*awsbedrock.Message, error) {
@@ -190,26 +281,29 @@ func (a *anthropicToAWSBedrockTranslator) convertUserMessage(msg *anthropicschem
 			bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{
 				Text: ptr.To(block.Text.Text),
 			})
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.Text.CacheControl)
 		case block.Image != nil:
 			imgBlock, err := a.convertImageBlock(block.Image)
 			if err != nil {
 				return nil, err
 			}
 			bedrockMsg.Content = append(bedrockMsg.Content, imgBlock)
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.Image.CacheControl)
 		case block.ToolResult != nil:
 			bedrockMsg.Content = append(bedrockMsg.Content, a.convertToolResultBlock(block.ToolResult))
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.ToolResult.CacheControl)
 		}
 	}
 	return bedrockMsg, nil
 }
 
-func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropicschema.MessageParam) (*awsbedrock.Message, error) {
+func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropicschema.MessageParam) *awsbedrock.Message {
 	bedrockMsg := &awsbedrock.Message{Role: awsbedrock.ConversationRoleAssistant}
 	if msg.Content.Text != "" {
 		bedrockMsg.Content = []*awsbedrock.ContentBlock{
 			{Text: ptr.To(msg.Content.Text)},
 		}
-		return bedrockMsg, nil
+		return bedrockMsg
 	}
 	bedrockMsg.Content = make([]*awsbedrock.ContentBlock, 0, len(msg.Content.Array))
 	for i := range msg.Content.Array {
@@ -219,6 +313,7 @@ func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropic
 			bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{
 				Text: ptr.To(block.Text.Text),
 			})
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.Text.CacheControl)
 		case block.Thinking != nil:
 			bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{
 				ReasoningContent: &awsbedrock.ReasoningContentBlock{
@@ -236,6 +331,7 @@ func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropic
 					Input:     block.ToolUse.Input,
 				},
 			})
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.ToolUse.CacheControl)
 		case block.RedactedThinking != nil:
 			bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{
 				ReasoningContent: &awsbedrock.ReasoningContentBlock{
@@ -244,7 +340,7 @@ func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropic
 			})
 		}
 	}
-	return bedrockMsg, nil
+	return bedrockMsg
 }
 
 func (a *anthropicToAWSBedrockTranslator) convertToolResultMessage(msg *anthropicschema.MessageParam) *awsbedrock.Message {
@@ -254,6 +350,7 @@ func (a *anthropicToAWSBedrockTranslator) convertToolResultMessage(msg *anthropi
 		block := &msg.Content.Array[i]
 		if block.ToolResult != nil {
 			bedrockMsg.Content = append(bedrockMsg.Content, a.convertToolResultBlock(block.ToolResult))
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.ToolResult.CacheControl)
 		}
 	}
 	return bedrockMsg
@@ -327,6 +424,9 @@ func (a *anthropicToAWSBedrockTranslator) convertSystemPrompt(system *anthropics
 	for i := range system.Texts {
 		text := system.Texts[i].Text
 		blocks = append(blocks, &awsbedrock.SystemContentBlock{Text: &text})
+		if cachePoint := anthropicCachePoint(system.Texts[i].CacheControl); cachePoint != nil {
+			blocks = append(blocks, &awsbedrock.SystemContentBlock{CachePoint: cachePoint})
+		}
 	}
 	return blocks
 }
@@ -352,6 +452,10 @@ func (a *anthropicToAWSBedrockTranslator) convertTools(body *anthropicschema.Mes
 				},
 			}
 			tools = append(tools, tool)
+			// Bedrock's Tool is a union: an element sets either toolSpec or cachePoint, never both.
+			if cachePoint := anthropicCachePoint(tu.Tool.CacheControl); cachePoint != nil {
+				tools = append(tools, &awsbedrock.Tool{CachePoint: cachePoint})
+			}
 		}
 	}
 	bedrockReq.ToolConfig.Tools = tools
@@ -448,6 +552,10 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 	if bedrockResp.Output != nil {
 		anthropicResp.Content = make([]anthropicschema.MessagesContentBlock, 0)
 		for _, block := range bedrockResp.Output.Message.Content {
+			// Content elements are pointers, so a null element decodes to nil.
+			if block == nil {
+				continue
+			}
 			switch {
 			case block.Text != nil:
 				anthropicResp.Content = append(anthropicResp.Content, anthropicschema.MessagesContentBlock{
@@ -709,10 +817,10 @@ func (a *anthropicToAWSBedrockTranslator) writeSSEEvent(eventType string, data a
 	if err != nil {
 		return
 	}
-	*out = append(*out, sseEventPrefix...)
+	*out = append(*out, sseEventPrefixSpace...)
 	*out = append(*out, eventType...)
 	*out = append(*out, '\n')
-	*out = append(*out, sseDataPrefix...)
+	*out = append(*out, sseDataPrefixSpace...)
 	*out = append(*out, jsonData...)
 	*out = append(*out, '\n', '\n')
 }
@@ -754,11 +862,17 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 		}
 		errorMessage = string(buf)
 	}
+	return anthropicErrorResponse(statusCode, errorMessage)
+}
+
+// anthropicErrorResponse builds an Anthropic error envelope for an upstream error, with the error type derived
+// from the HTTP status, and the headers for the new body.
+func anthropicErrorResponse(statusCode, message string) (newHeaders []internalapi.Header, mutatedBody []byte, err error) {
 	anthropicError := anthropicschema.ErrorResponse{
 		Type: "error",
 		Error: anthropicschema.ErrorResponseMessage{
-			Type:    a.httpStatusToAnthropicErrorType(statusCode),
-			Message: errorMessage,
+			Type:    httpStatusToAnthropicErrorType(statusCode),
+			Message: message,
 		},
 	}
 	mutatedBody, err = json.Marshal(anthropicError)
@@ -772,7 +886,8 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 	return
 }
 
-func (a *anthropicToAWSBedrockTranslator) httpStatusToAnthropicErrorType(statusCode string) string {
+// httpStatusToAnthropicErrorType maps an upstream HTTP status code to the Anthropic error type.
+func httpStatusToAnthropicErrorType(statusCode string) string {
 	switch statusCode {
 	case "400":
 		return "invalid_request_error"
@@ -782,12 +897,16 @@ func (a *anthropicToAWSBedrockTranslator) httpStatusToAnthropicErrorType(statusC
 		return "permission_error"
 	case "404":
 		return "not_found_error"
+	case "413":
+		return "request_too_large"
 	case "429":
 		return "rate_limit_error"
 	case "500":
 		return "internal_server_error"
 	case "503":
 		return "service_unavailable_error"
+	case "529":
+		return "overloaded_error"
 	default:
 		return "internal_server_error"
 	}

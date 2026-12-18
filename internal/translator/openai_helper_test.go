@@ -7,14 +7,22 @@ package translator
 
 import (
 	"bytes"
+	"fmt"
+	"io"
+	"math"
+	"net/http"
 	"testing"
 
+	anthropicsdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 // sseEvent holds parsed Anthropic SSE event data.
@@ -46,6 +54,30 @@ func parseSSEEventsFromBytes(output []byte) []sseEvent {
 	return events
 }
 
+// accumulateAnthropicMessage runs emitted Anthropic SSE bytes through anthropic-sdk-go's
+// Message.Accumulate, the same logic a real Anthropic client uses to build usage from a stream.
+func accumulateAnthropicMessage(t *testing.T, sse []byte) anthropicsdk.Message {
+	t.Helper()
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:   io.NopCloser(bytes.NewReader(sse)),
+	}
+	stream := ssestream.NewStream[anthropicsdk.MessageStreamEventUnion](ssestream.NewDecoder(resp), nil)
+	var msg anthropicsdk.Message
+	for stream.Next() {
+		require.NoError(t, msg.Accumulate(stream.Current()))
+	}
+	require.NoError(t, stream.Err())
+	return msg
+}
+
+func mustBuildOpenAIChatCompletionRequest(t *testing.T, body *anthropic.MessagesRequest, modelNameOverride string) *openai.ChatCompletionRequest {
+	t.Helper()
+	req, err := buildOpenAIChatCompletionRequest(body, modelNameOverride)
+	require.NoError(t, err)
+	return req
+}
+
 func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 	t.Run("basic model and message", func(t *testing.T) {
 		body := &anthropic.MessagesRequest{
@@ -55,7 +87,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hello"}},
 			},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		assert.Equal(t, "claude-3-haiku", req.Model)
 		require.NotNil(t, req.MaxCompletionTokens)
 		assert.Equal(t, int64(100), *req.MaxCompletionTokens)
@@ -70,7 +102,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 			Model:    "claude-3-haiku",
 			Messages: []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "gpt-4o")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "gpt-4o")
 		assert.Equal(t, "gpt-4o", req.Model)
 	})
 
@@ -82,7 +114,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}},
 			},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.Len(t, req.Messages, 2)
 		require.NotNil(t, req.Messages[0].OfSystem)
 		assert.Equal(t, openai.ChatMessageRoleSystem, req.Messages[0].OfSystem.Role)
@@ -98,7 +130,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}},
 			},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.Len(t, req.Messages, 1)
 		assert.Nil(t, req.Messages[0].OfSystem)
 	})
@@ -112,7 +144,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Bye"}},
 			},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.Len(t, req.Messages, 3)
 		assert.NotNil(t, req.Messages[0].OfUser)
 		assert.NotNil(t, req.Messages[1].OfAssistant)
@@ -127,10 +159,97 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 			Stream:   true,
 			Messages: []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		assert.True(t, req.Stream)
 		require.NotNil(t, req.StreamOptions)
 		assert.True(t, req.StreamOptions.IncludeUsage)
+	})
+
+	t.Run("output config maps to response format and reasoning effort", func(t *testing.T) {
+		schema := json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`)
+		body := &anthropic.MessagesRequest{
+			Model: "claude-sonnet-4-5",
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Return an object"}},
+			},
+			OutputConfig: &anthropic.OutputConfig{
+				Effort: anthropic.OutputConfigEffortHigh,
+				Format: &anthropic.JSONOutputFormat{Type: "json_schema", Schema: schema},
+			},
+		}
+
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
+		require.Equal(t, openai.ReasoningEffortHigh, req.ReasoningEffort)
+		require.NotNil(t, req.ResponseFormat)
+		require.NotNil(t, req.ResponseFormat.OfJSONSchema)
+		assert.Equal(t, openai.ChatCompletionResponseFormatTypeJSONSchema, req.ResponseFormat.OfJSONSchema.Type)
+		assert.Equal(t, anthropicOutputFormatName, req.ResponseFormat.OfJSONSchema.JSONSchema.Name)
+		assert.Equal(t, schema, req.ResponseFormat.OfJSONSchema.JSONSchema.Schema)
+		assert.False(t, req.ResponseFormat.OfJSONSchema.JSONSchema.Strict)
+	})
+
+	t.Run("output config effort maps to reasoning effort", func(t *testing.T) {
+		tests := []struct {
+			effort anthropic.OutputConfigEffort
+			want   openai.ReasoningEffort
+		}{
+			{"", ""},
+			{anthropic.OutputConfigEffortLow, openai.ReasoningEffortLow},
+			{anthropic.OutputConfigEffortMedium, openai.ReasoningEffortMedium},
+			{anthropic.OutputConfigEffortHigh, openai.ReasoningEffortHigh},
+			{anthropic.OutputConfigEffortXhigh, openai.ReasoningEffortXhigh},
+			{anthropic.OutputConfigEffortMax, openai.ReasoningEffortMax},
+		}
+		for _, tt := range tests {
+			t.Run(string(tt.effort), func(t *testing.T) {
+				got, err := anthropicEffortToOpenAI(tt.effort)
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, got)
+			})
+		}
+	})
+
+	t.Run("invalid output config is rejected", func(t *testing.T) {
+		tests := []struct {
+			name         string
+			outputConfig *anthropic.OutputConfig
+			wantError    string
+		}{
+			{
+				name: "unsupported format type",
+				outputConfig: &anthropic.OutputConfig{
+					Format: &anthropic.JSONOutputFormat{Type: "text", Schema: json.RawMessage(`{}`)},
+				},
+				wantError: `unsupported output_config.format.type "text"`,
+			},
+			{
+				name: "missing schema",
+				outputConfig: &anthropic.OutputConfig{
+					Format: &anthropic.JSONOutputFormat{Type: "json_schema"},
+				},
+				wantError: "output_config.format.schema",
+			},
+			{
+				name: "non-object schema",
+				outputConfig: &anthropic.OutputConfig{
+					Format: &anthropic.JSONOutputFormat{Type: "json_schema", Schema: json.RawMessage(`[]`)},
+				},
+				wantError: "output_config.format.schema must be a JSON object",
+			},
+			{
+				name:         "unknown effort",
+				outputConfig: &anthropic.OutputConfig{Effort: "extreme"},
+				wantError:    `unsupported output_config.effort "extreme"`,
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				_, err := buildOpenAIChatCompletionRequest(&anthropic.MessagesRequest{OutputConfig: tt.outputConfig}, "")
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				require.ErrorContains(t, err, tt.wantError)
+			})
+		}
 	})
 
 	t.Run("non-streaming has no stream_options", func(t *testing.T) {
@@ -138,7 +257,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 			Model:    "claude-3",
 			Messages: []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		assert.False(t, req.Stream)
 		assert.Nil(t, req.StreamOptions)
 	})
@@ -152,7 +271,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 			TopP:        &topP,
 			Messages:    []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.NotNil(t, req.Temperature)
 		assert.Equal(t, &temp, req.Temperature)
 		require.NotNil(t, req.TopP)
@@ -169,14 +288,11 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 				{Tool: &anthropic.Tool{
 					Name:        "get_weather",
 					Description: "Retrieve current weather information",
-					InputSchema: anthropic.ToolInputSchema{
-						Type:     "object",
-						Required: []string{"location"},
-					},
+					InputSchema: json.RawMessage(`{"type":"object","required":["location"]}`),
 				}},
 			},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.Len(t, req.Tools, 1)
 		assert.Equal(t, openai.ToolTypeFunction, req.Tools[0].Type)
 		require.NotNil(t, req.Tools[0].Function)
@@ -191,7 +307,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 			Messages:   []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 			ToolChoice: &tc,
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		assert.Nil(t, req.Tools)
 		assert.Nil(t, req.ToolChoice)
 	})
@@ -200,10 +316,10 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 		body := &anthropic.MessagesRequest{
 			Model:      "claude-3",
 			Messages:   []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
-			Tools:      []anthropic.ToolUnion{{Tool: &anthropic.Tool{Name: "search", InputSchema: anthropic.ToolInputSchema{Type: "object"}}}},
+			Tools:      []anthropic.ToolUnion{{Tool: &anthropic.Tool{Name: "search", InputSchema: json.RawMessage(`{"type":"object"}`)}}},
 			ToolChoice: ptr.To(anthropic.ToolChoice{Auto: &anthropic.ToolChoiceAuto{Type: "auto"}}),
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.NotNil(t, req.Tools)
 		require.NotNil(t, req.ToolChoice)
 		assert.Equal(t, string(openai.ToolChoiceTypeAuto), req.ToolChoice.Value)
@@ -302,11 +418,7 @@ func TestAnthropicToolsToOpenAI(t *testing.T) {
 			{Tool: &anthropic.Tool{
 				Name:        "search",
 				Description: "Search the web",
-				InputSchema: anthropic.ToolInputSchema{
-					Type:       "object",
-					Properties: map[string]any{"query": map[string]any{"type": "string"}},
-					Required:   []string{"query"},
-				},
+				InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string"}},"required":["query"]}`),
 			}},
 		}
 		result := anthropicToolsToOpenAI(tools)
@@ -319,13 +431,25 @@ func TestAnthropicToolsToOpenAI(t *testing.T) {
 
 	t.Run("multiple tools all converted", func(t *testing.T) {
 		tools := []anthropic.ToolUnion{
-			{Tool: &anthropic.Tool{Name: "tool1", InputSchema: anthropic.ToolInputSchema{Type: "object"}}},
-			{Tool: &anthropic.Tool{Name: "tool2", InputSchema: anthropic.ToolInputSchema{Type: "object"}}},
+			{Tool: &anthropic.Tool{Name: "tool1", InputSchema: json.RawMessage(`{"type":"object"}`)}},
+			{Tool: &anthropic.Tool{Name: "tool2", InputSchema: json.RawMessage(`{"type":"object"}`)}},
 		}
 		result := anthropicToolsToOpenAI(tools)
 		require.Len(t, result, 2)
 		assert.Equal(t, "tool1", result[0].Function.Name)
 		assert.Equal(t, "tool2", result[1].Function.Name)
+	})
+
+	t.Run("schema reaches the backend as sent", func(t *testing.T) {
+		const inputSchema = `{"type":"object","properties":{},"additionalProperties":false,"$defs":{"unit":{"enum":["c","f"]}}}`
+		var tool anthropic.ToolUnion
+		require.NoError(t, json.Unmarshal([]byte(`{"name":"get_time","input_schema":`+inputSchema+`}`), &tool))
+
+		result := anthropicToolsToOpenAI([]anthropic.ToolUnion{tool})
+		require.Len(t, result, 1)
+		parameters, err := json.Marshal(result[0].Function.Parameters)
+		require.NoError(t, err)
+		require.JSONEq(t, inputSchema, string(parameters))
 	})
 }
 
@@ -431,7 +555,8 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			},
 		}
 		result := openAIResponseToAnthropic(resp, "test-model")
-		assert.Nil(t, result.Content)
+		require.NotNil(t, result.Content)
+		assert.Empty(t, result.Content)
 	})
 
 	t.Run("nil content not added to blocks", func(t *testing.T) {
@@ -444,7 +569,79 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			},
 		}
 		result := openAIResponseToAnthropic(resp, "test-model")
-		assert.Nil(t, result.Content)
+		require.NotNil(t, result.Content)
+		assert.Empty(t, result.Content)
+	})
+
+	t.Run("refusal becomes stop details and preserves partial content", func(t *testing.T) {
+		partialContent := `{"answer":"partial`
+		refusal := "I cannot help with that request."
+		resp := &openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionResponseChoice{
+				{
+					FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+					Message: openai.ChatCompletionResponseChoiceMessage{
+						Content: &partialContent,
+						Refusal: &refusal,
+					},
+				},
+			},
+		}
+
+		result := openAIResponseToAnthropic(resp, "test-model")
+		require.Len(t, result.Content, 1)
+		require.NotNil(t, result.Content[0].Text)
+		assert.Equal(t, partialContent, result.Content[0].Text.Text)
+		require.NotNil(t, result.StopReason)
+		assert.Equal(t, anthropic.StopReasonRefusal, *result.StopReason)
+		require.NotNil(t, result.StopDetails)
+		assert.Equal(t, anthropic.ConstantRefusalStopDetailsTypeRefusal("refusal"), result.StopDetails.Type)
+		assert.Nil(t, result.StopDetails.Category)
+		require.NotNil(t, result.StopDetails.Explanation)
+		assert.Equal(t, refusal, *result.StopDetails.Explanation)
+	})
+
+	t.Run("refusal-only response marshals content as empty array", func(t *testing.T) {
+		refusal := "I cannot help with that request."
+		resp := &openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionResponseChoice{
+				{
+					FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+					Message: openai.ChatCompletionResponseChoiceMessage{
+						Content: nil,
+						Refusal: &refusal,
+					},
+				},
+			},
+		}
+
+		result := openAIResponseToAnthropic(resp, "test-model")
+		require.NotNil(t, result.Content)
+		assert.Empty(t, result.Content)
+		require.NotNil(t, result.StopReason)
+		assert.Equal(t, anthropic.StopReasonRefusal, *result.StopReason)
+		encoded, err := json.Marshal(result)
+		require.NoError(t, err)
+		assert.Contains(t, string(encoded), `"content":[]`)
+		assert.NotContains(t, string(encoded), `"content":null`)
+	})
+
+	t.Run("content filter becomes refusal with null stop details fields", func(t *testing.T) {
+		resp := &openai.ChatCompletionResponse{
+			Choices: []openai.ChatCompletionResponseChoice{{
+				FinishReason: openai.ChatCompletionChoicesFinishReasonContentFilter,
+			}},
+		}
+
+		result := openAIResponseToAnthropic(resp, "test-model")
+		require.NotNil(t, result.StopReason)
+		assert.Equal(t, anthropic.StopReasonRefusal, *result.StopReason)
+		require.NotNil(t, result.StopDetails)
+		assert.Nil(t, result.StopDetails.Category)
+		assert.Nil(t, result.StopDetails.Explanation)
+		encoded, err := json.Marshal(result.StopDetails)
+		require.NoError(t, err)
+		require.JSONEq(t, `{"type":"refusal","category":null,"explanation":null}`, string(encoded))
 	})
 
 	t.Run("tool call response", func(t *testing.T) {
@@ -532,7 +729,8 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			Usage: openai.Usage{PromptTokens: 5},
 		}
 		result := openAIResponseToAnthropic(resp, "gpt-4o")
-		assert.Nil(t, result.Content)
+		require.NotNil(t, result.Content)
+		assert.Empty(t, result.Content)
 		assert.Nil(t, result.StopReason)
 		assert.Equal(t, float64(5), result.Usage.InputTokens)
 	})
@@ -547,6 +745,8 @@ func TestOpenAIFinishReasonToAnthropic(t *testing.T) {
 		{openai.ChatCompletionChoicesFinishReasonLength, anthropic.StopReasonMaxTokens},
 		{openai.ChatCompletionChoicesFinishReasonToolCalls, anthropic.StopReasonToolUse},
 		{openai.ChatCompletionChoicesFinishReasonContentFilter, anthropic.StopReasonRefusal},
+		{openai.ChatCompletionChoicesFinishReasonPauseTurn, anthropic.StopReasonPauseTurn},
+		{openai.ChatCompletionChoicesFinishReasonContextWindowExceeded, anthropic.StopReasonModelContextWindowExceeded},
 		{"function_call", anthropic.StopReasonEndTurn},
 		{"", anthropic.StopReasonEndTurn},
 	}
@@ -612,10 +812,139 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_TextStreaming(t *testing.T) 
 	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[4].data)
 
 	assert.Equal(t, "message_delta", events[5].eventType)
-	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5}}`, events[5].data)
+	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":10,"output_tokens":5}}`, events[5].data)
 
 	assert.Equal(t, "message_stop", events[6].eventType)
 	require.JSONEq(t, `{"type":"message_stop"}`, events[6].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_RefusalStreaming(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "gpt-4o",
+	}
+
+	state.buffer.WriteString("data: {\"id\":\"chatcmpl-refusal\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"partial output\"}}],\"model\":\"gpt-4o\"}\n\n" +
+		"data: {\"id\":\"chatcmpl-refusal\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\"I cannot help\"}}],\"model\":\"gpt-4o\"}\n\n" +
+		"data: {\"id\":\"chatcmpl-refusal\",\"choices\":[{\"index\":0,\"delta\":{\"refusal\":\" with that request.\"},\"finish_reason\":\"stop\"}],\"model\":\"gpt-4o\"}\n\n" +
+		"data: {\"id\":\"chatcmpl-refusal\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 6)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial output"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"refusal","stop_sequence":null,"stop_details":{"type":"refusal","category":null,"explanation":"I cannot help with that request."}},"usage":{"input_tokens":10,"output_tokens":5}}`, events[4].data)
+	assert.Equal(t, "message_stop", events[5].eventType)
+}
+
+// TestOpenAIStreamToAnthropicState_ProcessBuffer_CachedTokens is a regression test guarding
+// against double-counting OpenAI's cached_tokens/cache_write_tokens (a breakdown
+// within prompt_tokens) as if they were additive, Anthropic-native cache usage fields.
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_CachedTokens(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	const (
+		promptTokens        = 190_000
+		cachedTokens        = 185_000
+		cacheCreationTokens = 3_000
+		completionTokens    = 800
+	)
+
+	input := fmt.Sprintf(
+		"data: {\"id\":\"chatcmpl-cache\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hi\"}}],\"model\":\"gpt-4o\"}\n\n"+
+			"data: {\"id\":\"chatcmpl-cache\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"+
+			"data: {\"id\":\"chatcmpl-cache\",\"choices\":[],\"usage\":{\"prompt_tokens\":%d,\"completion_tokens\":%d,\"prompt_tokens_details\":{\"cached_tokens\":%d,\"cache_write_tokens\":%d}}}\n\n"+
+			"data: [DONE]\n\n",
+		promptTokens, completionTokens, cachedTokens, cacheCreationTokens,
+	)
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	msg := accumulateAnthropicMessage(t, out)
+
+	totalReportedInputTokens := msg.Usage.InputTokens + msg.Usage.CacheReadInputTokens + msg.Usage.CacheCreationInputTokens
+	assert.Equal(t, int64(promptTokens), totalReportedInputTokens,
+		"total input tokens must equal the real prompt_tokens, not be inflated by double-counting the cached portion")
+	assert.Equal(t, int64(completionTokens), msg.Usage.OutputTokens)
+
+	total, ok := state.tokenUsage.InputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(promptTokens), total,
+		"internal TokenUsage must report the real prompt size")
+
+	// The cache read and the cache write are reported as such, to the client
+	// and to the token usage that request costs and quotas are computed from.
+	assert.Equal(t, int64(cachedTokens), msg.Usage.CacheReadInputTokens)
+	assert.Equal(t, int64(cacheCreationTokens), msg.Usage.CacheCreationInputTokens)
+	assert.Equal(t, int64(promptTokens-cachedTokens-cacheCreationTokens), msg.Usage.InputTokens)
+	cached, ok := state.tokenUsage.CachedInputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(cachedTokens), cached)
+	written, ok := state.tokenUsage.CacheCreationInputTokens()
+	require.True(t, ok)
+	assert.Equal(t, uint32(cacheCreationTokens), written)
+}
+
+func TestSplitPromptTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name                  string
+		prompt                int
+		details               *openai.PromptTokensDetails
+		uncached, read, write int
+	}{
+		{name: "no details", prompt: 100, uncached: 100},
+		{name: "nothing cached", prompt: 100, details: &openai.PromptTokensDetails{}, uncached: 100},
+		{name: "cache read", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: 96}, uncached: 4, read: 96},
+		{name: "cache write", prompt: 100, details: &openai.PromptTokensDetails{CacheWriteTokens: 30}, uncached: 70, write: 30},
+		{name: "legacy cache write field", prompt: 100, details: &openai.PromptTokensDetails{CacheCreationTokens: 30}, uncached: 70, write: 30},
+		{name: "read and write", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: 60, CacheWriteTokens: 30}, uncached: 10, read: 60, write: 30},
+		{name: "all of the prompt", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: 70, CacheWriteTokens: 30}, read: 70, write: 30},
+		{name: "more than the prompt is ignored", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: 70, CacheWriteTokens: 31}, uncached: 100},
+		{name: "negative read is taken as 0", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: -1, CacheWriteTokens: 30}, uncached: 70, write: 30},
+		{name: "negative write is taken as 0", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: 60, CacheWriteTokens: -1}, uncached: 40, read: 60},
+		{name: "counts whose sum overflows are ignored", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: math.MaxInt, CacheWriteTokens: math.MaxInt}, uncached: 100},
+		{name: "a read that overflows with the write is ignored", prompt: 100, details: &openai.PromptTokensDetails{CachedTokens: math.MaxInt, CacheWriteTokens: 1}, uncached: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			uncached, read, write := splitPromptTokens(tc.prompt, tc.details)
+			assert.Equal(t, tc.uncached, uncached)
+			assert.Equal(t, tc.read, read)
+			assert.Equal(t, tc.write, write)
+			assert.Equal(t, tc.prompt, uncached+read+write)
+		})
+	}
+}
+
+func TestOpenAIResponseToAnthropic_CachedTokens(t *testing.T) {
+	content := "Hi"
+	resp := &openai.ChatCompletionResponse{
+		Choices: []openai.ChatCompletionResponseChoice{{
+			FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
+			Message:      openai.ChatCompletionResponseChoiceMessage{Content: &content, Role: "assistant"},
+		}},
+		Usage: openai.Usage{
+			PromptTokens:        100,
+			CompletionTokens:    20,
+			PromptTokensDetails: &openai.PromptTokensDetails{CachedTokens: 60, CacheWriteTokens: 30},
+		},
+	}
+	result := openAIResponseToAnthropic(resp, "test-model")
+	require.NotNil(t, result.Usage)
+	// Anthropic counts a cache read and a cache write next to input_tokens,
+	// so the three add up to OpenAI's prompt_tokens.
+	assert.Equal(t, float64(10), result.Usage.InputTokens)
+	assert.Equal(t, float64(60), result.Usage.CacheReadInputTokens)
+	assert.Equal(t, float64(30), result.Usage.CacheCreationInputTokens)
+	assert.Equal(t, float64(20), result.Usage.OutputTokens)
 }
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallStreaming(t *testing.T) {
@@ -656,10 +985,153 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallStreaming(t *testing
 	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
 
 	assert.Equal(t, "message_delta", events[4].eventType)
-	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"output_tokens":10}}`, events[4].data)
+	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"tool_use","stop_sequence":null},"usage":{"input_tokens":15,"output_tokens":10}}`, events[4].data)
 
 	assert.Equal(t, "message_stop", events[5].eventType)
 	require.JSONEq(t, `{"type":"message_stop"}`, events[5].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenText(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	input := "data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-read\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"README.md\\\"}\"},\"type\":\"function\"}]}}],\"model\":\"qwen-3.6-27b\"}\n\n" +
+		"data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Reading the file.\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[1].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"README.md\"}"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading the file."}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallResumesAfterText(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	state.buffer.WriteString(`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-read","function":{"name":"Read","arguments":"{\"file_path\":"},"type":"function"}]}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"content":"Checking the file."}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[1].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"README.md\"}"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking the file."}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+	require.JSONEq(t, `{"type":"message_stop"}`, events[8].data)
+	message := accumulateAnthropicMessage(t, out)
+	require.Len(t, message.Content, 2)
+	require.Equal(t, "call-read", message.Content[0].ID)
+	require.JSONEq(t, `{"file_path":"README.md"}`, string(message.Content[0].Input))
+	require.Equal(t, "Checking the file.", message.Content[1].Text)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ConsecutiveToolCalls(t *testing.T) {
+	state := &openAIStreamToAnthropicState{activeTools: make(map[int64]*streamToolCall)}
+	state.buffer.WriteString(`data: {"id":"chatcmpl-tools","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"First","arguments":"{}"}},{"index":1,"id":"call-2","function":{"name":"Second","arguments":"{}"}}]}}]}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-2","name":"Second","input":{}}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_InterleavedToolArguments(t *testing.T) {
+	for _, ending := range []string{"finish", "usage", "end of stream"} {
+		t.Run(ending, func(t *testing.T) {
+			state := &openAIStreamToAnthropicState{activeTools: make(map[int64]*streamToolCall)}
+			var out []byte
+			for _, delta := range []string{
+				`{"tool_calls":[{"index":3,"id":"call-read","function":{"name":"Read","arguments":"{\"file_path\":"}}]}`,
+				`{"content":"Checking the file."}`,
+				`{"tool_calls":[{"index":8,"id":"call-write","function":{"name":"Write","arguments":"{\"content\":"}}]}`,
+				`{"reasoning_content":{"text":"Planning","signature":"sig"}}`,
+				`{"tool_calls":[{"index":3,"function":{"arguments":"\"README.md\"}"}},{"index":8,"function":{"arguments":"\"hello\"}"}}]}`,
+			} {
+				state.buffer.WriteString(`data: {"id":"chat_1","choices":[{"index":0,"delta":` + delta + `}]}` + "\n\n")
+				require.NoError(t, state.processBuffer(&out, false))
+			}
+			require.Len(t, parseSSEEventsFromBytes(out), 1, "tool arguments must not be split across blocks")
+			switch ending {
+			case "finish":
+				state.buffer.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			case "usage":
+				state.buffer.WriteString("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+			}
+			require.NoError(t, state.processBuffer(&out, true))
+			message := accumulateAnthropicMessage(t, out)
+			require.Len(t, message.Content, 4)
+			require.Equal(t, "call-read", message.Content[0].ID)
+			require.JSONEq(t, `{"file_path":"README.md"}`, string(message.Content[0].Input))
+			require.Equal(t, "Checking the file.", message.Content[1].Text)
+			require.Equal(t, "call-write", message.Content[2].ID)
+			require.JSONEq(t, `{"content":"hello"}`, string(message.Content[2].Input))
+			require.Equal(t, "Planning", message.Content[3].Thinking)
+			require.Equal(t, "sig", message.Content[3].Signature)
+
+			var chunks []*anthropic.MessagesStreamChunk
+			for _, event := range parseSSEEventsFromBytes(out) {
+				var chunk anthropic.MessagesStreamChunk
+				require.NoError(t, json.Unmarshal([]byte(event.data), &chunk))
+				chunks = append(chunks, &chunk)
+			}
+			folded := anthropic.MessagesResponseFromStream(chunks)
+			require.Len(t, folded.Content, 4)
+			require.Equal(t, map[string]any{"file_path": "README.md"}, folded.Content[0].Tool.Input)
+			require.Equal(t, map[string]any{"content": "hello"}, folded.Content[2].Tool.Input)
+		})
+	}
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenReasoning(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	input := `data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-read","function":{"name":"Read","arguments":""},"type":"function"}]}}],"model":"qwen-3.6-27b"}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"reasoning_content":{"text":"Checking the file."}}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"content":"Reading the file."},"finish_reason":"stop"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n"
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 11)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`, events[6].data)
 }
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_EndOfStreamClosing(t *testing.T) {
@@ -693,7 +1165,7 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_EndOfStreamClosing(t *testin
 		}
 	}
 	require.NotEmpty(t, msgDeltaData)
-	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":0}}`, msgDeltaData)
+	require.JSONEq(t, `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":0,"output_tokens":0}}`, msgDeltaData)
 }
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_EmptyInput(t *testing.T) {
@@ -742,9 +1214,9 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_MalformedChunkSkipped(t *tes
 
 func TestOpenAIStreamToAnthropicState_handleToolCallDelta_OpenBlock(t *testing.T) {
 	state := &openAIStreamToAnthropicState{
-		activeTools:  make(map[int64]*streamToolCall),
-		hasOpenBlock: true,
-		blockIndex:   0,
+		activeTools: make(map[int64]*streamToolCall),
+		openBlock:   anthropicStreamBlockText,
+		blockIndex:  0,
 	}
 	toolID := "test_id"
 	toolCall := &openai.ChatCompletionChunkChoiceDeltaToolCall{
@@ -937,7 +1409,7 @@ func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
 			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think hard"}}},
 			Thinking:  &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.NotNil(t, req.Thinking)
 		require.NotNil(t, req.Thinking.OfEnabled)
 		assert.Equal(t, "enabled", req.Thinking.OfEnabled.Type)
@@ -951,7 +1423,7 @@ func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
 			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 			Thinking:  &anthropic.Thinking{Disabled: &anthropic.ThinkingDisabled{Type: "disabled"}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.NotNil(t, req.Thinking)
 		require.NotNil(t, req.Thinking.OfDisabled)
 		assert.Equal(t, "disabled", req.Thinking.OfDisabled.Type)
@@ -964,10 +1436,23 @@ func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
 			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 			Thinking:  &anthropic.Thinking{Adaptive: &anthropic.ThinkingAdaptive{Type: "adaptive"}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		require.NotNil(t, req.Thinking)
 		require.NotNil(t, req.Thinking.OfAdaptive)
 		assert.Equal(t, "adaptive", req.Thinking.OfAdaptive.Type)
+	})
+
+	t.Run("thinking between_tools", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+			Thinking:  &anthropic.Thinking{BetweenTools: &anthropic.ThinkingBetweenTools{Type: "between_tools"}},
+		}
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
+		require.NotNil(t, req.Thinking)
+		require.NotNil(t, req.Thinking.OfBetweenTools)
+		assert.Equal(t, "between_tools", req.Thinking.OfBetweenTools.Type)
 	})
 
 	t.Run("no thinking config", func(t *testing.T) {
@@ -976,7 +1461,7 @@ func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
 			MaxTokens: 100,
 			Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
 		}
-		req := buildOpenAIChatCompletionRequest(body, "")
+		req := mustBuildOpenAIChatCompletionRequest(t, body, "")
 		assert.Nil(t, req.Thinking)
 	})
 }
@@ -1219,7 +1704,7 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenText(t *testing.
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenToolCall(t *testing.T) {
 	// Verify that a thinking block is properly closed when a tool call arrives,
-	// and that hasThinkingBlock is reset so subsequent text doesn't corrupt state.
+	// and that subsequent text doesn't reuse the thinking block.
 	state := &openAIStreamToAnthropicState{
 		activeTools:  make(map[int64]*streamToolCall),
 		requestModel: "claude-3",
@@ -1396,5 +1881,46 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_SignatureDelta(t *testing.T)
 			assert.Contains(t, e.data, `"sig_abc"`)
 		}
 	}
+	assert.True(t, hasSignatureDelta, "expected a signature_delta event")
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingBlocks(t *testing.T) {
+	// Signatures now ride on delta.thinking_blocks (reasoning_content is a plain
+	// string), so a chunk carrying thinking_blocks must round-trip both the thinking
+	// text and its signature to the Anthropic protocol.
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	input := `data: {"id":"chatcmpl-tb","choices":[{"index":0,"delta":{"role":"assistant","thinking_blocks":[{"type":"thinking","thinking":"deep thought","signature":"sig_tb"}]}}],"model":"gpt-4o"}` + "\n\n" +
+		`data: {"id":"chatcmpl-tb","choices":[{"index":0,"delta":{"content":"Answer"}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tb","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tb","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n" +
+		"data: [DONE]\n\n"
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	events := parseSSEEventsFromBytes(out)
+
+	var hasThinkingBlock, hasThinkingDelta, hasSignatureDelta bool
+	for _, e := range events {
+		switch {
+		case e.eventType == "content_block_start" && bytes.Contains([]byte(e.data), []byte(`"thinking"`)):
+			hasThinkingBlock = true
+		case e.eventType == "content_block_delta" && bytes.Contains([]byte(e.data), []byte(`"thinking_delta"`)):
+			hasThinkingDelta = true
+			assert.Contains(t, e.data, `"deep thought"`)
+		case e.eventType == "content_block_delta" && bytes.Contains([]byte(e.data), []byte(`"signature_delta"`)):
+			hasSignatureDelta = true
+			assert.Contains(t, e.data, `"sig_tb"`)
+		}
+	}
+	assert.True(t, hasThinkingBlock, "expected a thinking content_block_start")
+	assert.True(t, hasThinkingDelta, "expected a thinking_delta event")
 	assert.True(t, hasSignatureDelta, "expected a signature_delta event")
 }

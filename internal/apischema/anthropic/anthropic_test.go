@@ -57,6 +57,25 @@ func TestMessageContent_UnmarshalJSON(t *testing.T) {
 	}
 }
 
+func TestMessagesRequest_UnmarshalOutputConfig(t *testing.T) {
+	var req MessagesRequest
+	require.NoError(t, json.Unmarshal([]byte(`{
+		"model":"claude-sonnet-4-5",
+		"messages":[{"role":"user","content":"Return an object"}],
+		"max_tokens":100,
+		"output_config":{
+			"effort":"high",
+			"format":{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"string"}}}}
+		}
+	}`), &req))
+
+	require.NotNil(t, req.OutputConfig)
+	require.Equal(t, OutputConfigEffortHigh, req.OutputConfig.Effort)
+	require.NotNil(t, req.OutputConfig.Format)
+	require.Equal(t, "json_schema", req.OutputConfig.Format.Type)
+	require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`, string(req.OutputConfig.Format.Schema))
+}
+
 func TestMessageContent_MessagesStreamChunk(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -199,6 +218,11 @@ func TestMessageContent_MessagesStreamChunk(t *testing.T) {
 				},
 			},
 			jsonStr: ` {"type":"message_stop"}`,
+		},
+		{
+			name:    "ping",
+			exp:     MessagesStreamChunk{Type: "ping"},
+			jsonStr: `{"type":"ping"}`,
 		},
 		{
 			name:    "invalid event",
@@ -706,7 +730,7 @@ func TestToolUnion_UnmarshalJSON(t *testing.T) {
 			jsonStr: `{"type":"custom","name":"my_tool","input_schema":{"type":"object"}}`,
 			want: ToolUnion{Tool: &Tool{
 				Type: "custom", Name: "my_tool",
-				InputSchema: ToolInputSchema{Type: "object"},
+				InputSchema: json.RawMessage(`{"type":"object"}`),
 			}},
 		},
 		{
@@ -739,7 +763,7 @@ func TestToolUnion_UnmarshalJSON(t *testing.T) {
 			jsonStr: `{"name":"my_tool","description":"A tool","input_schema":{"type":"object"}}`,
 			want: ToolUnion{Tool: &Tool{
 				Name: "my_tool", Description: "A tool",
-				InputSchema: ToolInputSchema{Type: "object"},
+				InputSchema: json.RawMessage(`{"type":"object"}`),
 			}},
 		},
 		{
@@ -747,7 +771,7 @@ func TestToolUnion_UnmarshalJSON(t *testing.T) {
 			jsonStr: `{"type":"","name":"my_tool","input_schema":{"type":"object"}}`,
 			want: ToolUnion{Tool: &Tool{
 				Type: "", Name: "my_tool",
-				InputSchema: ToolInputSchema{Type: "object"},
+				InputSchema: json.RawMessage(`{"type":"object"}`),
 			}},
 		},
 		{
@@ -780,7 +804,7 @@ func TestToolUnion_MarshalJSON(t *testing.T) {
 	}{
 		{
 			name: "custom tool",
-			tu:   ToolUnion{Tool: &Tool{Type: "custom", Name: "t", InputSchema: ToolInputSchema{Type: "object"}}},
+			tu:   ToolUnion{Tool: &Tool{Type: "custom", Name: "t", InputSchema: json.RawMessage(`{"type":"object"}`)}},
 			want: `{"type":"custom","name":"t","input_schema":{"type":"object"}}`,
 		},
 		{
@@ -952,6 +976,11 @@ func TestThinking_UnmarshalJSON(t *testing.T) {
 			want:    Thinking{Adaptive: &ThinkingAdaptive{Type: "adaptive"}},
 		},
 		{
+			name:    "between_tools",
+			jsonStr: `{"type":"between_tools"}`,
+			want:    Thinking{BetweenTools: &ThinkingBetweenTools{Type: "between_tools"}},
+		},
+		{
 			name:    "enabled with display",
 			jsonStr: `{"type":"enabled","budget_tokens":2048,"display":"omitted"}`,
 			want:    Thinking{Enabled: &ThinkingEnabled{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}},
@@ -1008,6 +1037,11 @@ func TestThinking_MarshalJSON(t *testing.T) {
 			name: "adaptive",
 			th:   Thinking{Adaptive: &ThinkingAdaptive{Type: "adaptive"}},
 			want: `{"type":"adaptive"}`,
+		},
+		{
+			name: "between_tools",
+			th:   Thinking{BetweenTools: &ThinkingBetweenTools{Type: "between_tools"}},
+			want: `{"type":"between_tools"}`,
 		},
 		{
 			name: "enabled with display",
@@ -1093,7 +1127,7 @@ func TestToolUnion_UnmarshalJSON_ErrorPaths(t *testing.T) {
 		name    string
 		jsonStr string
 	}{
-		{name: "custom invalid", jsonStr: `{"type":"custom","input_schema":"bad"}`},
+		{name: "custom invalid", jsonStr: `{"type":"custom","name":123}`},
 		{name: "bash invalid", jsonStr: `{"type":"bash_20250124","name":123}`},
 		{name: "text_editor_20250124 invalid", jsonStr: `{"type":"text_editor_20250124","name":123}`},
 		{name: "text_editor_20250429 invalid", jsonStr: `{"type":"text_editor_20250429","name":123}`},

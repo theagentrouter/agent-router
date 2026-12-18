@@ -12,6 +12,7 @@
 package filterapi
 
 import (
+	"log/slog"
 	"os"
 	"time"
 
@@ -51,6 +52,34 @@ type Config struct {
 	UnscopedModels []Model `json:"unscopedModels,omitempty"`
 	// MCPConfig is the configuration for the MCPRoute implementations.
 	MCPConfig *MCPConfig `json:"mcpConfig,omitempty"`
+	// FileIDEncryption is the configuration used to encrypt Files/Batch API ids.
+	//
+	// It is delivered through the filter config (stored in Secrets) so the seeds are not exposed
+	// in the Pod spec or the process command line. When nil, the external processor uses its
+	// command line flags.
+	FileIDEncryption *FileIDEncryption `json:"fileIDEncryption,omitempty"`
+}
+
+// FileIDEncryption is the configuration for Files/Batch API id encryption.
+type FileIDEncryption struct {
+	// Seed is the seed used to derive the id encryption key.
+	Seed string `json:"seed"`
+	// Iterations is the number of PBKDF2 iterations used to derive the key from Seed.
+	Iterations int `json:"iterations"`
+	// FallbackSeed is the optional previous seed, tried on decode during seed rotation.
+	FallbackSeed string `json:"fallbackSeed,omitempty"`
+	// FallbackIterations is the number of PBKDF2 iterations used to derive the key from FallbackSeed.
+	FallbackIterations int `json:"fallbackIterations,omitempty"`
+}
+
+// LogValue implements slog.LogValuer for FileIDEncryption to redact sensitive information.
+func (e FileIDEncryption) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("seed", "[REDACTED]"),
+		slog.Int("iterations", e.Iterations),
+		slog.Bool("fallbackSeedSet", e.FallbackSeed != ""),
+		slog.Int("fallbackIterations", e.FallbackIterations),
+	)
 }
 
 // Model corresponds to the OpenAI model object in the OpenAI-compatible APIs
@@ -95,6 +124,17 @@ type LLMRequestCost struct {
 	// CEL is the CEL expression to calculate the cost of the request.
 	// This is not empty when the Type is LLMRequestCostTypeCEL.
 	CEL string `json:"cel,omitempty"`
+	// Backend is an optional filter set exclusively by the QuotaPolicy controller.
+	// It is NOT exposed in any user-facing CRD. When non-empty, this cost entry is
+	// only evaluated when the serving backend's short name (namespace/name) matches.
+	// This allows different QuotaPolicies targeting different backends to use different
+	// cost expressions while sharing the same metadata key.
+	Backend string `json:"backend,omitempty"`
+	// Model is an optional filter set exclusively by the QuotaPolicy controller.
+	// It is NOT exposed in any user-facing CRD. When non-empty, this cost entry is
+	// only evaluated when the request's model name matches. This allows a single
+	// metadata key to be shared across models without conflicting overwrites.
+	Model string `json:"model,omitempty"`
 }
 
 // LLMRequestCostType specifies the kind of the request cost calculation.
@@ -125,10 +165,15 @@ type VersionedAPISchema struct {
 	Version string `json:"version,omitempty"`
 	// Prefix is the prefix of the API schema. Optional. Used for OpenAI and Anthropic schemas.
 	Prefix string `json:"prefix,omitempty"`
+	// ResponsesTranslation selects Responses or ChatCompletions for incoming Responses requests.
+	ResponsesTranslation string `json:"responsesTranslation,omitempty"`
 }
 
 // OpenAIPrefix returns the OpenAI API prefix for the VersionedAPISchema.
 func (v VersionedAPISchema) OpenAIPrefix() string {
+	if v.Name == APISchemaAWSOpenAI && v.Prefix == "" {
+		return "openai/v1"
+	}
 	return v.Prefix
 }
 
@@ -166,6 +211,10 @@ const (
 	// Used for Claude models hosted on AWS Bedrock. Supports both OpenAI and Anthropic input formats
 	// depending on the endpoint path, similar to APISchemaGCPAnthropic.
 	APISchemaAWSAnthropic APISchemaName = "AWSAnthropic"
+	// APISchemaAWSOpenAI represents the AWS OpenAI-compatible API schema.
+	APISchemaAWSOpenAI APISchemaName = "AWSOpenAI"
+	// APISchemaTypeSafe represents the native TypeSafe AI System One API schema (Jev).
+	APISchemaTypeSafe APISchemaName = "TypeSafe"
 )
 
 // RouteRuleName is the name of the route rule.
@@ -175,8 +224,11 @@ type RouteRuleName string
 // besides that this abstracts the concept of a backend at Envoy Gateway level to a simple name.
 type Backend struct {
 	// Name of the backend including the route name as well as the route rule index.
-	Name              string                        `json:"name"`
-	ModelNameOverride internalapi.ModelNameOverride `json:"modelNameOverride"`
+	Name string `json:"name"`
+	// AIServiceBackendName is the canonical namespace/name identity of the
+	// referenced AIServiceBackend. Name remains route-specific for routing.
+	AIServiceBackendName string                        `json:"aiServiceBackendName,omitempty"`
+	ModelNameOverride    internalapi.ModelNameOverride `json:"modelNameOverride"`
 	// Schema specifies the API schema of the output format of requests from.
 	Schema VersionedAPISchema `json:"schema"`
 	// Auth is the authn/z configuration for the backend. Optional.
@@ -185,6 +237,9 @@ type Backend struct {
 	HeaderMutation *HTTPHeaderMutation `json:"httpHeaderMutation,omitempty"`
 	// Body mutations to be applied to the request before sending to the backend. Optional.
 	BodyMutation *HTTPBodyMutation `json:"httpBodyMutation,omitempty"`
+	// HeaderValueFilters filter individual values out of multi-valued request headers before sending
+	// the request to the backend. Optional.
+	HeaderValueFilters []HTTPHeaderValueFilter `json:"headerValueFilters,omitempty"`
 }
 
 // BackendAuth corresponds partially to BackendSecurityPolicy in api/v1alpha1/api.go.
@@ -201,6 +256,35 @@ type BackendAuth struct {
 	AzureAuth *AzureAuth `json:"azure,omitempty"`
 	// GCPAuth specifies the location of GCP credential file.
 	GCPAuth *GCPAuth `json:"gcp,omitempty"`
+	// OpenAIAuth specifies the OpenAI access token obtained via token exchange.
+	OpenAIAuth *OpenAIAuth `json:"openai,omitempty"`
+	// CredentialOverride, when non-nil, sources the credential per-request instead of the
+	// static credential above. nil disables per-request sourcing (the default).
+	CredentialOverride *CredentialOverride `json:"credentialOverride,omitempty"`
+}
+
+// CredentialOverride configures per-request credential sourcing for a backend.
+// Exactly one of HeaderName or DynamicMetadataNamespace is set (resolved by the controller).
+type CredentialOverride struct {
+	// HeaderName is the request header that carries the per-request credential.
+	// Set for fromRequestHeaders source; empty for fromDynamicMetadata source.
+	// For AWS this is a prefix, not a full header name: see
+	// internalapi.AWSCredentialOverrideHeaderNames for the three names derived from it.
+	HeaderName string `json:"headerName,omitempty"`
+	// DynamicMetadataNamespace is the Envoy metadata namespace to read from.
+	// Set for fromDynamicMetadata source; empty for fromRequestHeaders source.
+	DynamicMetadataNamespace string `json:"dynamicMetadataNamespace,omitempty"`
+	// DynamicMetadataKey is the key within DynamicMetadataNamespace.
+	// For AWS the value is a struct with accessKeyId/secretAccessKey/sessionToken, not a string.
+	DynamicMetadataKey string `json:"dynamicMetadataKey,omitempty"`
+	// FallbackToConfigured controls behaviour when the source value is absent.
+	// true falls back to the static credential; false returns 401 to the caller.
+	FallbackToConfigured bool `json:"fallbackToConfigured"`
+	// InputHeadersToRemove are stripped before the request reaches the backend. Only set for the
+	// HeaderName source; one entry for every auth type except AWS, which has three.
+	// The controller adds these to HeaderMutation.Remove, so Envoy drops them upstream while they
+	// stay visible in the local requestHeaders map for the handler to read.
+	InputHeadersToRemove []string `json:"inputHeadersToRemove,omitempty"`
 }
 
 // AWSAuth defines the credentials needed to access AWS.
@@ -211,10 +295,23 @@ type AWSAuth struct {
 	Region                string `json:"region"`
 }
 
+// LogValue implements slog.LogValuer for AWSAuth to redact sensitive information.
+func (a AWSAuth) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("credentialFileLiteral", "[REDACTED]"),
+		slog.String("region", a.Region),
+	)
+}
+
 // APIKeyAuth defines the file that will be mounted to the external proc.
 type APIKeyAuth struct {
 	// Key is the API key as a literal string.
 	Key string `json:"key"`
+}
+
+// LogValue implements slog.LogValuer for APIKeyAuth to redact sensitive information.
+func (a APIKeyAuth) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("key", "[REDACTED]"))
 }
 
 // AzureAPIKeyAuth defines the Azure OpenAI API key.
@@ -223,16 +320,50 @@ type AzureAPIKeyAuth struct {
 	Key string `json:"key"`
 }
 
+// LogValue implements slog.LogValuer for AzureAPIKeyAuth to redact sensitive information.
+func (a AzureAPIKeyAuth) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("key", "[REDACTED]"))
+}
+
 // AnthropicAPIKeyAuth defines the Anthropic API key.
 type AnthropicAPIKeyAuth struct {
 	// Key is the Anthropic API key as a literal string.
 	Key string `json:"key"`
 }
 
+// LogValue implements slog.LogValuer for AnthropicAPIKeyAuth to redact sensitive information.
+func (a AnthropicAPIKeyAuth) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("key", "[REDACTED]"))
+}
+
 // AzureAuth defines the file containing azure access token that will be mounted to the external proc.
 type AzureAuth struct {
 	// AccessToken is the access token as a literal string.
 	AccessToken string `json:"accessToken"`
+}
+
+// LogValue implements slog.LogValuer for AzureAuth to redact sensitive information.
+func (a AzureAuth) LogValue() slog.Value {
+	return slog.GroupValue(slog.String("accessToken", "[REDACTED]"))
+}
+
+// OpenAIAuth defines the OpenAI access token and the optional organization and project headers.
+type OpenAIAuth struct {
+	// AccessToken is the access token as a literal string.
+	AccessToken string `json:"accessToken"`
+	// Organization is sent in the OpenAI-Organization header when set.
+	Organization string `json:"organization,omitempty"`
+	// Project is sent in the OpenAI-Project header when set.
+	Project string `json:"project,omitempty"`
+}
+
+// LogValue implements slog.LogValuer for OpenAIAuth to redact sensitive information.
+func (a OpenAIAuth) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("accessToken", "[REDACTED]"),
+		slog.String("organization", a.Organization),
+		slog.String("project", a.Project),
+	)
 }
 
 // GCPAuth defines the GCP authentication configuration used to access Google Cloud AI services.
@@ -249,6 +380,25 @@ type GCPAuth struct {
 	// This is used in URL path templates when making requests to GCP Vertex AI endpoints.
 	// This should be the project where Vertex AI APIs are enabled.
 	ProjectName string `json:"projectName"`
+}
+
+// LogValue implements slog.LogValuer for GCPAuth to redact sensitive information.
+func (g GCPAuth) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("accessToken", "[REDACTED]"),
+		slog.String("region", g.Region),
+		slog.String("projectName", g.ProjectName),
+	)
+}
+
+// HTTPHeaderValueFilter filters individual values out of a multi-valued request header before
+// forwarding upstream. Mode is either "Denylist" (drop the listed Values) or "Allowlist" (keep only
+// the listed Values).
+type HTTPHeaderValueFilter struct {
+	// Name is the lower-cased name of the header whose values are filtered.
+	Name   string   `json:"name"`
+	Mode   string   `json:"mode"`
+	Values []string `json:"values,omitempty"`
 }
 
 // HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to the request
@@ -269,6 +419,14 @@ type HTTPHeader struct {
 	Name string `json:"name"`
 	// Value is the value of HTTP Header to be matched.
 	Value string `json:"value"`
+}
+
+// LogValue implements slog.LogValuer for HTTPHeader to redact sensitive information.
+func (h HTTPHeader) LogValue() slog.Value {
+	return slog.GroupValue(
+		slog.String("name", h.Name),
+		slog.String("value", "[REDACTED]"),
+	)
 }
 
 // HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request

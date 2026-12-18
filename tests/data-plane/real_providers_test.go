@@ -80,6 +80,9 @@ func TestWithRealProviders(t *testing.T) {
 			{Name: "deepinfra", Schema: deepInfraSchema, Auth: &filterapi.BackendAuth{
 				APIKey: &filterapi.APIKeyAuth{Key: cc.DeepInfraAPIKey},
 			}},
+			{Name: "openrouter", Schema: openRouterSchema, Auth: &filterapi.BackendAuth{
+				APIKey: &filterapi.APIKeyAuth{Key: cc.OpenRouterAPIKey},
+			}},
 		},
 		Models: []filterapi.Model{
 			{
@@ -103,14 +106,15 @@ func TestWithRealProviders(t *testing.T) {
 	t.Run("health-checking", func(t *testing.T) {
 		t.Run("chat/completions", func(t *testing.T) {
 			for _, tc := range []realProvidersTestCase{
-				{name: "openai", modelName: "gpt-4o-mini", required: internaltesting.RequiredCredentialOpenAI},
-				{name: "aws-bedrock", modelName: "us.meta.llama3-2-1b-instruct-v1:0", required: internaltesting.RequiredCredentialAWS},
-				{name: "azure-openai", modelName: "o1", required: internaltesting.RequiredCredentialAzure},
-				{name: "gemini", modelName: "gemini-2.0-flash-lite", required: internaltesting.RequiredCredentialGemini},
-				{name: "groq", modelName: "llama-3.1-8b-instant", required: internaltesting.RequiredCredentialGroq},
-				{name: "grok", modelName: "grok-3", required: internaltesting.RequiredCredentialGrok},
-				{name: "sambanova", modelName: "Meta-Llama-3.1-8B-Instruct", required: internaltesting.RequiredCredentialSambaNova},
-				{name: "deepinfra", modelName: "meta-llama/Meta-Llama-3-8B-Instruct", required: internaltesting.RequiredCredentialDeepInfra},
+				{name: "openai", modelName: internaltesting.OpenAIModelName, required: internaltesting.RequiredCredentialOpenAI},
+				{name: "aws-bedrock", modelName: internaltesting.AWSBedrockModelName, required: internaltesting.RequiredCredentialAWS},
+				{name: "azure-openai", modelName: internaltesting.AzureOpenAIModelName, required: internaltesting.RequiredCredentialAzure},
+				{name: "gemini", modelName: internaltesting.GeminiModelName, required: internaltesting.RequiredCredentialGemini},
+				{name: "groq", modelName: internaltesting.GroqModelName, required: internaltesting.RequiredCredentialGroq},
+				{name: "grok", modelName: internaltesting.GrokModelName, required: internaltesting.RequiredCredentialGrok},
+				{name: "sambanova", modelName: internaltesting.SambaNovaModelName, required: internaltesting.RequiredCredentialSambaNova},
+				{name: "deepinfra", modelName: internaltesting.DeepInfraModelName, required: internaltesting.RequiredCredentialDeepInfra},
+				{name: "openrouter", modelName: internaltesting.OpenRouterModelName, required: internaltesting.RequiredCredentialOpenRouter},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					cc.MaybeSkip(t, tc.required)
@@ -120,11 +124,11 @@ func TestWithRealProviders(t *testing.T) {
 		})
 		t.Run("embeddings", func(t *testing.T) {
 			for _, tc := range []realProvidersTestCase{
-				{name: "openai", modelName: "text-embedding-3-small", required: internaltesting.RequiredCredentialOpenAI},
-				{name: "aws-bedrock", modelName: "amazon.titan-embed-text-v2:0", required: internaltesting.RequiredCredentialAWS},
-				{name: "gemini", modelName: "gemini-embedding-001", required: internaltesting.RequiredCredentialGemini},
-				{name: "sambanova", modelName: "E5-Mistral-7B-Instruct", required: internaltesting.RequiredCredentialSambaNova},
-				{name: "deepinfra", modelName: "BAAI/bge-base-en-v1.5", required: internaltesting.RequiredCredentialDeepInfra},
+				{name: "openai", modelName: internaltesting.OpenAIEmbeddingsModelName, required: internaltesting.RequiredCredentialOpenAI},
+				{name: "aws-bedrock", modelName: internaltesting.AWSBedrockEmbeddingsModelName, required: internaltesting.RequiredCredentialAWS},
+				{name: "gemini", modelName: internaltesting.GeminiEmbeddingsModelName, required: internaltesting.RequiredCredentialGemini},
+				{name: "sambanova", modelName: internaltesting.SambaNovaEmbeddingsModelName, required: internaltesting.RequiredCredentialSambaNova},
+				{name: "deepinfra", modelName: internaltesting.DeepInfraEmbeddingsModelName, required: internaltesting.RequiredCredentialDeepInfra},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					cc.MaybeSkip(t, tc.required)
@@ -134,8 +138,8 @@ func TestWithRealProviders(t *testing.T) {
 		})
 		t.Run("messages", func(t *testing.T) {
 			for _, tc := range []realProvidersTestCase{
-				{name: "anthropic", modelName: "claude-sonnet-4-5", required: internaltesting.RequiredCredentialAnthropic},
-				{name: "anthropic-aws-bedrock", modelName: "global.anthropic.claude-sonnet-4-5-20250929-v1:0", required: internaltesting.RequiredCredentialAWS},
+				{name: "anthropic", modelName: internaltesting.AnthropicModelName, required: internaltesting.RequiredCredentialAnthropic},
+				{name: "anthropic-aws-bedrock", modelName: internaltesting.AWSBedrockAnthropicGlobalModelName, required: internaltesting.RequiredCredentialAWS},
 			} {
 				t.Run(tc.name, func(t *testing.T) {
 					cc.MaybeSkip(t, tc.required)
@@ -189,8 +193,8 @@ func TestWithRealProviders(t *testing.T) {
 	t.Run("streaming", func(t *testing.T) {
 		client := openai.NewClient(option.WithBaseURL(listenerAddress + "/v1/"))
 		for _, tc := range []realProvidersTestCase{
-			{name: "openai", modelName: "gpt-4o-mini", required: internaltesting.RequiredCredentialOpenAI},
-			{name: "aws-bedrock", modelName: "us.meta.llama3-2-1b-instruct-v1:0", required: internaltesting.RequiredCredentialAWS},
+			{name: "openai", modelName: internaltesting.OpenAIModelName, required: internaltesting.RequiredCredentialOpenAI},
+			{name: "aws-bedrock", modelName: internaltesting.AWSBedrockModelName, required: internaltesting.RequiredCredentialAWS},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				cc.MaybeSkip(t, tc.required)
@@ -240,9 +244,9 @@ func TestWithRealProviders(t *testing.T) {
 	t.Run("uses tool in response", func(t *testing.T) {
 		client := openai.NewClient(option.WithBaseURL(listenerAddress+"/v1/"), option.WithMaxRetries(0))
 		for _, tc := range []realProvidersTestCase{
-			{name: "openai", modelName: "gpt-4o-mini", required: internaltesting.RequiredCredentialOpenAI},
-			{name: "aws-bedrock", modelName: "us.anthropic.claude-sonnet-4-5-20250929-v1:0", required: internaltesting.RequiredCredentialAWS},
-			{name: "gemini", modelName: "gemini-2.0-flash-lite", required: internaltesting.RequiredCredentialGemini},
+			{name: "openai", modelName: internaltesting.OpenAIModelName, required: internaltesting.RequiredCredentialOpenAI},
+			{name: "aws-bedrock", modelName: internaltesting.AWSBedrockAnthropicUSModelName, required: internaltesting.RequiredCredentialAWS},
+			{name: "gemini", modelName: internaltesting.GeminiModelName, required: internaltesting.RequiredCredentialGemini},
 		} {
 			t.Run(tc.modelName, func(t *testing.T) {
 				cc.MaybeSkip(t, tc.required)
@@ -272,6 +276,10 @@ func TestWithRealProviders(t *testing.T) {
 						},
 						Model: tc.modelName,
 					}
+					if tc.name == "openai" {
+						// See OpenAIModelName: it accepts tools on Chat Completions only with reasoning_effort "none".
+						params.ReasoningEffort = "none"
+					}
 					completion, err := client.Chat.Completions.New(context.Background(), params)
 					if err != nil {
 						t.Logf("error: %v", err)
@@ -288,7 +296,18 @@ func TestWithRealProviders(t *testing.T) {
 						return false
 					}
 					// Step 3: Simulate the tool returning a response, add the tool response to the params, and check the second response.
-					params.Messages = append(params.Messages, completion.Choices[0].Message.ToParam())
+					// Build the assistant param using tc.ToParam() for each tool call to preserve provider-specific
+					// fields (e.g., Gemini's thought_signature which is required for multi-turn tool call conversations).
+					assistantMsg := completion.Choices[0].Message
+					toolCallParams := make([]openai.ChatCompletionMessageToolCallParam, len(assistantMsg.ToolCalls))
+					for i, tc := range assistantMsg.ToolCalls {
+						toolCallParams[i] = tc.ToParam()
+					}
+					params.Messages = append(params.Messages, openai.ChatCompletionMessageParamUnion{
+						OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+							ToolCalls: toolCallParams,
+						},
+					})
 					getWeatherCalled := false
 					for _, toolCall := range toolCalls {
 						if toolCall.Function.Name == "get_weather" {

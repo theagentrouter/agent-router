@@ -94,6 +94,7 @@ type AIGatewayRouteSpec struct {
 	//
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MaxItems=15
+	// +kubebuilder:validation:XValidation:rule="self.all(r1, !has(r1.name) || self.exists_one(r2, has(r2.name) && r1.name == r2.name))", message="rule name must be unique within the route"
 	Rules []AIGatewayRouteRule `json:"rules"`
 
 	// LLMRequestCosts specifies how to capture the cost of the LLM-related request, notably the token usage.
@@ -209,9 +210,16 @@ type AIGatewayRouteSpec struct {
 
 // AIGatewayRouteRule is a rule that defines the routing behavior of the AIGatewayRoute.
 //
+// +kubebuilder:validation:XValidation:rule="!has(self.name) || self.name != 'route-not-found'", message="rule name route-not-found is reserved"
 // +kubebuilder:validation:XValidation:rule="!has(self.backendRefs) || size(self.backendRefs) == 0 || (self.backendRefs.all(ref, !has(ref.group) && !has(ref.kind)) || self.backendRefs.all(ref, has(ref.group) && has(ref.kind)))", message="cannot mix InferencePool and AIServiceBackend references in the same rule"
 // +kubebuilder:validation:XValidation:rule="!has(self.backendRefs) || size(self.backendRefs) == 0 || !self.backendRefs.exists(ref, has(ref.group) && has(ref.kind)) || size(self.backendRefs) == 1", message="only one InferencePool backend is allowed per rule"
 type AIGatewayRouteRule struct {
+	// Name is the name of the route rule. This name must be unique within the route.
+	// When specified, it is copied to the generated HTTPRoute rule name.
+	//
+	// +optional
+	Name *gwapiv1.SectionName `json:"name,omitempty"`
+
 	// BackendRefs is the list of backends that this rule will route the traffic to.
 	// Each backend can have a weight that determines the traffic distribution.
 	//
@@ -250,10 +258,27 @@ type AIGatewayRouteRule struct {
 	// set 60s for the request timeout as opposed to 15s of the Envoy Gateway's default value.
 	//
 	// For streaming responses (like chat completions with stream=true), consider setting
-	// longer timeouts as the response may take time until the completion.
+	// longer timeouts as the response may take time until the completion. Timeouts.Request
+	// acts as the maximum total time the gateway will wait for the entire response,
+	// including all streamed chunks.
 	//
 	// +optional
 	Timeouts *gwapiv1.HTTPRouteTimeouts `json:"timeouts,omitempty"`
+
+	// StreamIdleTimeout is the maximum time Envoy will wait without receiving any bytes from the upstream.
+	// If the timer fires before the first response byte arrives, Envoy resets the upstream stream and a
+	// retry policy can fall over to the next backend. If it fires mid-stream after
+	// bytes have already arrived, the stream is cut and the client receives a 504.
+	//
+	// The AI Gateway extension server sets route.retry_policy.per_try_idle_timeout to this value on
+	// every xDS route generated from this rule before it is sent to the data plane.
+	//
+	// Pair this field with Timeouts.Request, which acts as the overall deadline.
+	//
+	// If this field is not set, no per-try idle timeout is applied.
+	//
+	// +optional
+	StreamIdleTimeout *gwapiv1.Duration `json:"streamIdleTimeout,omitempty"`
 
 	// ModelsOwnedBy represents the owner of the running models serving by the backends,
 	// which will be exported as the field of "OwnedBy" in openai-compatible API "/models".
@@ -281,6 +306,16 @@ type AIGatewayRouteRule struct {
 	// +optional
 	// +kubebuilder:validation:Format=date-time
 	ModelsCreatedAt *metav1.Time `json:"modelsCreatedAt,omitempty"`
+
+	// ExcludeFromModelsEndpoint prevents models matched by this rule from being returned by the
+	// OpenAI-compatible "/models" endpoint. Requests still match this rule and apply its
+	// configured transformations, including model name overrides.
+	//
+	// This is useful for internal or backwards-compatible aliases, as well as duplicate model
+	// definitions with different schemas.
+	//
+	// +optional
+	ExcludeFromModelsEndpoint bool `json:"excludeFromModelsEndpoint,omitempty"`
 }
 
 // AIGatewayRouteRuleBackendRef is a reference to a backend with a weight.
@@ -361,13 +396,17 @@ type AIGatewayRouteRuleBackendRef struct {
 	Weight *int32 `json:"weight,omitempty"`
 	// Priority is the priority of the backend. This sets the priority on the underlying endpoints.
 	// See: https://www.envoyproxy.io/docs/envoy/latest/intro/arch_overview/upstream/load_balancing/priority
-	// Note: This will override the `faillback` property of the underlying Envoy Gateway Backend
+	// Note: A non-zero value overrides the `fallback` property of the underlying Envoy Gateway Backend.
+	// With 0, the priority derived from the `fallback` property applies.
 	// This field is ignored when referencing InferencePool resources.
+	//
+	// Valid range is 0 to 128.
 	//
 	// Default is 0.
 	//
 	// +optional
 	// +kubebuilder:validation:Minimum=0
+	// +kubebuilder:validation:Maximum=128
 	// +kubebuilder:default=0
 	Priority *uint32 `json:"priority,omitempty"`
 }
