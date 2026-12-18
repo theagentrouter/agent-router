@@ -227,28 +227,53 @@ func TestAssessFieldCoverageReportsDroppedMediaAndStructuredOutput(t *testing.T)
 		filterapi.APISchemaAWSBedrock,
 		filterapi.APISchemaGCPVertexAI,
 	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
 		t.Run(string(schema)+"/media URLs", func(t *testing.T) {
-			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
-			require.True(t, found)
 			result, err := AssessFieldCoverage([]byte(`{"messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"https://example.com/audio.wav"}},{"type":"video_url","video_url":{"url":"https://example.com/video.mp4"}}]}]}`), rows, "", true)
 			require.NoError(t, err)
 			require.Equal(t, []string{"messages[].content[].audio_url", "messages[].content[].video_url"}, result.Rejected)
 		})
-		t.Run(string(schema)+"/all structured output members", func(t *testing.T) {
-			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
-			require.True(t, found)
-			result, err := AssessFieldCoverage([]byte(`{"structured_outputs":{"json":{},"regex":"x","choice":["x"],"grammar":"x","structural_tag":"x","whitespace_pattern":"x"}}`), rows, "", true)
-			require.NoError(t, err)
-			require.Equal(t, []string{
-				"structured_outputs.choice",
-				"structured_outputs.grammar",
-				"structured_outputs.json",
-				"structured_outputs.regex",
-				"structured_outputs.structural_tag",
-				"structured_outputs.whitespace_pattern",
-			}, result.Rejected)
-		})
+		for _, tc := range []struct {
+			field, value string
+			vertexMapped bool
+		}{
+			{"json", `{"type":"object"}`, true},
+			{"regex", `"x"`, true},
+			{"choice", `["x"]`, true},
+			{"grammar", `"x"`, false},
+			{"structural_tag", `{"type":"structural_tag"}`, false},
+			{"whitespace_pattern", `"x"`, false},
+		} {
+			t.Run(string(schema)+"/structured_outputs."+tc.field, func(t *testing.T) {
+				body := []byte(`{"structured_outputs":{"` + tc.field + `":` + tc.value + `}}`)
+				var strictWant, reportWant CoverageResult
+				if schema != filterapi.APISchemaGCPVertexAI || !tc.vertexMapped {
+					strictWant.Rejected = []string{"structured_outputs." + tc.field}
+					reportWant.Ignored = strictWant.Rejected
+				}
+				strict, err := AssessFieldCoverage(body, rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, strictWant, strict)
+				report, err := AssessFieldCoverage(body, rows, "", false)
+				require.NoError(t, err)
+				require.Equal(t, reportWant, report)
+			})
+		}
 	}
+}
+
+func TestAssessFieldCoverageVertexRefusalContent(t *testing.T) {
+	const path = "messages[].assistant.content[].refusal"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := []byte(`{"messages":[{"role":"assistant","content":[{"type":"text","text":"answer"},{"type":"refusal","refusal":"cannot answer"}]}]}`)
+	strict, err := AssessFieldCoverage(body, rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, CoverageResult{Rejected: []string{path}}, strict)
+	report, err := AssessFieldCoverage(body, rows, "", false)
+	require.NoError(t, err)
+	require.Equal(t, CoverageResult{Ignored: []string{path}}, report)
 }
 
 func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
