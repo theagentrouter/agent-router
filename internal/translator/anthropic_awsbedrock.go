@@ -849,11 +849,17 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 	statusCode := respHeaders[statusHeaderName]
 	var errorMessage string
 	if v, ok := respHeaders[contentTypeHeaderName]; ok && strings.Contains(v, jsonContentType) {
-		var bedrockError awsbedrock.BedrockException
-		if err = json.NewDecoder(body).Decode(&bedrockError); err != nil {
-			return nil, nil, fmt.Errorf("failed to unmarshal error body: %w", err)
+		buf, readErr := io.ReadAll(body)
+		if readErr != nil {
+			return nil, nil, fmt.Errorf("failed to read error body: %w", readErr)
 		}
-		errorMessage = bedrockError.Message
+		var bedrockError awsbedrock.BedrockException
+		if len(bytes.TrimSpace(buf)) > 0 {
+			if err = json.Unmarshal(buf, &bedrockError); err != nil {
+				return nil, nil, fmt.Errorf("failed to unmarshal error body: %w", err)
+			}
+			errorMessage = bedrockError.Message
+		}
 	} else {
 		var buf []byte
 		buf, err = io.ReadAll(body)
@@ -868,6 +874,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 // anthropicErrorResponse builds an Anthropic error envelope for an upstream error, with the error type derived
 // from the HTTP status, and the headers for the new body.
 func anthropicErrorResponse(statusCode, message string) (newHeaders []internalapi.Header, mutatedBody []byte, err error) {
+	if strings.TrimSpace(message) == "" {
+		message = fmt.Sprintf("AWS Bedrock returned an empty error response (HTTP %s)", statusCode)
+	}
 	anthropicError := anthropicschema.ErrorResponse{
 		Type: "error",
 		Error: anthropicschema.ErrorResponseMessage{
