@@ -33,12 +33,6 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
-
-	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
-	gcpEndpointResourcePrefix = "endpoints/"
-	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
-	// resource, since an endpoint ID does not say which model it serves.
-	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -1125,7 +1119,7 @@ func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, 
 	if !isGCPEndpointResource(model) {
 		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
 	}
-	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	endpointID := strings.TrimPrefix(model, internalapi.GCPEndpointResourcePrefix)
 	if endpointID == "" {
 		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
 	}
@@ -1134,7 +1128,7 @@ func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, 
 	if err != nil {
 		return "", err
 	}
-	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", internalapi.GCPEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
 }
 
 func withGCPQueryParams(pathSuffix string, queryParams []string) string {
@@ -1154,13 +1148,5 @@ func gcpPathSegment(s string) (string, error) {
 }
 
 func isGCPEndpointResource(model internalapi.RequestModel) bool {
-	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
-}
-
-// gcpFeatureModel returns the model name that decides which request features are enabled.
-func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
-	if isGCPEndpointResource(model) {
-		return gcpEndpointFeatureModel
-	}
-	return model
+	return strings.HasPrefix(model, internalapi.GCPEndpointResourcePrefix)
 }

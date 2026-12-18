@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
@@ -46,7 +47,9 @@ type FieldCoverage struct {
 	Reason             string
 	MatchValuePrefixes []string
 	MatchValues        []any
-	FallbackClass      UnsupportedClass
+	// IgnoreValues are values that change nothing in the translated request; they use FallbackClass.
+	IgnoreValues  []any
+	FallbackClass UnsupportedClass
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
@@ -62,6 +65,8 @@ type ModelGate struct {
 	SupportedModels []string
 	FallbackClass   UnsupportedClass
 	FallbackReason  string
+	// FeatureModel maps the request model to the model whose features the translator applies.
+	FeatureModel func(string) string
 }
 
 type coverageKey struct {
@@ -70,14 +75,13 @@ type coverageKey struct {
 }
 
 func init() {
-	droppedSampling := []string{"frequency_penalty", "presence_penalty", "logprobs", "top_logprobs", "n", "seed"}
 	for key, rows := range map[coverageKey]map[string]FieldCoverage{
 		{endpoint: "messages", schema: filterapi.APISchemaOpenAI}:               droppedMessagesFieldCoverage("OpenAI Chat"),
 		{endpoint: "messages", schema: filterapi.APISchemaAWSBedrock}:           droppedMessagesFieldCoverage("Converse"),
-		{endpoint: "chat.completions", schema: filterapi.APISchemaAWSAnthropic}: droppedChatFieldCoverage("Anthropic Messages", droppedSampling...),
-		{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: droppedChatFieldCoverage("Anthropic Messages", droppedSampling...),
-		{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}:   droppedChatFieldCoverage("Converse", droppedSampling...),
-		{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}:  droppedChatFieldCoverage("Vertex AI"),
+		{endpoint: "chat.completions", schema: filterapi.APISchemaAWSAnthropic}: droppedChatFieldCoverage("Anthropic Messages", false),
+		{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: droppedChatFieldCoverage("Anthropic Messages", false),
+		{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}:   droppedChatFieldCoverage("Converse", false),
+		{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}:  droppedChatFieldCoverage("Vertex AI", true),
 	} {
 		coverage := translatorFieldCoverage[key]
 		for path := range rows {
@@ -88,19 +92,27 @@ func init() {
 	}
 }
 
-// droppedChatFieldCoverage lists the OpenAI Chat Completions fields that no non-OpenAI backend translation carries.
-func droppedChatFieldCoverage(backend string, droppedHints ...string) map[string]FieldCoverage {
+// droppedChatFieldCoverage lists the OpenAI Chat Completions fields that no non-OpenAI backend translation carries,
+// plus the sampling, result-shape and safety fields only Vertex AI maps.
+func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCoverage {
 	rows := map[string]FieldCoverage{}
 	add := func(class UnsupportedClass, reason string, paths ...string) {
 		for _, path := range paths {
 			rows[path] = FieldCoverage{Decision: Unsupported, Class: class, Reason: backend + " " + reason}
 		}
 	}
-	add(Hint, "has no equivalent field", droppedHints...)
+	if !vertex {
+		add(Hint, "has no equivalent field", "frequency_penalty", "presence_penalty", "seed")
+		add(OutputContract, "does not apply safety settings", "safetySettings")
+		for path, harmless := range map[string]any{"logprobs": false, "top_logprobs": float64(0), "n": float64(1)} {
+			rows[path] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not return this result shape",
+				IgnoreValues: []any{harmless}, FallbackClass: Hint}
+		}
+	}
 	add(Hint, "has no equivalent field", "audio", "modalities", "prediction", "prompt_cache_key", "prompt_cache_retention",
 		"moderation", "safety_identifier", "store", "stream_options", "verbosity", "metadata", "logit_bias", "parallel_tool_calls", "user")
 	add(Hint, "does not carry message names", "messages[].assistant.name", "messages[].developer.name", "messages[].system.name", "messages[].user.name")
-	add(Hint, "does not carry assistant audio references", "messages[].assistant.audio")
+	add(Content, "does not carry assistant audio references", "messages[].assistant.audio")
 	add(Content, "does not support web search options", "web_search_options")
 	add(Content, "does not support legacy function calling", "functions[]", "function_call", "messages[].assistant.function_call")
 	add(Content, "does not carry assistant refusals", "messages[].assistant.refusal")
@@ -251,7 +263,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].content[].tool_use.cache_control":                   {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat has no cache-control field"},
 		"messages[].content[].tool_result.cache_control":                {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat has no cache-control field"},
 		"messages[].content[].tool_result.content[].text.cache_control": {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat has no cache-control field"},
-		"messages[].content[].tool_result.is_error":                     {Decision: Unsupported, Class: Content, Reason: "OpenAI Chat tool messages have no error flag"},
+		"messages[].content[].tool_result.is_error":                     {Decision: Unsupported, Class: Content, Reason: "OpenAI Chat tool messages have no error flag", MatchValues: []any{true}, FallbackClass: Hint},
 		"messages[].content[].type":                                     {Decision: Unsupported, Class: Content, Reason: "OpenAI Chat does not accept unsupported content blocks", MatchValuePrefixes: []string{"audio", "file"}},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaOpenAI}:      {},
@@ -327,6 +339,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"guided_regex":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided regex output"},
 		"guided_choice":                    {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided choice output"},
 		"modalities[]":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
+		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},
+		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},
+		"tools[].web_search_20260209":      {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},
+		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not replay redacted thinking", IgnoreValues: []any{""}},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                          {Decision: Mapped},
@@ -348,6 +364,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			SupportedModels: []string{"gemini-3", "gemini-4"},
 			FallbackClass:   Hint,
 			FallbackReason:  "Vertex AI reasoning effort is unavailable for this model",
+			FeatureModel:    internalapi.GCPFeatureModel,
 		}},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
@@ -398,16 +415,10 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		if len(row.MatchRoles) > 0 {
 			scope = messagesWithRoles(request, row.MatchRoles)
 		}
-		matched := len(row.MatchValuePrefixes) == 0 && len(row.MatchValues) == 0 &&
-			pathMatches(scope, strings.Split(path, "."), "", nil, row.MatchUntyped)
-		for _, prefix := range row.MatchValuePrefixes {
-			matched = matched || pathMatches(scope, strings.Split(path, "."), prefix, nil, row.MatchUntyped)
-		}
-		for _, value := range row.MatchValues {
-			matched = matched || pathMatches(scope, strings.Split(path, "."), "", value, row.MatchUntyped)
-		}
+		parts := strings.Split(path, ".")
+		matched := pathMatches(scope, parts, row.matchesValue, row.MatchUntyped)
 		if !matched {
-			if row.FallbackClass == Hint && pathMatches(scope, strings.Split(path, "."), "", nil, row.MatchUntyped) {
+			if row.FallbackClass == Hint && pathMatches(scope, parts, func(any) bool { return true }, row.MatchUntyped) {
 				result.Ignored = append(result.Ignored, path)
 			}
 			continue
@@ -415,9 +426,13 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		class := row.Class
 		unsupported := row.Decision == Unsupported
 		if row.ModelGate != nil {
+			gateModel := modelName
+			if row.ModelGate.FeatureModel != nil {
+				gateModel = row.ModelGate.FeatureModel(modelName)
+			}
 			supported := false
 			for _, model := range row.ModelGate.SupportedModels {
-				supported = supported || strings.Contains(strings.ToLower(modelName), strings.ToLower(model))
+				supported = supported || strings.Contains(strings.ToLower(gateModel), strings.ToLower(model))
 			}
 			if supported {
 				continue
@@ -440,6 +455,18 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	return result, nil
 }
 
+func (row FieldCoverage) matchesValue(value any) bool {
+	if slices.ContainsFunc(row.IgnoreValues, func(ignored any) bool { return reflect.DeepEqual(value, ignored) }) {
+		return false
+	}
+	if len(row.MatchValuePrefixes) == 0 && len(row.MatchValues) == 0 {
+		return true
+	}
+	text, isText := value.(string)
+	return slices.ContainsFunc(row.MatchValuePrefixes, func(prefix string) bool { return isText && strings.HasPrefix(text, prefix) }) ||
+		slices.ContainsFunc(row.MatchValues, func(match any) bool { return reflect.DeepEqual(value, match) })
+}
+
 // FieldCoverageProvider exposes the contract associated with a selected endpoint translator.
 type FieldCoverageProvider interface {
 	FieldCoverage(filterapi.VersionedAPISchema) (map[string]FieldCoverage, bool)
@@ -458,16 +485,9 @@ func messagesWithRoles(request any, roles []string) any {
 	return map[string]any{"messages": kept}
 }
 
-func pathMatches(value any, parts []string, matchPrefix string, matchValue any, matchUntyped bool) bool {
+func pathMatches(value any, parts []string, leaf func(any) bool, matchUntyped bool) bool {
 	if len(parts) == 0 {
-		if matchValue != nil {
-			return reflect.DeepEqual(value, matchValue)
-		}
-		if matchPrefix != "" {
-			text, ok := value.(string)
-			return ok && strings.HasPrefix(text, matchPrefix)
-		}
-		return value != nil
+		return value != nil && leaf(value)
 	}
 	part := parts[0]
 	array := strings.HasSuffix(part, "[]")
@@ -480,10 +500,10 @@ func pathMatches(value any, parts []string, matchPrefix string, matchValue any, 
 	child, hasChild := object[key]
 	if !hasChild {
 		if _, typed := object["type"]; !array && matchUntyped && !typed {
-			return pathMatches(object, parts[1:], matchPrefix, matchValue, false)
+			return pathMatches(object, parts[1:], leaf, false)
 		}
 		return !array && (object["type"] == key || object["role"] == key) &&
-			pathMatches(object, parts[1:], matchPrefix, matchValue, matchUntyped)
+			pathMatches(object, parts[1:], leaf, matchUntyped)
 	}
 	if array {
 		values, ok := child.([]any)
@@ -491,7 +511,7 @@ func pathMatches(value any, parts []string, matchPrefix string, matchValue any, 
 			return false
 		}
 		for _, item := range values {
-			if pathMatches(item, parts[1:], matchPrefix, matchValue, matchUntyped) {
+			if pathMatches(item, parts[1:], leaf, matchUntyped) {
 				return true
 			}
 		}
@@ -500,21 +520,12 @@ func pathMatches(value any, parts []string, matchPrefix string, matchValue any, 
 
 	matched := false
 	if len(parts) == 1 {
-		if child == nil {
-			return false
-		}
-		if matchValue != nil {
-			matched = reflect.DeepEqual(child, matchValue)
-		} else if matchPrefix == "" {
-			matched = true
-		} else if text, ok := child.(string); ok {
-			matched = strings.HasPrefix(text, matchPrefix)
-		}
+		matched = child != nil && leaf(child)
 	} else {
-		matched = pathMatches(child, parts[1:], matchPrefix, matchValue, matchUntyped)
+		matched = pathMatches(child, parts[1:], leaf, matchUntyped)
 	}
 	if object["type"] == key || object["role"] == key {
-		return pathMatches(object, parts[1:], matchPrefix, matchValue, matchUntyped) || matched
+		return pathMatches(object, parts[1:], leaf, matchUntyped) || matched
 	}
 	return matched
 }

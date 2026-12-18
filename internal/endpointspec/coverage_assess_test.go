@@ -302,6 +302,249 @@ func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
 	require.Equal(t, []string{"tool_choice.auto.disable_parallel_tool_use"}, result.Ignored)
 }
 
+func TestAssessFieldCoverageToolResultErrorFlagOnlyRejectsTrue(t *testing.T) {
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.True(t, found)
+	const path = "messages[].content[].tool_result.is_error"
+	for _, tc := range []struct {
+		name       string
+		body       string
+		wantStrict CoverageResult
+		wantReport CoverageResult
+	}{
+		{
+			name:       "error tool result",
+			body:       `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":"x","is_error":true}]}]}`,
+			wantStrict: CoverageResult{Rejected: []string{path}},
+			wantReport: CoverageResult{Ignored: []string{path}},
+		},
+		{
+			name:       "explicit successful tool result",
+			body:       `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":"x","is_error":false}]}]}`,
+			wantStrict: CoverageResult{Ignored: []string{path}},
+			wantReport: CoverageResult{Ignored: []string{path}},
+		},
+		{
+			name: "omitted error flag",
+			body: `{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"i","content":"x"}]}]}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			strict, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantStrict, strict)
+			report, err := AssessFieldCoverage([]byte(tc.body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, tc.wantReport, report)
+		})
+	}
+}
+
+func TestAssessFieldCoverageConverseDropsBuiltinSearchTools(t *testing.T) {
+	for _, tc := range []struct{ path, tool string }{
+		{"tools[].google_search", `{"type":"google_search"}`},
+		{"tools[].enterprise_search", `{"type":"enterprise_search"}`},
+		{"tools[].web_search_20260209", `{"type":"web_search_20260209","name":"web_search"}`},
+	} {
+		t.Run(tc.path, func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+			require.True(t, found)
+			body := `{"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}},` + tc.tool + `]}`
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.path}, strict.Rejected)
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, []string{tc.path}, report.Ignored)
+		})
+	}
+
+	// A function tool alone stays accepted, and google_search is mapped on Vertex and passed through on OpenAI.
+	functionOnly := `{"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}}]}`
+	googleSearch := `{"model":"m","messages":[{"role":"user","content":"hello"}],"tools":[{"type":"function","function":{"name":"f"}},{"type":"google_search"}]}`
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		body   string
+	}{
+		{filterapi.APISchemaAWSBedrock, functionOnly},
+		{filterapi.APISchemaGCPVertexAI, googleSearch},
+		{filterapi.APISchemaOpenAI, googleSearch},
+	} {
+		t.Run(string(tc.schema)+" accepts the tools", func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+			require.True(t, found)
+			result, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected)
+			require.Empty(t, result.Ignored)
+		})
+	}
+}
+
+func TestAssessFieldCoverageAssistantAudioReferencesAreContent(t *testing.T) {
+	const path = "messages[].assistant.audio"
+	const body = `{"model":"m","messages":[{"role":"assistant","audio":{"id":"audio-1"},"content":"previous answer"},{"role":"user","content":"transcribe it"}]}`
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSBedrock,
+		filterapi.APISchemaAWSAnthropic,
+		filterapi.APISchemaGCPAnthropic,
+		filterapi.APISchemaGCPVertexAI,
+	} {
+		t.Run(string(schema), func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+			require.True(t, found)
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{path}, strict.Rejected)
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, []string{path}, report.Ignored)
+		})
+	}
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.True(t, found)
+	result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Empty(t, result.Ignored)
+}
+
+func TestAssessFieldCoverageDroppedSafetySettings(t *testing.T) {
+	const body = `{"model":"m","messages":[{"role":"user","content":"hello"}],"safetySettings":[{"category":"HARM_CATEGORY_HARASSMENT","threshold":"BLOCK_ONLY_HIGH"}]}`
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSBedrock,
+		filterapi.APISchemaAWSAnthropic,
+		filterapi.APISchemaGCPAnthropic,
+	} {
+		t.Run(string(schema), func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+			require.True(t, found)
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"safetySettings"}, strict.Rejected)
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, []string{"safetySettings"}, report.Ignored)
+		})
+	}
+	// Vertex forwards the decoded vendor extension.
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Empty(t, result.Ignored)
+}
+
+func TestAssessFieldCoverageConverseDropsReplayedRedactedThinking(t *testing.T) {
+	const path = "messages[].assistant.thinking_blocks[].redacted_thinking.data"
+	const body = `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"redacted_thinking","data":"T1BQUEVFTkJMT0NL"}]},{"role":"user","content":"continue"}]}`
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{path}, strict.Rejected)
+	report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{path}, report.Ignored)
+
+	for _, tc := range []struct {
+		name   string
+		schema filterapi.APISchemaName
+		body   string
+	}{
+		{
+			name:   "signed thinking block is replayed",
+			schema: filterapi.APISchemaAWSBedrock,
+			body:   `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"thinking","thinking":"x","signature":"sig"}]},{"role":"user","content":"continue"}]}`,
+		},
+		{
+			name:   "anthropic translates redacted thinking",
+			schema: filterapi.APISchemaAWSAnthropic,
+			body:   body,
+		},
+		{
+			name:   "vertex anthropic translates redacted thinking",
+			schema: filterapi.APISchemaGCPAnthropic,
+			body:   body,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+			require.True(t, found)
+			result, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected)
+			require.Empty(t, result.Ignored)
+		})
+	}
+}
+
+func TestAssessFieldCoverageResultShapeOptionsAreOutputContracts(t *testing.T) {
+	const scaffold = `{"model":"m","messages":[{"role":"user","content":"hello"}],`
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSBedrock,
+		filterapi.APISchemaAWSAnthropic,
+		filterapi.APISchemaGCPAnthropic,
+	} {
+		for _, tc := range []struct {
+			name       string
+			body       string
+			wantStrict CoverageResult
+			wantReport CoverageResult
+		}{
+			{
+				name:       "logprobs requested",
+				body:       scaffold + `"logprobs":true}`,
+				wantStrict: CoverageResult{Rejected: []string{"logprobs"}},
+				wantReport: CoverageResult{Ignored: []string{"logprobs"}},
+			},
+			{
+				name:       "top_logprobs requested",
+				body:       scaffold + `"top_logprobs":5}`,
+				wantStrict: CoverageResult{Rejected: []string{"top_logprobs"}},
+				wantReport: CoverageResult{Ignored: []string{"top_logprobs"}},
+			},
+			{
+				name:       "multiple completions requested",
+				body:       scaffold + `"n":2}`,
+				wantStrict: CoverageResult{Rejected: []string{"n"}},
+				wantReport: CoverageResult{Ignored: []string{"n"}},
+			},
+			{
+				name:       "harmless defaults stay hints",
+				body:       scaffold + `"logprobs":false,"n":1}`,
+				wantStrict: CoverageResult{Ignored: []string{"logprobs", "n"}},
+				wantReport: CoverageResult{Ignored: []string{"logprobs", "n"}},
+			},
+			{
+				name:       "sampling hints stay hints",
+				body:       scaffold + `"frequency_penalty":0.5}`,
+				wantStrict: CoverageResult{Ignored: []string{"frequency_penalty"}},
+				wantReport: CoverageResult{Ignored: []string{"frequency_penalty"}},
+			},
+		} {
+			t.Run(string(schema)+"/"+tc.name, func(t *testing.T) {
+				rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+				require.True(t, found)
+				strict, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantStrict, strict)
+				report, err := AssessFieldCoverage([]byte(tc.body), rows, "", false)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantReport, report)
+			})
+		}
+	}
+
+	// Vertex maps all three options into its generation config.
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	result, err := AssessFieldCoverage([]byte(scaffold+`"logprobs":true,"top_logprobs":5,"n":2}`), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Empty(t, result.Ignored)
+}
 func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
 	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI} {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})

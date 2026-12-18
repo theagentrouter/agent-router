@@ -49,3 +49,51 @@ func TestUnsupportedOutputContractReturns400InStrictMode(t *testing.T) {
 	require.Contains(t, string(immediate.Body), "response_format")
 	require.Contains(t, string(immediate.Body), "AWSBedrock")
 }
+
+// A tuned-model endpoint resource hides the served model, but the translator still applies the
+// requested reasoning effort, so the coverage assessment must use the same feature model.
+func TestVertexEndpointModelEffortGateUsesFeatureModel(t *testing.T) {
+	body := []byte(`{"model":"endpoints/1234567890","messages":[{"role":"user","content":"hello"}],"reasoning_effort":"low"}`)
+
+	newUpstream := func(t *testing.T) *chatCompletionProcessorUpstreamFilter {
+		t.Helper()
+		router := &chatCompletionProcessorRouterFilter{
+			eh:             endpointspec.ChatCompletionsEndpointSpec{},
+			config:         &filterapi.RuntimeConfig{},
+			requestHeaders: map[string]string{":path": "/v1/chat/completions"},
+			logger:         slog.Default(),
+			tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+		}
+		parsed, err := router.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: body})
+		require.NoError(t, err)
+		require.IsType(t, &extprocv3.ProcessingResponse_RequestBody{}, parsed.Response)
+
+		upstream := &chatCompletionProcessorUpstreamFilter{requestHeaders: router.requestHeaders, metrics: &mockMetrics{}, logger: slog.Default()}
+		err = upstream.SetBackend(t.Context(), &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
+			Name: "test-backend", Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI},
+		}}, "test-route", router)
+		require.NoError(t, err)
+		return upstream
+	}
+
+	t.Run("report mode does not warn about the applied effort", func(t *testing.T) {
+		setFieldCoverage(t, internalapi.FieldCoverageReport)
+		response, err := newUpstream(t).ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		require.Nil(t, response.GetImmediateResponse())
+		require.NotNil(t, response.GetRequestHeaders())
+		recorded := response.GetDynamicMetadata().Fields[internalapi.AIGatewayFilterMetadataNamespace].
+			GetStructValue().GetFields()[IgnoredFieldsMetadataKey].GetStringValue()
+		require.Empty(t, recorded, "reasoning_effort is applied for an endpoint resource, not dropped")
+		translated := string(response.GetRequestHeaders().GetResponse().GetBodyMutation().GetBody())
+		require.Contains(t, translated, "thinkingConfig")
+	})
+
+	t.Run("strict mode does not reject the applied effort", func(t *testing.T) {
+		setFieldCoverage(t, internalapi.FieldCoverageStrict)
+		response, err := newUpstream(t).ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		require.Nil(t, response.GetImmediateResponse())
+		require.NotNil(t, response.GetRequestHeaders())
+	})
+}

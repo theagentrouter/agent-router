@@ -3640,9 +3640,9 @@ func TestBuildGCPGeminiPathSuffix(t *testing.T) {
 // TestGCPEndpointFeatureModel pins the request features enabled for an endpoint resource, so that tightening a
 // model-name check does not silently drop them again.
 func TestGCPEndpointFeatureModel(t *testing.T) {
-	require.Equal(t, "gemini-3.5-flash", gcpFeatureModel("gemini-3.5-flash"))
-	model := gcpFeatureModel("endpoints/1234567890")
-	require.Equal(t, gcpEndpointFeatureModel, model)
+	require.Equal(t, "gemini-3.5-flash", internalapi.GCPFeatureModel("gemini-3.5-flash"))
+	model := internalapi.GCPFeatureModel("endpoints/1234567890")
+	require.Equal(t, internalapi.GCPEndpointFeatureModel, model)
 	require.True(t, reasoningEffortAvailable(model))
 	require.True(t, mediaResolutionAvailable(model))
 	require.True(t, isGeminiFlashModel(model))

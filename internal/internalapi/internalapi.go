@@ -616,3 +616,18 @@ type ResponseModel = string
 // Aliased from aigv1b1.AIGatewayFilterMetadataNamespace to avoid making ExtProc directly depend
 // on the control plane API which is not a concern of ExtProc.
 const AIGatewayFilterMetadataNamespace = aigv1b1.AIGatewayFilterMetadataNamespace
+
+// GCPEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+const GCPEndpointResourcePrefix = "endpoints/"
+
+// GCPEndpointFeatureModel decides which request features to enable for an endpoint resource,
+// since an endpoint ID does not say which model it serves.
+const GCPEndpointFeatureModel = "gemini-3-flash"
+
+// GCPFeatureModel returns the model name that decides which Vertex AI request features are enabled.
+func GCPFeatureModel(model RequestModel) RequestModel {
+	if strings.HasPrefix(model, GCPEndpointResourcePrefix) {
+		return GCPEndpointFeatureModel
+	}
+	return model
+}

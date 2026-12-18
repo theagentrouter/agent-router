@@ -34,7 +34,7 @@ func TestPathMatchesTypedNestedFields(t *testing.T) {
 				body = []byte(`{"messages":[{"role":"user","content":[{"type":"tool_result","content":[{"type":"text","text":"x","cache_control":{"type":"ephemeral"}}]}]}]}`)
 				require.NoError(t, json.Unmarshal(body, &request))
 			}
-			require.Equal(t, test.want, pathMatches(request, strings.Split(test.path, "."), "", nil, false))
+			require.Equal(t, test.want, pathMatches(request, strings.Split(test.path, "."), func(any) bool { return true }, false))
 		})
 	}
 }
