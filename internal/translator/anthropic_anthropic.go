@@ -58,9 +58,22 @@ func (a *anthropicToAnthropicTranslator) RequestBody(original []byte, body *anth
 	a.stream = body.Stream
 	// Store the request model to use as fallback for response model
 	a.requestModel = body.Model
+
+	// On the API's default path the body goes upstream as the client sent it: the API compares a thread's
+	// system field on every continue request, so a rewritten one breaks the thread and its prompt cache
+	// (fraser#13585). Other providers serving the Messages API under another prefix get the hoist.
+	source := original
+	if a.path != "/v1/messages" {
+		if source, err = hoistSystemRoleMessages(original); err != nil {
+			return nil, nil, fmt.Errorf("failed to move system-role messages: %w", err)
+		}
+		if !bytes.Equal(source, original) {
+			newBody = source
+		}
+	}
 	if a.modelNameOverride != "" {
 		// If modelName is set we override the model to be used for the request.
-		newBody, err = sjson.SetBytesOptions(original, "model", a.modelNameOverride, sjsonOptions)
+		newBody, err = sjson.SetBytesOptions(source, "model", a.modelNameOverride, sjsonOptions)
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to set model name: %w", err)
 		}

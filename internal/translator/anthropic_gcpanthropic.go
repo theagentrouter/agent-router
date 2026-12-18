@@ -68,6 +68,11 @@ func (a *anthropicToGCPAnthropicTranslator) RequestBody(raw []byte, req *anthrop
 		return nil, nil, fmt.Errorf("anthropic_version is required for GCP Vertex AI but not provided in backend configuration")
 	}
 
+	raw, err = hoistSystemRoleMessages(raw)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to move system-role messages: %w", err)
+	}
+
 	mutatedBody, _ := sjson.SetBytesOptions(raw, anthropicVersionKey, a.apiVersion, sjsonOptions)
 
 	// Remove the model field since GCP doesn't want it in the body.
