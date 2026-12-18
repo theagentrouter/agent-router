@@ -94,7 +94,21 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 		return nil, fmt.Errorf("invalid tools: %w", err)
 	}
 
-	generationConfig := anthropicReqToGeminiGenerationConfig(body, gcpFeatureModel(a.requestModel))
+	model := gcpFeatureModel(a.requestModel)
+	generationConfig := anthropicReqToGeminiGenerationConfig(body, model)
+	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Effort != "" {
+		effort, err := anthropicEffortToOpenAI(outputConfig.Effort)
+		if err != nil {
+			return nil, err
+		}
+		if reasoningEffortAvailable(model) {
+			thinkingLevel, err := mapReasoningEffortToThinkingLevel(effort, model)
+			if err != nil {
+				return nil, fmt.Errorf("invalid output_config.effort: %w", err)
+			}
+			generationConfig.ThinkingConfig = &genai.ThinkingConfig{ThinkingLevel: thinkingLevel}
+		}
+	}
 	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Format != nil && outputConfig.Format.Type == "json_schema" {
 		var schema map[string]any
 		if err := json.Unmarshal(outputConfig.Format.Schema, &schema); err != nil || schema == nil {

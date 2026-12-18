@@ -57,6 +57,49 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody(t *testing.T) {
 	assert.Equal(t, int32(64), gcpReq.GenerationConfig.MaxOutputTokens)
 }
 
+func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
+	tests := []struct {
+		name      string
+		model     string
+		effort    anthropicschema.OutputConfigEffort
+		wantLevel genai.ThinkingLevel
+	}{
+		{name: "low effort maps to low thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortLow, wantLevel: genai.ThinkingLevelLow},
+		{name: "high effort maps to high thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortHigh, wantLevel: genai.ThinkingLevelHigh},
+		{name: "effort is omitted for unsupported model", model: "gemini-2.5-flash", effort: anthropicschema.OutputConfigEffortHigh},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			translator := NewAnthropicToGCPVertexAITranslator("")
+			req := &anthropicschema.MessagesRequest{
+				Model:     tt.model,
+				MaxTokens: 64,
+				OutputConfig: &anthropicschema.OutputConfig{
+					Effort: tt.effort,
+				},
+				Messages: []anthropicschema.MessageParam{
+					{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "think"}},
+				},
+			}
+			rawBody, err := json.Marshal(req)
+			require.NoError(t, err)
+			_, body, err := translator.RequestBody(rawBody, req, false)
+			require.NoError(t, err)
+
+			var gcpReq gcp.GenerateContentRequest
+			require.NoError(t, json.Unmarshal(body, &gcpReq))
+			require.NotNil(t, gcpReq.GenerationConfig)
+			if tt.wantLevel == "" {
+				assert.Nil(t, gcpReq.GenerationConfig.ThinkingConfig)
+				return
+			}
+			require.NotNil(t, gcpReq.GenerationConfig.ThinkingConfig)
+			assert.Equal(t, tt.wantLevel, gcpReq.GenerationConfig.ThinkingConfig.ThinkingLevel)
+		})
+	}
+}
+
 func TestAnthropicToGCPVertexAITranslator_RequestBody_StreamingPaths(t *testing.T) {
 	tests := []struct {
 		name         string
