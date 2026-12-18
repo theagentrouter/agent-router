@@ -15,6 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	openaischema "github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
@@ -37,6 +38,31 @@ func newMessagesCoverageProcessor(t *testing.T, schema filterapi.APISchemaName, 
 	upstream := &messagesProcessorUpstreamFilter{requestHeaders: router.requestHeaders, metrics: &mockMetrics{}, logger: slog.Default()}
 	err = upstream.SetBackend(t.Context(), &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
 		Name: "test-backend", Schema: filterapi.VersionedAPISchema{Name: schema, Version: "2023-06-01"},
+	}}, "test-route", router)
+	require.NoError(t, err)
+	return upstream
+}
+
+func newEmbeddingsCoverageProcessor(t *testing.T, schema filterapi.APISchemaName, body []byte) *upstreamProcessor[openaischema.EmbeddingRequest, openaischema.EmbeddingResponse, struct{}, endpointspec.EmbeddingsEndpointSpec] {
+	t.Helper()
+	router := &routerProcessor[openaischema.EmbeddingRequest, openaischema.EmbeddingResponse, struct{}, endpointspec.EmbeddingsEndpointSpec]{
+		eh:             endpointspec.EmbeddingsEndpointSpec{},
+		config:         &filterapi.RuntimeConfig{},
+		requestHeaders: map[string]string{":path": "/v1/embeddings"},
+		logger:         slog.Default(),
+		tracer:         tracingapi.NoopTracer[openaischema.EmbeddingRequest, openaischema.EmbeddingResponse, struct{}]{},
+	}
+	parsed, err := router.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: body})
+	require.NoError(t, err)
+	require.IsType(t, &extprocv3.ProcessingResponse_RequestBody{}, parsed.Response)
+
+	upstream := &upstreamProcessor[openaischema.EmbeddingRequest, openaischema.EmbeddingResponse, struct{}, endpointspec.EmbeddingsEndpointSpec]{
+		requestHeaders: router.requestHeaders,
+		metrics:        &mockMetrics{},
+		logger:         slog.Default(),
+	}
+	err = upstream.SetBackend(t.Context(), &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
+		Name: "test-backend", Schema: filterapi.VersionedAPISchema{Name: schema},
 	}}, "test-route", router)
 	require.NoError(t, err)
 	return upstream
@@ -149,6 +175,41 @@ func TestIgnoredFieldsAreAddedToResponseHeaders(t *testing.T) {
 	recorded := resp.GetDynamicMetadata().Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields[IgnoredFieldsMetadataKey].GetStringValue()
 	require.Equal(t, "context_management.edits[], metadata.user_id, thinking.adaptive.display", recorded)
 	require.Equal(t, "context_management.edits[], metadata.user_id, thinking.adaptive.display", ignoredFieldsHeaderValue(t, upstream))
+}
+
+func TestEmbeddingsFieldCoverageIsReportedAndEnforced(t *testing.T) {
+	body := []byte(`{"model":"text-embedding-3-small","input":"hello","encoding_format":"base64"}`)
+	setFieldCoverage(t, internalapi.FieldCoverageReport)
+	report := newEmbeddingsCoverageProcessor(t, filterapi.APISchemaAWSBedrock, body)
+	coverage, found := (endpointspec.EmbeddingsEndpointSpec{}).FieldCoverage(report.coverageSchema)
+	require.True(t, found)
+	assessment, err := endpointspec.AssessFieldCoverage(body, coverage, "", false)
+	require.NoError(t, err)
+	require.Equal(t, []string{"encoding_format"}, assessment.Ignored)
+
+	response, err := report.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	require.NotNil(t, response.GetRequestHeaders())
+	require.NotNil(t, response.GetDynamicMetadata())
+	require.Equal(t, "encoding_format", response.GetDynamicMetadata().Fields[internalapi.AIGatewayFilterMetadataNamespace].
+		GetStructValue().Fields[IgnoredFieldsMetadataKey].GetStringValue())
+
+	headerResponse, err := report.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", RawValue: []byte("200")}}})
+	require.NoError(t, err)
+	var ignored string
+	for _, header := range headerResponse.GetResponseHeaders().GetResponse().GetHeaderMutation().GetSetHeaders() {
+		if header.Header.Key == IgnoredFieldsHeader {
+			ignored = string(header.Header.RawValue)
+		}
+	}
+	require.Equal(t, "encoding_format", ignored)
+
+	setFieldCoverage(t, internalapi.FieldCoverageStrict)
+	strict := newEmbeddingsCoverageProcessor(t, filterapi.APISchemaAWSBedrock, body)
+	strictResponse, err := strict.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	require.Equal(t, typev3.StatusCode(400), strictResponse.GetImmediateResponse().Status.Code)
+	require.Contains(t, string(strictResponse.GetImmediateResponse().Body), "encoding_format")
 }
 
 func TestMappedCacheControlReachesBedrockWithoutIgnoredHeader(t *testing.T) {

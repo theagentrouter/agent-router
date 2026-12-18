@@ -6,6 +6,7 @@
 package endpointspec
 
 import (
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -44,6 +45,8 @@ type FieldCoverage struct {
 	Class              UnsupportedClass
 	Reason             string
 	MatchValuePrefixes []string
+	MatchValues        []any
+	FallbackClass      UnsupportedClass
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
@@ -77,9 +80,9 @@ func init() {
 		{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}:  droppedChatFieldCoverage("Vertex AI"),
 	} {
 		coverage := translatorFieldCoverage[key]
-		for path, row := range rows {
+		for path := range rows {
 			if _, exists := coverage[path]; !exists {
-				coverage[path] = row
+				coverage[path] = rows[path]
 			}
 		}
 	}
@@ -94,7 +97,7 @@ func droppedChatFieldCoverage(backend string, droppedHints ...string) map[string
 		}
 	}
 	add(Hint, "has no equivalent field", droppedHints...)
-	add(Hint, "has no equivalent field", "audio", "modalities", "modalities[]", "prediction", "prompt_cache_key", "prompt_cache_retention",
+	add(Hint, "has no equivalent field", "audio", "modalities", "prediction", "prompt_cache_key", "prompt_cache_retention",
 		"moderation", "safety_identifier", "store", "stream_options", "verbosity", "metadata", "logit_bias", "parallel_tool_calls", "user")
 	add(Hint, "does not carry message names", "messages[].assistant.name", "messages[].developer.name", "messages[].system.name", "messages[].user.name")
 	add(Hint, "does not carry assistant audio references", "messages[].assistant.audio")
@@ -130,13 +133,16 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(Hint, "does not apply image transformations", "messages[].content[].image.transformations", "messages[].content[].tool_result.content[].image.transformations")
 	add(Content, "does not carry tool-set results", "messages[].content[].tool_result.toolset_name")
 	add(OutputContract, "does not preserve strict tool contracts", "tools[].strict", "tools[].custom.strict")
+	rows["tools[].strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint}
+	rows["tools[].custom.strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint, MatchUntyped: true}
 	add(Content, "does not carry tool caller restrictions", "tools[].custom.allowed_callers[]")
 	add(Content, "does not carry tool input examples", "tools[].custom.input_examples[]")
 	add(Hint, "has no deferred tool loading", "tools[].custom.defer_loading")
 	add(Hint, "has no eager tool input streaming", "tools[].custom.eager_input_streaming")
 	// A Messages tool without type decodes as a custom tool.
-	for path, row := range rows {
+	for path := range rows {
 		if strings.HasPrefix(path, "tools[].custom.") {
+			row := rows[path]
 			row.MatchUntyped = true
 			rows[path] = row
 		}
@@ -254,6 +260,11 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			FallbackClass:   OutputContract,
 			FallbackReason:  "Anthropic structured output is unavailable for this model on Bedrock",
 		}, TranslatorRefuses: true},
+		"structured_outputs.json": {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply structured output"},
+		"guided_json":             {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided JSON output"},
+		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output"},
+		"guided_choice":           {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided choice output"},
+		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: {
 		"stop":                             {Decision: Mapped},
@@ -275,6 +286,11 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			FallbackClass:   OutputContract,
 			FallbackReason:  "Anthropic structured output is unavailable for this model on Vertex AI",
 		}, TranslatorRefuses: true},
+		"structured_outputs.json": {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply structured output"},
+		"guided_json":             {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided JSON output"},
+		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output"},
+		"guided_choice":           {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided choice output"},
+		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}: {
 		"service_tier":                     {Decision: Mapped},
@@ -286,8 +302,13 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"response_format.json_schema":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply structured output"},
 		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply JSON output"},
 		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Converse ignores unconstrained text format"},
-		"tools[].function.strict":          {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve strict function contracts"},
-		"tools[].function.function.strict": {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve strict function contracts"},
+		"tools[].function.strict":          {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"tools[].function.function.strict": {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"structured_outputs.json":          {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply structured output"},
+		"guided_json":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided JSON output"},
+		"guided_regex":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided regex output"},
+		"guided_choice":                    {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided choice output"},
+		"modalities[]":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                  {Decision: Mapped},
@@ -297,8 +318,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"service_tier":                     {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no service tier field"},
 		"tools[].custom":                   {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
-		"tools[].function.strict":                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts"},
-		"tools[].function.function.strict":         {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts"},
+		"tools[].function.strict":                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"modalities[]":                             {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
+		"tools[].function.function.strict":         {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"gemini-3", "gemini-4"},
 			FallbackClass:   Hint,
@@ -306,10 +328,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		}},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
-		"encoding_format": {Decision: Unsupported, Class: Hint, Reason: "Bedrock embedding responses use float vectors"},
+		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
-		"encoding_format": {Decision: Unsupported, Class: Hint, Reason: "Vertex AI embedding responses use float vectors"},
+		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 	},
 }
 
@@ -329,6 +351,11 @@ func (ChatCompletionsEndpointSpec) FieldCoverage(schema filterapi.VersionedAPISc
 	return FieldCoverageFor("chat.completions", schema)
 }
 
+// FieldCoverage returns the field contract for the Embeddings endpoint.
+func (EmbeddingsEndpointSpec) FieldCoverage(schema filterapi.VersionedAPISchema) (map[string]FieldCoverage, bool) {
+	return FieldCoverageFor("embeddings", schema)
+}
+
 // CoverageResult contains unsupported paths found in one request.
 type CoverageResult struct {
 	Rejected []string
@@ -342,16 +369,24 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		return CoverageResult{}, err
 	}
 	var result CoverageResult
-	for path, row := range coverage {
+	for path := range coverage {
+		row := coverage[path]
 		scope := request
 		if len(row.MatchRoles) > 0 {
 			scope = messagesWithRoles(request, row.MatchRoles)
 		}
-		matched := len(row.MatchValuePrefixes) == 0 && pathMatches(scope, strings.Split(path, "."), "", row.MatchUntyped)
+		matched := len(row.MatchValuePrefixes) == 0 && len(row.MatchValues) == 0 &&
+			pathMatches(scope, strings.Split(path, "."), "", nil, row.MatchUntyped)
 		for _, prefix := range row.MatchValuePrefixes {
-			matched = matched || pathMatches(scope, strings.Split(path, "."), prefix, row.MatchUntyped)
+			matched = matched || pathMatches(scope, strings.Split(path, "."), prefix, nil, row.MatchUntyped)
+		}
+		for _, value := range row.MatchValues {
+			matched = matched || pathMatches(scope, strings.Split(path, "."), "", value, row.MatchUntyped)
 		}
 		if !matched {
+			if row.FallbackClass == Hint && pathMatches(scope, strings.Split(path, "."), "", nil, row.MatchUntyped) {
+				result.Ignored = append(result.Ignored, path)
+			}
 			continue
 		}
 		class := row.Class
@@ -400,8 +435,15 @@ func messagesWithRoles(request any, roles []string) any {
 	return map[string]any{"messages": kept}
 }
 
-func pathMatches(value any, parts []string, matchPrefix string, matchUntyped bool) bool {
+func pathMatches(value any, parts []string, matchPrefix string, matchValue any, matchUntyped bool) bool {
 	if len(parts) == 0 {
+		if matchValue != nil {
+			return reflect.DeepEqual(value, matchValue)
+		}
+		if matchPrefix != "" {
+			text, ok := value.(string)
+			return ok && strings.HasPrefix(text, matchPrefix)
+		}
 		return value != nil
 	}
 	part := parts[0]
@@ -415,10 +457,10 @@ func pathMatches(value any, parts []string, matchPrefix string, matchUntyped boo
 	child, hasChild := object[key]
 	if !hasChild {
 		if _, typed := object["type"]; !array && matchUntyped && !typed {
-			return pathMatches(object, parts[1:], matchPrefix, false)
+			return pathMatches(object, parts[1:], matchPrefix, matchValue, false)
 		}
 		return !array && (object["type"] == key || object["role"] == key) &&
-			pathMatches(object, parts[1:], matchPrefix, matchUntyped)
+			pathMatches(object, parts[1:], matchPrefix, matchValue, matchUntyped)
 	}
 	if array {
 		values, ok := child.([]any)
@@ -426,7 +468,7 @@ func pathMatches(value any, parts []string, matchPrefix string, matchUntyped boo
 			return false
 		}
 		for _, item := range values {
-			if pathMatches(item, parts[1:], matchPrefix, matchUntyped) {
+			if pathMatches(item, parts[1:], matchPrefix, matchValue, matchUntyped) {
 				return true
 			}
 		}
@@ -438,16 +480,18 @@ func pathMatches(value any, parts []string, matchPrefix string, matchUntyped boo
 		if child == nil {
 			return false
 		}
-		if matchPrefix == "" {
+		if matchValue != nil {
+			matched = reflect.DeepEqual(child, matchValue)
+		} else if matchPrefix == "" {
 			matched = true
 		} else if text, ok := child.(string); ok {
 			matched = strings.HasPrefix(text, matchPrefix)
 		}
 	} else {
-		matched = pathMatches(child, parts[1:], matchPrefix, matchUntyped)
+		matched = pathMatches(child, parts[1:], matchPrefix, matchValue, matchUntyped)
 	}
 	if object["type"] == key || object["role"] == key {
-		return pathMatches(object, parts[1:], matchPrefix, matchUntyped) || matched
+		return pathMatches(object, parts[1:], matchPrefix, matchValue, matchUntyped) || matched
 	}
 	return matched
 }
