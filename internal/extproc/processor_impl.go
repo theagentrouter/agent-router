@@ -488,7 +488,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 					buildBackendDynamicMetadata(u.backendName),
 					buildRequestHeaderDynamicMetadata(u.requestHeaders),
 				),
-				buildUpstreamRequestSummaryDynamicMetadata(u.parent.originalRequestBodyRaw, u.requestHeaders[":path"]),
+				buildUpstreamRequestSummaryDynamicMetadata(nil, u.requestHeaders[":path"]),
 			),
 		}, nil
 	}
