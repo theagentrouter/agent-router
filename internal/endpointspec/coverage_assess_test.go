@@ -276,3 +276,40 @@ func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
 	require.Empty(t, result.Rejected)
 	require.Equal(t, []string{"tool_choice.auto.disable_parallel_tool_use"}, result.Ignored)
 }
+
+func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+
+		for _, tc := range []struct {
+			name         string
+			body         string
+			wantRejected []string
+			wantIgnored  []string
+		}{
+			{
+				name:         "false rejects dropped serial tool use",
+				body:         `{"parallel_tool_calls":false}`,
+				wantRejected: []string{"parallel_tool_calls"},
+			},
+			{
+				name:        "true remains a hint",
+				body:        `{"parallel_tool_calls":true}`,
+				wantIgnored: []string{"parallel_tool_calls"},
+			},
+			{
+				name:        "other values remain a hint",
+				body:        `{"parallel_tool_calls":"other"}`,
+				wantIgnored: []string{"parallel_tool_calls"},
+			},
+		} {
+			t.Run(string(schema)+"/"+tc.name, func(t *testing.T) {
+				result, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, tc.wantRejected, result.Rejected)
+				require.Equal(t, tc.wantIgnored, result.Ignored)
+			})
+		}
+	}
+}
