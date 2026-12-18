@@ -2099,6 +2099,15 @@ func Test_buildDynamicMetadata(t *testing.T) {
 		require.Equal(t, "gpt-4", inner.Fields["model_name_override"].GetStringValue())
 	})
 
+	t.Run("sets a per-model marker for the actual model", func(t *testing.T) {
+		headers := map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-4"}
+		md, err := buildDynamicMetadata(nil, []filterapi.RuntimeRequestCost{}, &metrics.TokenUsage{}, headers, "", "", "")
+		require.NoError(t, err)
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Equal(t, "gpt-4", inner.Fields[internalapi.QuotaModelMarkerKey("gpt-4")].GetStringValue())
+		require.NotContains(t, inner.Fields, internalapi.QuotaModelMarkerKey("other"))
+	})
+
 	t.Run("model_name_override reflects actual model after backend override", func(t *testing.T) {
 		costs := &metrics.TokenUsage{}
 		// After backend override, the header contains the backend-specific model name.
