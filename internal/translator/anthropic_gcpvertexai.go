@@ -48,6 +48,7 @@ type anthropicToGCPVertexAITranslator struct {
 	sawToolUse       bool
 	finishReason     genai.FinishReason
 	streamUsage      *genai.GenerateContentResponseUsageMetadata
+	omitThoughts     bool
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -56,6 +57,7 @@ func (a *anthropicToGCPVertexAITranslator) RequestBody(_ []byte, body *anthropic
 ) {
 	a.stream = body.Stream
 	a.requestModel = cmp.Or(a.modelNameOverride, body.Model)
+	a.omitThoughts = anthropicThinkingDisplayOmitted(body.Thinking)
 
 	gcpReq, err := a.anthropicMessagesToGeminiRequest(body)
 	if err != nil {
@@ -342,8 +344,7 @@ func anthropicReqToGeminiGenerationConfig(body *anthropicschema.MessagesRequest,
 				IncludeThoughts: true,
 				ThinkingBudget:  ptr.To(int32(body.Thinking.Enabled.BudgetTokens)),
 			}
-		case body.Thinking.Disabled != nil:
-			// Budget 0 turns Gemini thinking off so it is not billed.
+		case body.Thinking.Disabled != nil && geminiModelSupportsDisablingThinking(model):
 			gc.ThinkingConfig = &genai.ThinkingConfig{
 				IncludeThoughts: false,
 				ThinkingBudget:  ptr.To(int32(0)),
@@ -383,6 +384,16 @@ func geminiModelSupportsThinking(model internalapi.RequestModel) bool {
 	return major > 2 || (major == 2 && minor >= 5)
 }
 
+func geminiModelSupportsDisablingThinking(model internalapi.RequestModel) bool {
+	return strings.Contains(strings.ToLower(model), "gemini-2.5-flash")
+}
+
+func anthropicThinkingDisplayOmitted(thinking *anthropicschema.Thinking) bool {
+	return thinking != nil &&
+		((thinking.Enabled != nil && thinking.Enabled.Display == "omitted") ||
+			(thinking.Adaptive != nil && thinking.Adaptive.Display == "omitted"))
+}
+
 // ResponseHeaders implements [AnthropicMessagesTranslator.ResponseHeaders].
 func (a *anthropicToGCPVertexAITranslator) ResponseHeaders(_ map[string]string) (
 	newHeaders []internalapi.Header, err error,
@@ -398,7 +409,7 @@ func (a *anthropicToGCPVertexAITranslator) ResponseBody(_ map[string]string, bod
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	if a.stream {
-		return a.handleStreamingResponse(body, endOfStream)
+		return a.handleStreamingResponse(body, endOfStream, span)
 	}
 
 	var gcpResp *genai.GenerateContentResponse
@@ -460,12 +471,12 @@ func (a *anthropicToGCPVertexAITranslator) geminiResponseToAnthropicMessage(gcpR
 							Input: args,
 						},
 					})
-				case part.Thought && part.Text != "":
-					// Gemini thoughts have no Anthropic signature, so this block cannot be
-					// replayed on a later tool-use turn.
-					anthropicResp.Content = append(anthropicResp.Content, anthropicschema.MessagesContentBlock{
-						Thinking: &anthropicschema.ThinkingBlock{Type: "thinking", Thinking: part.Text},
-					})
+				case part.Thought:
+					if !a.omitThoughts && part.Text != "" {
+						anthropicResp.Content = append(anthropicResp.Content, anthropicschema.MessagesContentBlock{
+							Thinking: &anthropicschema.ThinkingBlock{Type: "thinking", Thinking: part.Text},
+						})
+					}
 				case part.Text != "":
 					anthropicResp.Content = append(anthropicResp.Content, anthropicschema.MessagesContentBlock{
 						Text: &anthropicschema.TextBlock{Type: "text", Text: part.Text},
@@ -526,7 +537,7 @@ func geminiUsageToAnthropicTokenUsage(usage *genai.GenerateContentResponseUsageM
 	return
 }
 
-func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reader, endOfStream bool) (
+func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reader, endOfStream bool, span tracingapi.MessageSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	responseModel = a.requestModel
@@ -552,6 +563,7 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 		// Gemini streams have no terminal event; clients wait for message_stop.
 		a.finalizeAnthropicSSE(&newBody)
 	}
+	recordAnthropicStreamChunks(span, newBody)
 	return
 }
 
@@ -655,7 +667,7 @@ func (a *anthropicToGCPVertexAITranslator) convertGeminiChunkToAnthropicSSE(chun
 			}, out)
 			a.blockIndex++
 		case part.Thought:
-			if part.Text == "" {
+			if part.Text == "" || a.omitThoughts {
 				continue
 			}
 			a.ensureBlock("thinking", out)
@@ -772,6 +784,24 @@ func (a *anthropicToGCPVertexAITranslator) writeSSEEvent(eventType string, data 
 	*out = append(*out, sseDataPrefixSpace...)
 	*out = append(*out, jsonData...)
 	*out = append(*out, '\n', '\n')
+}
+
+func recordAnthropicStreamChunks(span tracingapi.MessageSpan, body []byte) {
+	if span == nil {
+		return
+	}
+	for len(body) > 0 {
+		event, rest, _ := bytes.Cut(body, []byte("\n\n"))
+		body = rest
+		_, data, ok := bytes.Cut(event, sseDataPrefixSpace)
+		if !ok {
+			continue
+		}
+		var chunk anthropicschema.MessagesStreamChunk
+		if err := json.Unmarshal(data, &chunk); err == nil {
+			span.RecordResponseChunk(&chunk)
+		}
+	}
 }
 
 // ResponseError implements [AnthropicMessagesTranslator.ResponseError].

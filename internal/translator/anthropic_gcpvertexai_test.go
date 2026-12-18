@@ -512,6 +512,69 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_Thinking(t *testing.T) {
 	assert.Equal(t, "answer", anthropicResp.Content[1].Text.Text)
 }
 
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_ThinkingDisplayOmitted(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		thinking *anthropicschema.Thinking
+	}{
+		{"enabled", &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}}},
+		{"adaptive", &anthropicschema.Thinking{Adaptive: &anthropicschema.ThinkingAdaptive{Type: "adaptive", Display: "omitted"}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			translator := NewAnthropicToGCPVertexAITranslator("")
+			req := &anthropicschema.MessagesRequest{
+				Model: "gemini-2.5-flash", MaxTokens: 100, Thinking: tc.thinking,
+				Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "think"}}},
+			}
+			rawBody, err := json.Marshal(req)
+			require.NoError(t, err)
+			_, _, err = translator.RequestBody(rawBody, req, false)
+			require.NoError(t, err)
+
+			gcpResp := genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "private thought", Thought: true},
+					{Text: "answer"},
+				}},
+				FinishReason: genai.FinishReasonStop,
+			}}}
+			respBody, err := json.Marshal(gcpResp)
+			require.NoError(t, err)
+			_, body, _, _, err := translator.ResponseBody(nil, bytes.NewReader(respBody), false, nil)
+			require.NoError(t, err)
+
+			var anthropicResp anthropicschema.MessagesResponse
+			require.NoError(t, json.Unmarshal(body, &anthropicResp))
+			require.Len(t, anthropicResp.Content, 1)
+			require.NotNil(t, anthropicResp.Content[0].Text)
+			assert.Equal(t, "answer", anthropicResp.Content[0].Text.Text)
+			assert.NotContains(t, string(body), "private thought")
+		})
+	}
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingThinkingDisplayOmitted(t *testing.T) {
+	translator := NewAnthropicToGCPVertexAITranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model: "gemini-2.5-flash", MaxTokens: 100, Stream: true,
+		Thinking: &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}},
+		Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "think"}}},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, _, err = translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	sseBody := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"private thought","thought":true},{"text":"answer"}]},"finishReason":"STOP"}]}
+
+`
+	_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(sseBody), true, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, string(body), "private thought")
+	assert.NotContains(t, string(body), "thinking_delta")
+	assert.Equal(t, "answer", anthropicSSETextDeltas(t, body))
+}
+
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_Streaming(t *testing.T) {
 	translator := NewAnthropicToGCPVertexAITranslator("")
 	req := &anthropicschema.MessagesRequest{
@@ -530,7 +593,8 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_Streaming(t *testing.T) {
 data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":5,"candidatesTokenCount":2,"totalTokenCount":7}}
 
 `
-	_, body, tokenUsage, responseModel, err := translator.ResponseBody(nil, strings.NewReader(sseBody), true, nil)
+	span := &mockMessageSpan{}
+	_, body, tokenUsage, responseModel, err := translator.ResponseBody(nil, strings.NewReader(sseBody), true, span)
 	require.NoError(t, err)
 	assert.Equal(t, "gemini-2.5-flash", responseModel)
 
@@ -551,6 +615,12 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 		"message_delta",
 		"message_stop",
 	}, names)
+	require.Len(t, span.recordedChunks, len(names))
+	var tracedEventNames []string
+	for _, chunk := range span.recordedChunks {
+		tracedEventNames = append(tracedEventNames, string(chunk.Type))
+	}
+	assert.Equal(t, names, tracedEventNames)
 
 	assert.Equal(t, "message_stop", names[len(names)-1])
 
@@ -894,6 +964,24 @@ func TestAnthropicReqToGeminiGenerationConfig_ThinkingModes(t *testing.T) {
 		assert.False(t, gc.ThinkingConfig.IncludeThoughts)
 		require.NotNil(t, gc.ThinkingConfig.ThinkingBudget)
 		assert.Equal(t, int32(0), *gc.ThinkingConfig.ThinkingBudget)
+	})
+	t.Run("disabled on Flash-Lite -> budget 0", func(t *testing.T) {
+		gc := anthropicReqToGeminiGenerationConfig(&anthropicschema.MessagesRequest{
+			MaxTokens: 100,
+			Thinking:  &anthropicschema.Thinking{Disabled: &anthropicschema.ThinkingDisabled{Type: "disabled"}},
+		}, "gemini-2.5-flash-lite")
+		require.NotNil(t, gc.ThinkingConfig)
+		require.NotNil(t, gc.ThinkingConfig.ThinkingBudget)
+		assert.Equal(t, int32(0), *gc.ThinkingConfig.ThinkingBudget)
+	})
+	t.Run("disabled stays unset when model requires thinking", func(t *testing.T) {
+		req := &anthropicschema.MessagesRequest{
+			MaxTokens: 100,
+			Thinking:  &anthropicschema.Thinking{Disabled: &anthropicschema.ThinkingDisabled{Type: "disabled"}},
+		}
+		for _, model := range []string{"gemini-2.5-pro", "gemini-3-flash"} {
+			assert.Nil(t, anthropicReqToGeminiGenerationConfig(req, model).ThinkingConfig, "%s requires thinking", model)
+		}
 	})
 	t.Run("adaptive -> dynamic budget (-1)", func(t *testing.T) {
 		gc := anthropicReqToGeminiGenerationConfig(&anthropicschema.MessagesRequest{
