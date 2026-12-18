@@ -17,6 +17,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/gcp"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
@@ -174,6 +175,8 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_ToolResultFollowupStartsNe
 			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
 				{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "before results"}},
 				{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t1", Content: &anthropicschema.ToolResultContent{Text: "result a"}}},
+			}}},
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
 				{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t2", Content: &anthropicschema.ToolResultContent{Text: "result b"}}},
 				{Text: &anthropicschema.TextBlockParam{Type: "text", Text: "continue"}},
 			}}},
@@ -192,8 +195,70 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_ToolResultFollowupStartsNe
 	require.Len(t, gcpReq.Contents[2].Parts, 2)
 	require.NotNil(t, gcpReq.Contents[2].Parts[0].FunctionResponse)
 	require.NotNil(t, gcpReq.Contents[2].Parts[1].FunctionResponse)
+	require.Equal(t, "result a", gcpReq.Contents[2].Parts[0].FunctionResponse.Response["output"])
+	require.Equal(t, "result b", gcpReq.Contents[2].Parts[1].FunctionResponse.Response["output"])
 	require.Len(t, gcpReq.Contents[3].Parts, 1)
 	require.Equal(t, "continue", gcpReq.Contents[3].Parts[0].Text)
+}
+
+func TestAnthropicToGCPVertexAITranslator_RequestBody_ToolResultTurnBoundaries(t *testing.T) {
+	const firstCall = `{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"first","input":{}}]}`
+	const firstResult = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"first result"}]}`
+	const secondCall = `{"role":"assistant","content":[{"type":"tool_use","id":"t2","name":"second","input":{}}]}`
+	const secondResult = `{"role":"user","content":[{"type":"tool_result","tool_use_id":"t2","content":"second result"}]}`
+	const text = `{"role":"user","content":"continue"}`
+	for _, tt := range []struct {
+		name     string
+		boundary string
+		wantRole string
+	}{
+		{name: "text turn", boundary: text, wantRole: genai.RoleUser},
+		{name: "model turn", boundary: secondCall, wantRole: genai.RoleModel},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gemini-2.5-flash","max_tokens":100,"messages":[` + strings.Join([]string{firstCall, firstResult, tt.boundary, secondResult}, ",") + `]}`)
+			var req anthropicschema.MessagesRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			_, body, err := NewAnthropicToGCPVertexAITranslator("").RequestBody(raw, &req, false)
+			require.NoError(t, err)
+
+			var translated gcp.GenerateContentRequest
+			require.NoError(t, json.Unmarshal(body, &translated))
+			require.Len(t, translated.Contents, 4)
+			require.Equal(t, tt.wantRole, translated.Contents[2].Role)
+			for i, want := range []string{"first result", "second result"} {
+				parts := translated.Contents[2*i+1].Parts
+				require.Len(t, parts, 1)
+				res := parts[0].FunctionResponse
+				require.NotNil(t, res)
+				require.Equal(t, want, res.Response["output"])
+			}
+		})
+	}
+}
+
+func TestAnthropicToGCPVertexAITranslator_RequestBody_RejectsUntranslatableToolResult(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		block string
+	}{
+		{name: "search result", block: `{"type":"search_result","source":"https://example.com","title":"Search","content":[{"type":"text","text":"evidence"}]}`},
+		{name: "document", block: `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"evidence"}}`},
+		{name: "URL image", block: `{"type":"image","source":{"type":"url","url":"https://example.com/image.png"}}`},
+		{name: "malformed base64 image", block: `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"not-base64!"}}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			raw := []byte(`{"model":"gemini-2.5-flash","max_tokens":100,"messages":[
+				{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"search","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":[{"type":"text","text":"partial evidence"},` + tt.block + `]}]}
+			]}`)
+			var req anthropicschema.MessagesRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			_, body, err := NewAnthropicToGCPVertexAITranslator("").RequestBody(raw, &req, false)
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+			require.Empty(t, body)
+		})
+	}
 }
 
 func TestAnthropicToGCPVertexAITranslator_RequestBody_JsonSchema(t *testing.T) {
@@ -676,6 +741,63 @@ data: {"candidates":[{"content":{"role":"model","parts":[{"text":"lo"}]},"finish
 	assert.Contains(t, bodyStr, `"id":"stream-123"`)
 }
 
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingError(t *testing.T) {
+	const text = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"partial answer"}]}}]}`
+	const unavailable = `data: {"error":{"code":503,"message":"Unavailable","status":"UNAVAILABLE"}}`
+	const late = `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"must not leak"}]}}]}`
+
+	for _, tt := range []struct {
+		name      string
+		delimiter string
+		split     int
+	}{
+		{name: "same HTTP chunk", delimiter: "\n\n"},
+		{name: "split data prefix", delimiter: "\n\n", split: 2},
+		{name: "split error payload", delimiter: "\n\n", split: strings.Index(unavailable, "Unavailable") + 3},
+		{name: "split CRLF delimiter", delimiter: "\r\n\r\n", split: len(unavailable) + 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			translator := &anthropicToGCPVertexAITranslator{stream: true, requestModel: "gemini-2.5-flash"}
+			span := &mockMessageSpan{}
+			frame := unavailable + tt.delimiter
+			var prefix []byte
+			input := text + tt.delimiter + frame + late + tt.delimiter
+			if tt.split != 0 {
+				var err error
+				_, prefix, _, _, err = translator.ResponseBody(nil, strings.NewReader(text+tt.delimiter+frame[:tt.split]), false, span)
+				require.NoError(t, err)
+				require.Equal(t, "partial answer", anthropicSSETextDeltas(t, prefix))
+				input = frame[tt.split:] + late + tt.delimiter
+			}
+
+			_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(input), true, span)
+			var streamErr *StreamResponseError
+			require.ErrorAs(t, err, &streamErr)
+			require.ErrorContains(t, streamErr, "Unavailable")
+			combined := append(prefix, body...)
+			require.Equal(t, []string{"message_start", "content_block_start", "content_block_delta", "error"}, anthropicSSEEventNames(t, combined))
+			require.Equal(t, "partial answer", anthropicSSETextDeltas(t, combined))
+			require.Contains(t, string(body), `"type":"service_unavailable_error"`)
+			require.Contains(t, string(body), `"message":"Unavailable"`)
+			folded := anthropicschema.MessagesResponseFromStream(span.recordedChunks)
+			require.Len(t, folded.Content, 1)
+			require.NotNil(t, folded.Content[0].Text)
+			require.Equal(t, "partial answer", folded.Content[0].Text.Text)
+			require.Nil(t, folded.StopReason)
+		})
+	}
+
+	t.Run("error before any content does not start a message", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{stream: true, requestModel: "gemini-2.5-flash"}
+		input := "data: {\"error\":{\"code\":400,\"message\":\"Invalid request\"}}\n\n"
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(input), false, nil)
+		var streamErr *StreamResponseError
+		require.ErrorAs(t, err, &streamErr)
+		require.Equal(t, []string{"error"}, anthropicSSEEventNames(t, body))
+		require.Contains(t, string(body), `"type":"invalid_request_error"`)
+	})
+}
+
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingToolUse(t *testing.T) {
 	translator := NewAnthropicToGCPVertexAITranslator("")
 	req := &anthropicschema.MessagesRequest{
@@ -799,7 +921,8 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_CachedTokensSplit(t *test
 
 	t.Run("streaming", func(t *testing.T) {
 		sse := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]},"finishReason":"STOP"}],` + usageJSON + "}\n\n"
-		_, body, _, _, err := newTranslator(true).ResponseBody(nil, strings.NewReader(sse), true, nil)
+		span := &mockMessageSpan{}
+		_, body, _, _, err := newTranslator(true).ResponseBody(nil, strings.NewReader(sse), true, span)
 		require.NoError(t, err)
 		var usage map[string]any
 		for _, line := range strings.Split(string(body), "\n") {
@@ -819,6 +942,8 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_CachedTokensSplit(t *test
 		require.NotNil(t, usage)
 		assert.Equal(t, float64(5), usage["input_tokens"])
 		assert.Equal(t, float64(10), usage["cache_read_input_tokens"])
+		folded := anthropicschema.MessagesResponseFromStream(span.recordedChunks)
+		require.Equal(t, &anthropicschema.Usage{InputTokens: 5, CacheReadInputTokens: 10, OutputTokens: 2}, folded.Usage)
 	})
 }
 
@@ -1074,7 +1199,8 @@ func TestAnthropicToolResultToGeminiPart_Image(t *testing.T) {
 			},
 		},
 	}
-	part := anthropicToolResultToGeminiPart(tr, map[string]string{"toolu_1": "get_image"})
+	part, err := anthropicToolResultToGeminiPart(tr, map[string]string{"toolu_1": "get_image"})
+	require.NoError(t, err)
 	require.NotNil(t, part.FunctionResponse)
 	assert.Equal(t, "get_image", part.FunctionResponse.Name)
 	assert.Equal(t, "see image", part.FunctionResponse.Response["output"])

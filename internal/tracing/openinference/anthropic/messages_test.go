@@ -62,7 +62,7 @@ func TestConvertSSEToResponse(t *testing.T) {
 				},
 				{
 					MessageDelta: &anthropic.MessagesStreamChunkMessageDelta{
-						Usage: anthropic.Usage{OutputTokens: 5},
+						Usage: anthropic.MessageDeltaUsage{OutputTokens: 5},
 						Delta: anthropic.MessagesStreamChunkMessageDeltaDelta{StopReason: "end_turn"},
 					},
 				},
@@ -116,7 +116,7 @@ func TestConvertSSEToResponse(t *testing.T) {
 				},
 				{
 					MessageDelta: &anthropic.MessagesStreamChunkMessageDelta{
-						Usage: anthropic.Usage{OutputTokens: 10},
+						Usage: anthropic.MessageDeltaUsage{OutputTokens: 10},
 						Delta: anthropic.MessagesStreamChunkMessageDeltaDelta{StopReason: "tool_use"},
 					},
 				},
@@ -192,7 +192,7 @@ func TestConvertSSEToResponse(t *testing.T) {
 				},
 				{
 					MessageDelta: &anthropic.MessagesStreamChunkMessageDelta{
-						Usage: anthropic.Usage{OutputTokens: 20},
+						Usage: anthropic.MessageDeltaUsage{OutputTokens: 20},
 						Delta: anthropic.MessagesStreamChunkMessageDeltaDelta{StopReason: "end_turn"},
 					},
 				},

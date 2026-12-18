@@ -279,19 +279,16 @@ data: {"type":"message_stop"}`
 		require.Equal(t, tokenUsageFrom(9033, 4511, 0, 5, 9038, -1), tokenUsage)
 	})
 
-	t.Run("partial fields on message_delta do not clobber message_start", func(t *testing.T) {
-		// A backend may set input_tokens on message_start and only report the final cache_read on
-		// message_delta. Merging must be per field: the delta omits input_tokens (reported as 0),
-		// which must not zero out the value already recorded from message_start.
+	t.Run("message_delta distinguishes omitted fields from explicit zero", func(t *testing.T) {
 		translator := NewAnthropicToAnthropicTranslator("", "")
 		require.NotNil(t, translator)
 		translator.(*anthropicToAnthropicTranslator).stream = true
 
 		const responseBody = `event: message_start
-data: {"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1000,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}
+data: {"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":1000,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"output_tokens":0}}}
 
 event: message_delta
-data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10,"cache_read_input_tokens":500}}
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":10,"cache_read_input_tokens":500,"cache_creation_input_tokens":0}}
 
 event: message_stop
 data: {"type":"message_stop"}`

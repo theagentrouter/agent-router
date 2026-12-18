@@ -15,6 +15,7 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
+	"github.com/tidwall/gjson"
 	"google.golang.org/genai"
 	"k8s.io/utils/ptr"
 
@@ -37,7 +38,7 @@ type anthropicToGCPVertexAITranslator struct {
 	requestModel      internalapi.RequestModel
 	stream            bool
 	streamDelimiter   []byte
-	bufferedBody      []byte // Buffer for incomplete JSON chunks.
+	bufferedBody      []byte
 	// Gemini streams carry no message or content-block boundaries, so the open
 	// Anthropic block is tracked here and closed at end of stream.
 	responseID       string
@@ -151,6 +152,7 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 	toolUseIDToName := make(map[string]string)
 
 	contents := make([]genai.Content, 0, len(messages))
+	canMergeResponses := false
 	for i := range messages {
 		msg := &messages[i]
 		var role string
@@ -159,6 +161,7 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 			role = genai.RoleUser
 		case anthropicschema.MessageRoleAssistant:
 			role = genai.RoleModel
+			canMergeResponses = false
 		default:
 			return nil, fmt.Errorf("%w: unexpected role: %s", internalapi.ErrInvalidRequestBody, msg.Role)
 		}
@@ -170,22 +173,26 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 			// Gemini rejects contents without parts, e.g. only redacted_thinking.
 			continue
 		}
-		if role == genai.RoleUser {
-			var turnParts []*genai.Part
-			hasFunctionResponse := false
-			for _, part := range parts {
-				isFunctionResponse := part.FunctionResponse != nil
-				if len(turnParts) > 0 && isFunctionResponse != hasFunctionResponse {
-					contents = append(contents, genai.Content{Role: role, Parts: turnParts})
-					turnParts = nil
-				}
-				turnParts = append(turnParts, part)
-				hasFunctionResponse = isFunctionResponse
-			}
-			contents = append(contents, genai.Content{Role: role, Parts: turnParts})
+		if role == genai.RoleModel {
+			contents = append(contents, genai.Content{Role: role, Parts: parts})
 			continue
 		}
-		contents = append(contents, genai.Content{Role: role, Parts: parts})
+		for start := 0; start < len(parts); {
+			isResponse := parts[start].FunctionResponse != nil
+			end := start + 1
+			for end < len(parts) && (parts[end].FunctionResponse != nil) == isResponse {
+				end++
+			}
+			turnParts := parts[start:end:end]
+			if isResponse && canMergeResponses {
+				prev := &contents[len(contents)-1]
+				prev.Parts = append(prev.Parts, turnParts...)
+			} else {
+				contents = append(contents, genai.Content{Role: role, Parts: turnParts})
+			}
+			canMergeResponses = isResponse
+			start = end
+		}
 	}
 	return contents, nil
 }
@@ -221,7 +228,11 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 			}
 			parts = append(parts, callPart)
 		case block.ToolResult != nil:
-			parts = append(parts, anthropicToolResultToGeminiPart(block.ToolResult, toolUseIDToName))
+			part, err := anthropicToolResultToGeminiPart(block.ToolResult, toolUseIDToName)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, part)
 		case block.Thinking != nil:
 			// Anthropic signatures are not valid Gemini thought signatures, so replay unsigned.
 			thoughtPart := genai.NewPartFromText(block.Thinking.Thinking)
@@ -236,7 +247,7 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 	return parts, nil
 }
 
-func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, toolUseIDToName map[string]string) *genai.Part {
+func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, toolUseIDToName map[string]string) (*genai.Part, error) {
 	// An unknown id falls back to itself so the request stays well-formed.
 	name := toolUseIDToName[tr.ToolUseID]
 	if name == "" {
@@ -252,15 +263,20 @@ func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, t
 				switch item := &tr.Content.Array[i]; {
 				case item.Text != nil:
 					sb.WriteString(item.Text.Text)
-				case item.Image != nil && item.Image.Source.Base64 != nil:
-					if decoded, err := base64.StdEncoding.DecodeString(item.Image.Source.Base64.Data); err == nil {
-						parts = append(parts, &genai.FunctionResponsePart{
-							InlineData: &genai.FunctionResponseBlob{
-								MIMEType: item.Image.Source.Base64.MediaType,
-								Data:     decoded,
-							},
-						})
+				case item.Image != nil:
+					source := item.Image.Source.Base64
+					if source == nil {
+						return nil, fmt.Errorf("%w: only base64 image sources are supported in Vertex tool results", internalapi.ErrInvalidRequestBody)
 					}
+					decoded, err := base64.StdEncoding.DecodeString(source.Data)
+					if err != nil {
+						return nil, fmt.Errorf("%w: invalid base64 image in Vertex tool result: %w", internalapi.ErrInvalidRequestBody, err)
+					}
+					parts = append(parts, &genai.FunctionResponsePart{
+						InlineData: &genai.FunctionResponseBlob{MIMEType: source.MediaType, Data: decoded},
+					})
+				default:
+					return nil, fmt.Errorf("%w: unsupported tool-result content block for GCP Vertex AI", internalapi.ErrInvalidRequestBody)
 				}
 			}
 		}
@@ -272,9 +288,9 @@ func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, t
 	}
 	response := map[string]any{key: sb.String()}
 	if len(parts) > 0 {
-		return genai.NewPartFromFunctionResponseWithParts(name, response, parts)
+		return genai.NewPartFromFunctionResponseWithParts(name, response, parts), nil
 	}
-	return genai.NewPartFromFunctionResponse(name, response)
+	return genai.NewPartFromFunctionResponse(name, response), nil
 }
 
 // anthropicToolsToGeminiTools puts every declaration in one Gemini Tool, as openAIToolsToGeminiTools does.
@@ -555,7 +571,7 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	responseModel = a.requestModel
-	chunks, err := a.parseGeminiStreamingChunks(body)
+	chunks, upstreamErr, err := a.parseGeminiStreamingChunks(body, endOfStream)
 	if err != nil {
 		return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("error parsing GCP streaming chunks: %w", err)
 	}
@@ -573,7 +589,16 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 		}
 	}
 
-	if endOfStream {
+	if upstreamErr != nil {
+		a.writeSSEEvent("error", anthropicschema.ErrorResponse{
+			Type: "error",
+			Error: anthropicschema.ErrorResponseMessage{
+				Type:    a.httpStatusToAnthropicErrorType(strconv.Itoa(upstreamErr.Code)),
+				Message: upstreamErr.Message,
+			},
+		}, &newBody)
+		err = &StreamResponseError{Err: fmt.Errorf("Vertex AI error (%d): %s", upstreamErr.Code, upstreamErr.Message)}
+	} else if endOfStream {
 		// Gemini streams have no terminal event; clients wait for message_stop.
 		a.finalizeAnthropicSSE(&newBody)
 	}
@@ -581,53 +606,46 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 	return
 }
 
-// parseGeminiStreamingChunks mirrors [openAIToGCPVertexAITranslatorV1ChatCompletion.parseGCPStreamingChunks],
-// which is bound to that translator's state.
-func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Reader) ([]genai.GenerateContentResponse, error) {
-	var chunks []genai.GenerateContentResponse
-
-	bodyReader := io.MultiReader(bytes.NewReader(a.bufferedBody), body)
-	allData, err := io.ReadAll(bodyReader)
+func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Reader, endOfStream bool) ([]genai.GenerateContentResponse, *gcpVertexAIErrorDetails, error) {
+	data, err := io.ReadAll(io.MultiReader(bytes.NewReader(a.bufferedBody), body))
 	if err != nil {
-		return nil, fmt.Errorf("failed to read streaming body: %w", err)
+		return nil, nil, fmt.Errorf("failed to read streaming body: %w", err)
 	}
-	if len(allData) == 0 {
-		return chunks, nil
-	}
-
+	a.bufferedBody = nil
 	if a.streamDelimiter == nil {
-		a.streamDelimiter = detectSSEDelimiter(allData)
+		a.streamDelimiter = detectSSEDelimiter(data)
 	}
 
-	var parts [][]byte
-	if a.streamDelimiter != nil {
-		parts = bytes.Split(allData, a.streamDelimiter)
-	} else {
-		parts = [][]byte{allData}
-	}
-
-	for _, part := range parts {
-		// Trailing whitespace can belong to a JSON string cut at a chunk boundary.
-		part = bytes.TrimLeft(part, " \t\r\n")
-		if len(part) == 0 {
+	var chunks []genai.GenerateContentResponse
+	for len(data) > 0 {
+		frame, rest, complete := data, []byte(nil), false
+		if a.streamDelimiter != nil {
+			frame, rest, complete = bytes.Cut(data, a.streamDelimiter)
+		}
+		if !complete && !endOfStream {
+			a.bufferedBody = data
+			break
+		}
+		data = rest
+		frame = bytes.TrimSpace(frame)
+		if payload, ok := cutSSEDataPrefix(frame); ok {
+			frame = payload
+		}
+		if len(frame) == 0 {
 			continue
 		}
-		line, ok := cutSSEDataPrefix(part)
-		if !ok {
-			line = part
+		if value := gjson.GetBytes(frame, "error"); value.IsObject() {
+			var upstreamErr gcpVertexAIErrorDetails
+			if json.Unmarshal([]byte(value.Raw), &upstreamErr) == nil {
+				return chunks, &upstreamErr, nil
+			}
 		}
 		var chunk *genai.GenerateContentResponse
-		if err := json.Unmarshal(line, &chunk); err == nil {
-			if chunk != nil {
-				chunks = append(chunks, *chunk)
-			}
-			a.bufferedBody = nil
-		} else {
-			// Failed to parse, buffer it for the next call.
-			a.bufferedBody = line
+		if json.Unmarshal(frame, &chunk) == nil && chunk != nil {
+			chunks = append(chunks, *chunk)
 		}
 	}
-	return chunks, nil
+	return chunks, nil, nil
 }
 
 func (a *anthropicToGCPVertexAITranslator) convertGeminiChunkToAnthropicSSE(chunk *genai.GenerateContentResponse, out *[]byte) {

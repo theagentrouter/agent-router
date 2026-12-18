@@ -9,6 +9,8 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 func textStreamChunks() []*MessagesStreamChunk {
@@ -32,7 +34,7 @@ func textStreamChunks() []*MessagesStreamChunk {
 		}},
 		{MessageDelta: &MessagesStreamChunkMessageDelta{
 			Delta: MessagesStreamChunkMessageDeltaDelta{StopReason: stop},
-			Usage: Usage{OutputTokens: 4},
+			Usage: MessageDeltaUsage{OutputTokens: 4},
 		}},
 	}
 }
@@ -82,8 +84,8 @@ func TestMessagesResponseFromStream_usageDoesNotMutateInput(t *testing.T) {
 				})
 			}
 			chunks = append(chunks,
-				&MessagesStreamChunk{MessageDelta: &MessagesStreamChunkMessageDelta{Usage: Usage{OutputTokens: 4}}},
-				&MessagesStreamChunk{MessageDelta: &MessagesStreamChunkMessageDelta{Usage: Usage{OutputTokens: 7}}},
+				&MessagesStreamChunk{MessageDelta: &MessagesStreamChunkMessageDelta{Usage: MessageDeltaUsage{OutputTokens: 4}}},
+				&MessagesStreamChunk{MessageDelta: &MessagesStreamChunkMessageDelta{Usage: MessageDeltaUsage{OutputTokens: 7}}},
 			)
 
 			complete := MessagesResponseFromStream(chunks)
@@ -96,6 +98,15 @@ func TestMessagesResponseFromStream_usageDoesNotMutateInput(t *testing.T) {
 			require.Equal(t, float64(7), complete.Usage.OutputTokens)
 		})
 	}
+}
+
+func TestMessagesResponseFromStream_MergesExplicitUsageFields(t *testing.T) {
+	var start, delta MessagesStreamChunk
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"message_start","message":{"usage":{"input_tokens":12,"cache_read_input_tokens":8,"cache_creation_input_tokens":3}}}`), &start))
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"message_delta","usage":{"output_tokens":4,"input_tokens":0,"cache_read_input_tokens":5}}`), &delta))
+
+	resp := MessagesResponseFromStream([]*MessagesStreamChunk{&start, &delta})
+	require.Equal(t, &Usage{InputTokens: 0, OutputTokens: 4, CacheReadInputTokens: 5, CacheCreationInputTokens: 3}, resp.Usage)
 }
 
 func TestMessagesResponseFromStream_boundaries(t *testing.T) {
@@ -244,7 +255,7 @@ func TestMessagesResponseFromStream_usageWithoutMessageStart(t *testing.T) {
 	resp := MessagesResponseFromStream([]*MessagesStreamChunk{{
 		MessageDelta: &MessagesStreamChunkMessageDelta{
 			Delta: MessagesStreamChunkMessageDeltaDelta{StopReason: StopReason("end_turn")},
-			Usage: Usage{OutputTokens: 7},
+			Usage: MessageDeltaUsage{OutputTokens: 7},
 		},
 	}})
 
