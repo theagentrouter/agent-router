@@ -96,6 +96,7 @@ type (
 		// This is used to perform the transformation of the request body on the original input
 		// when the request is retried.
 		originalRequestBody    *ReqT
+		clientRequestBodyRaw   []byte
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
@@ -268,6 +269,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
+	clientRequestBodyRaw := rawBody.Body
 	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
 	contentType := r.requestHeaders["content-type"]
 	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
@@ -313,6 +315,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		}
 	}
 
+	r.clientRequestBodyRaw = clientRequestBodyRaw
 	if mutatedOriginalBody != nil {
 		r.originalRequestBodyRaw = mutatedOriginalBody
 		r.forceBodyMutation = true
@@ -398,7 +401,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 
 	if provider, ok := any(u.parent.eh).(endpointspec.FieldCoverageProvider); ok && FieldCoverage != internalapi.FieldCoverageOff {
 		if coverage, found := provider.FieldCoverage(u.coverageSchema); found {
-			assessment, coverageErr := endpointspec.AssessFieldCoverage(u.parent.originalRequestBodyRaw, coverage, reqModel, FieldCoverage == internalapi.FieldCoverageStrict)
+			assessment, coverageErr := endpointspec.AssessFieldCoverage(u.parent.clientRequestBodyRaw, coverage, reqModel, FieldCoverage == internalapi.FieldCoverageStrict)
 			if coverageErr != nil {
 				return nil, fmt.Errorf("failed to assess request field coverage: %w", coverageErr)
 			}

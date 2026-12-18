@@ -291,7 +291,9 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 				logger:         slog.Default(),
 				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
 			}
-			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, "some-model", true, opt)})
+			body := bodyFromModel(t, "some-model", true, opt)
+			clientBody := bytes.Clone(body)
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: body})
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.NotNil(t, p.originalRequestBody.StreamOptions)
@@ -299,6 +301,17 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 			require.True(t, p.originalRequestBody.StreamOptions.IncludeUsage)
 			require.Equal(t, "some-model", p.originalModel)
 			require.Contains(t, string(p.originalRequestBodyRaw), `"stream_options":{"include_usage":true}`)
+			require.Equal(t, clientBody, p.clientRequestBodyRaw)
+			rows, found := endpointspec.FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic})
+			require.True(t, found)
+			assessment, err := endpointspec.AssessFieldCoverage(p.clientRequestBodyRaw, rows, p.originalModel, true)
+			require.NoError(t, err)
+			require.Empty(t, assessment.Rejected)
+			if opt == nil {
+				require.Empty(t, assessment.Ignored)
+			} else {
+				require.Equal(t, []string{"stream_options"}, assessment.Ignored)
+			}
 		}
 	})
 

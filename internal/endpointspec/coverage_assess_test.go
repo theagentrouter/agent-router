@@ -219,3 +219,60 @@ func TestAssessFieldCoverageFixedRows(t *testing.T) {
 		})
 	}
 }
+
+func TestAssessFieldCoverageReportsDroppedMediaAndStructuredOutput(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSAnthropic,
+		filterapi.APISchemaGCPAnthropic,
+		filterapi.APISchemaAWSBedrock,
+		filterapi.APISchemaGCPVertexAI,
+	} {
+		t.Run(string(schema)+"/media URLs", func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+			require.True(t, found)
+			result, err := AssessFieldCoverage([]byte(`{"messages":[{"role":"user","content":[{"type":"audio_url","audio_url":{"url":"https://example.com/audio.wav"}},{"type":"video_url","video_url":{"url":"https://example.com/video.mp4"}}]}]}`), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{"messages[].content[].audio_url", "messages[].content[].video_url"}, result.Rejected)
+		})
+		t.Run(string(schema)+"/all structured output members", func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+			require.True(t, found)
+			result, err := AssessFieldCoverage([]byte(`{"structured_outputs":{"json":{},"regex":"x","choice":["x"],"grammar":"x","structural_tag":"x","whitespace_pattern":"x"}}`), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, []string{
+				"structured_outputs.choice",
+				"structured_outputs.grammar",
+				"structured_outputs.json",
+				"structured_outputs.regex",
+				"structured_outputs.structural_tag",
+				"structured_outputs.whitespace_pattern",
+			}, result.Rejected)
+		})
+	}
+}
+
+func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, tc := range []struct {
+			name, path, body string
+		}{
+			{"auto", "tool_choice.auto.disable_parallel_tool_use", `{"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`},
+			{"any", "tool_choice.any.disable_parallel_tool_use", `{"tool_choice":{"type":"any","disable_parallel_tool_use":true}}`},
+			{"tool", "tool_choice.tool.disable_parallel_tool_use", `{"tool_choice":{"type":"tool","name":"lookup","disable_parallel_tool_use":true}}`},
+		} {
+			t.Run(string(schema)+"/"+tc.name, func(t *testing.T) {
+				result, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, []string{tc.path}, result.Rejected)
+			})
+		}
+	}
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.True(t, found)
+	result, err := AssessFieldCoverage([]byte(`{"tool_choice":{"type":"auto","disable_parallel_tool_use":false}}`), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Equal(t, []string{"tool_choice.auto.disable_parallel_tool_use"}, result.Ignored)
+}

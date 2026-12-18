@@ -105,6 +105,11 @@ func droppedChatFieldCoverage(backend string, droppedHints ...string) map[string
 	add(Content, "does not support legacy function calling", "functions[]", "function_call", "messages[].assistant.function_call")
 	add(Content, "does not carry assistant refusals", "messages[].assistant.refusal")
 	add(Content, "does not support custom tools", "messages[].assistant.tool_calls[].custom")
+	add(Content, "does not support URL audio content", "messages[].content[].audio_url")
+	add(Content, "does not support URL video content", "messages[].content[].video_url")
+	add(OutputContract, "does not apply structured output",
+		"structured_outputs.json", "structured_outputs.regex", "structured_outputs.choice",
+		"structured_outputs.grammar", "structured_outputs.structural_tag", "structured_outputs.whitespace_pattern")
 	add(OutputContract, "does not support this tool choice", "tool_choice.allowed_tools", "tool_choice.custom")
 	return rows
 }
@@ -127,7 +132,19 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(Hint, "has no container field", "container")
 	add(Content, "does not support Anthropic MCP servers", "mcp_servers")
 	add(Hint, "does not preserve the thinking display setting", "thinking.enabled.display")
-	add(Hint, "has no parallel tool-use control", "tool_choice.auto.disable_parallel_tool_use", "tool_choice.any.disable_parallel_tool_use", "tool_choice.tool.disable_parallel_tool_use")
+	for _, path := range []string{
+		"tool_choice.auto.disable_parallel_tool_use",
+		"tool_choice.any.disable_parallel_tool_use",
+		"tool_choice.tool.disable_parallel_tool_use",
+	} {
+		rows[path] = FieldCoverage{
+			Decision:      Unsupported,
+			Class:         OutputContract,
+			Reason:        backend + " does not preserve serial tool use",
+			MatchValues:   []any{true},
+			FallbackClass: Hint,
+		}
+	}
 	add(Content, "does not carry citations", "system[].citations[]", "messages[].content[].text.citations[]", "messages[].content[].tool_result.content[].text.citations[]")
 	add(Content, "does not carry file-backed images", "messages[].content[].image.source.file")
 	add(Hint, "does not apply image transformations", "messages[].content[].image.transformations", "messages[].content[].tool_result.content[].image.transformations")
