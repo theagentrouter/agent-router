@@ -54,6 +54,12 @@ func TestSummarizeUpstreamRequest(t *testing.T) {
 			want: "path=/v1/chat/completions, max_completion_tokens=5",
 		},
 		{
+			name: "Gemini output token limit",
+			body: `{"generationConfig":{"maxOutputTokens":128}}`,
+			path: "/v1/messages",
+			want: "path=/v1/messages, generationConfig.maxOutputTokens=128",
+		},
+		{
 			name: "Converse request metadata is not a setting",
 			body: `{"inferenceConfig":{"maxTokens":5},"requestMetadata":{"ttl":"secret ttl","stream":"secret stream","cachePoint":{"type":"secret type"}}}`,
 			path: "/model/m/converse",

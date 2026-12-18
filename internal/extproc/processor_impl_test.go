@@ -2656,7 +2656,7 @@ func TestProcessRequestHeadersEmitsUpstreamRequestSummary(t *testing.T) {
 		translated []byte
 		want       string
 	}{
-		{name: "continue uses original body", want: "path=/foo, max_tokens=100"},
+		{name: "continue omits body settings it cannot observe", want: "path=/foo"},
 		{name: "replace uses translated body", translated: []byte(`{"max_tokens":200}`), want: "path=/foo, max_tokens=200"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

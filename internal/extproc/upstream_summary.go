@@ -21,7 +21,7 @@ const upstreamRequestSummaryDynamicMetadataKey = "upstream_request_summary"
 const maxUpstreamSummaryEntries = 32
 
 var upstreamSummarySettingKeys = map[string]struct{}{
-	"max_tokens": {}, "maxTokens": {}, "max_completion_tokens": {}, "max_output_tokens": {},
+	"max_tokens": {}, "maxTokens": {}, "max_completion_tokens": {}, "max_output_tokens": {}, "maxOutputTokens": {},
 	"effort": {}, "reasoning_effort": {}, "budget_tokens": {}, "ttl": {}, "temperature": {},
 	"top_p": {}, "topP": {}, "top_k": {}, "topK": {}, "stream": {}, "service_tier": {},
 	"parallel_tool_calls": {}, "disable_parallel_tool_use": {},
@@ -45,6 +45,9 @@ func buildUpstreamRequestSummaryDynamicMetadata(body []byte, requestPath string)
 		return nil
 	}
 	summary := summarizeUpstreamRequest(body, requestPath)
+	if summary == "" && body == nil && requestPath != "" {
+		summary = "path=" + truncateSummaryValue(requestPath)
+	}
 	if summary == "" {
 		return nil
 	}
