@@ -382,6 +382,23 @@ func (s *Server) patchRoutesWithQuotaRateLimits(
 type aiGatewayRouteRule struct {
 	namespace string
 	rule      *aigv1b1.AIGatewayRouteRule
+	// perBackend is set when the rule was resolved from a per-backend cluster
+	// ("…/rule/N/backend/M"); rule.BackendRefs then holds only that backendRef.
+	perBackend *perBackendCluster
+}
+
+// perBackendCluster is the Backend and priority Envoy Gateway gives the localities of a per-backend
+// cluster, used to skip localities from another HTTPRoute revision, as stampLoadAssignment does.
+type perBackendCluster struct {
+	backend  client.ObjectKey
+	priority uint32
+}
+
+// matches reports whether the locality can belong to the per-backend cluster's backendRef: Envoy Gateway
+// v1.8+ records the Backend on the locality, and the priority comes from the backendRef.
+func (p *perBackendCluster) matches(locality *endpointv3.LocalityLbEndpoints) bool {
+	backend, hasBackend := localityBackend(locality)
+	return (!hasBackend || backend == p.backend) && locality.GetPriority() == p.priority
 }
 
 // backendKey returns the "namespace/name" key of the AIServiceBackend that the backendRef references.
@@ -417,28 +434,31 @@ func (s *Server) resolveRouteRule(ctx context.Context, route *routev3.Route) *ai
 // Envoy Gateway names the cluster of a rule "httproute/{namespace}/{routeName}/rule/{ruleIndex}". When it
 // gives each backendRef its own cluster instead, for example for zone-aware routing or for FQDN and IP
 // endpoints in one rule, it appends "/backend/{backendRefIndex}". For such a per-backend cluster, the
-// returned rule holds only that backendRef and perBackend is true. The index counts the generated
+// returned rule holds only that backendRef, and perBackend is set. The index counts the generated
 // HTTPRoute's backendRefs, so it is mapped as in maybeModifyCluster (see perBackendClusterRefIndex).
-func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) (r *aiGatewayRouteRule, perBackend bool) {
+func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *aiGatewayRouteRule {
 	name, err := parseAIGatewayClusterName(clusterName)
 	if err != nil {
-		return nil, false
+		return nil
 	}
 	key := client.ObjectKey{Namespace: name.namespace, Name: name.routeName}
 	if name.backendRefIndex == noBackendRefIndex {
-		return s.getAIGatewayRouteRule(ctx, key, name.ruleIndex), false
+		return s.getAIGatewayRouteRule(ctx, key, name.ruleIndex)
 	}
 	var aigwRoute aigv1b1.AIGatewayRoute
 	if err = s.k8sClient.Get(ctx, key, &aigwRoute); err != nil || name.ruleIndex >= len(aigwRoute.Spec.Rules) {
-		return nil, false
+		return nil
 	}
-	i, _, ok, err := s.perBackendClusterRefIndex(ctx, &aigwRoute, name.ruleIndex, name.backendRefIndex)
+	i, refs, ok, err := s.perBackendClusterRefIndex(ctx, &aigwRoute, name.ruleIndex, name.backendRefIndex)
 	if err != nil || !ok {
-		return nil, false
+		return nil
 	}
 	rule := &aigwRoute.Spec.Rules[name.ruleIndex]
 	rule.BackendRefs = rule.BackendRefs[i : i+1]
-	return &aiGatewayRouteRule{namespace: name.namespace, rule: rule}, true
+	return &aiGatewayRouteRule{namespace: name.namespace, rule: rule, perBackend: &perBackendCluster{
+		backend:  refs.backends[name.backendRefIndex],
+		priority: refs.priorities[name.backendRefIndex],
+	}}
 }
 
 // getAIGatewayRouteRule fetches a rule of an AIGatewayRoute without the AIServiceBackend backendRefs that the
@@ -489,8 +509,9 @@ func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string]
 //
 // Endpoint groups are mapped to BackendRefs positionally, matching maybeModifyCluster: zero-weight
 // BackendRefs are omitted from the LoadAssignment by Envoy Gateway, so they are skipped here too. A
-// per-backend cluster is the exception, also as in maybeModifyCluster: all of its endpoint groups belong
-// to its one BackendRef. Envoy Gateway can split them into several groups, for example one per zone.
+// per-backend cluster is the exception, also as in maybeModifyCluster: its endpoint groups belong to its
+// one BackendRef, and Envoy Gateway can split them, for example one per zone. A group whose Backend or
+// priority does not match that BackendRef was translated from another HTTPRoute revision, and is skipped.
 //
 // The cluster is wrapped only when at least one quota endpoint was actually stamped. A quota backend
 // whose endpoint group is not present (nil LoadAssignment for EDS clusters, or a stale revision with
@@ -509,7 +530,7 @@ func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *
 	if cluster.Name == quotaRateLimitClusterName {
 		return
 	}
-	info, perBackend := s.resolveClusterRule(ctx, cluster.Name)
+	info := s.resolveClusterRule(ctx, cluster.Name)
 	if info == nil {
 		return
 	}
@@ -521,9 +542,14 @@ func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *
 		if backendRef.Weight != nil && *backendRef.Weight == 0 {
 			continue
 		}
-		groups := endpointGroups
-		if !perBackend {
-			groups = nil
+		var groups []*endpointv3.LocalityLbEndpoints
+		if info.perBackend != nil {
+			for _, group := range endpointGroups {
+				if info.perBackend.matches(group) {
+					groups = append(groups, group)
+				}
+			}
+		} else {
 			if lbEndpointIndex < len(endpointGroups) {
 				groups = endpointGroups[lbEndpointIndex : lbEndpointIndex+1]
 			}

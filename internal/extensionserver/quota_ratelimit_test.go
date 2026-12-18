@@ -2076,15 +2076,15 @@ func TestResolveClusterRule(t *testing.T) {
 	}
 	s := newTestServerWithRoute(t, aigwRoute)
 
-	rule, perBackend := s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0")
+	rule := s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0")
 	require.NotNil(t, rule)
-	require.False(t, perBackend)
+	require.Nil(t, rule.perBackend)
 	require.Equal(t, "backend-a", rule.rule.BackendRefs[0].Name)
 
 	// Envoy Gateway can give each backendRef its own cluster.
-	rule, perBackend = s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/1")
+	rule = s.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/1")
 	require.NotNil(t, rule)
-	require.True(t, perBackend)
+	require.NotNil(t, rule.perBackend)
 	require.Len(t, rule.rule.BackendRefs, 1)
 	require.Equal(t, "backend-b", rule.rule.BackendRefs[0].Name)
 
@@ -2102,9 +2102,9 @@ func TestResolveClusterRule(t *testing.T) {
 				}},
 			},
 		})
-		rule, perBackend := srv.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/0")
+		rule := srv.resolveClusterRule(t.Context(), "httproute/default/myroute/rule/0/backend/0")
 		require.NotNil(t, rule)
-		require.True(t, perBackend)
+		require.NotNil(t, rule.perBackend)
 		require.Equal(t, "backend-a", rule.rule.BackendRefs[0].Name)
 	})
 
@@ -2127,7 +2127,7 @@ func TestResolveClusterRule(t *testing.T) {
 		"backend/default/backend-a/0/http",
 	} {
 		t.Run(clusterName, func(t *testing.T) {
-			rule, _ := s.resolveClusterRule(t.Context(), clusterName)
+			rule := s.resolveClusterRule(t.Context(), clusterName)
 			require.Nil(t, rule)
 		})
 	}
@@ -3183,6 +3183,51 @@ func TestApplyHostAllowlistToQuotaCluster(t *testing.T) {
 			require.True(t, clusterWrappedInHostAllowlist(c), c.Name)
 		}
 	})
+}
+
+// TestApplyHostAllowlistToQuotaCluster_perBackendLocalities checks that a per-backend cluster only gets
+// quota metadata on the localities of its backendRef: a locality with another Backend or priority was
+// translated from another HTTPRoute revision, as in TestStampLoadAssignment_perBackendCluster.
+func TestApplyHostAllowlistToQuotaCluster_perBackendLocalities(t *testing.T) {
+	c := newFakeClient()
+	require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "myroute", Namespace: "ns"},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+			{Name: "aaa", ModelNameOverride: "m-a"},
+			{Name: "bbb", ModelNameOverride: "m-b"},
+		}}}},
+	}))
+	createAIServiceBackend(t, c, "ns", "aaa", "backend-aaa")
+	createAIServiceBackend(t, c, "ns", "bbb", "backend-bbb")
+	createHTTPRoute(t, c, "ns", "myroute", []string{"backend-aaa", "backend-bbb"})
+	s := newTestEndpointsServer(t, c)
+	quota := map[string][]aigv1a1.QuotaPolicy{"ns/aaa": {{Spec: aigv1a1.QuotaPolicySpec{
+		PerModelQuotas: []aigv1a1.PerModelQuota{{
+			ModelName: ptr.To("m-a"),
+			Quota:     aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}},
+		}},
+	}}}}
+
+	cluster := &clusterv3.Cluster{
+		Name: "httproute/ns/myroute/rule/0/backend/0",
+		LoadAssignment: &endpointv3.ClusterLoadAssignment{Endpoints: []*endpointv3.LocalityLbEndpoints{
+			zonalLocality("backend-aaa", "zone-a", 0),
+			zonalLocality("backend-aaa", "zone-b", 0),
+			// Translated from a revision where backendRef 0 was backend-bbb.
+			zonalLocality("backend-bbb", "zone-a", 0),
+			// Translated from a revision where backendRef 0 had another priority.
+			zonalLocality("backend-aaa", "zone-c", 1),
+		}},
+	}
+	s.applyHostAllowlistToQuotaCluster(t.Context(), cluster, quota)
+	for i, want := range []bool{true, true, false, false} {
+		b, _, stamped := endpointQuotaMeta(cluster.LoadAssignment.Endpoints[i].LbEndpoints[0])
+		require.Equal(t, want, stamped, "locality %d", i)
+		if want {
+			require.Equal(t, "ns/aaa", b)
+		}
+	}
+	require.True(t, clusterWrappedInHostAllowlist(cluster))
 }
 
 // TestMaybeInjectQuotaRateLimiting_MergedClusters covers routes that send to clusters merged by Envoy
