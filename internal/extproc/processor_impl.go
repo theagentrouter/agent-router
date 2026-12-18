@@ -977,6 +977,7 @@ func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs 
 		out, _ := costs.OutputTokens()
 		total, _ := costs.TotalTokens()
 		reasoning, _ := costs.ReasoningTokens()
+		cacheCreation1h, _ := costs.CacheCreation1hInputTokens()
 		cost, err = llmcostcel.EvaluateProgram(
 			celProg,
 			requestHeaders[internalapi.ModelNameHeaderKeyDefault],
@@ -988,6 +989,7 @@ func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs 
 			out,
 			total,
 			reasoning,
+			cacheCreation1h,
 		)
 		if err != nil {
 			return 0, fmt.Errorf("failed to evaluate CEL expression: %w", err)

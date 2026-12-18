@@ -206,17 +206,18 @@ By default, a request's cost is its `total_tokens`. You can override this with a
 [CEL](https://github.com/google/cel-spec) expression that weights token types differently. The
 following variables are available in a `costExpression`:
 
-| Variable                      | Type   | Description                                      |
-| ----------------------------- | ------ | ------------------------------------------------ |
-| `input_tokens`                | uint   | Prompt / input tokens.                           |
-| `output_tokens`               | uint   | Completion / output tokens.                      |
-| `total_tokens`                | uint   | Total tokens (the default cost).                 |
-| `cached_input_tokens`         | uint   | Input tokens served from the provider's cache.   |
-| `cache_creation_input_tokens` | uint   | Input tokens charged for writing to the cache.   |
-| `reasoning_tokens`            | uint   | Reasoning tokens (for reasoning-capable models). |
-| `model`                       | string | The resolved model name.                         |
-| `backend`                     | string | The serving backend name.                        |
-| `route_name`                  | string | The route name.                                  |
+| Variable                         | Type   | Description                                                                                                               |
+| -------------------------------- | ------ | ------------------------------------------------------------------------------------------------------------------------- |
+| `input_tokens`                   | uint   | Prompt / input tokens.                                                                                                    |
+| `output_tokens`                  | uint   | Completion / output tokens.                                                                                               |
+| `total_tokens`                   | uint   | Total tokens (the default cost).                                                                                          |
+| `cached_input_tokens`            | uint   | Input tokens served from the provider's cache.                                                                            |
+| `cache_creation_input_tokens`    | uint   | Input tokens charged for writing to the cache.                                                                            |
+| `cache_creation_1h_input_tokens` | uint   | The part of `cache_creation_input_tokens` written with a one-hour TTL, where the provider reports it (Anthropic), else 0. |
+| `reasoning_tokens`               | uint   | Reasoning tokens (for reasoning-capable models).                                                                          |
+| `model`                          | string | The resolved model name.                                                                                                  |
+| `backend`                        | string | The serving backend name.                                                                                                 |
+| `route_name`                     | string | The route name.                                                                                                           |
 
 ```yaml
 perModelQuotas:

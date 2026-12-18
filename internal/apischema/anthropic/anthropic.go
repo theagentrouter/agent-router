@@ -1672,6 +1672,17 @@ type Usage struct {
 	InputTokens float64 `json:"input_tokens"`
 	// The number of output tokens which were used.
 	OutputTokens float64 `json:"output_tokens"`
+	// CacheCreation breaks CacheCreationInputTokens down by the TTL each cache entry was written with.
+	CacheCreation *UsageCacheCreation `json:"cache_creation,omitempty"`
+}
+
+// UsageCacheCreation is the breakdown of cache creation input tokens by TTL.
+// https://platform.claude.com/docs/en/build-with-claude/prompt-caching#1-hour-cache-duration
+type UsageCacheCreation struct {
+	// The number of input tokens used to create a 5-minute cache entry.
+	Ephemeral5mInputTokens float64 `json:"ephemeral_5m_input_tokens"`
+	// The number of input tokens used to create a 1-hour cache entry.
+	Ephemeral1hInputTokens float64 `json:"ephemeral_1h_input_tokens"`
 }
 
 // MessagesStreamChunk represents a single event in the streaming response from the Anthropic Messages API.
