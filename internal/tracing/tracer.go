@@ -12,6 +12,7 @@ import (
 	"go.opentelemetry.io/otel/propagation"
 	"go.opentelemetry.io/otel/trace"
 	"go.opentelemetry.io/otel/trace/noop"
+	"google.golang.org/grpc/metadata"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
@@ -67,6 +68,26 @@ type (
 	tokenizeTracer             = requestTracerImpl[tokenize.RequestUnion, tokenize.Response, struct{}]
 )
 
+// metadataCarrier adapts gRPC metadata to a read-only propagation.TextMapCarrier.
+type metadataCarrier metadata.MD
+
+func (c metadataCarrier) Get(key string) string {
+	if v := metadata.MD(c).Get(key); len(v) > 0 {
+		return v[0]
+	}
+	return ""
+}
+
+func (c metadataCarrier) Set(key, value string) { metadata.MD(c).Set(key, value) }
+
+func (c metadataCarrier) Keys() []string {
+	keys := make([]string, 0, len(c))
+	for k := range c {
+		keys = append(keys, k)
+	}
+	return keys
+}
+
 func newRequestTracer[ReqT any, RespT any, RespChunkT any](
 	tracer trace.Tracer,
 	propagator propagation.TextMapPropagator,
@@ -93,6 +114,12 @@ func (t *requestTracerImpl[ReqT, RespT, ChunkT]) StartSpanAndInjectHeaders(
 	req *ReqT,
 	body []byte,
 ) tracingapi.Span[RespT, ChunkT] {
+	// Envoy passes its trace context in the ext_proc stream's gRPC metadata, since
+	// it only writes traceparent into the HTTP headers after ext_proc has run.
+	// Context from the HTTP headers, when present, takes precedence.
+	if md, ok := metadata.FromIncomingContext(ctx); ok {
+		ctx = t.propagator.Extract(ctx, metadataCarrier(md))
+	}
 	parentCtx := t.propagator.Extract(ctx, propagation.MapCarrier(headers))
 	spanName, opts := t.recorder.StartParams(req, body)
 	newCtx, span := t.tracer.Start(parentCtx, spanName, opts...)
