@@ -107,7 +107,12 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 			if err != nil {
 				return nil, fmt.Errorf("invalid output_config.effort: %w", err)
 			}
-			generationConfig.ThinkingConfig = &genai.ThinkingConfig{ThinkingLevel: thinkingLevel}
+			if generationConfig.ThinkingConfig == nil {
+				generationConfig.ThinkingConfig = &genai.ThinkingConfig{}
+			}
+			// Effort supersedes the budget; Gemini rejects level and budget together.
+			generationConfig.ThinkingConfig.ThinkingBudget = nil
+			generationConfig.ThinkingConfig.ThinkingLevel = thinkingLevel
 		}
 	}
 	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Format != nil && outputConfig.Format.Type == "json_schema" {
@@ -150,6 +155,11 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 	// Gemini functionResponse matches by function name, not call id, so parallel
 	// calls to the same function cannot be told apart.
 	toolUseIDToName := make(map[string]string)
+
+	// The Messages API treats adjacent assistant messages as one turn, and Gemini
+	// rejects a user turn whose function responses outnumber the preceding model
+	// turn's function calls.
+	messages = coalesceAnthropicAssistantMessages(messages)
 
 	contents := make([]genai.Content, 0, len(messages))
 	canMergeResponses := false
@@ -195,6 +205,38 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 		}
 	}
 	return contents, nil
+}
+
+// coalesceAnthropicAssistantMessages merges runs of adjacent assistant messages
+// into a single turn so their thinking and tool uses translate into one Gemini
+// model turn. Messages separated by a user message stay separate turns, and the
+// input is left unmutated.
+func coalesceAnthropicAssistantMessages(messages []anthropicschema.MessageParam) []anthropicschema.MessageParam {
+	coalesced := make([]anthropicschema.MessageParam, 0, len(messages))
+	for i := range messages {
+		msg := messages[i]
+		if msg.Role != anthropicschema.MessageRoleAssistant ||
+			len(coalesced) == 0 || coalesced[len(coalesced)-1].Role != anthropicschema.MessageRoleAssistant {
+			coalesced = append(coalesced, msg)
+			continue
+		}
+		prev := &coalesced[len(coalesced)-1]
+		blocks, next := anthropicMessageBlocks(prev.Content), anthropicMessageBlocks(msg.Content)
+		merged := make([]anthropicschema.ContentBlockParam, 0, len(blocks)+len(next))
+		merged = append(merged, blocks...)
+		merged = append(merged, next...)
+		prev.Content = anthropicschema.MessageContent{Array: merged}
+	}
+	return coalesced
+}
+
+// anthropicMessageBlocks returns a message's content blocks, expanding the
+// single-text shorthand so blocks from adjacent messages concatenate.
+func anthropicMessageBlocks(content anthropicschema.MessageContent) []anthropicschema.ContentBlockParam {
+	if content.Text != "" {
+		return []anthropicschema.ContentBlockParam{{Text: &anthropicschema.TextBlockParam{Type: "text", Text: content.Text}}}
+	}
+	return content.Array
 }
 
 func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, toolUseIDToName map[string]string) ([]*genai.Part, error) {
@@ -368,10 +410,12 @@ func anthropicReqToGeminiGenerationConfig(body *anthropicschema.MessagesRequest,
 	// Some clients attach thinking to every model alias, and Gemini 2.0 and older
 	// reject thinkingConfig with a 400.
 	if body.Thinking != nil && geminiModelSupportsThinking(model) {
+		// Display "omitted" asks for thinking without thought summaries.
+		includeThoughts := !anthropicThinkingDisplayOmitted(body.Thinking)
 		switch {
 		case body.Thinking.Enabled != nil:
 			gc.ThinkingConfig = &genai.ThinkingConfig{
-				IncludeThoughts: true,
+				IncludeThoughts: includeThoughts,
 				ThinkingBudget:  ptr.To(int32(body.Thinking.Enabled.BudgetTokens)),
 			}
 		case body.Thinking.Disabled != nil && geminiModelSupportsDisablingThinking(model):
@@ -382,7 +426,7 @@ func anthropicReqToGeminiGenerationConfig(body *anthropicschema.MessagesRequest,
 		case body.Thinking.Adaptive != nil:
 			// -1 lets Gemini choose the budget.
 			gc.ThinkingConfig = &genai.ThinkingConfig{
-				IncludeThoughts: true,
+				IncludeThoughts: includeThoughts,
 				ThinkingBudget:  ptr.To(int32(-1)),
 			}
 		}
@@ -547,10 +591,15 @@ func geminiFinishReasonToAnthropicStopReason(reason genai.FinishReason, sawToolU
 	if reason == genai.FinishReasonMaxTokens {
 		return anthropicschema.StopReasonMaxTokens
 	}
+	// A blocked response must look neither completed nor runnable, so safety
+	// blocks outrank tool use.
+	if reason == genai.FinishReasonSafety || reason == genai.FinishReasonProhibitedContent {
+		return anthropicschema.StopReasonRefusal
+	}
 	if sawToolUse {
 		return anthropicschema.StopReasonToolUse
 	}
-	// Anthropic has no equivalent for SAFETY, RECITATION and the like.
+	// Anthropic has no equivalent for RECITATION and the like.
 	return anthropicschema.StopReasonEndTurn
 }
 

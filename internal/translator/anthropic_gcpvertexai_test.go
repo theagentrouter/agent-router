@@ -60,25 +60,57 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody(t *testing.T) {
 
 func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 	tests := []struct {
-		name      string
-		model     string
-		effort    anthropicschema.OutputConfigEffort
-		wantLevel genai.ThinkingLevel
+		name         string
+		model        string
+		thinking     *anthropicschema.Thinking
+		effort       anthropicschema.OutputConfigEffort
+		wantLevel    genai.ThinkingLevel
+		wantIncludes *bool
+		wantBudget   *int32
 	}{
 		{name: "low effort maps to low thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortLow, wantLevel: genai.ThinkingLevelLow},
 		{name: "high effort maps to high thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortHigh, wantLevel: genai.ThinkingLevelHigh},
 		{name: "effort is omitted for unsupported model", model: "gemini-2.5-flash", effort: anthropicschema.OutputConfigEffortHigh},
+		{
+			name:      "effort preserves thoughts requested by adaptive thinking",
+			model:     "gemini-3.6-flash",
+			thinking:  &anthropicschema.Thinking{Adaptive: &anthropicschema.ThinkingAdaptive{Type: "adaptive"}},
+			effort:    anthropicschema.OutputConfigEffortHigh,
+			wantLevel: genai.ThinkingLevelHigh, wantIncludes: ptr.To(true),
+		},
+		{
+			name:      "effort with enabled thinking replaces the budget with a level",
+			model:     "gemini-3.6-flash",
+			thinking:  &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048}},
+			effort:    anthropicschema.OutputConfigEffortLow,
+			wantLevel: genai.ThinkingLevelLow, wantIncludes: ptr.To(true),
+		},
+		{
+			name:         "effort keeps thoughts unrequested for omitted display",
+			model:        "gemini-3.6-flash",
+			thinking:     &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}},
+			effort:       anthropicschema.OutputConfigEffortHigh,
+			wantLevel:    genai.ThinkingLevelHigh,
+			wantIncludes: ptr.To(false),
+		},
+		{
+			name:         "effort without level support keeps the thinking budget",
+			model:        "gemini-2.5-flash",
+			thinking:     &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048}},
+			effort:       anthropicschema.OutputConfigEffortHigh,
+			wantIncludes: ptr.To(true),
+			wantBudget:   ptr.To(int32(2048)),
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			translator := NewAnthropicToGCPVertexAITranslator("")
 			req := &anthropicschema.MessagesRequest{
-				Model:     tt.model,
-				MaxTokens: 64,
-				OutputConfig: &anthropicschema.OutputConfig{
-					Effort: tt.effort,
-				},
+				Model:        tt.model,
+				MaxTokens:    64,
+				Thinking:     tt.thinking,
+				OutputConfig: &anthropicschema.OutputConfig{Effort: tt.effort},
 				Messages: []anthropicschema.MessageParam{
 					{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "think"}},
 				},
@@ -91,12 +123,24 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 			var gcpReq gcp.GenerateContentRequest
 			require.NoError(t, json.Unmarshal(body, &gcpReq))
 			require.NotNil(t, gcpReq.GenerationConfig)
-			if tt.wantLevel == "" {
+			if tt.wantLevel == "" && tt.wantIncludes == nil && tt.wantBudget == nil {
 				assert.Nil(t, gcpReq.GenerationConfig.ThinkingConfig)
 				return
 			}
-			require.NotNil(t, gcpReq.GenerationConfig.ThinkingConfig)
-			assert.Equal(t, tt.wantLevel, gcpReq.GenerationConfig.ThinkingConfig.ThinkingLevel)
+			tc := gcpReq.GenerationConfig.ThinkingConfig
+			require.NotNil(t, tc)
+			assert.Equal(t, tt.wantLevel, tc.ThinkingLevel)
+			if tt.wantIncludes == nil {
+				assert.False(t, tc.IncludeThoughts)
+			} else {
+				assert.Equal(t, *tt.wantIncludes, tc.IncludeThoughts)
+			}
+			if tt.wantBudget == nil {
+				assert.Nil(t, tc.ThinkingBudget)
+			} else {
+				require.NotNil(t, tc.ThinkingBudget)
+				assert.Equal(t, *tt.wantBudget, *tc.ThinkingBudget)
+			}
 		})
 	}
 }
@@ -382,6 +426,128 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_ParallelSameNameToolUse(t 
 		require.NotNil(t, part.FunctionResponse)
 		assert.Equal(t, "search", part.FunctionResponse.Name)
 	}
+}
+
+func TestAnthropicToGCPVertexAITranslator_RequestBody_CoalescesAdjacentAssistantMessages(t *testing.T) {
+	t.Run("thinking and parallel tool uses form one model turn", func(t *testing.T) {
+		translator := NewAnthropicToGCPVertexAITranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "gemini-2.5-flash",
+			MaxTokens: 100,
+			Messages: []anthropicschema.MessageParam{
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{Thinking: &anthropicschema.ThinkingBlockParam{Type: "thinking", Thinking: "let me think", Signature: "sig-t1"}},
+					{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t1", Name: "search", Input: map[string]any{"q": "a"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t2", Name: "search", Input: map[string]any{"q": "b"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t1", Content: &anthropicschema.ToolResultContent{Text: "result a"}}},
+					{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t2", Content: &anthropicschema.ToolResultContent{Text: "result b"}}},
+				}}},
+			},
+		}
+		rawBody, err := json.Marshal(req)
+		require.NoError(t, err)
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+
+		var gcpReq gcp.GenerateContentRequest
+		require.NoError(t, json.Unmarshal(body, &gcpReq))
+		require.Len(t, gcpReq.Contents, 2)
+		modelTurn := gcpReq.Contents[0]
+		require.Equal(t, genai.RoleModel, modelTurn.Role)
+		require.Len(t, modelTurn.Parts, 3)
+		// Anthropic thinking signatures are not valid Gemini thought signatures, so replay unsigned.
+		assert.True(t, modelTurn.Parts[0].Thought)
+		assert.Equal(t, "let me think", modelTurn.Parts[0].Text)
+		assert.Empty(t, modelTurn.Parts[0].ThoughtSignature)
+		// Gemini signs only the first function call of a turn.
+		require.NotNil(t, modelTurn.Parts[1].FunctionCall)
+		assert.Equal(t, dummyThoughtSignature, modelTurn.Parts[1].ThoughtSignature)
+		require.NotNil(t, modelTurn.Parts[2].FunctionCall)
+		assert.Nil(t, modelTurn.Parts[2].ThoughtSignature)
+
+		responseTurn := gcpReq.Contents[1]
+		require.Equal(t, genai.RoleUser, responseTurn.Role)
+		require.Len(t, responseTurn.Parts, 2)
+		for i, want := range []string{"result a", "result b"} {
+			res := responseTurn.Parts[i].FunctionResponse
+			require.NotNil(t, res)
+			assert.Equal(t, "search", res.Name)
+			assert.Equal(t, want, res.Response["output"])
+		}
+	})
+
+	t.Run("adjacent assistant text joins the same turn", func(t *testing.T) {
+		translator := NewAnthropicToGCPVertexAITranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "gemini-2.5-flash",
+			MaxTokens: 100,
+			Messages: []anthropicschema.MessageParam{
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Text: "let me check"}},
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t1", Name: "search", Input: map[string]any{"q": "a"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t1", Content: &anthropicschema.ToolResultContent{Text: "result a"}}},
+				}}},
+			},
+		}
+		rawBody, err := json.Marshal(req)
+		require.NoError(t, err)
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+
+		var gcpReq gcp.GenerateContentRequest
+		require.NoError(t, json.Unmarshal(body, &gcpReq))
+		require.Len(t, gcpReq.Contents, 2)
+		require.Equal(t, genai.RoleModel, gcpReq.Contents[0].Role)
+		require.Len(t, gcpReq.Contents[0].Parts, 2)
+		assert.Equal(t, "let me check", gcpReq.Contents[0].Parts[0].Text)
+		require.NotNil(t, gcpReq.Contents[0].Parts[1].FunctionCall)
+		assert.Equal(t, dummyThoughtSignature, gcpReq.Contents[0].Parts[1].ThoughtSignature)
+		require.Len(t, gcpReq.Contents[1].Parts, 1)
+		require.NotNil(t, gcpReq.Contents[1].Parts[0].FunctionResponse)
+	})
+
+	t.Run("no coalescing across a user turn", func(t *testing.T) {
+		translator := NewAnthropicToGCPVertexAITranslator("")
+		req := &anthropicschema.MessagesRequest{
+			Model:     "gemini-2.5-flash",
+			MaxTokens: 100,
+			Messages: []anthropicschema.MessageParam{
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t1", Name: "search", Input: map[string]any{"q": "a"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t1", Content: &anthropicschema.ToolResultContent{Text: "result a"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolUse: &anthropicschema.ToolUseBlockParam{Type: "tool_use", ID: "t2", Name: "search", Input: map[string]any{"q": "b"}}},
+				}}},
+				{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{
+					{ToolResult: &anthropicschema.ToolResultBlockParam{Type: "tool_result", ToolUseID: "t2", Content: &anthropicschema.ToolResultContent{Text: "result b"}}},
+				}}},
+			},
+		}
+		rawBody, err := json.Marshal(req)
+		require.NoError(t, err)
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+
+		var gcpReq gcp.GenerateContentRequest
+		require.NoError(t, json.Unmarshal(body, &gcpReq))
+		require.Len(t, gcpReq.Contents, 4)
+		for i, wantRole := range []string{genai.RoleModel, genai.RoleUser, genai.RoleModel, genai.RoleUser} {
+			require.Equal(t, wantRole, gcpReq.Contents[i].Role)
+			require.Len(t, gcpReq.Contents[i].Parts, 1)
+		}
+		// Each turn's only call is its first, so both carry a signature.
+		assert.Equal(t, dummyThoughtSignature, gcpReq.Contents[0].Parts[0].ThoughtSignature)
+		assert.Equal(t, dummyThoughtSignature, gcpReq.Contents[2].Parts[0].ThoughtSignature)
+	})
 }
 
 func TestAnthropicToolsToGeminiTools_KeepsFullSchema(t *testing.T) {
@@ -1101,6 +1267,10 @@ func TestGeminiFinishReasonToAnthropicStopReason(t *testing.T) {
 	}{
 		{"max_tokens truncating a tool call -> max_tokens", genai.FinishReasonMaxTokens, true, anthropicschema.StopReasonMaxTokens},
 		{"max_tokens without tool -> max_tokens", genai.FinishReasonMaxTokens, false, anthropicschema.StopReasonMaxTokens},
+		{"safety without tool -> refusal", genai.FinishReasonSafety, false, anthropicschema.StopReasonRefusal},
+		{"prohibited content without tool -> refusal", genai.FinishReasonProhibitedContent, false, anthropicschema.StopReasonRefusal},
+		{"safety with tool -> refusal, tool use not advertised as runnable", genai.FinishReasonSafety, true, anthropicschema.StopReasonRefusal},
+		{"prohibited content with tool -> refusal, tool use not advertised as runnable", genai.FinishReasonProhibitedContent, true, anthropicschema.StopReasonRefusal},
 		{"stop with tool -> tool_use", genai.FinishReasonStop, true, anthropicschema.StopReasonToolUse},
 		{"stop without tool -> end_turn", genai.FinishReasonStop, false, anthropicschema.StopReasonEndTurn},
 	}
@@ -1157,6 +1327,26 @@ func TestAnthropicReqToGeminiGenerationConfig_ThinkingModes(t *testing.T) {
 			Thinking:  &anthropicschema.Thinking{Adaptive: &anthropicschema.ThinkingAdaptive{Type: "adaptive"}},
 		}, thinkingModel)
 		require.NotNil(t, gc.ThinkingConfig)
+		require.NotNil(t, gc.ThinkingConfig.ThinkingBudget)
+		assert.Equal(t, int32(-1), *gc.ThinkingConfig.ThinkingBudget)
+	})
+	t.Run("enabled with omitted display -> thoughts not requested", func(t *testing.T) {
+		gc := anthropicReqToGeminiGenerationConfig(&anthropicschema.MessagesRequest{
+			MaxTokens: 100,
+			Thinking:  &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048, Display: "omitted"}},
+		}, thinkingModel)
+		require.NotNil(t, gc.ThinkingConfig)
+		assert.False(t, gc.ThinkingConfig.IncludeThoughts)
+		require.NotNil(t, gc.ThinkingConfig.ThinkingBudget)
+		assert.Equal(t, int32(2048), *gc.ThinkingConfig.ThinkingBudget)
+	})
+	t.Run("adaptive with omitted display -> thoughts not requested", func(t *testing.T) {
+		gc := anthropicReqToGeminiGenerationConfig(&anthropicschema.MessagesRequest{
+			MaxTokens: 100,
+			Thinking:  &anthropicschema.Thinking{Adaptive: &anthropicschema.ThinkingAdaptive{Type: "adaptive", Display: "omitted"}},
+		}, thinkingModel)
+		require.NotNil(t, gc.ThinkingConfig)
+		assert.False(t, gc.ThinkingConfig.IncludeThoughts)
 		require.NotNil(t, gc.ThinkingConfig.ThinkingBudget)
 		assert.Equal(t, int32(-1), *gc.ThinkingConfig.ThinkingBudget)
 	})
@@ -1232,6 +1422,79 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_MaxTokensWithToolUse(t *t
 	require.NoError(t, json.Unmarshal(body, &anthropicResp))
 	require.NotNil(t, anthropicResp.StopReason)
 	assert.Equal(t, anthropicschema.StopReasonMaxTokens, *anthropicResp.StopReason)
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_Refusal(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		finishReason genai.FinishReason
+	}{
+		{name: "safety", finishReason: genai.FinishReasonSafety},
+		{name: "prohibited content", finishReason: genai.FinishReasonProhibitedContent},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			translator := NewAnthropicToGCPVertexAITranslator("")
+			req := &anthropicschema.MessagesRequest{
+				Model: "gemini-2.5-flash", MaxTokens: 100,
+				Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "hi"}}},
+			}
+			rawBody, _ := json.Marshal(req)
+			_, _, _ = translator.RequestBody(rawBody, req, false)
+
+			gcpResp := genai.GenerateContentResponse{Candidates: []*genai.Candidate{{
+				Content: &genai.Content{Role: genai.RoleModel, Parts: []*genai.Part{
+					{Text: "I can't help with that"},
+					{FunctionCall: &genai.FunctionCall{Name: "get_weather", Args: map[string]any{}}},
+				}},
+				FinishReason: tt.finishReason,
+			}}}
+			respBody, err := json.Marshal(gcpResp)
+			require.NoError(t, err)
+			_, body, _, _, err := translator.ResponseBody(nil, bytes.NewReader(respBody), false, nil)
+			require.NoError(t, err)
+
+			var anthropicResp anthropicschema.MessagesResponse
+			require.NoError(t, json.Unmarshal(body, &anthropicResp))
+			require.NotNil(t, anthropicResp.StopReason)
+			assert.Equal(t, anthropicschema.StopReasonRefusal, *anthropicResp.StopReason)
+			// Text emitted before the block is preserved, while the tool call is
+			// not advertised as runnable.
+			require.Len(t, anthropicResp.Content, 2)
+			require.NotNil(t, anthropicResp.Content[0].Text)
+			assert.Equal(t, "I can't help with that", anthropicResp.Content[0].Text.Text)
+			require.NotNil(t, anthropicResp.Content[1].Tool)
+		})
+	}
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingRefusal(t *testing.T) {
+	for _, tt := range []struct {
+		name         string
+		finishReason string
+	}{
+		{name: "safety", finishReason: "SAFETY"},
+		{name: "prohibited content", finishReason: "PROHIBITED_CONTENT"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			translator := NewAnthropicToGCPVertexAITranslator("")
+			req := &anthropicschema.MessagesRequest{
+				Model: "gemini-2.5-flash", MaxTokens: 100, Stream: true,
+				Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "hi"}}},
+			}
+			rawBody, _ := json.Marshal(req)
+			_, _, _ = translator.RequestBody(rawBody, req, false)
+
+			sseBody := `data: {"candidates":[{"content":{"role":"model","parts":[{"text":"I can't help with that"},{"functionCall":{"name":"get_weather","args":{}}}]},"finishReason":"` + tt.finishReason + `"}]}
+
+`
+			_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(sseBody), true, nil)
+			require.NoError(t, err)
+
+			assert.Equal(t, "I can't help with that", anthropicSSETextDeltas(t, body))
+			assert.Contains(t, string(body), `"type":"tool_use"`)
+			assert.Contains(t, string(body), `"stop_reason":"refusal"`)
+		})
+	}
 }
 
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_EmptyThought(t *testing.T) {
