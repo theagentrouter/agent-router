@@ -6,6 +6,8 @@
 package internalapi
 
 // Header represents a single HTTP header as a key-value pair.
+//
+// In translator results an empty value means "remove this header", not "set it to empty".
 type Header [2]string
 
 // Key returns the header key.
