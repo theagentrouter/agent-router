@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	awsbedrockschema "github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -54,6 +55,8 @@ type (
 		ResponsesInputTokensTracer() ResponsesInputTokensTracer
 		// CountTokensTracer creates spans for Anthropic count tokens requests.
 		CountTokensTracer() CountTokensTracer
+		// ConverseTracer creates spans for Bedrock Converse requests.
+		ConverseTracer() ConverseTracer
 		// MCPTracer creates spans for MCP requests.
 		MCPTracer() MCPTracer
 		// Shutdown shuts down the tracer, flushing any buffered spans.
@@ -108,6 +111,8 @@ type (
 	ResponsesInputTokensTracer = RequestTracer[openai.ResponseRequest, openai.ResponsesInputTokensResponse, struct{}]
 	// CountTokensTracer creates spans for Anthropic count tokens requests.
 	CountTokensTracer = RequestTracer[anthropicschema.CountTokensRequest, anthropicschema.CountTokensResponse, struct{}]
+	// ConverseTracer creates spans for Bedrock Converse requests.
+	ConverseTracer = RequestTracer[awsbedrockschema.ConverseRequest, awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
 )
 
 type (
@@ -153,6 +158,8 @@ type (
 	ResponsesInputTokensSpan = Span[openai.ResponsesInputTokensResponse, struct{}]
 	// CountTokensSpan represents an Anthropic count tokens request span.
 	CountTokensSpan = Span[anthropicschema.CountTokensResponse, struct{}]
+	// ConverseSpan represents a Bedrock Converse request span.
+	ConverseSpan = Span[awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
 )
 
 type (
@@ -212,6 +219,8 @@ type (
 	ResponsesInputTokensRecorder = SpanRecorder[openai.ResponseRequest, openai.ResponsesInputTokensResponse, struct{}]
 	// CountTokensRecorder records attributes to a span according to a semantic convention.
 	CountTokensRecorder = SpanRecorder[anthropicschema.CountTokensRequest, anthropicschema.CountTokensResponse, struct{}]
+	// ConverseRecorder records attributes to a span according to a semantic convention.
+	ConverseRecorder = SpanRecorder[awsbedrockschema.ConverseRequest, awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
 )
 
 // Backend describes the upstream a request was routed to. It is deliberately a
@@ -329,6 +338,11 @@ func (NoopTracing) CountTokensTracer() CountTokensTracer {
 	return NoopCountTokensTracer{}
 }
 
+// ConverseTracer implements Tracing.ConverseTracer.
+func (NoopTracing) ConverseTracer() ConverseTracer {
+	return NoopConverseTracer{}
+}
+
 // Shutdown implements Tracing.Shutdown.
 func (NoopTracing) Shutdown(context.Context) error {
 	return nil
@@ -367,6 +381,8 @@ type (
 	NoopResponsesInputTokensTracer = NoopTracer[openai.ResponseRequest, openai.ResponsesInputTokensResponse, struct{}]
 	// NoopCountTokensTracer implements CountTokensTracer.
 	NoopCountTokensTracer = NoopTracer[anthropicschema.CountTokensRequest, anthropicschema.CountTokensResponse, struct{}]
+	// NoopConverseTracer implements ConverseTracer.
+	NoopConverseTracer = NoopTracer[awsbedrockschema.ConverseRequest, awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
 )
 
 // StartSpanAndInjectHeaders implements RequestTracer.StartSpanAndInjectHeaders.
