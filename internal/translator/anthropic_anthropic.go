@@ -199,11 +199,10 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 		if u.OutputTokens >= 0 {
 			a.streamingTokenUsage.SetOutputTokens(uint32(u.OutputTokens)) //nolint:gosec
 		}
-		// Merge the input/cache counts per field rather than replacing the whole usage snapshot:
-		// a delta may report only the fields that apply (the rest arrive as zero), so overwriting
-		// every field would clobber values already set on message_start. We can only treat a field
-		// as "present" when it is non-zero, since the upstream usage fields are not pointers.
-		if u.InputTokens > 0 || u.CacheReadInputTokens > 0 || u.CacheCreationInputTokens > 0 {
+		input := ptr.Deref(u.InputTokens, -1)
+		read := ptr.Deref(u.CacheReadInputTokens, -1)
+		created := ptr.Deref(u.CacheCreationInputTokens, -1)
+		if input >= 0 || read >= 0 || created >= 0 {
 			// The unified input_tokens is the sum of raw input + cache-read + cache-creation, so
 			// recover the latest known value of each component and overwrite only the ones present
 			// on this delta before recomputing the sum.
@@ -215,14 +214,14 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 				rawInput = unifiedInput - cacheRead - cacheCreation
 			}
 
-			if u.InputTokens > 0 {
-				rawInput = uint32(u.InputTokens) //nolint:gosec
+			if input >= 0 {
+				rawInput = uint32(input) //nolint:gosec
 			}
-			if u.CacheReadInputTokens > 0 {
-				cacheRead = uint32(u.CacheReadInputTokens) //nolint:gosec
+			if read >= 0 {
+				cacheRead = uint32(read) //nolint:gosec
 			}
-			if u.CacheCreationInputTokens > 0 {
-				cacheCreation = uint32(u.CacheCreationInputTokens) //nolint:gosec
+			if created >= 0 {
+				cacheCreation = uint32(created) //nolint:gosec
 			}
 
 			a.streamingTokenUsage.SetCachedInputTokens(cacheRead)

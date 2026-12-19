@@ -170,6 +170,25 @@ curl -H "Content-Type: application/json" \
   $GATEWAY_URL/anthropic/v1/messages
 ```
 
+Anthropic Messages clients can also use a Gemini model. The request is translated to the Gemini `generateContent` API:
+
+```shell
+curl -H "Content-Type: application/json" \
+  -d '{
+    "model": "gemini-2.5-flash",
+    "messages": [
+      {
+        "role": "user",
+        "content": "What is capital of France?"
+      }
+    ],
+    "max_tokens": 100
+  }' \
+  $GATEWAY_URL/anthropic/v1/messages
+```
+
+Thinking blocks returned from Gemini carry no signature, and thinking from earlier turns is sent back to Gemini as unsigned thought text.
+
 ## Troubleshooting
 
 If you encounter issues:
