@@ -525,6 +525,148 @@ func TestServer_setBackend(t *testing.T) {
 	}
 }
 
+func TestServer_setBackend_unknownBackend(t *testing.T) {
+	const internalReqID = "aaaaaaaaaaaa"
+	req := &extprocv3.ProcessingRequest{
+		Attributes: map[string]*structpb.Struct{
+			"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue("new"),
+			}},
+		},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{}},
+	}
+	withNewBackend := &filterapi.RuntimeConfig{Backends: map[string]*filterapi.RuntimeBackend{
+		"new": {Backend: &filterapi.Backend{Name: "new"}},
+	}}
+	newServer := func(t *testing.T) *Server {
+		s, _ := requireNewServerWithMockProcessor(t)
+		s.routerProcessorsPerReqID[internalReqID] = &mockProcessor{}
+		return s
+	}
+
+	t.Run("no reloader", func(t *testing.T) {
+		s := newServer(t)
+		err := s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req)
+		require.ErrorIs(t, err, errUnknownBackend)
+	})
+	t.Run("reload finds the backend", func(t *testing.T) {
+		s := newServer(t)
+		reloads := 0
+		s.SetConfigReloader(func(context.Context) error {
+			reloads++
+			s.config.Store(withNewBackend)
+			return nil
+		})
+		require.NoError(t, s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req))
+		require.Equal(t, 1, reloads)
+	})
+	t.Run("reload does not find the backend", func(t *testing.T) {
+		s := newServer(t)
+		reloads := 0
+		s.SetConfigReloader(func(context.Context) error {
+			reloads++
+			return nil
+		})
+		err := s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req)
+		require.ErrorIs(t, err, errUnknownBackend)
+		require.Equal(t, 1, reloads)
+	})
+	t.Run("reload fails", func(t *testing.T) {
+		s := newServer(t)
+		s.SetConfigReloader(func(context.Context) error { return errors.New("reload failed") })
+		err := s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req)
+		require.ErrorIs(t, err, errUnknownBackend)
+	})
+	t.Run("reload waits at most configReloadTimeout", func(t *testing.T) {
+		s := newServer(t)
+		s.SetConfigReloader(func(ctx context.Context) error {
+			deadline, ok := ctx.Deadline()
+			require.True(t, ok)
+			require.LessOrEqual(t, time.Until(deadline), configReloadTimeout)
+			return nil
+		})
+		err := s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req)
+		require.ErrorIs(t, err, errUnknownBackend)
+	})
+	t.Run("known backend does not reload", func(t *testing.T) {
+		s := newServer(t)
+		s.config.Store(withNewBackend)
+		reloads := 0
+		s.SetConfigReloader(func(context.Context) error {
+			reloads++
+			return nil
+		})
+		require.NoError(t, s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req))
+		require.Zero(t, reloads)
+	})
+	t.Run("no config loaded yet", func(t *testing.T) {
+		s := newServer(t)
+		s.config.Store(nil)
+		s.SetConfigReloader(func(context.Context) error {
+			s.config.Store(withNewBackend)
+			return nil
+		})
+		require.NoError(t, s.setBackend(t.Context(), &mockProcessor{}, internalReqID, false, req))
+	})
+}
+
+// The reload adds a second backend to the route rule of a Files or Batch request, and Envoy picked the new one. The
+// router processor was created with the configuration before the reload, where the rule has one backend. SetBackend
+// checks the rule in the configuration the backend came from, and rejects the request as it does on a rule that had
+// two backends from the start.
+func TestServer_setBackend_backendAddedToFilesOrBatchRule(t *testing.T) {
+	const internalReqID = "aaaaaaaaaaaa"
+	before := runtimeConfigWithBackends(t, [3]string{"ns", "a", "route"})
+	after := runtimeConfigWithBackends(t, [3]string{"ns", "a", "route"}, [3]string{"ns", "b", "route"})
+	req := &extprocv3.ProcessingRequest{
+		Attributes: map[string]*structpb.Struct{
+			"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+				internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue(
+					internalapi.PerRouteRuleRefBackendName("ns", "b", "route", 0, 1)),
+			}},
+		},
+		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{}},
+	}
+	for _, tc := range []struct {
+		name             string
+		router, upstream Processor
+		wantErr          string
+	}{
+		{
+			name:     "files",
+			router:   &filesProcessor{op: filesOpUpload, config: before, logger: slog.Default()},
+			upstream: &filesProcessor{isUpstreamFilter: true, logger: slog.Default()},
+			wantErr:  "files API supports exactly one backend per route rule",
+		},
+		{
+			name:     "batches",
+			router:   &batchesProcessor{op: batchesOpCreate, config: before, logger: slog.Default()},
+			upstream: &batchesProcessor{isUpstreamFilter: true, logger: slog.Default()},
+			wantErr:  "batch API supports exactly one backend per route rule",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, _ := requireNewServerWithMockProcessor(t)
+			s.config.Store(before)
+			s.SetConfigReloader(func(context.Context) error {
+				s.config.Store(after)
+				return nil
+			})
+			s.routerProcessorsPerReqID[internalReqID] = tc.router
+			err := s.setBackend(t.Context(), tc.upstream, internalReqID, false, req)
+			require.ErrorContains(t, err, tc.wantErr)
+		})
+	}
+}
+
+func Test_unknownBackendResponse(t *testing.T) {
+	ir := unknownBackendResponse().GetImmediateResponse()
+	require.NotNil(t, ir)
+	require.Equal(t, typev3.StatusCode_ServiceUnavailable, ir.GetStatus().GetCode())
+	require.Equal(t, uint32(codes.Unavailable), ir.GetGrpcStatus().GetStatus())
+	require.JSONEq(t, `{"type":"error","error":{"type":"ServiceUnavailable","code":"503","message":"the backend for this route is not loaded yet, retry the request"}}`, string(ir.GetBody()))
+}
+
 func TestResolveBackendName(t *testing.T) {
 	const backendName = "default/openai/route/aigw-run/rule/0/ref/0"
 
