@@ -236,6 +236,9 @@ controller:
         appProtocol: http
         port: 8080
         targetPort: 8080
+      # For multiple replicas, move CONFIG_GRPC_XDS_SERVER_URL to the dedicated
+      # <controller-fullname>-ratelimit-xds Service on port 18002. This legacy
+      # port selects all replicas, including followers without an xDS listener.
       - name: ratelimit-xds
         protocol: TCP
         appProtocol: grpc

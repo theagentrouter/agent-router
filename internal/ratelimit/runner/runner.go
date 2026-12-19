@@ -70,13 +70,15 @@ const leaderPodLabel = "aigateway.envoyproxy.io/ratelimit-xds-leader"
 
 // SetLeaderPod configures the controller pod label used to route the xDS
 // Service to the replica that owns leader election.
-func (r *Runner) SetLeaderPod(kubeClient client.Client, namespace, podName string) error {
+func (r *Runner) SetLeaderPod(ctx context.Context, kubeClient client.Client, namespace, podName string) error {
 	if kubeClient == nil || namespace == "" || podName == "" {
 		return fmt.Errorf("leader pod client, namespace, and pod name are required")
 	}
 	r.leaderPodClient = kubeClient
 	r.leaderPodKey = client.ObjectKey{Namespace: namespace, Name: podName}
-	return nil
+	// A container restart preserves Pod labels. Clear the previous leader's
+	// label before election because a follower never enters Start.
+	return r.syncLeaderPod(ctx, false)
 }
 
 // NeedLeaderElection ensures the runner serves snapshots written by the
@@ -92,6 +94,9 @@ func (r *Runner) syncLeaderPod(ctx context.Context, isLeader bool) error {
 	pod := &corev1.Pod{}
 	if err := r.leaderPodClient.Get(ctx, r.leaderPodKey, pod); err != nil {
 		return fmt.Errorf("failed to get controller pod %s: %w", r.leaderPodKey, err)
+	}
+	if _, labeled := pod.Labels[leaderPodLabel]; !isLeader && !labeled {
+		return nil
 	}
 	before := pod.DeepCopy()
 	if isLeader {
