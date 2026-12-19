@@ -287,7 +287,7 @@ func TestDoMainAgentCommand(t *testing.T) {
 		t.Run(strings.Join(tt.args, " "), func(t *testing.T) {
 			stderr := &bytes.Buffer{}
 			code := -1
-			doMain(t.Context(), &bytes.Buffer{}, stderr, tt.args, func(c int) { code = c }, nil, nil, nil)
+			doMain(t.Context(), &bytes.Buffer{}, stderr, tt.args, func(c int) { code = c }, nil, nil, nil, nil)
 			require.Equal(t, 1, code)
 			require.Contains(t, stderr.String(), tt.exp)
 		})
