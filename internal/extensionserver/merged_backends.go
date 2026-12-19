@@ -254,7 +254,7 @@ func (s *Server) backendOfBackendRef(
 // Backend stamped here. They do get the upstream host, as on a per-rule cluster, since it depends only
 // on the endpoint and is the same for every route. The cluster is also wrapped in the forward proxy,
 // if any; see maybeWrapMergedClusterInForwardProxy.
-func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string, metadataForwardingNamespaces []string) error {
+func (s *Server) modifyMergedBackendCluster(ctx context.Context, cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string, metadataForwardingNamespaces []string, proxyHosts forwardProxyHosts) error {
 	if cluster.Metadata == nil {
 		cluster.Metadata = &corev3.Metadata{}
 	}
@@ -276,7 +276,7 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *m
 			stampUpstreamHostMetadata(endpoint)
 		}
 	}
-	if err := s.maybeWrapMergedClusterInForwardProxy(cluster, usage, forwardProxyAddr); err != nil {
+	if err := s.maybeWrapMergedClusterInForwardProxy(ctx, cluster, usage, forwardProxyAddr, proxyHosts); err != nil {
 		return err
 	}
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, true)
@@ -295,7 +295,7 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *m
 // logged: the forward proxy exists so that AI traffic always goes through it, while sending the other
 // route's traffic through it is the lesser problem, since the proxy already allows egress to that
 // backend.
-func (s *Server) maybeWrapMergedClusterInForwardProxy(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string) error {
+func (s *Server) maybeWrapMergedClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string, proxyHosts forwardProxyHosts) error {
 	if forwardProxyAddr == "" {
 		return nil
 	}
@@ -303,9 +303,9 @@ func (s *Server) maybeWrapMergedClusterInForwardProxy(cluster *clusterv3.Cluster
 		s.log.Info("WARNING: wrapping a merged cluster in the forward proxy also proxies the routes sharing it that AI Gateway does not own",
 			"cluster", cluster.Name, "proxy", forwardProxyAddr)
 	}
-	proxyAddress, err := parseForwardProxyAddress(forwardProxyAddr)
+	proxyAddress, err := s.forwardProxyAddress(ctx, forwardProxyAddr, proxyHosts)
 	if err != nil {
-		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", forwardProxyAddr, cluster.Name, err)
+		return err
 	}
 	return wrapClusterInForwardProxy(cluster, proxyAddress)
 }

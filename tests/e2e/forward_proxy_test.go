@@ -107,6 +107,7 @@ func Test_ForwardProxy(t *testing.T) {
 		address string
 	}{
 		{name: "ip", address: proxyIP + ":3128"},
+		{name: "hostname", address: "forward-proxy.forward-proxy.svc.cluster.local:3128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			caseManifest := fmt.Sprintf(forwardProxyCaseManifest, tc.name, tc.address)

@@ -8,6 +8,7 @@ package extensionserver
 import (
 	"context"
 	"errors"
+	"net/netip"
 	"testing"
 
 	egextension "github.com/envoyproxy/gateway/proto/extension"
@@ -114,13 +115,13 @@ func clusterWithTLSMatch(t *testing.T, sni string) *clusterv3.Cluster {
 
 func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 	t.Run("wraps TLS transport-socket match, preserving inner TLS", func(t *testing.T) {
-		s := newServerWithForwardProxy(t, "proxy.corp:3128")
+		s := newServerWithForwardProxy(t, "10.0.0.9:3128")
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil, nil))
 
 		wrapper := unwrapHTTP11Proxy(t, cluster.TransportSocketMatches[0].TransportSocket)
-		requireProxyAddress(t, wrapper, "proxy.corp", 3128)
+		requireProxyAddress(t, wrapper, "10.0.0.9", 3128)
 		// Inner TLS socket preserved with its SNI intact.
 		require.Equal(t, tlsTransportSocketName, wrapper.GetTransportSocket().GetName())
 		inner := &tlsv3.UpstreamTlsContext{}
@@ -135,7 +136,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		cluster.TransportSocket = tlsTransportSocket(t, "api.openai.com")
 		cluster.TransportSocketMatches = nil
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil, nil))
 
 		wrapper := unwrapHTTP11Proxy(t, cluster.TransportSocket)
 		requireProxyAddress(t, wrapper, "10.0.0.9", 8080)
@@ -146,7 +147,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "") // GatewayConfig without forwardProxy.
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil, nil))
 
 		require.Equal(t, tlsTransportSocketName, cluster.TransportSocketMatches[0].TransportSocket.Name)
 	})
@@ -155,7 +156,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "proxy.corp:3128")
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, []client.ObjectKey{{Namespace: "default", Name: "other"}}, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, []client.ObjectKey{{Namespace: "default", Name: "other"}}, nil, nil))
 
 		require.Equal(t, tlsTransportSocketName, cluster.TransportSocketMatches[0].TransportSocket.Name)
 	})
@@ -164,7 +165,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "proxy.corp:3128")
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 
 		require.Equal(t, tlsTransportSocketName, cluster.TransportSocketMatches[0].TransportSocket.Name)
 	})
@@ -199,6 +200,106 @@ func TestParseForwardProxyAddress(t *testing.T) {
 			require.Equal(t, tc.wantPort, sa.GetPortValue())
 		})
 	}
+}
+
+func TestPickForwardProxyAddr(t *testing.T) {
+	addrs := func(ss ...string) []netip.Addr {
+		out := make([]netip.Addr, 0, len(ss))
+		for _, a := range ss {
+			out = append(out, netip.MustParseAddr(a))
+		}
+		return out
+	}
+	for _, tc := range []struct {
+		name  string
+		addrs []netip.Addr
+		want  string
+	}{
+		{name: "single address", addrs: addrs("10.1.2.3"), want: "10.1.2.3"},
+		{name: "lowest address regardless of order", addrs: addrs("10.0.0.10", "10.0.0.9", "10.0.0.11"), want: "10.0.0.9"},
+		{name: "IPv4 before IPv6", addrs: addrs("2001:db8::1", "10.0.0.9"), want: "10.0.0.9"},
+		{name: "IPv6 only", addrs: addrs("2001:db8::2", "2001:db8::1"), want: "2001:db8::1"},
+		{name: "IPv4-mapped IPv6 is unmapped", addrs: addrs("::ffff:10.0.0.9"), want: "10.0.0.9"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, pickForwardProxyAddr(tc.addrs).String())
+		})
+	}
+}
+
+func TestResolveForwardProxyHost(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		addrs   []netip.Addr
+		err     error
+		want    string
+		wantErr string
+	}{
+		{name: "the picked address is returned", addrs: []netip.Addr{netip.MustParseAddr("10.0.0.10"), netip.MustParseAddr("10.0.0.9")}, want: "10.0.0.9"},
+		{name: "lookup error", err: errors.New("no such host"), wantErr: "no such host"},
+		{name: "no addresses", wantErr: "no IP addresses found"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookup := func(ctx context.Context, network, host string) ([]netip.Addr, error) {
+				require.Equal(t, "ip", network)
+				require.Equal(t, "proxy.corp", host)
+				_, hasDeadline := ctx.Deadline()
+				require.True(t, hasDeadline, "the lookup must be bounded by a timeout")
+				return tc.addrs, tc.err
+			}
+			got, err := resolveForwardProxyHost(t.Context(), lookup, "proxy.corp")
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+func TestForwardProxyHostsResolve(t *testing.T) {
+	newLookup := func(addrs []netip.Addr, err error) (func(context.Context, string, string) ([]netip.Addr, error), *int) {
+		lookups := 0
+		return func(context.Context, string, string) ([]netip.Addr, error) {
+			lookups++
+			return addrs, err
+		}, &lookups
+	}
+
+	t.Run("a translation resolves a hostname once", func(t *testing.T) {
+		lookup, lookups := newLookup([]netip.Addr{netip.MustParseAddr("10.0.0.9")}, nil)
+		hosts := forwardProxyHosts{}
+		for range 3 {
+			ip, err := hosts.resolve(t.Context(), lookup, "proxy.corp")
+			require.NoError(t, err)
+			require.Equal(t, "10.0.0.9", ip)
+		}
+		require.Equal(t, 1, *lookups)
+
+		// The next translation resolves it again, so that a DNS change takes effect.
+		_, err := forwardProxyHosts{}.resolve(t.Context(), lookup, "proxy.corp")
+		require.NoError(t, err)
+		require.Equal(t, 2, *lookups)
+	})
+	t.Run("a translation keeps a resolution error", func(t *testing.T) {
+		lookup, lookups := newLookup(nil, errors.New("no such host"))
+		hosts := forwardProxyHosts{}
+		for range 2 {
+			_, err := hosts.resolve(t.Context(), lookup, "proxy.corp")
+			require.ErrorContains(t, err, "no such host")
+		}
+		require.Equal(t, 1, *lookups)
+	})
+	t.Run("each hostname is resolved", func(t *testing.T) {
+		lookup, lookups := newLookup([]netip.Addr{netip.MustParseAddr("10.0.0.9")}, nil)
+		hosts := forwardProxyHosts{}
+		for _, host := range []string{"proxy-a.corp", "proxy-b.corp", "proxy-a.corp"} {
+			_, err := hosts.resolve(t.Context(), lookup, host)
+			require.NoError(t, err)
+		}
+		require.Equal(t, 2, *lookups)
+	})
 }
 
 func TestWrapClusterInForwardProxy(t *testing.T) {
@@ -423,7 +524,7 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 
 func TestMaybeModifyCluster_forwardProxyInvalidAddress(t *testing.T) {
 	s := newServerWithForwardProxy(t, "missing-port") // not host:port.
-	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), egGatewaySnapshot, nil)
+	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), egGatewaySnapshot, nil, nil)
 	require.ErrorContains(t, err, "forward proxy")
 }
 
@@ -452,30 +553,30 @@ func TestMaybeWrapMergedClusterInForwardProxy(t *testing.T) {
 
 	t.Run("a proxy wraps the cluster", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(c, &mergedClusterUsage{}, "proxy.corp:3128"))
-		requireWrappedInForwardProxy(t, c, "proxy.corp", 3128)
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, "10.0.0.9:3128", nil))
+		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("a route AI Gateway does not own does not stop the wrapping", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(c, &mergedClusterUsage{sharedWithForeignRoute: true}, "proxy.corp:3128"))
-		requireWrappedInForwardProxy(t, c, "proxy.corp", 3128)
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, "10.0.0.9:3128", nil))
+		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("no proxy leaves the cluster unwrapped", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(c, &mergedClusterUsage{sharedWithForeignRoute: true}, ""))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, "", nil))
 		requireNotWrappedInForwardProxy(t, c)
 	})
 	t.Run("invalid address fails", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.ErrorContains(t, s.maybeWrapMergedClusterInForwardProxy(c, &mergedClusterUsage{}, "proxy.corp"),
+		require.ErrorContains(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, "proxy.corp", nil),
 			`invalid forward proxy address "proxy.corp"`)
 	})
 }
 
 // newSnapshotForwardProxyServer creates, in namespace "ns", the Gateways
-//   - "gw-a", whose GatewayConfig configures the forward proxy "proxy-a.corp:3128",
+//   - "gw-a", whose GatewayConfig configures the forward proxy "10.0.1.1:3128",
 //   - "gw-b", whose GatewayConfig configures none,
-//   - "gw-c", whose GatewayConfig configures "proxy-c.corp:3128",
+//   - "gw-c", whose GatewayConfig configures "10.0.3.1:3128",
 //
 // and the AIGatewayRoutes "x" attached to gw-a, gw-b and gw-c, "y" attached to gw-b and "z" attached
 // to gw-c, all sending to the AIServiceBackend "openai" of the Backend "openai".
@@ -483,7 +584,7 @@ func newSnapshotForwardProxyServer(t *testing.T) *Server {
 	t.Helper()
 	c := newFakeClient()
 	for gw, addr := range map[string]string{
-		"gw-a": "proxy-a.corp:3128", "gw-b": "", "gw-c": "proxy-c.corp:3128",
+		"gw-a": "10.0.1.1:3128", "gw-b": "", "gw-c": "10.0.3.1:3128",
 	} {
 		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{
 			ObjectMeta: metav1.ObjectMeta{Name: gw, Namespace: "ns", Annotations: map[string]string{gatewayConfigAnnotationKey: gw}},
@@ -545,13 +646,13 @@ func TestForwardProxyAddrForSnapshot(t *testing.T) {
 		gateways []client.ObjectKey
 		want     string
 	}{
-		{name: "the snapshot's Gateway configures a proxy", gateways: gatewaysOf("gw-a"), want: "proxy-a.corp:3128"},
+		{name: "the snapshot's Gateway configures a proxy", gateways: gatewaysOf("gw-a"), want: "10.0.1.1:3128"},
 		{name: "the snapshot's Gateway configures none", gateways: gatewaysOf("gw-b")},
 		{name: "the snapshot's Gateway does not exist", gateways: gatewaysOf("gw-missing")},
 		{name: "the snapshot's Gateway cannot be told", gateways: nil},
 		// Not expected, since MergeBackends cannot be combined with mergeGateways.
-		{name: "several Gateways use the first proxy", gateways: gatewaysOf("gw-c", "gw-a"), want: "proxy-c.corp:3128"},
-		{name: "several Gateways use the first proxy, skipping a Gateway without one", gateways: gatewaysOf("gw-b", "gw-a"), want: "proxy-a.corp:3128"},
+		{name: "several Gateways use the first proxy", gateways: gatewaysOf("gw-c", "gw-a"), want: "10.0.3.1:3128"},
+		{name: "several Gateways use the first proxy, skipping a Gateway without one", gateways: gatewaysOf("gw-b", "gw-a"), want: "10.0.1.1:3128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got, err := s.forwardProxyAddrForSnapshot(t.Context(), tc.gateways)
@@ -570,11 +671,11 @@ func TestPostTranslateModify_mergedClusterForwardProxy(t *testing.T) {
 		aiGatewayRoutes []string
 		wantHost        string // "" for not wrapped.
 	}{
-		{name: "the Gateway configuring a proxy wraps", gateway: "gw-a", aiGatewayRoutes: []string{"x"}, wantHost: "proxy-a.corp"},
+		{name: "the Gateway configuring a proxy wraps", gateway: "gw-a", aiGatewayRoutes: []string{"x"}, wantHost: "10.0.1.1"},
 		// x is also attached to gw-a, whose proxy must not be applied in gw-b's snapshot, to x or to y.
 		{name: "a route also attached to a Gateway with a proxy does not bring it in", gateway: "gw-b", aiGatewayRoutes: []string{"x", "y"}},
 		// x is also attached to gw-a, whose proxy must not keep gw-c's from applying.
-		{name: "a route also attached to a Gateway with another proxy does not override it", gateway: "gw-c", aiGatewayRoutes: []string{"x", "z"}, wantHost: "proxy-c.corp"},
+		{name: "a route also attached to a Gateway with another proxy does not override it", gateway: "gw-c", aiGatewayRoutes: []string{"x", "z"}, wantHost: "10.0.3.1"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := newSnapshotForwardProxyServer(t)
@@ -612,13 +713,13 @@ func TestPostTranslateModify_perRuleClusterForwardProxy(t *testing.T) {
 		routes   []*routev3.RouteConfiguration
 		wantHost string // "" for not wrapped.
 	}{
-		{name: "the Gateway configuring a proxy wraps", route: "x", routes: snapshotOf("gw-a"), wantHost: "proxy-a.corp"},
+		{name: "the Gateway configuring a proxy wraps", route: "x", routes: snapshotOf("gw-a"), wantHost: "10.0.1.1"},
 		// x is also attached to gw-a, whose proxy must not be applied in gw-b's snapshot.
 		{name: "another parent's proxy is not brought in", route: "x", routes: snapshotOf("gw-b")},
 		// x is also attached to gw-a, whose proxy must not keep gw-c's from applying.
-		{name: "another parent's proxy does not override the snapshot's", route: "x", routes: snapshotOf("gw-c"), wantHost: "proxy-c.corp"},
+		{name: "another parent's proxy does not override the snapshot's", route: "x", routes: snapshotOf("gw-c"), wantHost: "10.0.3.1"},
 		// Under mergeGateways, x's parents in the snapshot are gw-b and gw-c; only gw-c configures a proxy.
-		{name: "merged Gateways use the proxy of the route's parent among them", route: "x", routes: snapshotOf("gw-b", "gw-c"), wantHost: "proxy-c.corp"},
+		{name: "merged Gateways use the proxy of the route's parent among them", route: "x", routes: snapshotOf("gw-b", "gw-c"), wantHost: "10.0.3.1"},
 		// Under mergeGateways, y is attached to gw-b only, so gw-c's proxy is not its.
 		{name: "merged Gateways do not bring in the proxy of a Gateway that is not a parent", route: "y", routes: snapshotOf("gw-b", "gw-c")},
 		{name: "a snapshot whose Gateway cannot be told is not wrapped", route: "x", routes: []*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{Name: "example_com"}}}}},

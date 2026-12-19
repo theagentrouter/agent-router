@@ -147,6 +147,10 @@ spec:
 Under the hood, each upstream cluster's transport socket is wrapped in Envoy's `http_11_proxy` transport socket, which opens an HTTP/1.1 `CONNECT` tunnel to the proxy and then establishes the upstream connection through it. The upstream TLS session is preserved end-to-end inside the tunnel, so the proxy sees only the `CONNECT` and the encrypted bytes — not the request contents.
 
 :::note
+Envoy accepts only an IP address for the proxy, so when `address` is a hostname, the Agent Router controller resolves it each time Envoy Gateway translates the Gateway and gives Envoy the IP address. If the name resolves to several addresses, the lowest is used, IPv4 before IPv6. A DNS change takes effect only at the next translation, and if the name cannot be resolved, the translation fails and Envoy keeps its last configuration, unless the Envoy Gateway extension manager is set to fail open.
+:::
+
+:::note
 The forward proxy applies to all AI Gateway upstream (LLM) clusters for Gateways that reference this `GatewayConfig`. InferencePool backends, which use in-cluster endpoints, are not proxied.
 :::
 

@@ -9,8 +9,10 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"net/netip"
 	"slices"
 	"strconv"
+	"time"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -28,6 +30,10 @@ const (
 	// gatewayConfigAnnotationKey mirrors controller.GatewayConfigAnnotationKey. It is redefined
 	// here to avoid importing the controller package from the extension server. Keep in sync.
 	gatewayConfigAnnotationKey = "aigateway.envoyproxy.io/gateway-config"
+
+	// forwardProxyLookupTimeout bounds the DNS lookup of a forward proxy hostname, so that a slow
+	// resolver cannot stall the Envoy Gateway extension hook.
+	forwardProxyLookupTimeout = 5 * time.Second
 )
 
 // maybeWrapClusterInForwardProxy wraps the upstream transport socket(s) of an AI Gateway cluster
@@ -36,7 +42,7 @@ const (
 // original (TLS) transport nested inside the wrapper.
 //
 // It is a no-op when no forward proxy is configured for the route's Gateway(s) in the snapshot.
-func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey) error {
+func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey, proxyHosts forwardProxyHosts) error {
 	addr, err := s.resolveForwardProxyAddr(ctx, route, snapshotGateways)
 	if err != nil {
 		return err
@@ -44,9 +50,9 @@ func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *cl
 	if addr == "" {
 		return nil
 	}
-	proxyAddress, err := parseForwardProxyAddress(addr)
+	proxyAddress, err := s.forwardProxyAddress(ctx, addr, proxyHosts)
 	if err != nil {
-		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", addr, cluster.Name, err)
+		return err
 	}
 	return wrapClusterInForwardProxy(cluster, proxyAddress)
 }
@@ -131,6 +137,89 @@ func (s *Server) forwardProxyAddrForGateway(ctx context.Context, gatewayName, ga
 		return "", nil
 	}
 	return gatewayConfig.Spec.ForwardProxy.Address, nil
+}
+
+// forwardProxyAddress returns the Envoy Address of a forward proxy "host:port", with a hostname
+// resolved to an IP address.
+//
+// Envoy's http_11_proxy transport socket takes its proxy address as an IP literal: it does not
+// resolve a hostname and rejects the whole cluster with "malformed IP address". The hostname is
+// therefore resolved here, once per translation (see forwardProxyHosts). Envoy keeps the
+// address until the next translation, so it does not follow a DNS change in between. An IP
+// address is used as is.
+//
+// TODO: once Envoy resolves a hostname in the http_11_proxy proxy address
+// (https://github.com/envoyproxy/envoy/issues/49027), stop resolving it here and pass the
+// hostname to Envoy as is.
+func (s *Server) forwardProxyAddress(ctx context.Context, addr string, proxyHosts forwardProxyHosts) (*corev3.Address, error) {
+	address, err := parseForwardProxyAddress(addr)
+	if err != nil {
+		return nil, fmt.Errorf("invalid forward proxy address %q: %w", addr, err)
+	}
+	socketAddress := address.GetSocketAddress()
+	host := socketAddress.Address
+	if net.ParseIP(host) != nil {
+		return address, nil
+	}
+	ip, err := proxyHosts.resolve(ctx, net.DefaultResolver.LookupNetIP, host)
+	if err != nil {
+		return nil, fmt.Errorf("failed to resolve forward proxy host %q: %w", host, err)
+	}
+	s.log.V(1).Info("resolved forward proxy host", "host", host, "address", ip)
+	socketAddress.Address = ip
+	return address, nil
+}
+
+// forwardProxyHosts holds the forward proxy hostnames resolved in one translation, with their
+// address or the error resolving them, so that each is resolved once.
+//
+// The clusters of a translation are modified one by one, and many can share a proxy. Resolving its
+// hostname for each would grow the translation time and the DNS queries with the cluster count, as the
+// Go resolver does not cache, and could give the clusters different addresses if the DNS records change
+// meanwhile. A forwardProxyHosts is created for each translation, so a DNS change still takes effect at
+// the next one.
+type forwardProxyHosts map[string]forwardProxyHost
+
+type forwardProxyHost struct {
+	ip  string
+	err error
+}
+
+func (h forwardProxyHosts) resolve(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error), host string) (string, error) {
+	if resolved, ok := h[host]; ok {
+		return resolved.ip, resolved.err
+	}
+	ip, err := resolveForwardProxyHost(ctx, lookup, host)
+	if h != nil {
+		h[host] = forwardProxyHost{ip: ip, err: err}
+	}
+	return ip, err
+}
+
+// resolveForwardProxyHost resolves a forward proxy hostname to one IP address.
+func resolveForwardProxyHost(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error), host string) (string, error) {
+	ctx, cancel := context.WithTimeout(ctx, forwardProxyLookupTimeout)
+	defer cancel()
+	addrs, err := lookup(ctx, "ip", host)
+	if err != nil {
+		return "", err
+	}
+	if len(addrs) == 0 {
+		return "", fmt.Errorf("no IP addresses found")
+	}
+	return pickForwardProxyAddr(addrs).String(), nil
+}
+
+// pickForwardProxyAddr picks the address Envoy is given for a proxy hostname.
+//
+// http_11_proxy takes a single proxy address, so one is picked. It must be the same one on every
+// translation: a resolver commonly rotates the order of the addresses, and picking the first would
+// change the clusters on each translation, making Envoy update them for no reason.
+func pickForwardProxyAddr(addrs []netip.Addr) netip.Addr {
+	for i := range addrs {
+		addrs[i] = addrs[i].Unmap()
+	}
+	return slices.MinFunc(addrs, netip.Addr.Compare)
 }
 
 // parseForwardProxyAddress parses a "host:port" proxy address into an Envoy Address. Unlike
