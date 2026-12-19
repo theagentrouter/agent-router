@@ -853,6 +853,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) mergeWithTok
 // This is needed since the content length header is unconditionally cleared by Envoy as we use REPLACE_AND_CONTINUE
 // processing mode in the request headers phase at upstream filter. This is sort of a workaround, and it is necessary
 // for now.
+//
+// The value must be a string, not a number. Envoy renders non-string metadata through its JSON number
+// serializer (std::to_chars on libc++ builds), which picks the shortest notation: 100000 becomes "1e+05",
+// 200000 "2e+05", 1000000 "1e+06". That is not a valid content-length, so upstreams reset or stall the
+// request whenever the rewritten body length is such a round number. String values are copied verbatim.
 func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Struct {
 	metadata := &structpb.Struct{
 		Fields: map[string]*structpb.Value{
@@ -860,9 +865,7 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"content_length": {
-								Kind: &structpb.Value_NumberValue{NumberValue: float64(contentLength)},
-							},
+							"content_length": structpb.NewStringValue(strconv.Itoa(contentLength)),
 						},
 					},
 				},
