@@ -302,18 +302,15 @@ func TestRequestUnion_HelperMethods(t *testing.T) {
 			},
 		}
 
-		// TODO: Add helper methods like:
-		// union1.IsCompletion() bool
-		// union1.IsChatCompletion() bool
-		// union1.GetCompletion() *CompletionRequest
-		// union1.GetChat() *ChatRequest
+		assert.True(t, union1.IsCompletion())
+		assert.False(t, union1.IsChatCompletion())
+		assert.NotNil(t, union1.GetCompletion())
+		assert.Nil(t, union1.GetChat())
 
-		// Current way to check (verbose)
-		assert.NotNil(t, union1.CompletionRequest)
-		assert.Nil(t, union1.ChatRequest)
-
-		assert.Nil(t, union2.CompletionRequest)
-		assert.NotNil(t, union2.ChatRequest)
+		assert.False(t, union2.IsCompletion())
+		assert.True(t, union2.IsChatCompletion())
+		assert.Nil(t, union2.GetCompletion())
+		assert.NotNil(t, union2.GetChat())
 	})
 }
 
