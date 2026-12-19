@@ -216,6 +216,13 @@ func (in *AIGatewayRouteSpec) DeepCopyInto(out *AIGatewayRouteSpec) {
 		*out = make([]v1.Hostname, len(*in))
 		copy(*out, *in)
 	}
+	if in.ModelDisplayNames != nil {
+		in, out := &in.ModelDisplayNames, &out.ModelDisplayNames
+		*out = make(map[string]string, len(*in))
+		for key, val := range *in {
+			(*out)[key] = val
+		}
+	}
 	if in.Rules != nil {
 		in, out := &in.Rules, &out.Rules
 		*out = make([]AIGatewayRouteRule, len(*in))
