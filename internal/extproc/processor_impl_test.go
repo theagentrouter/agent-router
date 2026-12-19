@@ -805,6 +805,29 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend_recordsBackend(t *tes
 	})
 }
 
+// valueFrom must see headers set after the router snapshot, and keep the first attempt's
+// values on a retry whose headers the previous attempt already mutated.
+func Test_chatCompletionProcessorUpstreamFilter_SetBackend_valueFromFirstUpstreamHeaders(t *testing.T) {
+	r := &chatCompletionProcessorRouterFilter{requestHeaders: map[string]string{"traceparent": "00-inbound-01"}}
+	backend := &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
+		Name:   "some-backend",
+		Schema: filterapi.VersionedAPISchema{Name: "some-schema", Version: "v10.0"},
+		HeaderMutation: &filterapi.HTTPHeaderMutation{
+			Set:    []filterapi.HTTPHeader{{Name: "x-trace", ValueFromRequestHeader: "traceparent"}},
+			Remove: []string{"traceparent"},
+		},
+	}}
+	attempt := func(headers map[string]string) []internalapi.Header {
+		p := &chatCompletionProcessorUpstreamFilter{requestHeaders: headers, metrics: &mockMetrics{}, logger: slog.Default()}
+		require.NoError(t, p.SetBackend(t.Context(), backend, "test-route", r))
+		sets, _ := p.headerMutator.Mutate(p.requestHeaders, p.onRetry())
+		return sets
+	}
+
+	require.Equal(t, []internalapi.Header{{"x-trace", "00-gateway-01"}}, attempt(map[string]string{"traceparent": "00-gateway-01"}))
+	require.Contains(t, attempt(map[string]string{"x-trace": "00-gateway-01"}), internalapi.Header{"x-trace", "00-gateway-01"})
+}
+
 // Test_chatCompletionProcessorUpstreamFilter_SetBackend_unsupportedSchema_noResponsePanic
 // verifies that when SetBackend fails due to an unsupported schema, subsequent
 // response processing does not panic. Before the fix for #1941, upstreamFilter
@@ -1475,7 +1498,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SensitiveHeaders_RemoveAndRestor
 	t.Run("remove headers", func(t *testing.T) {
 		p := &chatCompletionProcessorUpstreamFilter{
 			requestHeaders: map[string]string{"authorization": "secret", "x-api-key": "key123", "other": "value"},
-			headerMutator:  headermutator.NewHeaderMutator(&headerMutation, originalHeaders),
+			headerMutator:  headermutator.NewHeaderMutator(&headerMutation, originalHeaders, nil),
 			metrics:        &mockMetrics{},
 			translator:     &mockTranslator{t: t, expForceRequestBodyMutation: true, expRequestBody: &body},
 			parent: &chatCompletionProcessorRouterFilter{
@@ -1503,7 +1526,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SensitiveHeaders_RemoveAndRestor
 		// Simulate that sensitive headers were removed and now need to be restored.
 		p := &chatCompletionProcessorUpstreamFilter{
 			requestHeaders: map[string]string{"other": "value"},
-			headerMutator:  headermutator.NewHeaderMutator(&filterapi.HTTPHeaderMutation{Set: headerMutation.Set}, originalHeaders),
+			headerMutator:  headermutator.NewHeaderMutator(&filterapi.HTTPHeaderMutation{Set: headerMutation.Set}, originalHeaders, nil),
 			metrics:        &mockMetrics{},
 			translator:     &mockTranslator{t: t, expForceRequestBodyMutation: true, expRequestBody: &body},
 			parent: &chatCompletionProcessorRouterFilter{
@@ -1532,7 +1555,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SensitiveHeaders_RemoveAndRestor
 		// Simulate that sensitive headers were removed and now need to be restored.
 		p := &chatCompletionProcessorUpstreamFilter{
 			requestHeaders: map[string]string{"other": "value"},
-			headerMutator:  headermutator.NewHeaderMutator(nil, originalHeaders),
+			headerMutator:  headermutator.NewHeaderMutator(nil, originalHeaders, nil),
 			metrics:        &mockMetrics{},
 			translator:     &mockTranslator{t: t, expForceRequestBodyMutation: true, expRequestBody: &body},
 			parent: &chatCompletionProcessorRouterFilter{

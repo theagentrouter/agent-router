@@ -105,8 +105,13 @@ spec:
     kind: Backend
     group: gateway.envoyproxy.io
   headerMutation:
+    set:
+      - name: x-request-id
+        valueFrom:
+          requestHeader: x-correlation-id
     remove:
       - x-remove-header
+      - x-correlation-id
 ---
 apiVersion: aigateway.envoyproxy.io/v1beta1
 kind: AIServiceBackend
