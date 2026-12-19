@@ -50,7 +50,59 @@ func newTestLoggerWithBuffer() (*slog.Logger, internaltesting.OutBuffer) {
 	return logger, buf
 }
 
-func TestStartConfigBundleWatcher(t *testing.T) {
+func TestConfigBundlePublication(t *testing.T) {
+	for _, projected := range []bool{false, true} {
+		name := "index rename"
+		if projected {
+			name = "projected volume swap"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			publish := func(generation string) {
+				t.Helper()
+				target := dir
+				if projected {
+					target = filepath.Join(dir, ".."+generation)
+					require.NoError(t, os.Mkdir(target, 0o700))
+				}
+				raw := []byte("version: dev\nmcpConfig:\n  routes:\n  - backends:\n    - name: " + generation + "\n")
+				index, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
+					Checksum: ConfigBundleChecksum(raw),
+					Parts:    []ConfigBundlePart{{Name: "part", Path: "part"}},
+				})
+				require.NoError(t, err)
+				require.NoError(t, os.WriteFile(filepath.Join(target, "part"), raw, 0o600))
+				require.NoError(t, os.WriteFile(filepath.Join(target, "index.tmp"), index, 0o600))
+				// A different generation can have the same filesystem timestamps.
+				stamp := time.Unix(1, 0)
+				for _, file := range []string{"index.tmp", "part"} {
+					require.NoError(t, os.Chtimes(filepath.Join(target, file), stamp, stamp))
+				}
+				require.NoError(t, os.Rename(filepath.Join(target, "index.tmp"), filepath.Join(target, ConfigBundleIndexFileName)))
+				if projected {
+					tmp := filepath.Join(dir, "..data_tmp")
+					require.NoError(t, os.Symlink(filepath.Base(target), tmp))
+					require.NoError(t, os.Rename(tmp, filepath.Join(dir, "..data")))
+				}
+			}
+			if projected {
+				for _, file := range []string{"part", ConfigBundleIndexFileName} {
+					require.NoError(t, os.Symlink(filepath.Join("..data", file), filepath.Join(dir, file)))
+				}
+			}
+			publish("first")
+			rcv := &mockReceiver{}
+			require.NoError(t, StartConfigBundleWatcher(t.Context(), dir, rcv, slog.Default(), 30*time.Second))
+			require.Equal(t, "first", rcv.getConfig().MCPConfig.Routes[0].Backends[0].Name)
+			publish("second")
+			require.Eventually(t, func() bool {
+				return rcv.getConfig().MCPConfig.Routes[0].Backends[0].Name == "second"
+			}, 2*time.Second, 5*time.Millisecond)
+		})
+	}
+}
+
+func TestConfigBundlePollingFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmpdir := t.TempDir()
 		bundleDir := filepath.Join(tmpdir, "bundle")
@@ -74,8 +126,9 @@ func TestStartConfigBundleWatcher(t *testing.T) {
 
 		writeBundle("version: dev\nbackends:\n- name: first\n")
 		logger, buf := newTestLoggerWithBuffer()
-		err := StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tickInterval)
-		require.NoError(t, err)
+		cw := &bundleConfigWatcher{ctx: t.Context(), tick: tickInterval, path: bundleDir, rcv: rcv, l: logger, versionStr: "dev"}
+		require.NoError(t, cw.loadConfig(t.Context()))
+		go cw.watch(t.Context(), tickInterval, bundleDirectoryWatch{})
 
 		require.Eventually(t, func() bool {
 			cfg := rcv.getConfig()
