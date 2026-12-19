@@ -759,6 +759,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
+	requireBackendDynamicMetadata(t, resp, "some-backend", "ai_gateway_llm")
 	mm.RequireRequestFailure(t)
 	require.Zero(t, mm.inputTokenCount)
 	require.Equal(t, 1, span.endedOnErrorCount)
@@ -902,6 +903,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 					metrics:        mm,
 					translator:     tr,
 					logger:         slog.Default(),
+					backendName:    "ns/backend/route/r/rule/0/ref/0",
 				}
 				resp, err := p.ProcessRequestHeaders(t.Context(), nil)
 				require.NoError(t, err, "Should not return error when returning immediate response")
@@ -911,6 +913,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				require.True(t, ok, "Response should be an immediate response")
 				require.Equal(t, typev3.StatusCode(422), immediateResp.ImmediateResponse.Status.Code)
 				require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: missing required field"}}`, string(immediateResp.ImmediateResponse.Body))
+				requireBackendDynamicMetadata(t, resp, "ns/backend/route/r/rule/0/ref/0", "some-model")
 
 				mm.RequireRequestFailure(t)
 				require.Zero(t, mm.inputTokenCount)
@@ -1016,6 +1019,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				// Handler returns ErrCredentialMissing — simulates fallbackToConfigured=false with absent source.
 				authHandler := &mockBackendAuthHandlerError{err: backendauth.ErrCredentialMissing}
 				p := &chatCompletionProcessorUpstreamFilter{
+					backendName: "ns/byok/route/r/rule/0/ref/0",
 					parent: &chatCompletionProcessorRouterFilter{
 						config:                 &filterapi.RuntimeConfig{},
 						logger:                 slog.Default(),
@@ -1037,6 +1041,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				require.True(t, ok, "response should be an ImmediateResponse")
 				require.Equal(t, typev3.StatusCode(401), immediateResp.ImmediateResponse.Status.Code)
 				require.Contains(t, string(immediateResp.ImmediateResponse.Body), "missing upstream credential")
+				requireBackendDynamicMetadata(t, resp, "ns/byok/route/r/rule/0/ref/0", "some-model")
 				require.True(t, p.parent.localReplyEmitted)
 
 				// Envoy delivers the local reply back through the response path.
@@ -2191,15 +2196,25 @@ func Test_buildContentLengthDynamicMetadataOnRequest(t *testing.T) {
 
 func Test_buildBackendDynamicMetadata(t *testing.T) {
 	t.Run("empty backend name yields no metadata", func(t *testing.T) {
-		require.Nil(t, buildBackendDynamicMetadata(""))
+		require.Nil(t, buildBackendDynamicMetadata("", "gpt-5"))
 	})
 
-	t.Run("emits the full per-route rule ref name", func(t *testing.T) {
+	t.Run("emits the full per-route rule ref name and the model", func(t *testing.T) {
 		name := internalapi.PerRouteRuleRefBackendName("ns", "backend", "route", 0, 1)
-		md := buildBackendDynamicMetadata(name)
+		md := buildBackendDynamicMetadata(name, "gpt-5")
 		require.NotNil(t, md)
-		require.Equal(t, name, md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
-			GetStructValue().Fields["backend_name"].GetStringValue())
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Equal(t, name, inner.Fields["backend_name"].GetStringValue())
+		require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
+	})
+
+	t.Run("sets an empty model_name_override when there is no model", func(t *testing.T) {
+		// An empty value replaces the model of a previous attempt, which omitting the key would keep.
+		md := buildBackendDynamicMetadata("ns/backend", "")
+		require.NotNil(t, md)
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Contains(t, inner.Fields, "model_name_override")
+		require.Empty(t, inner.Fields["model_name_override"].GetStringValue())
 	})
 }
 
@@ -2226,7 +2241,8 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 					originalRequestBody:    &expBody,
 					originalModel:          "some-model",
 				},
-				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "some-model"},
+				// SetBackend has replaced the client's model with the backend's modelNameOverride.
+				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-5"},
 				metrics:        &mockMetrics{},
 				translator:     &mockTranslator{t: t, expRequestBody: &expBody, retBodyMutation: tc.retBodyMutation},
 				backendName:    backendName,
@@ -2235,9 +2251,9 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
 			require.NoError(t, err)
 			require.NotNil(t, resp.DynamicMetadata)
-			require.Equal(t, backendName, resp.DynamicMetadata.
-				Fields[internalapi.AIGatewayFilterMetadataNamespace].
-				GetStructValue().Fields["backend_name"].GetStringValue())
+			inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+			require.Equal(t, backendName, inner.Fields["backend_name"].GetStringValue())
+			require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
 		})
 	}
 }
@@ -2748,4 +2764,13 @@ func Test_createUserFacingErrorResponse(t *testing.T) {
 			require.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"BadRequest","code":"%d","message":"temperature \"bad\" at 20°C ☃"}}`, statusCode), string(imm.Body))
 		})
 	}
+}
+
+// requireBackendDynamicMetadata asserts that resp names the backend and the model sent to it.
+func requireBackendDynamicMetadata(t *testing.T, resp *extprocv3.ProcessingResponse, backendName, model string) {
+	t.Helper()
+	require.NotNil(t, resp.DynamicMetadata)
+	inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+	require.Equal(t, backendName, inner.Fields["backend_name"].GetStringValue())
+	require.Equal(t, model, inner.Fields["model_name_override"].GetStringValue())
 }
