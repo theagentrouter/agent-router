@@ -341,6 +341,11 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 	headerMutation := &extprocv3.HeaderMutation{
 		SetHeaders: additionalHeaders,
 	}
+	// Trace the client body (rawBody.Body), not originalRequestBodyRaw. ParseBody may
+	// rewrite originalRequestBodyRaw (e.g. inject stream_options.include_usage when
+	// request costs are enabled); that mutated slice is only for upstream replay.
+	// When there is no mutation the two share the same backing array, so span
+	// attributes can still alias the processor-retained buffer.
 	r.span = r.tracer.StartSpanAndInjectHeaders(
 		ctx,
 		r.requestHeaders,
