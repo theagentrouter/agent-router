@@ -165,6 +165,37 @@ Weighted routing across InferencePools requires Envoy Gateway v1.11.0 or later, 
 On an older Envoy Gateway, an HTTPRoute rule that references more than one InferencePool isn't split: every request it matches returns `500`. Other rules and routes on the Gateway aren't affected.
 :::
 
+## Endpoint Picker Failure Mode
+
+By default, requests to an InferencePool fail with `500` while its Endpoint Picker Provider (EPP) is unavailable. Set `failureMode: FailOpen` to keep serving them:
+
+```yaml
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: my-pool
+  namespace: default
+spec:
+  endpointPickerRef:
+    name: my-pool-epp
+    failureMode: FailOpen
+  # ... other configuration ...
+```
+
+For a FailOpen pool, Agent Router:
+
+- Creates a headless Service named `<pool name>-epp-fallback` in the pool's namespace, with the pool's selector and target ports, so that Envoy knows the pool's Pods. A pool name that doesn't make a valid Service name gets a hashed name instead.
+- Sends each request to the Pod the endpoint picker chose. While the endpoint picker is unavailable, or when its choice isn't a Pod Envoy has resolved yet, Envoy picks a Pod of the pool with least-request load balancing.
+- Health-checks the endpoint picker over TCP every second.
+
+Requests served without the endpoint picker succeed, but they aren't scheduled: prefix-cache and load-aware scheduling don't apply, and no error is returned. One failed health check is enough to bypass the endpoint picker until the next check succeeds. That keeps the window of failed requests after a real outage to about one second, at the cost of bypassing the endpoint picker for about a second when a single check is lost.
+
+:::warning
+If a Service named `<pool name>-epp-fallback` already exists and wasn't created by Agent Router, the pool is not accepted and its status says which Service is in the way. Envoy still resolves that name, so rename or delete the Service, or rename the pool.
+:::
+
+An endpoint picker that accepts connections but stops answering isn't covered: requests wait for the ext_proc message timeout.
+
 ## Next Steps
 
 - Explore [AIGatewayRoute + InferencePool](./aigatewayroute-inferencepool.md) for advanced AI-specific features
