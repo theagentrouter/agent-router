@@ -126,6 +126,10 @@ func TestNextSSEEvent(t *testing.T) {
 	}{
 		{name: "LF", buffer: "data: one\n\ndata: two", event: "data: one", remaining: "data: two", ok: true},
 		{name: "CRLF", buffer: "data: one\r\n\r\ndata: two", event: "data: one", remaining: "data: two", ok: true},
+		{name: "LF then CRLF", buffer: "data: one\n\r\ndata: two\n\n", event: "data: one", remaining: "data: two\n\n", ok: true},
+		{name: "CRLF then LF", buffer: "data: one\r\n\ndata: two", event: "data: one", remaining: "data: two", ok: true},
+		{name: "multiline", buffer: "event: delta\r\ndata: one\n\r\n", event: "event: delta\r\ndata: one", ok: true},
+		{name: "partial mixed", buffer: "data: one\n\r", remaining: "data: one\n\r"},
 		{name: "partial", buffer: "data: one\r\n", remaining: "data: one\r\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
