@@ -24,10 +24,11 @@ jobs:
           cache: false
           go-version-file: go.mod
       - uses: docker/setup-buildx-action@bb05f3f5519dd87d3ba754cc423b652a5edd6d2c # v4.2.0
+      # Run against the Envoy Gateway release this tag builds on. A tag must not build on an unreleased EG commit.
+      - uses: ./.github/actions/set-envoy-gateway-version
+        with:
+          require-tag: "true"
       - run: make test-e2e-inference-extension GO_TEST_E2E_ARGS="-count=1 -timeout 30m -run TestGatewayAPIInferenceExtension"
-        env:
-          # Run against the latest stable Envoy Gateway release, keep in sync with build_and_test.yaml.
-          EG_VERSION: v1.10.0
       - name: Upload conformance test report
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

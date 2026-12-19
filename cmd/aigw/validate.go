@@ -31,13 +31,13 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 	}
 
 	aigwRoutes, mcpRoutes, aiSvcBackends, backendSecurityPolicies,
-		backendTLSConfigs, referenceGrants, gws, secrets, _, err := collectObjects(yamlInput, io.Discard, logger)
+		backendTLSConfigs, referenceGrants, gws, secrets, _, egBackends, err := collectObjects(yamlInput, io.Discard, logger)
 	if err != nil {
 		return fmt.Errorf("invalid config: %w", err)
 	}
 
 	for _, route := range aigwRoutes {
-		if err := validateParentKinds("AIGatewayRoute", route.Name, route.Spec.ParentRefs); err != nil {
+		if err = validateParentKinds("AIGatewayRoute", route.Name, route.Spec.ParentRefs); err != nil {
 			return err
 		}
 	}
@@ -45,7 +45,7 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 		if len(route.Spec.ParentRefs) == 0 {
 			return fmt.Errorf("config validation failed: MCPRoute %q spec.parentRefs must contain at least one Gateway reference", route.Name)
 		}
-		if err := validateParentKinds("MCPRoute", route.Name, route.Spec.ParentRefs); err != nil {
+		if err = validateParentKinds("MCPRoute", route.Name, route.Spec.ParentRefs); err != nil {
 			return err
 		}
 	}
@@ -53,7 +53,7 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 	if _, _, _, _, _, _, _, _, _, err = translateCustomResourceObjects(
 		ctx,
 		aigwRoutes, mcpRoutes, aiSvcBackends, backendSecurityPolicies,
-		backendTLSConfigs, referenceGrants, gws, secrets,
+		backendTLSConfigs, referenceGrants, gws, secrets, egBackends,
 		logger,
 	); err != nil {
 		return fmt.Errorf("config validation failed: %w", err)
