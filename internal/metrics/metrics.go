@@ -153,8 +153,11 @@ type TokenUsage struct {
 	cacheCreationInputTokens uint32
 	// ReasoningTokens is the number of reasoning tokens consumed.
 	reasoningTokens uint32
+	// CacheCreation1hInputTokens is the part of cacheCreationInputTokens written with a one-hour TTL.
+	cacheCreation1hInputTokens uint32
 
 	inputTokenSet, outputTokenSet, totalTokenSet, cachedInputTokenSet, cacheCreationInputTokenSet, reasoningTokenSet bool
+	cacheCreation1hInputTokenSet                                                                                     bool
 }
 
 // InputTokens returns the number of input tokens and whether it was set.
@@ -212,6 +215,19 @@ func (u *TokenUsage) SetCacheCreationInputTokens(tokens uint32) {
 	u.cacheCreationInputTokenSet = true
 }
 
+// CacheCreation1hInputTokens returns the number of cache creation input tokens written with a one-hour TTL
+// and whether it was set. They are counted in CacheCreationInputTokens too.
+func (u *TokenUsage) CacheCreation1hInputTokens() (uint32, bool) {
+	return u.cacheCreation1hInputTokens, u.cacheCreation1hInputTokenSet
+}
+
+// SetCacheCreation1hInputTokens sets the number of cache creation input tokens written with a one-hour TTL
+// and marks the field as set.
+func (u *TokenUsage) SetCacheCreation1hInputTokens(tokens uint32) {
+	u.cacheCreation1hInputTokens = tokens
+	u.cacheCreation1hInputTokenSet = true
+}
+
 // ReasoningTokens returns the number of reasoning tokens and whether it was set.
 func (u *TokenUsage) ReasoningTokens() (uint32, bool) {
 	return u.reasoningTokens, u.reasoningTokenSet
@@ -247,6 +263,12 @@ func (u *TokenUsage) AddCacheCreationInputTokens(tokens uint32) {
 	u.cacheCreationInputTokens += tokens
 }
 
+// AddCacheCreation1hInputTokens increments the recorded one-hour cache creation input tokens and marks the field as set.
+func (u *TokenUsage) AddCacheCreation1hInputTokens(tokens uint32) {
+	u.cacheCreation1hInputTokenSet = true
+	u.cacheCreation1hInputTokens += tokens
+}
+
 // AddReasoningTokens increments the recorded reasoning tokens and marks the field as set.
 func (u *TokenUsage) AddReasoningTokens(tokens uint32) {
 	u.reasoningTokenSet = true
@@ -256,7 +278,8 @@ func (u *TokenUsage) AddReasoningTokens(tokens uint32) {
 // IsZero reports whether no token usage field has been set.
 func (u *TokenUsage) IsZero() bool {
 	return !u.inputTokenSet && !u.outputTokenSet && !u.totalTokenSet &&
-		!u.cachedInputTokenSet && !u.cacheCreationInputTokenSet && !u.reasoningTokenSet
+		!u.cachedInputTokenSet && !u.cacheCreationInputTokenSet && !u.reasoningTokenSet &&
+		!u.cacheCreation1hInputTokenSet
 }
 
 // Override updates the TokenUsage fields with values from another TokenUsage instance.
@@ -285,6 +308,10 @@ func (u *TokenUsage) Override(other TokenUsage) {
 	if other.reasoningTokenSet {
 		u.reasoningTokens = other.reasoningTokens
 		u.reasoningTokenSet = true
+	}
+	if other.cacheCreation1hInputTokenSet {
+		u.cacheCreation1hInputTokens = other.cacheCreation1hInputTokens
+		u.cacheCreation1hInputTokenSet = true
 	}
 }
 

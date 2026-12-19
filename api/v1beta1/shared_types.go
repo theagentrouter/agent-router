@@ -143,6 +143,9 @@ type LLMRequestCost struct {
 	//	* output_tokens: the number of output tokens. Type: unsigned integer.
 	//	* total_tokens: the total number of tokens. Type: unsigned integer.
 	//	* reasoning_tokens: the number of reasoning tokens. Type: unsigned integer.
+	//	* cache_creation_1h_input_tokens: the part of cache_creation_input_tokens written with a one-hour TTL,
+	//	  where the backend reports it (Anthropic's usage.cache_creation.ephemeral_1h_input_tokens), else 0.
+	//	  Type: unsigned integer.
 	//
 	// For example, the following expressions are valid:
 	//
