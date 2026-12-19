@@ -944,6 +944,8 @@ func convertInputItemsToMessages(items []openai.ResponseInputItemUnionParam, mes
 			}
 		case item.OfCompaction != nil || item.OfCompactionTrigger != nil || item.OfItemReference != nil:
 			return nil, fmt.Errorf("%w: compaction and item references are not supported by Chat Completion backends at input index %d; provide the full conversation in input", internalapi.ErrInvalidRequestBody, i)
+		case item.OfVideoReadCall != nil || item.OfVideoReadCallOutput != nil || item.OfVideoMetadataCallOutput != nil:
+			return nil, fmt.Errorf("%w: video understanding items are not supported by Chat Completion backends at input index %d", internalapi.ErrInvalidRequestBody, i)
 		default:
 			// Skip input item kinds without a Chat Completion equivalent.
 			continue
