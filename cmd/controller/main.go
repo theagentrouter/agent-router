@@ -45,6 +45,7 @@ type flags struct {
 	extProcLogFormat               string
 	logFormat                      string
 	extProcEnableRedaction         bool
+	extProcUpstreamRequestSummary  bool
 	extProcImage                   string
 	extProcImagePullPolicy         corev1.PullPolicy
 	enableLeaderElection           bool
@@ -174,6 +175,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcEnableRedaction",
 		false,
 		"Enable redaction of sensitive information in debug logs for the external processor.",
+	)
+	extProcUpstreamRequestSummaryPtr := fs.Bool(
+		"extProcUpstreamRequestSummary",
+		false,
+		"Enable upstream request summary metadata in the external processor.",
 	)
 	extProcImagePtr := fs.String(
 		"extProcImage",
@@ -461,6 +467,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		extProcLogFormat:                       *extProcLogFormatPtr,
 		logFormat:                              *logFormatPtr,
 		extProcEnableRedaction:                 *extProcEnableRedactionPtr,
+		extProcUpstreamRequestSummary:          *extProcUpstreamRequestSummaryPtr,
 		extProcImage:                           *extProcImagePtr,
 		extProcImagePullPolicy:                 extProcPullPolicy,
 		enableLeaderElection:                   *enableLeaderElectionPtr,
@@ -600,6 +607,7 @@ func main() {
 		ExtProcLogLevel:                        parsedFlags.extProcLogLevel,
 		ExtProcLogFormat:                       parsedFlags.extProcLogFormat,
 		ExtProcEnableRedaction:                 parsedFlags.extProcEnableRedaction,
+		ExtProcUpstreamRequestSummary:          parsedFlags.extProcUpstreamRequestSummary,
 		EnableLeaderElection:                   parsedFlags.enableLeaderElection,
 		UDSPath:                                extProcUDSPath,
 		RequestHeaderAttributes:                parsedFlags.requestHeaderAttributes,

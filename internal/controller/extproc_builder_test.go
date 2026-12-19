@@ -86,7 +86,7 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	input := extProcContainerInput{}
 	baseHash := base.extProcContainerHash(input)
 	require.NotEmpty(t, baseHash)
-	require.Equal(t, 25, reflect.TypeOf(extProcBuilder{}).NumField(),
+	require.Equal(t, 26, reflect.TypeOf(extProcBuilder{}).NumField(),
 		"update drift coverage when extProcBuilder fields change")
 
 	// Helper: mutate a copy of the builder, recompute, expect a different hash.
@@ -126,6 +126,11 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	assertDrifts("enableRedaction", func() *extProcBuilder {
 		b := newTestBuilder()
 		b.enableRedaction = true
+		return b
+	}())
+	assertDrifts("upstreamRequestSummary", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.upstreamRequestSummary = true
 		return b
 	}())
 	assertDrifts("maxRecvMsgSize", func() *extProcBuilder {
@@ -305,6 +310,14 @@ func TestBuildExtProcBaseArgs_LogFormat(t *testing.T) {
 		args := b.buildExtProcBaseArgs(false)
 		require.Equal(t, []string{"-logFormat", internalapi.LogFormatJSON}, args[len(args)-2:])
 	})
+}
+
+func TestBuildExtProcBaseArgs_UpstreamRequestSummary(t *testing.T) {
+	b := newTestBuilder()
+	require.NotContains(t, b.buildExtProcBaseArgs(false), "-upstreamRequestSummary")
+
+	b.upstreamRequestSummary = true
+	require.Contains(t, b.buildExtProcBaseArgs(false), "-upstreamRequestSummary")
 }
 
 // TestNewExtProcBuilder_MalformedInput covers the defensive parse-error log
