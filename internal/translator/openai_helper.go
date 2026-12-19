@@ -55,11 +55,6 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 		req.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
 	}
 
-	// Map Anthropic thinking config to OpenAI thinking config.
-	if body.Thinking != nil {
-		req.Thinking = anthropicThinkingToOpenAI(body.Thinking)
-	}
-
 	if body.OutputConfig != nil {
 		var err error
 		req.ReasoningEffort, err = anthropicEffortToOpenAI(body.OutputConfig.Effort)
@@ -93,6 +88,12 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 		}
 	}
 
+	// Chat Completions rejects thinking, so map it to reasoning_effort unless
+	// output_config.effort already set it.
+	if req.ReasoningEffort == "" {
+		req.ReasoningEffort = anthropicThinkingToReasoningEffort(body.Thinking)
+	}
+
 	return req, nil
 }
 
@@ -117,31 +118,21 @@ func anthropicEffortToOpenAI(effort anthropic.OutputConfigEffort) (openai.Reason
 	}
 }
 
-// anthropicThinkingToOpenAI converts an Anthropic Thinking config to OpenAI ThinkingUnion.
-func anthropicThinkingToOpenAI(t *anthropic.Thinking) *openai.ThinkingUnion {
-	if t == nil {
-		return nil
+// anthropicThinkingToReasoningEffort buckets an "enabled" thinking budget into
+// reasoning_effort, with the same thresholds as Higress (higress-group/higress#3667).
+// Other types return "" so the model's default applies; "disabled" is not mapped
+// to "none" because some models reject it.
+func anthropicThinkingToReasoningEffort(t *anthropic.Thinking) openai.ReasoningEffort {
+	if t == nil || t.Enabled == nil {
+		return ""
 	}
-	switch {
-	case t.Enabled != nil:
-		return &openai.ThinkingUnion{OfEnabled: &openai.ThinkingEnabled{
-			Type:         "enabled",
-			BudgetTokens: int64(t.Enabled.BudgetTokens),
-		}}
-	case t.Disabled != nil:
-		return &openai.ThinkingUnion{OfDisabled: &openai.ThinkingDisabled{
-			Type: "disabled",
-		}}
-	case t.Adaptive != nil:
-		return &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{
-			Type: "adaptive",
-		}}
-	case t.BetweenTools != nil:
-		return &openai.ThinkingUnion{OfBetweenTools: &openai.ThinkingBetweenTools{
-			Type: "between_tools",
-		}}
+	switch budget := t.Enabled.BudgetTokens; {
+	case budget < 4096:
+		return openai.ReasoningEffortLow
+	case budget < 16384:
+		return openai.ReasoningEffortMedium
 	default:
-		return nil
+		return openai.ReasoningEffortHigh
 	}
 }
 

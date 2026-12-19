@@ -980,10 +980,10 @@ func TestAnthropicToOpenAITranslator_RequestBody_ThinkingConfig(t *testing.T) {
 
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(newBody, &req))
-	thinking, ok := req["thinking"].(map[string]any)
-	require.True(t, ok, "expected thinking config in request body")
-	assert.Equal(t, "enabled", thinking["type"])
-	assert.Equal(t, float64(4096), thinking["budget_tokens"])
+	// Chat Completions has no thinking parameter; OpenAI rejects the request with
+	// 400 "Unknown parameter: 'thinking'". The budget is carried as reasoning_effort.
+	assert.NotContains(t, req, "thinking")
+	assert.Equal(t, "medium", req["reasoning_effort"])
 }
 
 func TestAnthropicToOpenAITranslator_RequestBody_MultiTurnWithThinking(t *testing.T) {
