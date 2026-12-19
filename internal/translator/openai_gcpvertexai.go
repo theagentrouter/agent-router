@@ -118,7 +118,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) RequestBody(_ []byte, op
 	if err != nil {
 		return nil, nil, err
 	}
-	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, gcpFeatureModel(o.requestModel))
+	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, internalapi.GCPFeatureModel(o.requestModel))
 	if err != nil {
 		return nil, nil, err
 	}

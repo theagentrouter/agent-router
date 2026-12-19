@@ -121,7 +121,7 @@ func (o *ToGCPVertexAIV1Tokenize) RequestBody(_ []byte, tokenizeReq *tokenize.Re
 		return nil, nil, err
 	}
 
-	gcpReq, err := o.tokenizeToGeminiCountToken(tokenizeReq.ChatRequest, gcpFeatureModel(o.requestModel))
+	gcpReq, err := o.tokenizeToGeminiCountToken(tokenizeReq.ChatRequest, internalapi.GCPFeatureModel(o.requestModel))
 	if err != nil {
 		return nil, nil, fmt.Errorf("error converting to Gemini request: %w", err)
 	}

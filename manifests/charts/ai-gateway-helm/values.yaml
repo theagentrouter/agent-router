@@ -118,6 +118,12 @@ controller:
   # Example: "x-forwarded-proto:url.scheme,x-tenant-id:tenant.id"
   logRequestHeaderAttributes: null
 
+  # Request fields the backend translation does not support: "off" (default) does not check them,
+  # "report" lists ignored fields in the ignored_fields dynamic metadata and the x-ai-eg-ignored-fields
+  # response header and rejects refused fields with 400, "strict" also rejects ignored content and
+  # output-contract fields with 400.
+  fieldCoverage: "off"
+
 
   # -- Service Account --
   serviceAccount:

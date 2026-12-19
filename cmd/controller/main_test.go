@@ -234,6 +234,11 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				expErr: `external processor: invalid log format: "yaml", must be "text" or "json"`,
 			},
 			{
+				name:   "invalid extproc field coverage",
+				flags:  []string{"--extProcFieldCoverage=warn"},
+				expErr: `external processor: invalid field coverage mode: "warn", must be "off", "report" or "strict"`,
+			},
+			{
 				name:   "invalid mcp session encryption iterations",
 				flags:  []string{"--mcpSessionEncryptionIterations=invalid"},
 				expErr: `invalid value "invalid" for flag -mcpSessionEncryptionIterations: parse error`,
