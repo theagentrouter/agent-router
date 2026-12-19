@@ -429,6 +429,12 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	// Precondition: aiGatewayRoutes is not empty as we early return if it is empty.
 	ec := &filterapi.Config{UUID: uuid, Version: version.Parse()}
 	var err error
+	// Credentials are resolved once per policy per reconcile, so API reads don't grow with backendRefs.
+	type bspAuth struct {
+		auth *filterapi.BackendAuth
+		err  error
+	}
+	bspAuthCache := make(map[client.ObjectKey]bspAuth)
 
 	// Process global LLM request costs from GatewayConfig.
 	// These have no RouteName and serve as defaults.
@@ -582,7 +588,15 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 				}
 
 				if bsp != nil {
-					b.Auth, err = c.bspToFilterAPIBackendAuth(ctx, bsp)
+					key := client.ObjectKeyFromObject(bsp)
+					cached, ok := bspAuthCache[key]
+					if !ok {
+						cached.auth, cached.err = c.bspToFilterAPIBackendAuth(ctx, bsp)
+						if !isCtxErr(cached.err) {
+							bspAuthCache[key] = cached
+						}
+					}
+					b.Auth, err = cached.auth, cached.err
 					if err != nil {
 						if isCtxErr(err) {
 							return false, fmt.Errorf("reconcile interrupted while reading auth for backend security policy %s: %w", bsp.Name, err)
