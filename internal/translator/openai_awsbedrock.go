@@ -94,6 +94,7 @@ func getCachePoint(fields *openai.AnthropicContentFields) *awsbedrock.CachePoint
 	if isCacheEnabled(fields) {
 		return &awsbedrock.CachePointBlock{
 			Type: "default",
+			TTL:  bedrockCacheTTL(string(fields.CacheControl.TTL)),
 		}
 	}
 	return nil
@@ -169,6 +170,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 			return nil, nil, err
 		}
 	}
+	dropUnsupportedCacheTTL(&bedrockReq, o.requestModel)
 
 	newBody, err = json.Marshal(bedrockReq)
 	if err != nil {

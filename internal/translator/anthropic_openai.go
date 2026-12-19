@@ -44,6 +44,7 @@ type anthropicToOpenAIV1ChatCompletionTranslator struct {
 	requestModel          internalapi.RequestModel
 	stream                bool
 	streamState           *openAIStreamToAnthropicState
+	usageChange           usageChange
 	// The path of the chat completions endpoint, prefixed with the OpenAI path prefix.
 	path string
 	// Redaction configuration for debug logging
@@ -139,6 +140,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) responseBodyNonStreaming(b
 		cacheReadTokens,
 		cacheWriteTokens,
 	)
+	if openAIResp.Usage.CompletionTokensDetails != nil {
+		tokenUsage.SetReasoningTokens(uint32(openAIResp.Usage.CompletionTokensDetails.ReasoningTokens)) //nolint:gosec
+	}
 
 	anthropicResp := openAIResponseToAnthropic(openAIResp, responseModel)
 
@@ -188,7 +192,7 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) responseBodyStreaming(body
 
 	// Update responseModel if updated in streamState or take requested model
 	responseModel = cmp.Or(a.streamState.model, a.requestModel)
-	tokenUsage = a.streamState.tokenUsage
+	tokenUsage = a.usageChange.Next(a.streamState.tokenUsage)
 
 	// Always return newBody (even if empty) to suppress the original upstream chunk.
 	newBody = out

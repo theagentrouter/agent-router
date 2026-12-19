@@ -17,6 +17,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
@@ -27,6 +28,16 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	req := &anthropicschema.MessagesRequest{
 		Model:     "anthropic.claude-3-sonnet-20240229-v1:0",
 		MaxTokens: 1024,
+		TopK:      ptr.To(4),
+		CacheControl: &anthropicschema.CacheControl{
+			Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"},
+		},
+		OutputConfig: &anthropicschema.OutputConfig{
+			Effort: anthropicschema.OutputConfigEffortHigh,
+			Format: &anthropicschema.JSONOutputFormat{
+				Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`),
+			},
+		},
 		Messages: []anthropicschema.MessageParam{
 			{
 				Role:    anthropicschema.MessageRoleUser,
@@ -59,6 +70,156 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	assert.Equal(t, "Hello", *bedrockReq.Messages[0].Content[0].Text)
 	require.NotNil(t, bedrockReq.InferenceConfig)
 	assert.Equal(t, int64(1024), *bedrockReq.InferenceConfig.MaxTokens)
+	assert.Equal(t, float64(4), bedrockReq.AdditionalModelRequestFields["top_k"])
+	// Claude 3 Sonnet supports none of automatic caching, effort or structured outputs.
+	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "cache_control")
+	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "output_config")
+	assert.Nil(t, bedrockReq.OutputConfig)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFields(t *testing.T) {
+	req := &anthropicschema.MessagesRequest{
+		Model:     "us.anthropic.claude-sonnet-4-6",
+		MaxTokens: 1024,
+		CacheControl: &anthropicschema.CacheControl{
+			Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"},
+		},
+		OutputConfig: &anthropicschema.OutputConfig{
+			Effort: anthropicschema.OutputConfigEffortHigh,
+			Format: &anthropicschema.JSONOutputFormat{
+				Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`),
+			},
+		},
+		Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hello"}}},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+	var bedrockReq awsbedrock.ConverseInput
+	require.NoError(t, json.Unmarshal(body, &bedrockReq))
+	assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["cache_control"])))
+	assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, bedrockReq.AdditionalModelRequestFields["output_config"])))
+	assert.JSONEq(t, `{"textFormat":{"type":"json_schema","structure":{"jsonSchema":{"name":"structured_output","schema":"{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"}}}}`,
+		string(mustJSON(t, bedrockReq.OutputConfig)))
+
+	t.Run("model without structured outputs on Bedrock", func(t *testing.T) {
+		r := *req
+		r.Model = "global.anthropic.claude-opus-4-7"
+		raw, err := json.Marshal(&r)
+		require.NoError(t, err)
+		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &r, false)
+		require.NoError(t, err)
+		var got awsbedrock.ConverseInput
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, got.AdditionalModelRequestFields["output_config"])))
+		assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, got.AdditionalModelRequestFields["cache_control"])))
+		assert.Nil(t, got.OutputConfig)
+	})
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFieldShapes(t *testing.T) {
+	ephemeral := &anthropicschema.CacheControl{Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral"}}
+	tests := []struct {
+		name             string
+		cacheControl     *anthropicschema.CacheControl
+		outputConfig     *anthropicschema.OutputConfig
+		wantCacheControl string
+		wantOutputConfig string
+	}{
+		{
+			name:             "effort without format",
+			outputConfig:     &anthropicschema.OutputConfig{Effort: anthropicschema.OutputConfigEffortLow},
+			wantOutputConfig: `{"effort":"low"}`,
+		},
+		{
+			name:             "cache_control without effort",
+			cacheControl:     ephemeral,
+			wantCacheControl: `{"type":"ephemeral"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &anthropicschema.MessagesRequest{
+				Model:        "us.anthropic.claude-sonnet-4-6",
+				MaxTokens:    16,
+				CacheControl: tt.cacheControl,
+				OutputConfig: tt.outputConfig,
+				Messages:     []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
+			}
+			_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
+			require.NoError(t, err)
+			var got awsbedrock.ConverseInput
+			require.NoError(t, json.Unmarshal(body, &got))
+			assert.Nil(t, got.OutputConfig)
+			for key, want := range map[string]string{"cache_control": tt.wantCacheControl, "output_config": tt.wantOutputConfig} {
+				if want == "" {
+					assert.NotContains(t, got.AdditionalModelRequestFields, key)
+					continue
+				}
+				assert.JSONEq(t, want, string(mustJSON(t, got.AdditionalModelRequestFields[key])))
+			}
+		})
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_InvalidFields(t *testing.T) {
+	const gated, ungated = "us.anthropic.claude-sonnet-4-6", "anthropic.claude-3-5-haiku-20241022-v1:0"
+	objectSchema := json.RawMessage(`{"type":"object"}`)
+	tests := []struct {
+		name         string
+		model        string
+		outputConfig *anthropicschema.OutputConfig
+		wantErr      bool
+	}{
+		{name: "empty model", wantErr: true},
+		{
+			name:         "unsupported format type",
+			model:        gated,
+			outputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{Type: "text", Schema: objectSchema}},
+			wantErr:      true,
+		},
+		{
+			name:         "non-object schema",
+			model:        gated,
+			outputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{Type: "json_schema", Schema: json.RawMessage(`[1]`)}},
+			wantErr:      true,
+		},
+		{
+			name:         "unsupported effort",
+			model:        gated,
+			outputConfig: &anthropicschema.OutputConfig{Effort: "extreme"},
+			wantErr:      true,
+		},
+		{
+			name:  "gated-out model drops invalid fields",
+			model: ungated,
+			outputConfig: &anthropicschema.OutputConfig{
+				Effort: "extreme",
+				Format: &anthropicschema.JSONOutputFormat{Type: "text", Schema: json.RawMessage(`[1]`)},
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			req := &anthropicschema.MessagesRequest{
+				Model:        tt.model,
+				MaxTokens:    16,
+				OutputConfig: tt.outputConfig,
+				Messages:     []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
+			}
+			_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
+			if tt.wantErr {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				return
+			}
+			require.NoError(t, err)
+			var got awsbedrock.ConverseInput
+			require.NoError(t, json.Unmarshal(body, &got))
+			assert.Nil(t, got.OutputConfig)
+			assert.NotContains(t, got.AdditionalModelRequestFields, "output_config")
+		})
+	}
 }
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelNameOverride(t *testing.T) {
@@ -297,9 +458,15 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 		},
 		StopReason: &stopReason,
 		Usage: &awsbedrock.TokenUsage{
-			InputTokens:  10,
-			OutputTokens: 20,
-			TotalTokens:  30,
+			InputTokens:           10,
+			OutputTokens:          20,
+			TotalTokens:           30,
+			CacheReadInputTokens:  ptr.To[int64](11),
+			CacheWriteInputTokens: ptr.To[int64](13),
+			CacheDetails: []awsbedrock.CacheDetail{
+				{TTL: "5m", InputTokens: 8},
+				{TTL: "1h", InputTokens: 5},
+			},
 		},
 	}
 	respBody, _ := json.Marshal(bedrockResp)
@@ -313,7 +480,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 	// Verify token usage.
 	inputTokens, ok := tokenUsage.InputTokens()
 	require.True(t, ok)
-	assert.Equal(t, uint32(10), inputTokens)
+	assert.Equal(t, uint32(34), inputTokens)
 	outputTokens, ok := tokenUsage.OutputTokens()
 	require.True(t, ok)
 	assert.Equal(t, uint32(20), outputTokens)
@@ -333,6 +500,42 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NonStreaming(t *testing.T)
 	require.NotNil(t, anthropicResp.Usage)
 	assert.Equal(t, float64(10), anthropicResp.Usage.InputTokens)
 	assert.Equal(t, float64(20), anthropicResp.Usage.OutputTokens)
+	require.NotNil(t, anthropicResp.Usage.CacheCreation)
+	assert.Equal(t, float64(8), anthropicResp.Usage.CacheCreation.Ephemeral5mInputTokens)
+	assert.Equal(t, float64(5), anthropicResp.Usage.CacheCreation.Ephemeral1hInputTokens)
+	usageJSON, err := json.Marshal(anthropicResp.Usage)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":11,"cache_creation_input_tokens":13,"cache_creation":{"ephemeral_5m_input_tokens":8,"ephemeral_1h_input_tokens":5}}`, string(usageJSON))
+}
+
+func mustJSON(t *testing.T, value any) []byte {
+	t.Helper()
+	encoded, err := json.Marshal(value)
+	require.NoError(t, err)
+	return encoded
+}
+
+func feedStreamChunks(chunks [][]byte, consume func([]byte, bool)) {
+	for i, chunk := range chunks {
+		consume(chunk, i == len(chunks)-1)
+	}
+}
+
+func TestCachePointTTLMapping(t *testing.T) {
+	ttl := "1h"
+	point := anthropicCachePoint(&anthropicschema.CacheControl{
+		Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral", TTL: &ttl},
+	})
+	require.NotNil(t, point)
+	require.NotNil(t, point.TTL)
+	require.Equal(t, "1h", *point.TTL)
+
+	fiveMinutes := "5m"
+	point = anthropicCachePoint(&anthropicschema.CacheControl{
+		Ephemeral: &anthropicschema.CacheControlEphemeral{Type: "ephemeral", TTL: &fiveMinutes},
+	})
+	require.NotNil(t, point)
+	require.Nil(t, point.TTL)
 }
 
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
@@ -389,29 +592,43 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
 			eventType: "metadata",
 			payload: map[string]any{
 				"usage": map[string]any{
-					"inputTokens":  5,
-					"outputTokens": 3,
-					"totalTokens":  8,
+					"inputTokens":           5,
+					"outputTokens":          3,
+					"totalTokens":           8,
+					"cacheReadInputTokens":  11,
+					"cacheWriteInputTokens": 13,
+					"cacheDetails": []any{
+						map[string]any{"ttl": "5m", "inputTokens": 8},
+						map[string]any{"ttl": "1h", "inputTokens": 5},
+					},
 				},
 			},
 		},
 	}
 
-	var eventStreamData bytes.Buffer
+	var eventChunks [][]byte
 	for _, ev := range events {
+		var eventStreamData bytes.Buffer
 		payload, err := json.Marshal(ev.payload)
 		require.NoError(t, err)
 		writeEventStreamMessage(t, &eventStreamData, ev.eventType, payload)
+		eventChunks = append(eventChunks, eventStreamData.Bytes())
 	}
 
-	_, body, tokenUsage, responseModel, err := translator.ResponseBody(nil, &eventStreamData, true, nil)
-	require.NoError(t, err)
-	assert.Equal(t, "test-model", responseModel)
+	var body []byte
+	var tokenUsage metrics.TokenUsage
+	feedStreamChunks(eventChunks, func(chunk []byte, endOfStream bool) {
+		_, responseBody, usage, responseModel, err := translator.ResponseBody(nil, bytes.NewReader(chunk), endOfStream, nil)
+		require.NoError(t, err)
+		body = append(body, responseBody...)
+		tokenUsage = usage
+		assert.Equal(t, "test-model", responseModel)
+	})
 
 	// Verify token usage from metadata event.
 	inputTokens, ok := tokenUsage.InputTokens()
 	require.True(t, ok)
-	assert.Equal(t, uint32(5), inputTokens)
+	assert.Equal(t, uint32(29), inputTokens)
 	outputTokens, ok := tokenUsage.OutputTokens()
 	require.True(t, ok)
 	assert.Equal(t, uint32(3), outputTokens)
@@ -428,10 +645,59 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_Streaming(t *testing.T) {
 	// Verify usage values are populated from metadata (not hardcoded 0).
 	assert.Contains(t, bodyStr, `"input_tokens":5`)
 	assert.Contains(t, bodyStr, `"output_tokens":3`)
+	assert.Contains(t, bodyStr, `"cache_read_input_tokens":11`)
+	assert.Contains(t, bodyStr, `"cache_creation_input_tokens":13`)
+	assert.Contains(t, bodyStr, `"ephemeral_5m_input_tokens":8`)
+	assert.Contains(t, bodyStr, `"ephemeral_1h_input_tokens":5`)
 	// Verify content_block_start has text type (resolved from delta).
 	assert.Contains(t, bodyStr, `"content_block_start"`)
 	assert.Contains(t, bodyStr, `"type":"text"`)
 	assert.Contains(t, bodyStr, `"text":""`)
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingEndsWithoutMetadata(t *testing.T) {
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 16,
+		Stream:    true,
+		Messages:  []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
+	}
+	_, _, err := translator.RequestBody(nil, req, false)
+	require.NoError(t, err)
+
+	var stream bytes.Buffer
+	for _, ev := range []struct {
+		eventType string
+		payload   string
+	}{
+		{"messageStart", `{"role":"assistant"}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"text":"Hi"}}`},
+		{"contentBlockStop", `{"contentBlockIndex":0}`},
+		{"messageStop", `{"stopReason":"end_turn"}`},
+	} {
+		writeEventStreamMessage(t, &stream, ev.eventType, []byte(ev.payload))
+	}
+
+	_, body, usage, _, err := translator.ResponseBody(nil, bytes.NewReader(stream.Bytes()), false, nil)
+	require.NoError(t, err)
+	assert.NotContains(t, string(body), "message_delta")
+	assert.Equal(t, metrics.TokenUsage{}, usage)
+
+	_, body, usage, _, err = translator.ResponseBody(nil, bytes.NewReader(nil), true, nil)
+	require.NoError(t, err)
+	assert.Equal(t, metrics.TokenUsage{}, usage)
+	frames := strings.Split(strings.TrimSuffix(string(body), "\n\n"), "\n\n")
+	require.Len(t, frames, 2)
+	for i, want := range []struct{ event, data string }{
+		{"message_delta", `{"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":0}}`},
+		{"message_stop", `{"type":"message_stop"}`},
+	} {
+		event, data, ok := strings.Cut(frames[i], "\ndata: ")
+		require.True(t, ok)
+		assert.Equal(t, "event: "+want.event, event)
+		assert.JSONEq(t, want.data, data)
+	}
 }
 
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingThinking(t *testing.T) {
