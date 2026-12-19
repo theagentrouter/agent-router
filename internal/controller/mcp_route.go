@@ -712,12 +712,40 @@ func (c *MCPRouteController) ensureMCPProxyBackend(ctx context.Context, namespac
 // deletion to the referenced Gateways and, if this was the last live MCPRoute in the namespace,
 // removes the shared MCP proxy Backend.
 func (c *MCPRouteController) onMCPRouteDeleted(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
-	// Run the shared-Backend cleanup even if propagating to Gateways fails. handleFinalizer removes
-	// the finalizer regardless of the returned error, so this is the only chance to avoid leaking
-	// the Backend; skipping it on a transient syncGateways error would orphan it for good.
+	// Withdraw the main HTTPRoute while its owner still exists. If garbage collection removes
+	// a per-backend route first, Envoy Gateway can translate the main route without its owner
+	// and start endpoint discovery for a cluster that is about to disappear.
+	routeErr := c.deleteOwnedMainHTTPRoute(ctx, mcpRoute)
 	syncErr := c.syncGateways(ctx, mcpRoute)
+	// handleFinalizer releases the finalizer even on error, so always clean up the shared Backend.
 	c.cleanupSharedMCPProxyBackend(ctx, mcpRoute)
-	return syncErr
+	return errors.Join(routeErr, syncErr)
+}
+
+func (c *MCPRouteController) deleteOwnedMainHTTPRoute(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
+	// handleFinalizer has removed our finalizer in memory. Leave deletion to Kubernetes
+	// if another finalizer remains, including an explicit request to orphan dependents.
+	if len(mcpRoute.Finalizers) != 0 {
+		return nil
+	}
+	key := client.ObjectKey{Namespace: mcpRoute.Namespace, Name: internalapi.MCPMainHTTPRoutePrefix + mcpRoute.Name}
+	var route gwapiv1.HTTPRoute
+	if err := c.client.Get(ctx, key, &route); err != nil {
+		return client.IgnoreNotFound(err)
+	}
+	// A controller reference alone does not rule out another owner.
+	if len(route.OwnerReferences) != 1 || !route.DeletionTimestamp.IsZero() {
+		return nil
+	}
+	owner := metav1.GetControllerOf(&route)
+	if owner == nil || owner.APIVersion != aigv1b1.SchemeGroupVersion.String() || owner.Kind != "MCPRoute" ||
+		owner.Name != mcpRoute.Name || owner.UID == "" || owner.UID != mcpRoute.UID {
+		return nil
+	}
+	// A replacement or an ownership change since the cached read must cancel the delete.
+	return client.IgnoreNotFound(c.client.Delete(ctx, &route, client.Preconditions{
+		UID: &route.UID, ResourceVersion: &route.ResourceVersion,
+	}))
 }
 
 // cleanupSharedMCPProxyBackend deletes the shared MCP proxy Backend once the MCPRoute being
@@ -750,9 +778,6 @@ func (c *MCPRouteController) cleanupSharedMCPProxyBackend(ctx context.Context, m
 	if backend.Labels[managedByLabel] != managedByValue {
 		return // Not created by us — leave it alone.
 	}
-	// The owned main HTTPRoute that references this Backend is garbage-collected asynchronously after
-	// the MCPRoute is gone, so there is a brief window where it dangles; harmless, as the whole route
-	// is being torn down.
 	c.logger.Info("Deleting shared MCP proxy Backend (last MCPRoute in namespace removed)",
 		"namespace", mcpRoute.Namespace, "name", internalapi.MCPProxyBackendName)
 	if err := c.client.Delete(ctx, &backend); err != nil && !apierrors.IsNotFound(err) {
