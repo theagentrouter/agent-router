@@ -189,9 +189,8 @@ spec:
                           It can reference either an AIServiceBackend or an InferencePool resource.
                         properties:
                           bodyMutation:
-                            description: |-
-                              BodyMutation defines the request body mutation to be applied to this backend.
-                              This allows modification of JSON fields in the request body before sending to the backend.
+                            description: BodyMutation modifies request and response
+                              JSON fields for this backend.
                             properties:
                               remove:
                                 description: |-
@@ -202,6 +201,102 @@ spec:
                                 maxItems: 16
                                 type: array
                                 x-kubernetes-list-type: set
+                              response:
+                                description: Response controls response mutation independently
+                                  of request set and remove operations.
+                                properties:
+                                  enabled:
+                                    description: Enabled activates response mutation.
+                                      Set to false on a route to disable backend defaults.
+                                    type: boolean
+                                  rules:
+                                    description: Rules apply in declaration order
+                                      within each target.
+                                    items:
+                                      description: HTTPResponseBodyRule removes fields
+                                        before setting fields on each matching object.
+                                      properties:
+                                        name:
+                                          description: Name identifies the rule within
+                                            this configuration.
+                                          minLength: 1
+                                          type: string
+                                        remove:
+                                          description: Remove lists top-level field
+                                            names on the target.
+                                          items:
+                                            pattern: ^[a-zA-Z0-9_-]+$
+                                            type: string
+                                          maxItems: 16
+                                          minItems: 1
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        set:
+                                          description: Set adds or replaces fields.
+                                          items:
+                                            description: HTTPResponseBodyField defines
+                                              a field with a static or provider-supplied
+                                              value.
+                                            properties:
+                                              path:
+                                                description: Path is a top-level field
+                                                  name relative to the target.
+                                                pattern: ^[a-zA-Z0-9_-]+$
+                                                type: string
+                                              value:
+                                                description: Value is a JSON literal
+                                                  or a plain string.
+                                                type: string
+                                              valueFrom:
+                                                description: ValueFrom resolves a
+                                                  string for each matched object.
+                                                properties:
+                                                  provider:
+                                                    description: Provider is resolved
+                                                      when loading the configuration.
+                                                    minLength: 1
+                                                    type: string
+                                                required:
+                                                - provider
+                                                type: object
+                                            required:
+                                            - path
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: specify exactly one of value
+                                                or valueFrom
+                                              rule: has(self.value) != has(self.valueFrom)
+                                          maxItems: 16
+                                          minItems: 1
+                                          type: array
+                                          x-kubernetes-list-map-keys:
+                                          - path
+                                          x-kubernetes-list-type: map
+                                        target:
+                                          description: Target selects the response
+                                            object (each JSON event for streams) or
+                                            each function's decoded arguments.
+                                          enum:
+                                          - Body
+                                          - ToolCallArguments
+                                          type: string
+                                      required:
+                                      - name
+                                      - target
+                                      type: object
+                                      x-kubernetes-validations:
+                                      - message: specify set or remove
+                                        rule: has(self.set) || has(self.remove)
+                                    maxItems: 16
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - enabled
+                                type: object
+                                x-kubernetes-validations:
+                                - message: enabled response mutation requires rules
+                                  rule: '!self.enabled || has(self.rules)'
                               set:
                                 description: |-
                                   Set overwrites/adds the request body with the given JSON field (name, value)
@@ -713,9 +808,8 @@ spec:
                           It can reference either an AIServiceBackend or an InferencePool resource.
                         properties:
                           bodyMutation:
-                            description: |-
-                              BodyMutation defines the request body mutation to be applied to this backend.
-                              This allows modification of JSON fields in the request body before sending to the backend.
+                            description: BodyMutation modifies request and response
+                              JSON fields for this backend.
                             properties:
                               remove:
                                 description: |-
@@ -726,6 +820,102 @@ spec:
                                 maxItems: 16
                                 type: array
                                 x-kubernetes-list-type: set
+                              response:
+                                description: Response controls response mutation independently
+                                  of request set and remove operations.
+                                properties:
+                                  enabled:
+                                    description: Enabled activates response mutation.
+                                      Set to false on a route to disable backend defaults.
+                                    type: boolean
+                                  rules:
+                                    description: Rules apply in declaration order
+                                      within each target.
+                                    items:
+                                      description: HTTPResponseBodyRule removes fields
+                                        before setting fields on each matching object.
+                                      properties:
+                                        name:
+                                          description: Name identifies the rule within
+                                            this configuration.
+                                          minLength: 1
+                                          type: string
+                                        remove:
+                                          description: Remove lists top-level field
+                                            names on the target.
+                                          items:
+                                            pattern: ^[a-zA-Z0-9_-]+$
+                                            type: string
+                                          maxItems: 16
+                                          minItems: 1
+                                          type: array
+                                          x-kubernetes-list-type: set
+                                        set:
+                                          description: Set adds or replaces fields.
+                                          items:
+                                            description: HTTPResponseBodyField defines
+                                              a field with a static or provider-supplied
+                                              value.
+                                            properties:
+                                              path:
+                                                description: Path is a top-level field
+                                                  name relative to the target.
+                                                pattern: ^[a-zA-Z0-9_-]+$
+                                                type: string
+                                              value:
+                                                description: Value is a JSON literal
+                                                  or a plain string.
+                                                type: string
+                                              valueFrom:
+                                                description: ValueFrom resolves a
+                                                  string for each matched object.
+                                                properties:
+                                                  provider:
+                                                    description: Provider is resolved
+                                                      when loading the configuration.
+                                                    minLength: 1
+                                                    type: string
+                                                required:
+                                                - provider
+                                                type: object
+                                            required:
+                                            - path
+                                            type: object
+                                            x-kubernetes-validations:
+                                            - message: specify exactly one of value
+                                                or valueFrom
+                                              rule: has(self.value) != has(self.valueFrom)
+                                          maxItems: 16
+                                          minItems: 1
+                                          type: array
+                                          x-kubernetes-list-map-keys:
+                                          - path
+                                          x-kubernetes-list-type: map
+                                        target:
+                                          description: Target selects the response
+                                            object (each JSON event for streams) or
+                                            each function's decoded arguments.
+                                          enum:
+                                          - Body
+                                          - ToolCallArguments
+                                          type: string
+                                      required:
+                                      - name
+                                      - target
+                                      type: object
+                                      x-kubernetes-validations:
+                                      - message: specify set or remove
+                                        rule: has(self.set) || has(self.remove)
+                                    maxItems: 16
+                                    minItems: 1
+                                    type: array
+                                    x-kubernetes-list-type: atomic
+                                required:
+                                - enabled
+                                type: object
+                                x-kubernetes-validations:
+                                - message: enabled response mutation requires rules
+                                  rule: '!self.enabled || has(self.rules)'
                               set:
                                 description: |-
                                   Set overwrites/adds the request body with the given JSON field (name, value)
