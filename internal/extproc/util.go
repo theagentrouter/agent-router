@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
+	"strings"
 
 	"github.com/andybalholm/brotli"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -93,6 +95,10 @@ func isGoodStatusCode(code int) bool {
 
 // mutationsFromTranslationResult creates header and body mutations based on the results of the translation.
 //
+// A header with an empty value becomes a removal, not a set: translators use the empty value to say the
+// header has no valid value left for this backend (see filterHeaderValues). Only translator results follow
+// this convention; header mutator and backend auth output is applied as is, so an empty value there is set.
+//
 // Note that newBody is nil-sensitive, so if it is nil, no body mutation will be created. If it is the empty
 // slice, not nil, then a body mutation will be created with an empty body, which can be used to clear the body of the response.
 func mutationsFromTranslationResult(newHeaders []internalapi.Header, newBody []byte) (
@@ -101,6 +107,10 @@ func mutationsFromTranslationResult(newHeaders []internalapi.Header, newBody []b
 ) {
 	header = &extprocv3.HeaderMutation{}
 	for _, h := range newHeaders {
+		if h.Value() == "" {
+			header.RemoveHeaders = append(header.RemoveHeaders, h.Key())
+			continue
+		}
 		header.SetHeaders = append(header.SetHeaders, &corev3.HeaderValueOption{
 			AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 			Header: &corev3.HeaderValue{
@@ -113,6 +123,19 @@ func mutationsFromTranslationResult(newHeaders []internalapi.Header, newBody []b
 		body = &extprocv3.BodyMutation{Mutation: &extprocv3.BodyMutation_Body{Body: newBody}}
 	}
 	return
+}
+
+// dropRemovesOverriddenBySets drops from m.RemoveHeaders every key that m.SetHeaders also sets, so the
+// set wins regardless of the order in which the ext_proc client applies the two lists.
+func dropRemovesOverriddenBySets(m *extprocv3.HeaderMutation) {
+	if len(m.SetHeaders) == 0 {
+		return
+	}
+	m.RemoveHeaders = slices.DeleteFunc(m.RemoveHeaders, func(key string) bool {
+		return slices.ContainsFunc(m.SetHeaders, func(s *corev3.HeaderValueOption) bool {
+			return strings.EqualFold(s.Header.Key, key)
+		})
+	})
 }
 
 // applyBodyMutation applies body mutations from the route and also restores original body on retry.
