@@ -54,11 +54,11 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 	forceRequestBodyMutation bool
 	// requestModel serves as fallback for non-compliant OpenAI backends that
 	// don't return model in responses, ensuring metrics/tracing always have a model.
-	requestModel internalapi.RequestModel
-	// streamingResponseModel stores the actual model from streaming responses
-	streamingResponseModel internalapi.ResponseModel
-	stream                 bool
-	buffered               []byte
+	requestModel          internalapi.RequestModel
+	stream                bool
+	streamExpectedChoices int
+	streamSuppressDone    bool
+	openaiStreamState
 	// The path of the chat completions endpoint to be used for the request. It is prefixed with the OpenAI path prefix.
 	path string
 	// Redaction configuration for debug logging
@@ -71,9 +71,7 @@ type openAIToOpenAITranslatorV1ChatCompletion struct {
 func (o *openAIToOpenAITranslatorV1ChatCompletion) RequestBody(original []byte, req *openai.ChatCompletionRequest, forceBodyMutation bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
-	if req.Stream {
-		o.stream = true
-	}
+	o.setStreamRequestConfig(req)
 	// Store the request model to use as fallback for response model
 	o.requestModel = req.Model
 	if o.modelNameOverride != "" {
@@ -133,8 +131,107 @@ func convertErrorOpenAIToOpenAIError(respHeaders map[string]string, body io.Read
 	return
 }
 
+const (
+	// maxSSEEventBufferBytes bounds the raw multiline data lines retained for a
+	// single SSE event block so a malformed stream without blank lines cannot
+	// grow per-event memory without bound.
+	maxSSEEventBufferBytes = 1 << 20 // 1 MiB
+	// maxSSEEventDataLines bounds the number of data lines retained for a single
+	// SSE event block (including empty "data:" lines).
+	maxSSEEventDataLines = 4096
+)
+
+var (
+	sseIDPrefix    = []byte("id:")
+	sseRetryPrefix = []byte("retry:")
+)
+
+type sseEventType uint8
+
+const (
+	sseEventTypeDefault sseEventType = iota
+	sseEventTypeError
+	sseEventTypeCustom
+)
+
+type streamChoiceFinish struct {
+	index        int64
+	finishReason openai.ChatCompletionChoicesFinishReason
+}
+
+type streamChunkSummary struct {
+	hasError bool
+	choices  []streamChoiceFinish
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) setStreamRequestConfig(req *openai.ChatCompletionRequest) {
+	o.stream = req.Stream
+	o.streamSuppressDone = false
+	if req.Stream && req.N != nil && *req.N > 1 {
+		o.streamExpectedChoices = *req.N
+	} else {
+		o.streamExpectedChoices = 0
+	}
+}
+
+// ObserveMutatedRequestBody implements [MutatedRequestBodyObserver.ObserveMutatedRequestBody].
+// Reconciles stream completion expectations with the effective upstream request body
+// after route/backend HTTPBodyMutation is applied.
+func (o *openAIToOpenAITranslatorV1ChatCompletion) ObserveMutatedRequestBody(body []byte) {
+	if !o.stream || len(body) == 0 {
+		return
+	}
+	var req struct {
+		Stream *bool `json:"stream"`
+		N      *int  `json:"n"`
+	}
+	if err := json.Unmarshal(body, &req); err != nil {
+		// Fail closed if the mutated body's choice count cannot be parsed.
+		o.streamSuppressDone = true
+		return
+	}
+	if req.Stream != nil && !*req.Stream {
+		o.streamSuppressDone = true
+		return
+	}
+	o.streamSuppressDone = false
+	if req.N != nil && *req.N > 1 {
+		o.streamExpectedChoices = *req.N
+	} else {
+		o.streamExpectedChoices = 0
+	}
+}
+
+// openaiStreamState groups all per-response streaming fields so ResponseHeaders
+// resets them atomically across retries without risking missed fields.
+type openaiStreamState struct {
+	// streamingResponseModel stores the actual model from streaming responses
+	streamingResponseModel  internalapi.ResponseModel
+	buffered                []byte
+	streamChoiceFinished    map[int64]bool
+	streamEventType         sseEventType
+	streamEventDataLines    [][]byte
+	streamEventDataBytes    int
+	streamEventDataCount    int
+	streamEventNonEmptyCnt  int
+	streamEventParsedChunks []streamChunkSummary
+	streamEventOverflowed   bool
+	streamEventOmittedRaw   bool
+	streamPendingDone       bool
+	streamSeenDone          bool
+	streamSeenError         bool
+	streamHasTrailingData   bool
+	streamBOMChecked        bool
+	streamLastByteCR        bool
+	streamTrailingEOLCount  int
+	streamUsesCRLF          bool
+	streamUsesCR            bool
+}
+
 // ResponseHeaders implements [OpenAIChatCompletionTranslator.ResponseHeaders].
 func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseHeaders(map[string]string) (newHeaders []internalapi.Header, err error) {
+	// Reset per-response streaming state in case a translator instance is reused across retries.
+	o.openaiStreamState = openaiStreamState{}
 	return nil, nil
 }
 
@@ -142,7 +239,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseHeaders(map[string]st
 // OpenAI supports model virtualization through automatic routing and resolution,
 // so we return the actual model from the response body which may differ from the requested model
 // (e.g., request "gpt-4o" → response "gpt-4o-2024-08-06").
-func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.ChatCompletionSpan) (
+func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(respHeaders map[string]string, body io.Reader, endOfStream bool, span tracingapi.ChatCompletionSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel string, err error,
 ) {
 	if o.stream {
@@ -151,8 +248,12 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 		if err != nil {
 			return nil, nil, tokenUsage, o.requestModel, fmt.Errorf("failed to read body: %w", err)
 		}
+		o.updateStreamLineEndings(buf)
 		o.buffered = append(o.buffered, buf...)
-		tokenUsage = o.extractUsageFromBufferEvent(span)
+		tokenUsage = o.extractUsageFromBufferEventWithEOF(span, endOfStream)
+		if endOfStream && o.shouldSynthesizeStreamDone(respHeaders) {
+			newBody = appendStreamDoneSentinel(buf, o.streamTrailingEOLCount, o.streamUsesCRLF, o.streamUsesCR, o.streamLastByteCR, o.streamPendingDone)
+		}
 		// Use stored streaming response model, fallback to request model for non-compliant backends
 		responseModel = cmp.Or(o.streamingResponseModel, o.requestModel)
 		return
@@ -199,42 +300,407 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 // extractUsageFromBufferEvent extracts the token usage from the buffered event.
 // It scans complete lines and returns the latest usage found in this batch.
 func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEvent(span tracingapi.ChatCompletionSpan) (tokenUsage metrics.TokenUsage) {
-	for {
-		i := bytes.IndexByte(o.buffered, '\n')
-		if i == -1 {
+	return o.extractUsageFromBufferEventWithEOF(span, false)
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWithEOF(span tracingapi.ChatCompletionSpan, endOfStream bool) (tokenUsage metrics.TokenUsage) {
+	if !o.streamBOMChecked {
+		switch {
+		case len(o.buffered) >= 3:
+			o.buffered = bytes.TrimPrefix(o.buffered, []byte{0xEF, 0xBB, 0xBF})
+			o.streamBOMChecked = true
+		case endOfStream || (len(o.buffered) > 0 && o.buffered[0] != 0xEF) || (len(o.buffered) == 2 && o.buffered[1] != 0xBB):
+			o.streamBOMChecked = true
+		default:
 			return
 		}
-		line := o.buffered[:i]
-		o.buffered = o.buffered[i+1:]
+	}
+	for {
+		var (
+			line           []byte
+			isUnterminated bool
+		)
+		if i := bytes.IndexAny(o.buffered, "\r\n"); i != -1 {
+			if o.buffered[i] == '\r' {
+				switch {
+				case i+1 < len(o.buffered):
+					line = o.buffered[:i]
+					if o.buffered[i+1] == '\n' {
+						o.buffered = o.buffered[i+2:]
+					} else {
+						o.buffered = o.buffered[i+1:]
+					}
+				case endOfStream:
+					line = o.buffered[:i]
+					o.buffered = nil
+				default:
+					// Wait for the next chunk to distinguish CRLF from standalone CR.
+					return
+				}
+			} else {
+				line = o.buffered[:i]
+				o.buffered = o.buffered[i+1:]
+			}
+		} else if endOfStream && len(o.buffered) > 0 {
+			line = o.buffered
+			o.buffered = nil
+			isUnterminated = true
+		} else {
+			break
+		}
+		if len(line) == 0 {
+			o.dispatchSSEEvent(span, &tokenUsage, false)
+			continue
+		}
+		if line[0] == ':' {
+			continue
+		}
+		if eventName, ok := cutSSEFieldPrefix(line, sseEventPrefix); ok {
+			trimmedEvent := bytes.TrimSpace(eventName)
+			switch {
+			case len(trimmedEvent) == 0 || bytes.Equal(trimmedEvent, []byte("message")):
+				o.streamEventType = sseEventTypeDefault
+			case bytes.Equal(trimmedEvent, []byte("error")):
+				o.streamEventType = sseEventTypeError
+				o.streamSeenError = true
+			default:
+				o.streamEventType = sseEventTypeCustom
+			}
+			if isUnterminated {
+				o.streamHasTrailingData = true
+			}
+			continue
+		}
+		if _, ok := cutSSEFieldPrefix(line, sseIDPrefix); ok {
+			if isUnterminated {
+				o.streamHasTrailingData = true
+			}
+			continue
+		}
+		if _, ok := cutSSEFieldPrefix(line, sseRetryPrefix); ok {
+			if isUnterminated {
+				o.streamHasTrailingData = true
+			}
+			continue
+		}
 		data, ok := cutSSEDataPrefix(line)
 		if !ok {
+			if isUnterminated {
+				o.streamHasTrailingData = true
+			}
 			continue
 		}
-		event := &openai.ChatCompletionResponseChunk{}
-		if err := json.Unmarshal(data, event); err != nil {
+		trimmedData := bytes.TrimSpace(data)
+		if isUnterminated && len(trimmedData) == 0 {
+			// A truncated bare "data:" / "data: " prefix at EOF with no newline indicates an incomplete frame.
+			o.streamHasTrailingData = true
 			continue
 		}
-		if span != nil {
-			span.RecordResponseChunk(event)
+		if o.streamEventOverflowed {
+			continue
 		}
-		if event.Model != "" {
-			// Store the response model for future batches
-			o.streamingResponseModel = event.Model
+		if o.streamEventOmittedRaw {
+			// An earlier single valid JSON line in this event block already exceeded
+			// maxSSEEventBufferBytes and omitted raw buffering; any additional data
+			// line in the same block overflows the block and must fail closed.
+			o.markStreamEventOverflow()
+			continue
 		}
-		if usage := event.Usage; usage != nil {
-			tokenUsage.SetInputTokens(uint32(usage.PromptTokens))      //nolint:gosec
-			tokenUsage.SetOutputTokens(uint32(usage.CompletionTokens)) //nolint:gosec
-			tokenUsage.SetTotalTokens(uint32(usage.TotalTokens))       //nolint:gosec
-			if usage.PromptTokensDetails != nil {
-				tokenUsage.SetCachedInputTokens(uint32(usage.PromptTokensDetails.CachedTokens))                   //nolint:gosec
-				tokenUsage.SetCacheCreationInputTokens(uint32(usage.PromptTokensDetails.CacheWriteTokensValue())) //nolint:gosec
+		// Preserve immediate per-line usage/model/span extraction for single-line JSON
+		// chunks regardless of SSE event type so telemetry does not depend on event:/data:
+		// ordering (non-default events are still excluded from choice/DONE tracking at
+		// dispatch time). Skip standalone "{}" / non-object lines so pretty-printed
+		// multiline JSON fragments are parsed as one joined payload.
+		var parsedSummary *streamChunkSummary
+		if len(trimmedData) > 2 && trimmedData[0] == '{' && !bytes.Equal(trimmedData, sseDoneMessage) {
+			event := &openai.ChatCompletionResponseChunk{}
+			if err := json.Unmarshal(data, event); err == nil {
+				summary := summarizeStreamChunk(event, data)
+				parsedSummary = &summary
+				o.recordStreamChunkMetrics(event, span, &tokenUsage)
 			}
-			if usage.CompletionTokensDetails != nil {
-				tokenUsage.SetReasoningTokens(uint32(usage.CompletionTokensDetails.ReasoningTokens)) //nolint:gosec
+		}
+		o.streamEventDataCount++
+		if len(trimmedData) > 0 {
+			o.streamEventNonEmptyCnt++
+		}
+		if o.streamEventDataCount > maxSSEEventDataLines {
+			o.markStreamEventOverflow()
+			continue
+		}
+		if parsedSummary != nil {
+			o.streamEventParsedChunks = append(o.streamEventParsedChunks, *parsedSummary)
+			// A single valid JSON line does not need its raw bytes retained if it
+			// exceeds the multiline buffer cap (e.g. a large tool-call argument).
+			if len(o.streamEventDataLines) == 0 && len(data)+1 > maxSSEEventBufferBytes {
+				o.streamEventOmittedRaw = true
+				continue
 			}
-			// Do not mark buffering done; keep scanning to return the latest usage in this batch.
+		}
+		if o.streamEventDataBytes+len(data)+1 > maxSSEEventBufferBytes {
+			o.markStreamEventOverflow()
+			continue
+		}
+		o.streamEventDataBytes += len(data) + 1
+		o.streamEventDataLines = append(o.streamEventDataLines, bytes.Clone(data))
+	}
+	if endOfStream && (o.streamEventDataCount > 0 || o.streamEventType != sseEventTypeDefault) {
+		o.dispatchSSEEvent(span, &tokenUsage, true)
+	}
+	return
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) markStreamEventOverflow() {
+	o.streamEventOverflowed = true
+	o.streamEventOmittedRaw = false
+	o.streamHasTrailingData = true
+	o.streamEventDataLines = nil
+	o.streamEventDataBytes = 0
+	o.streamEventParsedChunks = nil
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracingapi.ChatCompletionSpan, tokenUsage *metrics.TokenUsage, atEOF bool) {
+	eventType := o.streamEventType
+	dataLines := o.streamEventDataLines
+	dataCount := o.streamEventDataCount
+	nonEmptyLines := o.streamEventNonEmptyCnt
+	parsedChunks := o.streamEventParsedChunks
+	overflowed := o.streamEventOverflowed
+	o.streamEventType = sseEventTypeDefault
+	o.streamEventDataLines = nil
+	o.streamEventDataBytes = 0
+	o.streamEventDataCount = 0
+	o.streamEventNonEmptyCnt = 0
+	o.streamEventParsedChunks = nil
+	o.streamEventOverflowed = false
+	o.streamEventOmittedRaw = false
+
+	if eventType == sseEventTypeError {
+		o.streamSeenError = true
+	}
+	if overflowed || dataCount == 0 {
+		return
+	}
+	if eventType != sseEventTypeDefault {
+		// Single-line JSON payloads were already recorded during line scanning; for
+		// multiline JSON on named events (e.g. "event: error" with pretty-printed
+		// error+usage), parse the joined payload for metrics without affecting DONE tracking.
+		if nonEmptyLines > 1 && len(dataLines) > 0 {
+			joined := bytes.Join(dataLines, []byte{'\n'})
+			event := &openai.ChatCompletionResponseChunk{}
+			if err := json.Unmarshal(joined, event); err == nil {
+				o.recordStreamChunkMetrics(event, span, tokenUsage)
+			}
+		}
+		return
+	}
+	// Fast path only when the event contains a single non-empty data line that already
+	// parsed as JSON (including >maxSSEEventBufferBytes single-line chunks that omitted
+	// raw buffering). Multi-data-line blocks must validate the newline-joined payload so
+	// missing blank lines between two JSON chunks do not synthesize [DONE].
+	if nonEmptyLines == 1 && len(parsedChunks) == 1 {
+		o.applyStreamChunkSummary(parsedChunks[0])
+		return
+	}
+	if nonEmptyLines == 0 {
+		return
+	}
+	joined := bytes.Join(dataLines, []byte{'\n'})
+	trimmed := bytes.TrimSpace(joined)
+	if bytes.Equal(trimmed, sseDoneMessage) {
+		if atEOF {
+			o.streamPendingDone = true
+		} else {
+			o.streamSeenDone = true
+		}
+		return
+	}
+	event := &openai.ChatCompletionResponseChunk{}
+	if err := json.Unmarshal(joined, event); err != nil {
+		o.streamHasTrailingData = true
+		for i := range parsedChunks {
+			if parsedChunks[i].hasError {
+				o.streamSeenError = true
+			}
+		}
+		return
+	}
+	o.applyStreamChunkSummary(summarizeStreamChunk(event, joined))
+	o.recordStreamChunkMetrics(event, span, tokenUsage)
+}
+
+func summarizeStreamChunk(event *openai.ChatCompletionResponseChunk, raw []byte) streamChunkSummary {
+	if bytes.Contains(raw, []byte(`"error"`)) && hasNonNullErrorField(raw) {
+		return streamChunkSummary{hasError: true}
+	}
+	var choices []streamChoiceFinish
+	if len(event.Choices) > 0 {
+		choices = make([]streamChoiceFinish, len(event.Choices))
+		for i := range event.Choices {
+			choices[i] = streamChoiceFinish{
+				index:        event.Choices[i].Index,
+				finishReason: event.Choices[i].FinishReason,
+			}
 		}
 	}
+	return streamChunkSummary{choices: choices}
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) applyStreamChunkSummary(summary streamChunkSummary) {
+	if summary.hasError {
+		o.streamSeenError = true
+		return
+	}
+	for _, ch := range summary.choices {
+		if o.streamChoiceFinished == nil {
+			o.streamChoiceFinished = make(map[int64]bool, len(summary.choices))
+		}
+		if ch.finishReason == openai.ChatCompletionChoicesFinishReasonError {
+			o.streamSeenError = true
+		} else if ch.finishReason != "" {
+			o.streamChoiceFinished[ch.index] = true
+		} else if _, exists := o.streamChoiceFinished[ch.index]; !exists {
+			o.streamChoiceFinished[ch.index] = false
+		}
+	}
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) recordStreamChunkMetrics(event *openai.ChatCompletionResponseChunk, span tracingapi.ChatCompletionSpan, tokenUsage *metrics.TokenUsage) {
+	if span != nil {
+		span.RecordResponseChunk(event)
+	}
+	if event.Model != "" {
+		// Store the response model for future batches
+		o.streamingResponseModel = event.Model
+	}
+	if usage := event.Usage; usage != nil {
+		tokenUsage.SetInputTokens(uint32(usage.PromptTokens))      //nolint:gosec
+		tokenUsage.SetOutputTokens(uint32(usage.CompletionTokens)) //nolint:gosec
+		tokenUsage.SetTotalTokens(uint32(usage.TotalTokens))       //nolint:gosec
+		if usage.PromptTokensDetails != nil {
+			tokenUsage.SetCachedInputTokens(uint32(usage.PromptTokensDetails.CachedTokens))                   //nolint:gosec
+			tokenUsage.SetCacheCreationInputTokens(uint32(usage.PromptTokensDetails.CacheWriteTokensValue())) //nolint:gosec
+		}
+		if usage.CompletionTokensDetails != nil {
+			tokenUsage.SetReasoningTokens(uint32(usage.CompletionTokensDetails.ReasoningTokens)) //nolint:gosec
+		}
+	}
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) updateStreamLineEndings(buf []byte) {
+	for _, b := range buf {
+		switch b {
+		case '\r':
+			o.streamUsesCR = true
+			if o.streamTrailingEOLCount < 2 {
+				o.streamTrailingEOLCount++
+			}
+			o.streamLastByteCR = true
+		case '\n':
+			if o.streamLastByteCR {
+				// Complete a CRLF pair without counting it as a second line break.
+				o.streamUsesCRLF = true
+				o.streamLastByteCR = false
+			} else if o.streamTrailingEOLCount < 2 {
+				o.streamTrailingEOLCount++
+			}
+		default:
+			o.streamTrailingEOLCount = 0
+			o.streamLastByteCR = false
+		}
+	}
+}
+
+func (o *openAIToOpenAITranslatorV1ChatCompletion) shouldSynthesizeStreamDone(respHeaders map[string]string) bool {
+	if o.streamSuppressDone || o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || len(o.streamChoiceFinished) == 0 {
+		return false
+	}
+	if o.streamExpectedChoices > 1 && len(o.streamChoiceFinished) < o.streamExpectedChoices {
+		return false
+	}
+	if enc := strings.TrimSpace(getHeaderIgnoreCase(respHeaders, "content-encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
+		// Streaming response headers were already flushed with content-encoding and earlier
+		// chunks were forwarded compressed; mutating only the final chunk to uncompressed bytes
+		// would corrupt the downstream stream.
+		return false
+	}
+	if ct := strings.TrimSpace(getHeaderIgnoreCase(respHeaders, contentTypeHeaderName)); ct != "" {
+		mediaType, _, _ := strings.Cut(ct, ";")
+		if !strings.EqualFold(strings.TrimSpace(mediaType), eventStreamContentType) {
+			return false
+		}
+	}
+	for _, finished := range o.streamChoiceFinished {
+		if !finished {
+			return false
+		}
+	}
+	return true
+}
+
+func getHeaderIgnoreCase(headers map[string]string, name string) string {
+	if v, ok := headers[name]; ok {
+		return v
+	}
+	for k, v := range headers {
+		if strings.EqualFold(k, name) {
+			return v
+		}
+	}
+	return ""
+}
+
+func appendStreamDoneSentinel(buf []byte, trailingEOLCount int, useCRLF, useCR, lastByteCR, pendingDone bool) []byte {
+	eol := "\n"
+	if useCRLF {
+		eol = "\r\n"
+	} else if useCR {
+		eol = "\r"
+	}
+	var sep string
+	if useCRLF && lastByteCR {
+		// Complete the dangling CR of a CRLF stream before adding any remaining blank line.
+		if trailingEOLCount <= 1 {
+			sep = "\n\r\n"
+		} else {
+			sep = "\n"
+		}
+	} else {
+		switch trailingEOLCount {
+		case 0:
+			sep = eol + eol
+		case 1:
+			sep = eol
+		}
+	}
+	if pendingDone {
+		// Upstream already sent `data: [DONE]` without the terminating blank line;
+		// emit only the missing event boundary so compliant SSE parsers dispatch it
+		// instead of discarding the unterminated event at EOF.
+		out := make([]byte, 0, len(buf)+len(sep))
+		out = append(out, buf...)
+		out = append(out, sep...)
+		return out
+	}
+	out := make([]byte, 0, len(buf)+len(sep)+len(sseDataPrefixSpace)+len(sseDoneMessage)+2*len(eol))
+	out = append(out, buf...)
+	out = append(out, sep...)
+	out = append(out, sseDataPrefixSpace...)
+	out = append(out, sseDoneMessage...)
+	out = append(out, eol...)
+	out = append(out, eol...)
+	return out
+}
+
+func hasNonNullErrorField(data []byte) bool {
+	var payload struct {
+		Error json.RawMessage `json:"error"`
+	}
+	if err := json.Unmarshal(data, &payload); err != nil {
+		return false
+	}
+	trimmed := bytes.TrimSpace(payload.Error)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
 }
 
 // SetRedactionConfig implements [ResponseRedactor.SetRedactionConfig].
