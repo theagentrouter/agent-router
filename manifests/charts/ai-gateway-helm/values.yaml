@@ -136,7 +136,12 @@ controller:
   # Configuration for how the Kubernetes controllers watch the different resources.
   watch:
     # Namespaces to watch. An empty list means to watch all namespaces.
-    # Default is an empty list, to watch all namespaces.
+    # A non-empty list also scopes namespaced RBAC to these namespaces, the
+    # release namespace (controller state/leader election), and envoyGateway.namespace
+    # (managed proxy workloads/configuration). Those namespaces must exist.
+    # Cross-namespace references outside this set require explicit RBAC grants.
+    # Cluster-scoped discovery and webhook permissions remain cluster-scoped.
+    # Default is an empty list, to watch all namespaces with cluster-wide RBAC.
     namespaces: []
     # Sync timeout for the Kubernetes cache. If the cache is not synced within this time, the controller will exit.
     # Default is 2 minutes.
