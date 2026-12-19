@@ -20,6 +20,7 @@ import (
 	"strings"
 	"time"
 
+	authv3 "github.com/envoyproxy/go-control-plane/envoy/service/auth/v3"
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/prometheus/client_golang/prometheus"
 	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
@@ -449,6 +450,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 
 	s := grpc.NewServer(grpc.MaxRecvMsgSize(flags.maxRecvMsgSize))
 	extprocv3.RegisterExternalProcessorServer(s, server)
+	authv3.RegisterAuthorizationServer(s, extproc.AuthorizationSelector{})
 	grpc_health_v1.RegisterHealthServer(s, server)
 
 	// Create a gRPC client connection for the above ExternalProcessorServer.

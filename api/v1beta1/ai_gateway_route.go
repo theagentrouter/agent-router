@@ -55,6 +55,10 @@ type AIGatewayRouteList struct {
 
 // AIGatewayRouteSpec details the AIGatewayRoute configuration.
 type AIGatewayRouteSpec struct {
+	// SecurityPolicy configures external authorization for requests on this route.
+	// +optional
+	SecurityPolicy *ModelRouteSecurityPolicy `json:"securityPolicy,omitempty"`
+
 	// ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
 	// Currently, each reference's Kind must be Gateway.
 	//

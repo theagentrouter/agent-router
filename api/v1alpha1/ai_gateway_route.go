@@ -8,6 +8,8 @@ package v1alpha1
 import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 )
 
 // AIGatewayRoute combines multiple AIServiceBackends and attaching them to Gateway(s) resources.
@@ -55,6 +57,10 @@ type AIGatewayRouteList struct {
 
 // AIGatewayRouteSpec details the AIGatewayRoute configuration.
 type AIGatewayRouteSpec struct {
+	// SecurityPolicy configures external authorization for requests on this route.
+	// +optional
+	SecurityPolicy *aigv1b1.ModelRouteSecurityPolicy `json:"securityPolicy,omitempty"`
+
 	// ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
 	// Currently, each reference's Kind must be Gateway.
 	//

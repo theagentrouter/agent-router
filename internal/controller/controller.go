@@ -176,6 +176,7 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 	)
 	if err = TypedControllerBuilderForCRD(mgr, &aigv1b1.AIGatewayRoute{}).
 		Owns(&gwapiv1.HTTPRoute{}).
+		Owns(&egv1a1.SecurityPolicy{}).
 		Owns(&egv1a1.HTTPRouteFilter{}).
 		// The shared backendPriority HTTPRouteFilters are not owned by any AIGatewayRoute, so Owns does not
 		// cover them. Recreate or restore one when it is deleted or edited while AIGatewayRoutes still use its
