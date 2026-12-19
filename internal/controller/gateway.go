@@ -1662,10 +1662,20 @@ func (c *GatewayController) getObjectsForGateway(ctx context.Context, gw *gwapiv
 	}
 
 	var distinctNamespaces []string
+candidateNamespacesLoop:
 	for _, ns := range candidateNamespaces {
+		// The controller's permissions for these resources can be scoped to the Envoy Gateway
+		// system namespace only (see the ai-gateway-helm chart), in which case listing a different
+		// candidate namespace is forbidden. Skip such namespaces instead of failing the whole
+		// reconciliation: the Gateway's data plane objects are looked up in the remaining candidates.
 		var ps *corev1.PodList
 		ps, err = c.kube.CoreV1().Pods(ns).List(ctx, listOption)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				c.logger.Info("Skipping namespace: forbidden to list pods. If the Gateway's data plane runs in this namespace, grant the controller access to it.", "namespace", ns)
+				err = nil // Named return value; do not leak the forbidden error.
+				continue candidateNamespacesLoop
+			}
 			err = fmt.Errorf("failed to list pods in namespace %s: %w", ns, err)
 			return
 		}
@@ -1674,6 +1684,11 @@ func (c *GatewayController) getObjectsForGateway(ctx context.Context, gw *gwapiv
 		var ds *appsv1.DeploymentList
 		ds, err = c.kube.AppsV1().Deployments(ns).List(ctx, listOption)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				c.logger.Info("Skipping namespace: forbidden to list deployments. If the Gateway's data plane runs in this namespace, grant the controller access to it.", "namespace", ns)
+				err = nil // Named return value; do not leak the forbidden error.
+				continue candidateNamespacesLoop
+			}
 			err = fmt.Errorf("failed to list deployments in namespace %s: %w", ns, err)
 			return
 		}
@@ -1682,6 +1697,11 @@ func (c *GatewayController) getObjectsForGateway(ctx context.Context, gw *gwapiv
 		var dss *appsv1.DaemonSetList
 		dss, err = c.kube.AppsV1().DaemonSets(ns).List(ctx, listOption)
 		if err != nil {
+			if apierrors.IsForbidden(err) {
+				c.logger.Info("Skipping namespace: forbidden to list daemonsets. If the Gateway's data plane runs in this namespace, grant the controller access to it.", "namespace", ns)
+				err = nil // Named return value; do not leak the forbidden error.
+				continue candidateNamespacesLoop
+			}
 			err = fmt.Errorf("failed to list daemonsets in namespace %s: %w", ns, err)
 			return
 		}
