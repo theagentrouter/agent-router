@@ -13,6 +13,7 @@ import (
 	"net"
 	"strconv"
 	"sync"
+	"time"
 
 	discoveryv3 "github.com/envoyproxy/go-control-plane/envoy/service/discovery/v3"
 	cachetype "github.com/envoyproxy/go-control-plane/pkg/cache/types"
@@ -22,6 +23,9 @@ import (
 	rlsconfv3 "github.com/envoyproxy/go-control-plane/ratelimit/config/ratelimit/v3"
 	"github.com/go-logr/logr"
 	"google.golang.org/grpc"
+	corev1 "k8s.io/api/core/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/manager"
 )
 
 const (
@@ -43,7 +47,12 @@ type Runner struct {
 	snapshotVersion int64
 	port            int
 	mu              sync.Mutex
+	leaderPodClient client.Client
+	leaderPodKey    client.ObjectKey
 }
+
+var _ manager.Runnable = (*Runner)(nil)
+var _ manager.LeaderElectionRunnable = (*Runner)(nil)
 
 // New creates a new rate limit xDS config server runner.
 func New(logger logr.Logger, port int) *Runner {
@@ -52,36 +61,101 @@ func New(logger logr.Logger, port int) *Runner {
 	}
 	return &Runner{
 		logger: logger.WithName("ratelimit-xds-runner"),
+		cache:  cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil),
 		port:   port,
 	}
 }
 
+const leaderPodLabel = "aigateway.envoyproxy.io/ratelimit-xds-leader"
+
+// SetLeaderPod configures the controller pod label used to route the xDS
+// Service to the replica that owns leader election.
+func (r *Runner) SetLeaderPod(kubeClient client.Client, namespace, podName string) error {
+	if kubeClient == nil || namespace == "" || podName == "" {
+		return fmt.Errorf("leader pod client, namespace, and pod name are required")
+	}
+	r.leaderPodClient = kubeClient
+	r.leaderPodKey = client.ObjectKey{Namespace: namespace, Name: podName}
+	return nil
+}
+
+// NeedLeaderElection ensures the runner serves snapshots written by the
+// leader-elected QuotaPolicy controller.
+func (r *Runner) NeedLeaderElection() bool {
+	return true
+}
+
+func (r *Runner) syncLeaderPod(ctx context.Context, isLeader bool) error {
+	if r.leaderPodClient == nil {
+		return nil
+	}
+	pod := &corev1.Pod{}
+	if err := r.leaderPodClient.Get(ctx, r.leaderPodKey, pod); err != nil {
+		return fmt.Errorf("failed to get controller pod %s: %w", r.leaderPodKey, err)
+	}
+	before := pod.DeepCopy()
+	if isLeader {
+		if pod.Labels == nil {
+			pod.Labels = make(map[string]string)
+		}
+		pod.Labels[leaderPodLabel] = "true"
+	} else {
+		delete(pod.Labels, leaderPodLabel)
+	}
+	if err := r.leaderPodClient.Patch(ctx, pod, client.MergeFrom(before)); err != nil {
+		return fmt.Errorf("failed to update controller pod leader label: %w", err)
+	}
+	return nil
+}
+
 // Start starts the xDS gRPC server. It blocks until ctx is cancelled.
 func (r *Runner) Start(ctx context.Context) error {
+	defer func() {
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if err := r.syncLeaderPod(cleanupCtx, false); err != nil {
+			r.logger.Error(err, "failed to clear rate limit xDS leader label")
+		}
+	}()
+	return r.serve(ctx, func() error {
+		return r.syncLeaderPod(ctx, true)
+	})
+}
+
+func (r *Runner) serve(ctx context.Context, onListen func() error) error {
 	r.mu.Lock()
-	r.cache = cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
-	r.grpcServer = grpc.NewServer()
+	if r.cache == nil {
+		r.cache = cachev3.NewSnapshotCache(false, cachev3.IDHash{}, nil)
+	}
+	grpcServer := grpc.NewServer()
+	r.grpcServer = grpcServer
 	r.mu.Unlock()
 
 	xdsServer := serverv3.NewServer(ctx, r.cache, serverv3.CallbackFuncs{})
-	discoveryv3.RegisterAggregatedDiscoveryServiceServer(r.grpcServer, xdsServer)
+	discoveryv3.RegisterAggregatedDiscoveryServiceServer(grpcServer, xdsServer)
 
 	addr := net.JoinHostPort("0.0.0.0", strconv.Itoa(r.port))
 	lis, err := net.Listen("tcp", addr)
 	if err != nil {
 		return fmt.Errorf("failed to listen on %s: %w", addr, err)
 	}
+	if onListen != nil {
+		if err := onListen(); err != nil {
+			_ = lis.Close()
+			return err
+		}
+	}
 
 	go func() {
 		<-ctx.Done()
 		r.logger.Info("shutting down rate limit xDS config server")
-		r.grpcServer.GracefulStop()
+		grpcServer.GracefulStop()
 	}()
 
 	r.logger.Info("starting rate limit xDS config server", "address", addr)
 	// GracefulStop above races with this Serve call, and when it wins Serve returns
 	// ErrServerStopped. Only that goroutine stops this server, so it is a clean stop.
-	if err := r.grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
+	if err := grpcServer.Serve(lis); err != nil && !errors.Is(err, grpc.ErrServerStopped) {
 		return fmt.Errorf("failed to serve rate limit xDS config: %w", err)
 	}
 	return nil

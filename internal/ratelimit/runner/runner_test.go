@@ -24,6 +24,7 @@ func TestNew(t *testing.T) {
 	t.Run("default port", func(t *testing.T) {
 		r := New(logr.Discard(), 0)
 		require.Equal(t, DefaultPort, r.port)
+		require.NotNil(t, r.cache)
 	})
 	t.Run("custom port", func(t *testing.T) {
 		r := New(logr.Discard(), 9999)
@@ -31,13 +32,16 @@ func TestNew(t *testing.T) {
 	})
 }
 
+func TestNeedLeaderElection(t *testing.T) {
+	r := New(logr.Discard(), 0)
+	require.True(t, r.NeedLeaderElection())
+}
+
 func TestUpdateConfigs(t *testing.T) {
-	t.Run("error when cache not initialized", func(t *testing.T) {
+	t.Run("works before server starts", func(t *testing.T) {
 		r := New(logr.Discard(), 0)
-		// cache is nil before Start is called.
-		err := r.UpdateConfigs(t.Context(), nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "snapshot cache not initialized")
+		require.NoError(t, r.UpdateConfigs(t.Context(), nil))
+		require.Equal(t, int64(1), r.snapshotVersion)
 	})
 
 	t.Run("empty configs", func(t *testing.T) {
