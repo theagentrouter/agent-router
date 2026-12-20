@@ -189,6 +189,14 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(OutputContract, "does not preserve strict tool contracts", "tools[].strict", "tools[].custom.strict")
 	rows["tools[].strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint}
 	rows["tools[].custom.strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint, MatchUntyped: true}
+	// Converse has no none tool choice, so only OpenAI Chat disables tool use for it.
+	if backend != "Converse" {
+		for _, path := range []string{"tools[].strict", "tools[].custom.strict"} {
+			row := rows[path]
+			row.MootWhen = map[string]any{"tool_choice": map[string]any{"type": "none"}}
+			rows[path] = row
+		}
+	}
 	add(Content, "does not carry tool caller restrictions", "tools[].custom.allowed_callers[]")
 	callers := rows["tools[].custom.allowed_callers[]"]
 	callers.IgnoreValues = []any{"direct"}

@@ -6,6 +6,7 @@
 package endpointspec
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -921,5 +922,25 @@ func TestAssessFieldCoverageVertexEmbeddingFileID(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, result.Rejected, file)
 		}
+	}
+}
+
+func TestAssessFieldCoverageMessagesStrictToolsWithNoneChoice(t *testing.T) {
+	tools := `"tools":[{"name":"f","input_schema":{"type":"object"},"strict":true}]`
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		choice string
+		want   []string
+	}{
+		{filterapi.APISchemaOpenAI, `{"type":"none"}`, nil},
+		{filterapi.APISchemaOpenAI, `{"type":"auto"}`, []string{"tools[].custom.strict", "tools[].strict"}},
+		{filterapi.APISchemaAWSBedrock, `{"type":"none"}`, []string{"tool_choice.none", "tools[].custom.strict", "tools[].strict"}},
+	} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		result, err := AssessFieldCoverage([]byte(`{"model":"m",`+tools+`,"tool_choice":`+tc.choice+`}`), rows, "m", true)
+		require.NoError(t, err)
+		sort.Strings(result.Rejected)
+		require.Equal(t, tc.want, result.Rejected, "%s %s", tc.schema, tc.choice)
 	}
 }
