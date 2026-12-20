@@ -164,7 +164,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 	}
 	// Convert ToolConfiguration.
 	if len(openAIReq.Tools) > 0 {
-		bedrockReq.ToolConfig, err = openAIToolsToBedrockToolConfig(openAIReq.Tools, openAIReq.ToolChoice, openAIReq.Model)
+		bedrockReq.ToolConfig, err = openAIToolsToBedrockToolConfig(openAIReq.Tools, openAIReq.ToolChoice, o.requestModel)
 		if err != nil {
 			return nil, nil, err
 		}

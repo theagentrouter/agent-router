@@ -52,6 +52,18 @@ func getChatCompletionResponseChunk(body []byte) []openai.ChatCompletionResponse
 	return chunks
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoiceUsesOverride(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:      "chat",
+		Messages:   []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:      []openai.Tool{{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "f", Parameters: map[string]any{"type": "object"}}}},
+		ToolChoice: &openai.ChatCompletionToolChoiceUnion{Value: "f"},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("anthropic.claude-3-5-sonnet-20240620-v1:0").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) {
 	tests := []struct {
 		name   string

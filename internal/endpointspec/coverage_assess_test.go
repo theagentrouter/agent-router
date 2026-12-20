@@ -601,6 +601,30 @@ func TestAssessFieldCoverageConverseNamedToolChoiceByModel(t *testing.T) {
 	}
 }
 
+func TestAssessFieldCoverageRedactedThinkingOnVertex(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for data, want := range map[string][]string{"opaque": {"messages[].assistant.thinking_blocks[].redacted_thinking.data"}, "": nil} {
+		body := []byte(`{"messages":[{"role":"assistant","content":"ok","thinking_blocks":[{"type":"redacted_thinking","data":"` + data + `"}]}]}`)
+		result, err := AssessFieldCoverage(body, rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, data)
+	}
+}
+
+func TestAssessFieldCoverageEmptyMCPServers(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		result, err := AssessFieldCoverage([]byte(`{"mcp_servers":[]}`), rows, "", true)
+		require.NoError(t, err)
+		require.Empty(t, result.Rejected, schema)
+		result, err = AssessFieldCoverage([]byte(`{"mcp_servers":[{"type":"url","url":"https://x","name":"x"}]}`), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"mcp_servers[]"}, result.Rejected, schema)
+	}
+}
+
 func TestAssessFieldCoverageMessagesSystemTurnOnOpenAI(t *testing.T) {
 	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
 	require.True(t, found)
