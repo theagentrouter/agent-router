@@ -22,6 +22,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/gcp"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
@@ -88,7 +89,8 @@ func (a *anthropicToGCPVertexAITranslator) RequestBody(_ []byte, body *anthropic
 
 func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body *anthropicschema.MessagesRequest) (*gcp.GenerateContentRequest, error) {
 	model := gcpFeatureModel(a.requestModel)
-	contents, err := anthropicMessagesToGeminiContents(body.Messages, multimodalFunctionResponseAvailable(model))
+	messages, system := promoteAnthropicSystemMessagesToParam(body)
+	contents, err := anthropicMessagesToGeminiContents(messages, multimodalFunctionResponseAvailable(model))
 	if err != nil {
 		return nil, err
 	}
@@ -109,6 +111,13 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 			return nil, err
 		}
 		if reasoningEffortAvailable(model) {
+			if effort == openai.ReasoningEffortMax {
+				// Gemini has no max level; xhigh is documented only from Gemini 4.
+				effort = openai.ReasoningEffortHigh
+				if geminiMajorVersion(model) >= 4 {
+					effort = openai.ReasoningEffortXhigh
+				}
+			}
 			thinkingLevel, err := mapReasoningEffortToThinkingLevel(effort, model)
 			if err != nil {
 				return nil, fmt.Errorf("invalid output_config.effort: %w", err)
@@ -135,7 +144,7 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 		Tools:             tools,
 		ToolConfig:        toolConfig,
 		GenerationConfig:  generationConfig,
-		SystemInstruction: anthropicSystemToGeminiInstruction(body.System),
+		SystemInstruction: anthropicSystemToGeminiInstruction(system),
 	}
 	return gcr, nil
 }

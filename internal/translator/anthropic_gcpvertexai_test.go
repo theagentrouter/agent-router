@@ -59,6 +59,40 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody(t *testing.T) {
 	assert.Equal(t, int32(64), gcpReq.GenerationConfig.MaxOutputTokens)
 }
 
+func TestAnthropicToGCPVertexAITranslator_RequestBody_PromotesSystemMessages(t *testing.T) {
+	translator := NewAnthropicToGCPVertexAITranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "gemini-2.5-flash",
+		MaxTokens: 64,
+		System:    &anthropicschema.SystemPrompt{Text: "be terse"},
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "hi"}},
+			{Role: "system", Content: anthropicschema.MessageContent{Text: "answer in French"}},
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "again"}},
+		},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	_, body, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+
+	var gcpReq gcp.GenerateContentRequest
+	require.NoError(t, json.Unmarshal(body, &gcpReq))
+	require.NotNil(t, gcpReq.SystemInstruction)
+	var system []string
+	for _, p := range gcpReq.SystemInstruction.Parts {
+		system = append(system, p.Text)
+	}
+	assert.Equal(t, []string{"be terse", "answer in French"}, system)
+	var turns []string
+	for _, c := range gcpReq.Contents {
+		for _, p := range c.Parts {
+			turns = append(turns, c.Role+":"+p.Text)
+		}
+	}
+	assert.Equal(t, []string{"user:hi", "user:again"}, turns)
+}
+
 func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -72,6 +106,8 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 		{name: "low effort maps to low thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortLow, wantLevel: genai.ThinkingLevelLow},
 		{name: "high effort maps to high thinking", model: "gemini-3.6-flash", effort: anthropicschema.OutputConfigEffortHigh, wantLevel: genai.ThinkingLevelHigh},
 		{name: "effort is omitted for unsupported model", model: "gemini-2.5-flash", effort: anthropicschema.OutputConfigEffortHigh},
+		{name: "max effort maps to high thinking before Gemini 4", model: "gemini-3-pro", effort: anthropicschema.OutputConfigEffortMax, wantLevel: genai.ThinkingLevelHigh},
+		{name: "max effort maps to xhigh thinking on Gemini 4", model: "gemini-4-neon", effort: anthropicschema.OutputConfigEffortMax, wantLevel: genai.ThinkingLevelXhigh},
 		{
 			name:      "effort preserves thoughts requested by adaptive thinking",
 			model:     "gemini-3.6-flash",
