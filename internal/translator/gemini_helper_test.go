@@ -3648,3 +3648,15 @@ func TestGCPEndpointFeatureModel(t *testing.T) {
 	require.True(t, isGeminiFlashModel(model))
 	require.True(t, supportsMediumThinkingLevel(model))
 }
+
+func TestAssistantMsgToGeminiParts_SingletonContentObject(t *testing.T) {
+	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
+		Role: openai.ChatMessageRoleAssistant,
+		Content: openai.StringOrAssistantRoleContentUnion{Value: openai.ChatCompletionAssistantMessageParamContent{
+			Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
+			Text: ptr.To("previous answer"),
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []*genai.Part{genai.NewPartFromText("previous answer")}, parts)
+}

@@ -305,8 +305,13 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 	var parts []*genai.Part
 	var thoughtSignature []byte // Collect signature from thinking content
 
+	content := msg.Content.Value
+	if single, ok := content.(openai.ChatCompletionAssistantMessageParamContent); ok {
+		content = []openai.ChatCompletionAssistantMessageParamContent{single}
+	}
+
 	// First pass: scan content to find thinking signature
-	if v, ok := msg.Content.Value.([]openai.ChatCompletionAssistantMessageParamContent); ok {
+	if v, ok := content.([]openai.ChatCompletionAssistantMessageParamContent); ok {
 		for _, contPart := range v {
 			if contPart.Type == openai.ChatCompletionAssistantMessageParamContentTypeThinking {
 				if contPart.Signature != nil && *contPart.Signature != "" {
@@ -368,7 +373,7 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 	}
 
 	// Handle content in the assistant message.
-	switch v := msg.Content.Value.(type) {
+	switch v := content.(type) {
 	case string:
 		if v != "" {
 			parts = append(parts, genai.NewPartFromText(v))

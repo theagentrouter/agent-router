@@ -6,6 +6,7 @@
 package endpointspec
 
 import (
+	"cmp"
 	"slices"
 	"sort"
 	"testing"
@@ -1174,11 +1175,13 @@ func TestAssessFieldCoverageSingletonAssistantContent(t *testing.T) {
 func TestAssessFieldCoverageUnreplayedReasoningContent(t *testing.T) {
 	const path = "messages[].assistant.reasoning_content"
 	for _, tc := range []struct {
-		name   string
-		schema filterapi.APISchemaName
-		extra  string
-		want   []string
+		name      string
+		schema    filterapi.APISchemaName
+		extra     string
+		reasoning string
+		want      []string
 	}{
+		{name: "object reasoning cannot fill signed block", schema: filterapi.APISchemaAWSBedrock, reasoning: `{"text":"why"}`, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`, want: []string{path}},
 		{name: "converse without blocks", schema: filterapi.APISchemaAWSBedrock, want: []string{path}},
 		{name: "anthropic without blocks", schema: filterapi.APISchemaGCPAnthropic, want: []string{path}},
 		{name: "vertex", schema: filterapi.APISchemaGCPVertexAI, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`, want: []string{path}},
@@ -1190,11 +1193,29 @@ func TestAssessFieldCoverageUnreplayedReasoningContent(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
 			require.True(t, found)
-			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","reasoning_content":"why"` + tc.extra + `},{"role":"user","content":"go"}]}`
+			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","reasoning_content":` + cmp.Or(tc.reasoning, `"why"`) + tc.extra + `},{"role":"user","content":"go"}]}`
 			result, err := AssessFieldCoverage([]byte(body), rows, "", false)
 			require.NoError(t, err)
 			require.Empty(t, result.Rejected)
 			require.Equal(t, tc.want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }))
 		})
+	}
+}
+
+func TestAssessFieldCoverageUnsignedThinkingSidecar(t *testing.T) {
+	const path = "messages[].assistant.thinking_blocks[].thinking"
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for blocks, want := range map[string][]string{
+			`[{"type":"thinking","thinking":"previous reasoning"}]`:                 {path},
+			`[{"type":"thinking","thinking":"previous reasoning","signature":"s"}]`: nil,
+		} {
+			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":` + blocks + `},{"role":"user","content":"go"}]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, schema)
+			require.Equal(t, want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }), schema)
+		}
 	}
 }

@@ -132,6 +132,11 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	}
 	if vertex {
 		reasoning.MatchMessage = nil
+	} else {
+		rows["messages[].assistant.thinking_blocks[].thinking"] = FieldCoverage{
+			Decision: Unsupported, Class: Hint, Reason: backend + " replays only signed thinking", IgnoreValues: []any{""},
+			MatchMessage: hasUnsignedThinkingBlock,
+		}
 	}
 	rows["messages[].assistant.reasoning_content"] = reasoning
 	refusal := rows["messages[].assistant.refusal"]
@@ -788,10 +793,23 @@ func reasoningFillsSignedBlock(message map[string]any, converse bool) bool {
 			signed = append(signed, block)
 		}
 	}
-	if len(signed) != 1 {
+	if _, isText := message["reasoning_content"].(string); !isText || len(signed) != 1 {
 		return false
 	}
 	text, _ := signed[0]["thinking"].(string)
 	data, _ := signed[0]["data"].(string)
 	return text == "" && data == ""
+}
+
+func hasUnsignedThinkingBlock(message map[string]any) bool {
+	blocks, _ := message["thinking_blocks"].([]any)
+	for _, item := range blocks {
+		block, _ := item.(map[string]any)
+		signature, _ := block["signature"].(string)
+		text, _ := block["thinking"].(string)
+		if block["type"] == "thinking" && signature == "" && text != "" {
+			return true
+		}
+	}
+	return false
 }
