@@ -2160,3 +2160,14 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody_WithSpanRec
 	require.Len(t, span.recordedResponse.Choices, 1)
 	require.Equal(t, "Hello!", *span.recordedResponse.Choices[0].Message.Content)
 }
+
+func TestOpenAIToAnthropicMessages_RedactedBytesIsInvalidRequest(t *testing.T) {
+	_, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{{OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+		Role: openai.ChatMessageRoleAssistant,
+		Content: openai.StringOrAssistantRoleContentUnion{Value: []openai.ChatCompletionAssistantMessageParamContent{{
+			Type:            openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking,
+			RedactedContent: &openai.RedactedContentUnion{Value: []byte("abc")},
+		}}},
+	}}})
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}

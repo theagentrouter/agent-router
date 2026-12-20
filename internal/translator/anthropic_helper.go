@@ -429,7 +429,7 @@ func processAssistantContent(contentBlocks []anthropic.ContentBlockParamUnion, c
 			case string:
 				contentBlocks = append(contentBlocks, anthropic.NewRedactedThinkingBlock(v))
 			default:
-				return nil, fmt.Errorf("unsupported RedactedContent type: %T, expected string", v)
+				return nil, fmt.Errorf("%w: unsupported RedactedContent type: %T, expected string", internalapi.ErrInvalidRequestBody, v)
 			}
 		}
 	default:

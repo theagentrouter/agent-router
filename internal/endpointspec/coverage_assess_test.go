@@ -6,6 +6,7 @@
 package endpointspec
 
 import (
+	"slices"
 	"sort"
 	"testing"
 
@@ -849,7 +850,7 @@ func TestAssessFieldCoverageVertexEmbeddingNonUserTurns(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, want, report.Ignored, role)
 	}
-	empty, err := AssessFieldCoverage([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":""}]}`), rows, "", true)
+	empty, err := AssessFieldCoverage([]byte(`{"model":"gemini-embedding-2-preview","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":""}]}`), rows, "", true)
 	require.NoError(t, err)
 	require.Empty(t, empty.Rejected)
 }
@@ -957,5 +958,76 @@ func TestAssessFieldCoverageBedrockEmbeddingMessages(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, want, result.Rejected, body)
 		}
+	}
+}
+
+func TestAssessFieldCoverageVertexEmbeddingMessagesByModel(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for model, want := range map[string][]string{
+		"gemini-embedding-001":      {"messages"},
+		"gemini-embedding-2-exp":    nil,
+		"text-multilingual-embed-2": {"messages"},
+	} {
+		body := `{"model":"` + model + `","messages":[{"role":"user","content":"hello"}]}`
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(body), rows, model, strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, model)
+		}
+	}
+	result, err := AssessFieldCoverage([]byte(`{"model":"gemini-embedding-001","input":"hello"}`), rows, "gemini-embedding-001", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+}
+
+func TestAssessFieldCoverageVertexEmbeddingAssistantToolCalls(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	const model = "gemini-embedding-2-exp"
+	body := `{"model":"` + model + `","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":null,"tool_calls":[{"id":"c","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`
+	result, err := AssessFieldCoverage([]byte(body), rows, model, true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"messages[].assistant.tool_calls"}, result.Rejected)
+
+	result, err = AssessFieldCoverage([]byte(body), rows, model, false)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Contains(t, result.Ignored, "messages[].assistant.tool_calls")
+}
+
+func TestAssessFieldCoverageVertexInlineRedactedThinking(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"YWJj"}]}]}`
+	for _, strict := range []bool{true, false} {
+		result, err := AssessFieldCoverage([]byte(body), rows, "gemini-2.5-pro", strict)
+		require.NoError(t, err)
+		require.Equal(t, []string{"messages[].assistant.content[].redacted_thinking"}, result.Rejected)
+	}
+}
+
+func TestAssessFieldCoverageInlineRedactedThinkingEncoding(t *testing.T) {
+	const path = "messages[].assistant.content[].redacted_thinking"
+	for _, tc := range []struct {
+		schema        filterapi.APISchemaName
+		data          string
+		wantRejection bool
+	}{
+		{filterapi.APISchemaAWSAnthropic, "YWJj", true},
+		{filterapi.APISchemaGCPAnthropic, "YWJj", true},
+		{filterapi.APISchemaGCPAnthropic, "opaque!", false},
+		{filterapi.APISchemaAWSBedrock, "opaque!", true},
+		{filterapi.APISchemaAWSBedrock, "YWJj", false},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},` +
+			`{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"` + tc.data + `"}]}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, tc.wantRejection, slices.Contains(result.Rejected, path), "%s %s", tc.schema, tc.data)
 	}
 }

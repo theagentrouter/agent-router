@@ -6,6 +6,8 @@
 package endpointspec
 
 import (
+	"cmp"
+	"encoding/base64"
 	"reflect"
 	"slices"
 	"sort"
@@ -50,8 +52,8 @@ type FieldCoverage struct {
 	// IgnoreValues are values that change nothing in the translated request; they use FallbackClass.
 	IgnoreValues  []any
 	FallbackClass UnsupportedClass
-	// MatchModelValue further limits matching values by the request model.
-	MatchModelValue func(model string, value any) bool
+	// MatchModelValue further limits matching values by the routed model and the client body model.
+	MatchModelValue func(model, bodyModel string, value any) bool
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
@@ -307,6 +309,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSOpenAI}:   {},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAzureOpenAI}: {},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSAnthropic}: {
+		"messages[].assistant.content[].redacted_thinking": anthropicRedactedContentRow,
 		"stop":                             {Decision: Mapped},
 		"parallel_tool_calls":              {Decision: Mapped},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
@@ -336,6 +339,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: {
+		"messages[].assistant.content[].redacted_thinking": anthropicRedactedContentRow,
 		"stop":                             {Decision: Mapped},
 		"parallel_tool_calls":              {Decision: Mapped},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
@@ -365,12 +369,16 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}: {
+		"messages[].assistant.content[].redacted_thinking": {
+			Decision: Unsupported, Class: Content, Reason: "Converse translation accepts only base64 redacted thinking", TranslatorRefuses: true,
+			MatchModelValue: func(_, _ string, value any) bool { return !base64RedactedContent(value) },
+		},
 		"service_tier":              {Decision: Mapped},
 		"tools[].custom.custom":     {Decision: Unsupported, Class: Content, Reason: "Converse does not support custom tools"},
 		"messages[].content[].file": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
 		"messages[].content[].image_url.url": {
 			Decision: Unsupported, Class: Content, Reason: "Converse translation accepts only data URI images", TranslatorRefuses: true,
-			MatchModelValue: func(_ string, value any) bool { url, _ := value.(string); return !strings.HasPrefix(url, "data:") },
+			MatchModelValue: func(_, _ string, value any) bool { url, _ := value.(string); return !strings.HasPrefix(url, "data:") },
 		},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
@@ -393,21 +401,22 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not replay redacted thinking", IgnoreValues: []any{""}},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
-		"response_format":                          {Decision: Mapped},
-		"stop":                                     {Decision: Mapped},
-		"messages[].content[].file":                {Decision: Mapped},
-		"messages[].content[].input_audio":         {Decision: Mapped},
-		"messages[].assistant.content[].refusal":   {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant refusal content"},
-		"structured_outputs.json":                  {Decision: Mapped},
-		"structured_outputs.regex":                 {Decision: Mapped},
-		"structured_outputs.choice":                {Decision: Mapped},
-		"service_tier":                             {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no service tier field"},
-		"tools[].custom":                           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
-		"tools[].image_generation":                 {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support image generation tools", TranslatorRefuses: true},
-		"tools[].web_search_20260209":              {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support Anthropic web search tools", TranslatorRefuses: true},
-		"messages[].content[].file.file_id":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, IgnoreValues: []any{""}},
-		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
-		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": noFunctionTools{}}},
+		"response_format":                                  {Decision: Mapped},
+		"stop":                                             {Decision: Mapped},
+		"messages[].content[].file":                        {Decision: Mapped},
+		"messages[].content[].input_audio":                 {Decision: Mapped},
+		"messages[].assistant.content[].refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant refusal content"},
+		"structured_outputs.json":                          {Decision: Mapped},
+		"structured_outputs.regex":                         {Decision: Mapped},
+		"structured_outputs.choice":                        {Decision: Mapped},
+		"service_tier":                                     {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no service tier field"},
+		"tools[].custom":                                   {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
+		"tools[].image_generation":                         {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support image generation tools", TranslatorRefuses: true},
+		"tools[].web_search_20260209":                      {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support Anthropic web search tools", TranslatorRefuses: true},
+		"messages[].content[].file.file_id":                {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, IgnoreValues: []any{""}},
+		"messages[].assistant.tool_calls[].custom":         {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
+		"messages[].assistant.content[].redacted_thinking": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not accept inline redacted thinking", TranslatorRefuses: true},
+		"parallel_tool_calls":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": noFunctionTools{}}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
 		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", IgnoreValues: []any{""}},
 		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
@@ -428,6 +437,11 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 		"messages[].content[].audio_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
 		"messages[].content[].video_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
+		"messages": {
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embedding models take only input", TranslatorRefuses: true,
+			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
+		},
+		"messages[].assistant.tool_calls": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
 		"messages[].content[].file.file_id": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
 			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
@@ -487,11 +501,8 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		parts := strings.Split(path, ".")
 		leaf := row.matchesValue
 		if row.MatchModelValue != nil {
-			// Translators fall back to the body model when the routed model name is opaque.
-			leaf = func(value any) bool {
-				return row.matchesValue(value) && row.MatchModelValue(modelName, value) &&
-					(bodyModel == "" || row.MatchModelValue(bodyModel, value))
-			}
+			model := cmp.Or(modelName, bodyModel)
+			leaf = func(value any) bool { return row.matchesValue(value) && row.MatchModelValue(model, bodyModel, value) }
 		}
 		matched := pathMatches(scope, parts, leaf, row.MatchUntyped)
 		if !matched {
@@ -533,7 +544,7 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 }
 
 // converseDropsToolChoice mirrors openAIToolsToBedrockToolConfig: none is dropped, and a named string choice applies only to Claude.
-func converseDropsToolChoice(model string, value any) bool {
+func converseDropsToolChoice(model, bodyModel string, value any) bool {
 	choice, _ := value.(string)
 	switch choice {
 	case "", "auto", "required":
@@ -541,7 +552,32 @@ func converseDropsToolChoice(model string, value any) bool {
 	case "none":
 		return true
 	}
+	// Mirrors openai_awsbedrock.go, which falls back to the body model when the override names no Claude model.
+	if !strings.Contains(model, "claude") && bodyModel != "" {
+		model = bodyModel
+	}
 	return !strings.Contains(model, "anthropic") || !strings.Contains(model, "claude")
+}
+
+// anthropicRedactedContentRow mirrors RedactedContentUnion: base64 strings decode to bytes, which Anthropic translation refuses.
+var anthropicRedactedContentRow = FieldCoverage{
+	Decision: Unsupported, Class: Content, Reason: "Anthropic Messages translation accepts only non-base64 redacted thinking", TranslatorRefuses: true,
+	MatchModelValue: func(_, _ string, value any) bool { return base64RedactedContent(value) },
+}
+
+func base64RedactedContent(block any) bool {
+	object, _ := block.(map[string]any)
+	text, ok := object["redactedContent"].(string)
+	if !ok {
+		return false
+	}
+	_, err := base64.StdEncoding.DecodeString(text)
+	return err == nil
+}
+
+// vertexEmbedContentModel mirrors isEmbedContentModel in internal/translator/openai_gcpvertexai_embeddings.go.
+func vertexEmbedContentModel(model string) bool {
+	return strings.Contains(model, "gemini") && model != "gemini-embedding-001"
 }
 
 // noFunctionTools as a MootWhen value matches a tools array without function tools.
