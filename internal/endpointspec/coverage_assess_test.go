@@ -1280,6 +1280,8 @@ func TestAssessFieldCoverageReasoningEffortTranslatorRefusals(t *testing.T) {
 		{filterapi.APISchemaGCPAnthropic, "claude-opus-4-5", "none", []string{"reasoning_effort"}},
 		{filterapi.APISchemaGCPAnthropic, "claude-opus-4-5", "max", nil},
 		{filterapi.APISchemaAWSAnthropic, "claude-3-haiku", "minimal", nil},
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", "", nil},
+		{filterapi.APISchemaAWSAnthropic, "claude-opus-4-5", "", nil},
 	} {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
 		require.True(t, found)

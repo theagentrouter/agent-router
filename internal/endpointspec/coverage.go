@@ -842,7 +842,7 @@ func hasThinkingText(_, _ string, value any) bool {
 // anthropicEffortRefuses mirrors mapReasoningEffortToOutputConfigEffort.
 func anthropicEffortRefuses(_ string, value any) bool {
 	switch value {
-	case "low", "medium", "high", "xhigh", "max":
+	case "", "low", "medium", "high", "xhigh", "max":
 		return false
 	}
 	return true
@@ -853,7 +853,7 @@ func geminiEffortRefuses(model string, value any) bool {
 	switch value {
 	case "none", "minimal":
 		return !strings.Contains(strings.ToLower(model), "flash")
-	case "low", "medium", "high", "xhigh":
+	case "", "low", "medium", "high", "xhigh":
 		return false
 	}
 	return true
