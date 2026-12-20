@@ -435,6 +435,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
 		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 		"messages":        {Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take only input", TranslatorRefuses: true},
+		"title":           {Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings have no document title", IgnoreValues: []any{""}},
+		"task_type":       {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock Titan embeddings have no task type", IgnoreValues: []any{""}},
+		"auto_truncate":   {Decision: Unsupported, Class: Hint, Reason: "Bedrock Titan embeddings have no truncation switch"},
 		"input": {
 			Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take one text input", TranslatorRefuses: true,
 			MatchModelValue: func(_, _ string, value any) bool { return !singleTextInput(value) },
@@ -713,7 +716,12 @@ func pathMatches(value any, parts []string, leaf func(any) bool, matchUntyped bo
 	if array {
 		values, ok := child.([]any)
 		if !ok {
-			return false
+			// StringOrAssistantRoleContentUnion also decodes a single content object.
+			single, isObject := child.(map[string]any)
+			if !isObject {
+				return false
+			}
+			values = []any{single}
 		}
 		for _, item := range values {
 			if pathMatches(item, parts[1:], leaf, matchUntyped) {

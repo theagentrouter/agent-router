@@ -1134,3 +1134,34 @@ func TestAssessFieldCoverageVertexEmbeddingFunctionRole(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{"messages[].content"}, result.Rejected)
 }
+
+func TestAssessFieldCoverageBedrockEmbeddingVendorFields(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for extra, want := range map[string]CoverageResult{
+		`,"title":"Doc"`:                    {Rejected: []string{"title"}},
+		`,"title":""`:                       {},
+		`,"task_type":"RETRIEVAL_DOCUMENT"`: {Rejected: []string{"task_type"}},
+		`,"auto_truncate":false`:            {Ignored: []string{"auto_truncate"}},
+	} {
+		result, err := AssessFieldCoverage([]byte(`{"model":"amazon.titan-embed-text-v2:0","input":"hello"`+extra+`}`), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want.Rejected, result.Rejected, extra)
+		require.Equal(t, want.Ignored, result.Ignored, extra)
+	}
+}
+
+func TestAssessFieldCoverageSingletonAssistantContent(t *testing.T) {
+	const path = "messages[].assistant.content[].redacted_thinking"
+	for _, content := range []string{
+		`{"type":"redacted_thinking","redactedContent":"YWJj"}`,
+		`[{"type":"redacted_thinking","redactedContent":"YWJj"}]`,
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic})
+		require.True(t, found)
+		body := `{"model":"m","messages":[{"role":"assistant","content":` + content + `},{"role":"user","content":"go"}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{path}, result.Rejected, content)
+	}
+}
