@@ -1070,3 +1070,26 @@ func TestAssessFieldCoverageBedrockEmbeddingBatchInput(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageVertexEmbeddingInputShapes(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	object := `{"content":"hello","task_type":"RETRIEVAL_DOCUMENT"}`
+	for _, tc := range []struct {
+		model, input string
+		want         []string
+	}{
+		{"gemini-embedding-2-exp", `"hello"`, nil},
+		{"gemini-embedding-2-exp", `["a","b"]`, nil},
+		{"gemini-embedding-2-exp", object, []string{"input"}},
+		{"gemini-embedding-2-exp", `[` + object + `]`, []string{"input"}},
+		{"gemini-embedding-2-exp", `[1,2]`, []string{"input"}},
+		{"text-embedding-005", object, nil},
+		{"text-embedding-005", `[` + object + `]`, nil},
+		{"text-embedding-005", `[1,2]`, []string{"input"}},
+	} {
+		result, err := AssessFieldCoverage([]byte(`{"model":"`+tc.model+`","input":`+tc.input+`}`), rows, tc.model, true)
+		require.NoError(t, err)
+		require.Equal(t, tc.want, result.Rejected, "%s %s", tc.model, tc.input)
+	}
+}

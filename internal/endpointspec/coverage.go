@@ -445,6 +445,12 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embedding models take only input", TranslatorRefuses: true,
 			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
 		},
+		"input": {
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings take text inputs, and object inputs only on predict models", TranslatorRefuses: true,
+			MatchModelValue: func(model, _ string, value any) bool {
+				return vertexRefusesInput(vertexEmbedContentModel(model), value)
+			},
+		},
 		"messages[].assistant.tool_calls": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
 		"messages[].assistant.audio":      {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
 		"messages[].content[].file.file_id": {
@@ -587,6 +593,26 @@ func singleTextInput(value any) bool {
 	}
 	_, ok := value.(string)
 	return ok
+}
+
+// vertexRefusesInput mirrors collectInputTexts (embedContent) and setInstances (predict) in openai_gcpvertexai_embeddings.go.
+func vertexRefusesInput(embedContent bool, value any) bool {
+	items := []any{value}
+	if values, ok := value.([]any); ok {
+		items = values
+	}
+	for _, item := range items {
+		switch item.(type) {
+		case string:
+		case map[string]any:
+			if embedContent {
+				return true
+			}
+		default:
+			return true
+		}
+	}
+	return false
 }
 
 // vertexEmbedContentModel mirrors isEmbedContentModel in internal/translator/openai_gcpvertexai_embeddings.go.
