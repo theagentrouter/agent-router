@@ -22,7 +22,7 @@ func TestNewMCP(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 }
 
@@ -34,7 +34,7 @@ func TestRecordMetricWithCustomAttributes(t *testing.T) {
 		"x-tracing-enrichment-user-region": "user.region",
 		"agent-session-id":                 "session.id",
 		"CustomAttr":                       "custom.attr",
-	})
+	}, false)
 	require.NotNil(t, m)
 
 	req, err := http.NewRequest("GET", "https://example.com", nil)
@@ -69,7 +69,7 @@ func TestRecordRequestDuration(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 	startAt := time.Now().Add(-1 * time.Minute)
 	m.RecordRequestDuration(t.Context(), startAt, nil)
@@ -83,7 +83,7 @@ func TestRecordRequestErrorDuration(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 	startAt := time.Now().Add(-30 * time.Second)
 	m.RecordRequestErrorDuration(t.Context(), startAt, MCPErrorUnsupportedProtocolVersion, nil)
@@ -99,7 +99,7 @@ func TestRecordMethodCount(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 
 	m.RecordMethodCount(t.Context(), "test_method_name", nil)
@@ -119,11 +119,70 @@ func TestRecordMethodCount(t *testing.T) {
 	require.Equal(t, float64(1), val)
 }
 
+func TestRecordMethodCountToolName(t *testing.T) {
+	tests := []struct {
+		name     string
+		enabled  bool
+		method   string
+		toolName string
+		wantTool bool
+	}{
+		{name: "enabled tools/call", enabled: true, method: "tools/call", toolName: "sum", wantTool: true},
+		{name: "disabled tools/call", enabled: false, method: "tools/call", toolName: "sum"},
+		{name: "enabled other method", enabled: true, method: "prompts/get", toolName: "sum"},
+		{name: "enabled missing tool name", enabled: true, method: "tools/call"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mr := metric.NewManualReader()
+			meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
+			m := NewMCP(meter, nil, tc.enabled).WithToolName(tc.toolName).WithBackend("backend1")
+
+			m.RecordMethodCount(t.Context(), tc.method, nil)
+			m.RecordMethodErrorCount(t.Context(), tc.method, nil, MCPStatusFailed)
+
+			for _, status := range []MCPStatusType{MCPStatusSuccess, MCPStatusFailed} {
+				attrs := []attribute.KeyValue{
+					attribute.String(mcpAttributeBackend, "backend1"),
+					attribute.String(mcpAttributeMethodName, tc.method),
+					attribute.String(mcpAttributeStatusName, string(status)),
+				}
+				if tc.wantTool {
+					attrs = append(attrs, attribute.String(mcpAttributeToolName, tc.toolName))
+				}
+				val := testotel.GetCounterValue(t, mr, mcpMethodCount, attribute.NewSet(attrs...))
+				require.Equal(t, float64(1), val)
+			}
+		})
+	}
+}
+
+func TestWithToolNameDoesNotLeak(t *testing.T) {
+	mr := metric.NewManualReader()
+	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
+	base := NewMCP(meter, nil, true)
+
+	base.WithToolName("sum").RecordMethodCount(t.Context(), "tools/call", nil)
+	base.RecordMethodCount(t.Context(), "tools/call", nil)
+
+	withTool := attribute.NewSet(
+		attribute.String(mcpAttributeMethodName, "tools/call"),
+		attribute.String(mcpAttributeStatusName, string(MCPStatusSuccess)),
+		attribute.String(mcpAttributeToolName, "sum"),
+	)
+	withoutTool := attribute.NewSet(
+		attribute.String(mcpAttributeMethodName, "tools/call"),
+		attribute.String(mcpAttributeStatusName, string(MCPStatusSuccess)),
+	)
+	require.Equal(t, float64(1), testotel.GetCounterValue(t, mr, mcpMethodCount, withTool))
+	require.Equal(t, float64(1), testotel.GetCounterValue(t, mr, mcpMethodCount, withoutTool))
+}
+
 func TestRecordInitializationDuration(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 
 	startAt := time.Now().Add(-45 * time.Second)
@@ -138,7 +197,7 @@ func TestRecordCapabilitiesNegotiated(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 
 	m.RecordClientCapabilities(t.Context(), &mcpsdk.ClientCapabilities{
@@ -193,7 +252,7 @@ func TestRecordProgressNotifications(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 
 	m.RecordProgress(t.Context(), nil)
@@ -209,7 +268,7 @@ func TestWithBackend(t *testing.T) {
 	mr := metric.NewManualReader()
 	meter := metric.NewMeterProvider(metric.WithReader(mr)).Meter("test")
 
-	m := NewMCP(meter, nil)
+	m := NewMCP(meter, nil, false)
 	require.NotNil(t, m)
 
 	// Record metrics with backend label
@@ -253,7 +312,7 @@ func TestWithBackendAndRequestAttributes(t *testing.T) {
 
 	m := NewMCP(meter, map[string]string{
 		"x-region": "user.region",
-	})
+	}, false)
 	require.NotNil(t, m)
 
 	req, err := http.NewRequest("GET", "https://example.com", nil)

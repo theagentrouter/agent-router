@@ -111,6 +111,10 @@ controller:
   # Example: "x-tenant-id:tenant.id,x-tenant-id:tenant.id"
   metricsRequestHeaderAttributes: ""
 
+  # Record the gen_ai.tool.name attribute on the mcp.method.count metric for tools/call requests.
+  # This adds one series per tool and backend, so it is disabled by default.
+  mcpMetricsToolNameAttribute: false
+
   # Comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
   # Format: "header1:attribute1,header2:attribute2"
   # Defaults to "agent-session-id:session.id" when unset.

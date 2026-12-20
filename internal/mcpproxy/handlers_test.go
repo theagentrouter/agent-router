@@ -73,7 +73,14 @@ func newTestMCPProxyWithTracer(t tracingapi.MCPTracer) *mcpRequestContext {
 func newTestMCPProxyWithOTEL(mr *sdkmetric.ManualReader, tracer tracingapi.MCPTracer) *mcpRequestContext {
 	mcpProxy := newTestMCPProxyWithTracer(tracer)
 	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(mr)).Meter("test")
-	mcpProxy.metrics = metrics.NewMCP(meter, nil)
+	mcpProxy.metrics = metrics.NewMCP(meter, nil, false)
+	return mcpProxy
+}
+
+func newTestMCPProxyWithToolNameMetrics(mr *sdkmetric.ManualReader) *mcpRequestContext {
+	mcpProxy := newTestMCPProxyWithTracer(noopTracer)
+	meter := sdkmetric.NewMeterProvider(sdkmetric.WithReader(mr)).Meter("test")
+	mcpProxy.metrics = metrics.NewMCP(meter, nil, true)
 	return mcpProxy
 }
 
