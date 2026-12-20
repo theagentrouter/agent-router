@@ -6,12 +6,15 @@
 package controller
 
 import (
+	"sort"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
+	gwapiv1b1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -61,4 +64,52 @@ func TestQuotaCostExpressionFollowsPolicyPrecedence(t *testing.T) {
 	}
 	t.Logf("cost expression injected for (m, ns/b2) over %d reconciles: %v", runs, counts)
 	require.Equal(t, runs, counts[aExpr], "b2 should always be charged with a-policy's expression")
+}
+
+// team/p and team-a/p both set a quota for model m on team/b2. getMergedConfigsLocked
+// sorts "namespace/name" keys, and '-' sorts before '/', so team-a/p's limit wins the
+// rate limit merge. The injected cost must be team-a/p's too.
+func TestQuotaCostExpressionFollowsPolicyPrecedenceAcrossNamespaces(t *testing.T) {
+	model := "m"
+	teamExpr := "input_tokens"
+	teamAExpr := "output_tokens * 6u"
+	keys := []string{NamespacedNameKey("team", "p"), NamespacedNameKey("team-a", "p")}
+	sort.Strings(keys)
+	require.Equal(t, "team-a/p", keys[0], "rate limit merge order")
+
+	for _, order := range [][]string{{"team", "team-a"}, {"team-a", "team"}} {
+		fakeClient := requireNewFakeClientWithIndexesForQuotaPolicy(t)
+		c := &GatewayController{client: fakeClient, logger: ctrl.Log, referenceGrantValidator: newReferenceGrantValidator(fakeClient)}
+		require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1b1.ReferenceGrant{
+			ObjectMeta: metav1.ObjectMeta{Name: "allow-quota", Namespace: "team"},
+			Spec: gwapiv1b1.ReferenceGrantSpec{
+				From: []gwapiv1b1.ReferenceGrantFrom{{Group: aiServiceBackendGroup, Kind: quotaPolicyKind, Namespace: "team-a"}},
+				To:   []gwapiv1b1.ReferenceGrantTo{{Group: aiServiceBackendGroup, Kind: aiServiceBackendKind}},
+			},
+		}))
+		for _, ns := range order {
+			expr, limit := teamExpr, uint(1000)
+			if ns == "team-a" {
+				expr, limit = teamAExpr, 5000
+			}
+			require.NoError(t, fakeClient.Create(t.Context(), &aigv1a1.QuotaPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "p", Namespace: ns},
+				Spec: aigv1a1.QuotaPolicySpec{
+					TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{
+						Group: aiServiceBackendGroup, Kind: aiServiceBackendKind, Name: "b2", Namespace: ptr.To(gwapiv1a2.Namespace("team")),
+					}},
+					PerModelQuotas: []aigv1a1.PerModelQuota{{ModelName: &model, Quota: aigv1a1.QuotaDefinition{CostExpression: &expr, DefaultBucket: aigv1a1.QuotaValue{Limit: limit, Duration: "1h"}}}},
+				},
+			}))
+		}
+		cfg := &filterapi.Config{Backends: []filterapi.Backend{{AIServiceBackendName: "team/b2", ModelNameOverride: model}}}
+		c.injectQuotaPolicyCostExpressions(t.Context(), cfg, map[string]struct{}{}, "team/route")
+		var got []string
+		for _, rc := range cfg.LLMRequestCosts {
+			if rc.Backend == "team/b2" {
+				got = append(got, rc.CEL)
+			}
+		}
+		require.Equal(t, []string{teamAExpr}, got, "creation order %v", order)
+	}
 }

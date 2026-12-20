@@ -1147,10 +1147,11 @@ func (c *GatewayController) injectQuotaPolicyCostExpressions(
 		}
 	}
 
-	// Visit policies in namespace/name order so that, when two policies set a cost for the same
-	// model and backend, the cost comes from the same policy as the rate limit.
+	// Visit policies in the order getMergedConfigsLocked merges rate limits (sorted
+	// "namespace/name" keys) so that, when two policies set a cost for the same model and
+	// backend, the cost comes from the same policy as the rate limit.
 	slices.SortFunc(quotaPolicies.Items, func(a, b aigv1a1.QuotaPolicy) int {
-		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
+		return cmp.Compare(NamespacedNameKey(a.Namespace, a.Name), NamespacedNameKey(b.Namespace, b.Name))
 	})
 	for i := range quotaPolicies.Items {
 		qp := &quotaPolicies.Items[i]
