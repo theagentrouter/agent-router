@@ -1,7 +1,5 @@
 ---
-
-## slug: stateless-mcp
-
+slug: stateless-mcp
 date: 2026-12-20
 title: "Stateless MCP: one gateway endpoint for every era"
 authors: [hritik003]
@@ -9,15 +7,15 @@ tags: [features, news]
 og_subtitle: Agent Router now speaks the stateless 2026-07-28 MCP spec — alongside the classic flow you already use.
 image: /img/og/blog/mcp-in-envoy-ai-gateway.png
 description: >-
-  Agent Router now supports the stateless 2026-07-28 Model Context Protocol
-  alongside the classic session-based flow. Use the pairing that matches your
-  clients and backends — the gateway handles each one cleanly.
+Agent Router now supports the stateless 2026-07-28 Model Context Protocol
+alongside the classic session-based flow. Use the pairing that matches your
+clients and backends — the gateway handles each one cleanly.
 
 ![Stateless MCP on Agent Router](/img/og/blog/mcp-in-envoy-ai-gateway.png)
 
 The [Model Context Protocol](https://modelcontextprotocol.io/) is how AI agents call tools for searching your docs, querying a database, opening a ticket, and so on.
 
-Until recently, every MCP connection started with a handshake. The client sent `initialize`, the server sent back a session ID, and every call after had to carry it. Lose the session and you started over. Keep it alive and you needed sticky routing so each request found the same gateway replica.
+Until recently, every MCP connection started with a handshake. The client sent `initialize`, the server sent back a session ID, and every call after had to carry it. Lose it and you started over. The gateway kept the upstream session state in the encrypted ID itself, so any replica could handle the next call, but renewing or re-establishing a session was still an extra step.
 
 The new version of the spec, **2026-07-28**, takes that away. There is no session to create or keep. Each request carries everything it needs and stands on its own.
 
@@ -42,7 +40,7 @@ Three small changes make the flow simpler:
 
 - **No session.** The gateway does not create one and the client does not send one.
 - `server/discover` **replaces** `initialize`**.** One call asks "what do you support?" instead of a handshake that also set up state.
-- **Identity travels with every request.** The protocol version, client name, and capabilities go in `_meta` and a few `Mcp-`* headers on each call, instead of being negotiated once and remembered.
+- **Identity travels with every request.** The protocol version, client name, and capabilities go in `_meta` and a few `Mcp-`\* headers on each call, instead of being negotiated once and remembered.
 
 If a request carries those headers and the `_meta` block, the gateway handles it on the stateless path. If it carries a session ID and the classic `initialize` shape, it follows the familiar session path. Each request is handled for what it is.
 
@@ -217,19 +215,21 @@ spec:
     - name: aigw-run
       kind: Gateway
       group: gateway.networking.k8s.io
+  # pick whatever path fits your Gateway — it just needs to match the
+  # MCPRoute you create (e.g. /mcp/classic below)
   path: "/mcp/classic"
   backendRefs:
-    - name: github              # classic MCP server
+    - name: github # classic MCP server
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp/readonly"
-    - name: internal-tools      # classic or dual-era, speaking the classic protocol
+    - name: internal-tools # classic or dual-era, speaking the classic protocol
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp"
 ```
 
-A stateless route follows the same shape, pointing at modern or dual-era backends that speak 2026-07-28:
+A stateless route follows the same shape, pointing at modern or dual-era backends that speak 2026-07-28. Give it its own path so each style has a clear address:
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -242,50 +242,33 @@ spec:
     - name: aigw-run
       kind: Gateway
       group: gateway.networking.k8s.io
+  # a second path for the new style — keep the classic one above
   path: "/mcp"
   backendRefs:
-    - name: context7            # modern or dual-era server
+    - name: context7 # modern or dual-era server
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp"
-    - name: search-service      # add more without touching clients
+    - name: search-service # add more without touching clients
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp"
 ```
 
-Running locally is similar:
-
-```bash
-aigw run --mcp-json '{
-  "mcpServers": {
-    "github": {
-      "type": "http",
-      "url": "https://api.githubcopilot.com/mcp/readonly",
-      "headers": {
-        "Authorization": "Bearer '"${GITHUB_ACCESS_TOKEN}"'"
-      }
-    },
-    "context7": {
-      "type": "http",
-      "url": "https://mcp.context7.com/mcp"
-    }
-  }
-}'
-```
+For a quick local try with both paths, use a config file that declares the two routes explicitly. The `aigw run --mcp-json` shortcut is handy for a single route, but it only creates `/mcp` — to keep classic traffic on `/mcp/classic` and new traffic on `/mcp`, point `aigw run` at a YAML config containing both `MCPRoute`s above (see `internal/autoconfig/config.yaml.tmpl` in the repo for the pattern).
 
 Point classic clients at the classic path and stateless clients at the stateless path — both on the same Gateway.
 
 ## Before and after at a glance
 
-| | Session-based (classic) | Stateless (`2026-07-28`) on Agent Router |
-| --- | --- | --- |
-| How you start | `initialize` and get a session ID | `server/discover` — no session |
-| What follows | Include `Mcp-Session-Id` each time | No session header |
-| Who you are | Agreed once, remembered | Sent on every request in `_meta` and headers |
-| Gateway work | Track and route sessions | Route each request on its own |
-| Running both styles | Each style has its own route | Both routes live on the same Gateway, same observability |
-| If something fails | Session lost — reconnect and start over | Retry the single request |
+|                     | Session-based (classic)                 | Stateless (`2026-07-28`) on Agent Router                 |
+| ------------------- | --------------------------------------- | -------------------------------------------------------- |
+| How you start       | `initialize` and get a session ID       | `server/discover` — no session                           |
+| What follows        | Include `Mcp-Session-Id` each time      | No session header                                        |
+| Who you are         | Agreed once, remembered                 | Sent on every request in `_meta` and headers             |
+| Gateway work        | Track and route sessions                | Route each request on its own                            |
+| Running both styles | Each style has its own route            | Both routes live on the same Gateway, same observability |
+| If something fails  | Session lost — reconnect and start over | Retry the single request                                 |
 
 ## Wrapping up
 
