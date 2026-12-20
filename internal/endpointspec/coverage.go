@@ -308,6 +308,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
 		"service_tier":                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Bedrock has no OpenAI service tier field"},
 		"tools[].custom":                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
+		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
+		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
+		"tools[].image_generation":         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
@@ -334,6 +337,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
 		"service_tier":                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Vertex AI has no OpenAI service tier field"},
 		"tools[].custom":                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
+		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
+		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
+		"tools[].image_generation":         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
@@ -385,6 +391,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"structured_outputs.choice":                {Decision: Mapped},
 		"service_tier":                             {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no service tier field"},
 		"tools[].custom":                           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
+		"tools[].image_generation":                 {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support image generation tools", TranslatorRefuses: true},
+		"tools[].web_search_20260209":              {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support Anthropic web search tools", TranslatorRefuses: true},
+		"messages[].content[].file.file_id":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, IgnoreValues: []any{""}},
 		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": nil}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
@@ -403,7 +412,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
-		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
+		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
+		"messages[].content[].audio_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
+		"messages[].content[].video_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
 	},
 }
 

@@ -64,6 +64,17 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoic
 	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_OmitsEmptyToolConfig(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:    "chat",
+		Messages: []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:    []openai.Tool{{Type: openai.ToolTypeGoogleSearch}},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(body, "toolConfig").Exists())
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) {
 	tests := []struct {
 		name   string

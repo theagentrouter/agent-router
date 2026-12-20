@@ -788,3 +788,50 @@ func TestAssessFieldCoverageThinkingReplayOnVertex(t *testing.T) {
 		require.Equal(t, []string{"messages[].assistant.thinking_blocks[].thinking.thinking"}, result.Ignored)
 	}
 }
+
+func TestAssessFieldCoverageRefusedToolArms(t *testing.T) {
+	for schema, arms := range map[filterapi.APISchemaName][]string{
+		filterapi.APISchemaGCPVertexAI:  {"image_generation", "web_search_20260209"},
+		filterapi.APISchemaAWSAnthropic: {"google_search", "enterprise_search", "image_generation"},
+		filterapi.APISchemaGCPAnthropic: {"google_search", "enterprise_search", "image_generation"},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, arm := range arms {
+			for _, strict := range []bool{true, false} {
+				result, err := AssessFieldCoverage([]byte(`{"tools":[{"type":"`+arm+`"}]}`), rows, "", strict)
+				require.NoError(t, err)
+				require.Equal(t, []string{"tools[]." + arm}, result.Rejected, "%s %s", schema, arm)
+			}
+		}
+	}
+}
+
+func TestAssessFieldCoverageVertexFileID(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for file, want := range map[string][]string{
+		`{"file_id":"file-abc123"}`:                        {"messages[].content[].file.file_id"},
+		`{"file_data":"data:application/pdf;base64,AA=="}`: nil,
+	} {
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(`{"messages":[{"role":"user","content":[{"type":"file","file":`+file+`}]}]}`), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, file)
+		}
+	}
+}
+
+func TestAssessFieldCoverageVertexEmbeddingURLMedia(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for _, arm := range []string{"audio_url", "video_url"} {
+		body := `{"model":"gemini-embedding-2-preview","messages":[{"role":"user","content":[{"type":"text","text":"hi"},{"type":"` + arm + `","` + arm + `":{"url":"https://example.invalid/m"}}]}]}`
+		strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"messages[].content[]." + arm}, strict.Rejected)
+		report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		require.Equal(t, []string{"messages[].content[]." + arm}, report.Ignored)
+	}
+}

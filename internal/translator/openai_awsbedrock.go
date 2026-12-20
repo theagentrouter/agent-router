@@ -168,6 +168,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 		if err != nil {
 			return nil, nil, err
 		}
+		// Converse rejects a toolConfig with no tools, which happens when only non-function tools were sent.
+		if len(bedrockReq.ToolConfig.Tools) == 0 {
+			bedrockReq.ToolConfig = nil
+		}
 	}
 
 	newBody, err = json.Marshal(bedrockReq)
