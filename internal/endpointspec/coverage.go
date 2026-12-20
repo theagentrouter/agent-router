@@ -459,13 +459,14 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{""}},
 		"messages[].assistant.reasoning_content": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{"", nil}},
 		"messages[].assistant.thinking_blocks":   {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
+		"messages[].assistant.function_call":     {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
 		"messages[].content[].file.file_id": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
 			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
 		},
 		"messages[].content": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages",
-			MatchRoles: []string{"system", "developer", "assistant", "tool"}, IgnoreValues: []any{"", []any{}},
+			MatchRoles: []string{"system", "developer", "assistant", "tool", "function"}, IgnoreValues: []any{"", []any{}},
 		},
 	},
 }

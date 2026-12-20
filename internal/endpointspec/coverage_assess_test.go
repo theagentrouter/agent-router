@@ -1105,7 +1105,8 @@ func TestAssessFieldCoverageVertexEmbeddingAssistantOnlyTurns(t *testing.T) {
 		`"refusal":""`:                  nil,
 		`"reasoning_content":"thought"`: {"messages[].assistant.reasoning_content"},
 		`"thinking_blocks":[{"type":"thinking","thinking":"t","signature":"s"}]`: {"messages[].assistant.thinking_blocks"},
-		`"thinking_blocks":[]`: nil,
+		`"thinking_blocks":[]`:                          nil,
+		`"function_call":{"name":"f","arguments":"{}"}`: {"messages[].assistant.function_call"},
 	} {
 		body := `{"model":"gemini-embedding-2-exp","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,` + assistant + `}]}`
 		result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-exp", true)
@@ -1123,4 +1124,13 @@ func TestAssessFieldCoverageMessagesFunctionToolOnConverse(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{"tools[].function"}, result.Rejected, schema)
 	}
+}
+
+func TestAssessFieldCoverageVertexEmbeddingFunctionRole(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := `{"model":"gemini-embedding-2-exp","messages":[{"role":"user","content":"hi"},{"role":"function","name":"f","content":"result"}]}`
+	result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-exp", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"messages[].content"}, result.Rejected)
 }
