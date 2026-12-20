@@ -101,6 +101,18 @@ func TestFieldCoverageOffChangesNothing(t *testing.T) {
 	require.Empty(t, ignoredFieldsHeaderValue(t, upstream))
 }
 
+func TestDropFreeAssessmentClearsIgnoredFieldsMetadata(t *testing.T) {
+	setFieldCoverage(t, internalapi.FieldCoverageReport)
+	body := []byte(`{"model":"claude","max_tokens":10,"messages":[{"role":"user","content":"hello"}],"metadata":{"user_id":"user"}}`)
+	upstream := newMessagesCoverageProcessor(t, filterapi.APISchemaAnthropic, body)
+	resp, err := upstream.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	value, recorded := resp.GetDynamicMetadata().Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().GetFields()[IgnoredFieldsMetadataKey]
+	require.True(t, recorded)
+	require.Empty(t, value.GetStringValue())
+	require.Empty(t, ignoredFieldsHeaderValue(t, upstream))
+}
+
 func TestUnsupportedFieldReturns400WithBackendAndPath(t *testing.T) {
 	setFieldCoverage(t, internalapi.FieldCoverageStrict)
 	body := []byte(`{"model":"claude","max_tokens":10,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"text","data":"hidden"}}]}],"thinking":{"type":"adaptive","display":"omitted"}}`)

@@ -21,8 +21,9 @@ const (
 	IgnoredFieldsMetadataKey = "ignored_fields"
 )
 
+// buildIgnoredFieldsDynamicMetadata always sets the key while coverage is on, so a retry replaces an earlier attempt's value.
 func buildIgnoredFieldsDynamicMetadata(paths []string) *structpb.Struct {
-	if len(paths) == 0 {
+	if FieldCoverage == internalapi.FieldCoverageOff {
 		return nil
 	}
 	return &structpb.Struct{Fields: map[string]*structpb.Value{

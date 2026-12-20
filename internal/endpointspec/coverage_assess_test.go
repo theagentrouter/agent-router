@@ -585,6 +585,20 @@ func TestAssessFieldCoverageResultShapeOptionsAreOutputContracts(t *testing.T) {
 	require.Empty(t, result.Ignored)
 }
 
+func TestAssessFieldCoverageIgnoresEmptyStructuredOutputConstraints(t *testing.T) {
+	body := []byte(`{"structured_outputs":{"json":{"type":"object"},"regex":"","grammar":"","whitespace_pattern":""}}`)
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	result, err := AssessFieldCoverage(body, rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Empty(t, result.Ignored)
+
+	result, err = AssessFieldCoverage([]byte(`{"structured_outputs":{"json":{"type":"object"},"grammar":"root ::= x"}}`), rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"structured_outputs.grammar"}, result.Rejected)
+}
+
 func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
 	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI} {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})

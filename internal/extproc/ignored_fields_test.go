@@ -16,6 +16,7 @@ import (
 )
 
 func TestIgnoredFieldsDynamicMetadataIsUncapped(t *testing.T) {
+	setFieldCoverage(t, internalapi.FieldCoverageReport)
 	for _, count := range []int{0, 1, ignoredFieldsHeaderLimit, ignoredFieldsHeaderLimit + 1, 200} {
 		t.Run(fmt.Sprint(count), func(t *testing.T) {
 			paths := make([]string, count)
@@ -23,10 +24,6 @@ func TestIgnoredFieldsDynamicMetadataIsUncapped(t *testing.T) {
 				paths[i] = fmt.Sprintf("field.%d", i)
 			}
 			md := buildIgnoredFieldsDynamicMetadata(paths)
-			if count == 0 {
-				require.Nil(t, md)
-				return
-			}
 			got := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields[IgnoredFieldsMetadataKey].GetStringValue()
 			require.Equal(t, strings.Join(paths, ", "), got)
 			require.NotContains(t, got, "more")

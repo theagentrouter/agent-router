@@ -126,6 +126,11 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	add(OutputContract, "does not apply structured output",
 		"structured_outputs.json", "structured_outputs.regex", "structured_outputs.choice",
 		"structured_outputs.grammar", "structured_outputs.structural_tag", "structured_outputs.whitespace_pattern")
+	for _, path := range []string{"structured_outputs.regex", "structured_outputs.grammar", "structured_outputs.whitespace_pattern"} {
+		row := rows[path]
+		row.IgnoreValues = []any{""}
+		rows[path] = row
+	}
 	add(OutputContract, "does not support this tool choice", "tool_choice.allowed_tools", "tool_choice.custom")
 	return rows
 }
