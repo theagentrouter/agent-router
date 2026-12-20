@@ -1179,6 +1179,7 @@ func TestAssessFieldCoverageUnreplayedReasoningContent(t *testing.T) {
 		schema    filterapi.APISchemaName
 		extra     string
 		reasoning string
+		content   string
 		want      []string
 	}{
 		{name: "object reasoning cannot fill signed block", schema: filterapi.APISchemaAWSBedrock, reasoning: `{"text":"why"}`, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`, want: []string{path}},
@@ -1188,12 +1189,13 @@ func TestAssessFieldCoverageUnreplayedReasoningContent(t *testing.T) {
 		{name: "converse fills signed block", schema: filterapi.APISchemaAWSBedrock, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`},
 		{name: "anthropic fills signed block", schema: filterapi.APISchemaAWSAnthropic, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"},{"type":"redacted_thinking","data":"YWJj"}]`},
 		{name: "converse with two blocks", schema: filterapi.APISchemaAWSBedrock, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"},{"type":"redacted_thinking","data":"YWJj"}]`, want: []string{path}},
+		{name: "anthropic inline thinking skips sidecar", schema: filterapi.APISchemaGCPAnthropic, content: `[{"type":"thinking","thinking":"inline","signature":"s1"},{"type":"text","text":"answer"}]`, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`, want: []string{path}},
 		{name: "signed block has own text", schema: filterapi.APISchemaAWSAnthropic, extra: `,"thinking_blocks":[{"type":"thinking","thinking":"own","signature":"sig"}]`, want: []string{path}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
 			require.True(t, found)
-			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","reasoning_content":` + cmp.Or(tc.reasoning, `"why"`) + tc.extra + `},{"role":"user","content":"go"}]}`
+			body := `{"model":"m","messages":[{"role":"assistant","content":` + cmp.Or(tc.content, `"answer"`) + `,"reasoning_content":` + cmp.Or(tc.reasoning, `"why"`) + tc.extra + `},{"role":"user","content":"go"}]}`
 			result, err := AssessFieldCoverage([]byte(body), rows, "", false)
 			require.NoError(t, err)
 			require.Empty(t, result.Rejected)
@@ -1216,6 +1218,21 @@ func TestAssessFieldCoverageUnsignedThinkingSidecar(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, result.Rejected, schema)
 			require.Equal(t, want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }), schema)
+		}
+	}
+}
+
+func TestAssessFieldCoverageMessagesAssistantImage(t *testing.T) {
+	const path = "messages[].content[].image"
+	image := `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}`
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for role, want := range map[string][]string{"assistant": {path}, "user": nil} {
+			body := `{"model":"m","max_tokens":1,"messages":[{"role":"` + role + `","content":[{"type":"text","text":"see"},` + image + `]},{"role":"user","content":"go"}]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }), "%s %s", schema, role)
 		}
 	}
 }

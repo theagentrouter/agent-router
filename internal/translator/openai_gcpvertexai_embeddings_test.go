@@ -95,6 +95,26 @@ func TestOpenAIToGCPVertexAITranslatorV1Embedding_RequestBody(t *testing.T) {
 			},
 		},
 		{
+			name: "item title kept under global RETRIEVAL_DOCUMENT task_type",
+			input: openai.EmbeddingRequest{
+				EmbeddingBaseRequest: openai.EmbeddingBaseRequest{Model: "text-embedding-005", GCPVertexAIEmbeddingVendorFields: &openai.GCPVertexAIEmbeddingVendorFields{TaskType: "RETRIEVAL_DOCUMENT"}},
+				OfCompletion: &openai.EmbeddingCompletionRequest{
+					EmbeddingBaseRequest: openai.EmbeddingBaseRequest{Model: "text-embedding-005", GCPVertexAIEmbeddingVendorFields: &openai.GCPVertexAIEmbeddingVendorFields{TaskType: "RETRIEVAL_DOCUMENT"}},
+					Input: openai.EmbeddingRequestInput{
+						Value: openai.EmbeddingInputItem{
+							Content: openai.EmbeddingContent{Value: "document body"},
+							Title:   "Document Title",
+						},
+					},
+				},
+			},
+			wantPath: "publishers/google/models/text-embedding-005:predict",
+			wantBodyContains: []string{
+				`"task_type":"RETRIEVAL_DOCUMENT"`,
+				`"title":"Document Title"`,
+			},
+		},
+		{
 			name: "embedding request with array of EmbeddingInputItem",
 			input: openai.EmbeddingRequest{
 				EmbeddingBaseRequest: openai.EmbeddingBaseRequest{Model: "text-embedding-004"},

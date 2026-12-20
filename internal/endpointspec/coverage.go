@@ -202,6 +202,7 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	}
 	add(Content, "does not carry citations", "system[].citations[]", "messages[].content[].text.citations[]", "messages[].content[].tool_result.content[].text.citations[]")
 	add(Content, "does not carry file-backed images", "messages[].content[].image.source.file")
+	rows["messages[].content[].image"] = FieldCoverage{Decision: Unsupported, Class: Content, Reason: backend + " does not carry assistant images", MatchRoles: []string{"assistant"}}
 	add(Hint, "does not apply image transformations", "messages[].content[].image.transformations", "messages[].content[].tool_result.content[].image.transformations")
 	add(Content, "does not carry tool-set results", "messages[].content[].tool_result.toolset_name")
 	add(OutputContract, "does not preserve strict tool contracts", "tools[].strict", "tools[].custom.strict")
@@ -779,11 +780,11 @@ func hasInlineThinking(content any) bool {
 }
 
 // reasoningFillsSignedBlock mirrors the translators, which use reasoning_content as the text of the
-// only signed thinking block when that block has none; Converse also needs it to be the only block
-// and the content to hold no thinking.
+// only signed thinking block when that block has none and the content holds no thinking; Converse
+// also needs it to be the only block.
 func reasoningFillsSignedBlock(message map[string]any, converse bool) bool {
 	blocks, _ := message["thinking_blocks"].([]any)
-	if converse && (len(blocks) != 1 || hasInlineThinking(message["content"])) {
+	if hasInlineThinking(message["content"]) || (converse && len(blocks) != 1) {
 		return false
 	}
 	var signed []map[string]any

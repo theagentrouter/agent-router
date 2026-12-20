@@ -59,26 +59,17 @@ type openAIToGCPVertexAITranslatorV1Embedding struct {
 func createInstancesFromEmbeddingInputItem(item openai.EmbeddingInputItem, instances []*gcp.Instance) []*gcp.Instance {
 	switch v := item.Content.Value.(type) {
 	case string:
-		instance := &gcp.Instance{Content: v}
+		instance := &gcp.Instance{Content: v, Title: item.Title}
 		if item.TaskType != "" {
 			instance.TaskType = item.TaskType
-		}
-		// Title is only valid with task_type=RETRIEVAL_DOCUMENT.
-		// See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
-		if item.TaskType == openai.EmbeddingTaskTypeRetrievalDocument && item.Title != "" {
-			instance.Title = item.Title
 		}
 		instances = append(instances, instance)
 	case []string:
 		// Multiple strings with the same task_type - each becomes a separate instance
 		for _, text := range v {
-			instance := &gcp.Instance{Content: text}
+			instance := &gcp.Instance{Content: text, Title: item.Title}
 			if item.TaskType != "" {
 				instance.TaskType = item.TaskType
-			}
-			// Title is only valid with task_type=RETRIEVAL_DOCUMENT.
-			if item.TaskType == openai.EmbeddingTaskTypeRetrievalDocument && item.Title != "" {
-				instance.Title = item.Title
 			}
 			instances = append(instances, instance)
 		}
@@ -154,6 +145,15 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 		if openAIReq.Title != "" {
 			for _, instance := range instances {
 				instance.Title = openAIReq.Title
+			}
+		}
+	}
+	// Item titles are valid only with task_type=RETRIEVAL_DOCUMENT, checked after the global task type applies.
+	// See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
+	if openAIReq.GCPVertexAIEmbeddingVendorFields == nil || openAIReq.Title == "" {
+		for _, instance := range instances {
+			if instance.TaskType != openai.EmbeddingTaskTypeRetrievalDocument {
+				instance.Title = ""
 			}
 		}
 	}
