@@ -156,6 +156,18 @@ func TestAssessFieldCoverageFixedRows(t *testing.T) {
 			wantRejected: []string{"parallel_tool_calls", "tool_choice"},
 		},
 		{
+			name:     "Converse serial tool use without tools",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaAWSBedrock,
+			body:     `{"tool_choice":"none","parallel_tool_calls":false}`,
+		},
+		{
+			name:     "Vertex serial tool use with empty tools",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaGCPVertexAI,
+			body:     `{"parallel_tool_calls":false,"tools":[]}`,
+		},
+		{
 			name:     "Converse honors tool_choice auto",
 			endpoint: "chat.completions",
 			schema:   filterapi.APISchemaAWSBedrock,
@@ -371,6 +383,7 @@ func TestAssessFieldCoverageConverseDropsBuiltinSearchTools(t *testing.T) {
 		{"tools[].google_search", `{"type":"google_search"}`},
 		{"tools[].enterprise_search", `{"type":"enterprise_search"}`},
 		{"tools[].web_search_20260209", `{"type":"web_search_20260209","name":"web_search"}`},
+		{"tools[].image_generation", `{"type":"image_generation"}`},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
 			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
@@ -585,17 +598,17 @@ func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
 		}{
 			{
 				name:         "false rejects dropped serial tool use",
-				body:         `{"parallel_tool_calls":false}`,
+				body:         `{"parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"f"}}]}`,
 				wantRejected: []string{"parallel_tool_calls"},
 			},
 			{
 				name:        "true remains a hint",
-				body:        `{"parallel_tool_calls":true}`,
+				body:        `{"parallel_tool_calls":true,"tools":[{"type":"function","function":{"name":"f"}}]}`,
 				wantIgnored: []string{"parallel_tool_calls"},
 			},
 			{
 				name:        "other values remain a hint",
-				body:        `{"parallel_tool_calls":"other"}`,
+				body:        `{"parallel_tool_calls":"other","tools":[{"type":"function","function":{"name":"f"}}]}`,
 				wantIgnored: []string{"parallel_tool_calls"},
 			},
 		} {
