@@ -1264,3 +1264,30 @@ func TestAssessFieldCoverageVertexThoughtSummaryNeedsText(t *testing.T) {
 		require.Equal(t, want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }), block)
 	}
 }
+
+func TestAssessFieldCoverageReasoningEffortTranslatorRefusals(t *testing.T) {
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		model  string
+		effort string
+		want   []string
+	}{
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", "minimal", []string{"reasoning_effort"}},
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", "none", []string{"reasoning_effort"}},
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-flash-preview", "minimal", nil},
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", "high", nil},
+		{filterapi.APISchemaAWSAnthropic, "claude-opus-4-5", "minimal", []string{"reasoning_effort"}},
+		{filterapi.APISchemaGCPAnthropic, "claude-opus-4-5", "none", []string{"reasoning_effort"}},
+		{filterapi.APISchemaGCPAnthropic, "claude-opus-4-5", "max", nil},
+		{filterapi.APISchemaAWSAnthropic, "claude-3-haiku", "minimal", nil},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		body := `{"model":"` + tc.model + `","reasoning_effort":"` + tc.effort + `","messages":[{"role":"user","content":"hi"}]}`
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(body), rows, tc.model, strict)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Rejected, "%s %s %s strict=%v", tc.schema, tc.model, tc.effort, strict)
+		}
+	}
+}

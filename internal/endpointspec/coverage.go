@@ -75,6 +75,8 @@ type ModelGate struct {
 	FallbackReason  string
 	// FeatureModel maps the request model to the model whose features the translator applies.
 	FeatureModel func(string) string
+	// Refuses reports values the translator rejects on a supported model.
+	Refuses func(model string, value any) bool
 }
 
 type coverageKey struct {
@@ -342,6 +344,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
 			FallbackReason:  "Anthropic reasoning effort is unavailable for this model on Bedrock",
+			Refuses:         anthropicEffortRefuses,
 		}},
 		"response_format.json_schema": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "sonnet-4-5", "haiku-4-5", "opus-4-6", "sonnet-4-6"},
@@ -372,6 +375,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
 			FallbackReason:  "Anthropic reasoning effort is unavailable for this model on Vertex AI",
+			Refuses:         anthropicEffortRefuses,
 		}},
 		"response_format.json_schema": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "sonnet-4-5", "haiku-4-5", "opus-4-6", "sonnet-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
@@ -447,6 +451,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			FallbackClass:   Hint,
 			FallbackReason:  "Vertex AI reasoning effort is unavailable for this model",
 			FeatureModel:    internalapi.GCPFeatureModel,
+			Refuses:         geminiEffortRefuses,
 		}},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
@@ -546,7 +551,14 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 			model := cmp.Or(modelName, bodyModel)
 			leaf = func(value any) bool { return row.matchesValue(value) && row.MatchModelValue(model, bodyModel, value) }
 		}
-		matched := pathMatches(scope, parts, leaf, row.MatchUntyped)
+		var matchedValues []any
+		matched := pathMatches(scope, parts, func(value any) bool {
+			if !leaf(value) {
+				return false
+			}
+			matchedValues = append(matchedValues, value)
+			return true
+		}, row.MatchUntyped)
 		if !matched {
 			if row.FallbackClass == Hint && pathMatches(scope, parts, func(any) bool { return true }, row.MatchUntyped) {
 				result.Ignored = append(result.Ignored, path)
@@ -565,6 +577,9 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 				supported = supported || strings.Contains(strings.ToLower(gateModel), strings.ToLower(model))
 			}
 			if supported {
+				if row.ModelGate.Refuses != nil && slices.ContainsFunc(matchedValues, func(v any) bool { return row.ModelGate.Refuses(gateModel, v) }) {
+					result.Rejected = append(result.Rejected, path)
+				}
 				continue
 			}
 			unsupported = true
@@ -822,4 +837,24 @@ func hasThinkingText(_, _ string, value any) bool {
 	}
 	text, _ := value.(string)
 	return text != ""
+}
+
+// anthropicEffortRefuses mirrors mapReasoningEffortToOutputConfigEffort.
+func anthropicEffortRefuses(_ string, value any) bool {
+	switch value {
+	case "low", "medium", "high", "xhigh", "max":
+		return false
+	}
+	return true
+}
+
+// geminiEffortRefuses mirrors mapReasoningEffortToThinkingLevel.
+func geminiEffortRefuses(model string, value any) bool {
+	switch value {
+	case "none", "minimal":
+		return !strings.Contains(strings.ToLower(model), "flash")
+	case "low", "medium", "high", "xhigh":
+		return false
+	}
+	return true
 }
