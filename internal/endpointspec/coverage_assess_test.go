@@ -1293,3 +1293,30 @@ func TestAssessFieldCoverageReasoningEffortTranslatorRefusals(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageSkippedDistinctSidecarBesideInlineThinking(t *testing.T) {
+	const path = "messages[].assistant.thinking_blocks[]"
+	inline := `[{"type":"thinking","text":"plan","signature":"c2ln"},{"type":"text","text":"answer"}]`
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for sidecar, want := range map[string]bool{
+			`[{"type":"redacted_thinking","data":"c2VjcmV0"}]`: true,
+			`[{"type":"thinking","signature":"b3RoZXI="}]`:     true,
+			`[{"type":"thinking","signature":"c2ln"}]`:         false,
+			`[{"type":"thinking","thinking":"x"}]`:             false,
+		} {
+			body := `{"model":"claude-opus-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":` + inline + `,"thinking_blocks":` + sidecar + `},{"role":"user","content":"go"}]}`
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Equal(t, want, slices.Contains(report.Ignored, path), "%s %s report", schema, sidecar)
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, want, slices.Contains(strict.Rejected, path), "%s %s strict", schema, sidecar)
+		}
+		withoutInline := `{"model":"claude-opus-4-5","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"thinking","signature":"c2ln"}]},{"role":"user","content":"go"}]}`
+		result, err := AssessFieldCoverage([]byte(withoutInline), rows, "", true)
+		require.NoError(t, err)
+		require.NotContains(t, result.Rejected, path, schema)
+	}
+}

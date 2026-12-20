@@ -328,18 +328,19 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAzureOpenAI}: {},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSAnthropic}: {
 		"messages[].assistant.content[].redacted_thinking": anthropicRedactedContentRow,
-		"stop":                             {Decision: Mapped},
-		"parallel_tool_calls":              {Decision: Mapped},
-		"messages[].tool.tool_call_id":     {Decision: Mapped},
-		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
-		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
-		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support JSON object response format", TranslatorRefuses: true},
-		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
-		"service_tier":                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Bedrock has no OpenAI service tier field"},
-		"tools[].custom":                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
-		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
-		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
-		"tools[].image_generation":         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
+		"messages[].assistant.thinking_blocks[]":           skippedSidecarRow,
+		"stop":                                             {Decision: Mapped},
+		"parallel_tool_calls":                              {Decision: Mapped},
+		"messages[].tool.tool_call_id":                     {Decision: Mapped},
+		"messages[].content[].file":                        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
+		"messages[].content[].input_audio":                 {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
+		"response_format.json_object":                      {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support JSON object response format", TranslatorRefuses: true},
+		"response_format.text":                             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
+		"service_tier":                                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Bedrock has no OpenAI service tier field"},
+		"tools[].custom":                                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
+		"tools[].google_search":                            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
+		"tools[].enterprise_search":                        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
+		"tools[].image_generation":                         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
@@ -359,18 +360,19 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPAnthropic}: {
 		"messages[].assistant.content[].redacted_thinking": anthropicRedactedContentRow,
-		"stop":                             {Decision: Mapped},
-		"parallel_tool_calls":              {Decision: Mapped},
-		"messages[].tool.tool_call_id":     {Decision: Mapped},
-		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
-		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
-		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support JSON object response format", TranslatorRefuses: true},
-		"response_format.text":             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
-		"service_tier":                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Vertex AI has no OpenAI service tier field"},
-		"tools[].custom":                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
-		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
-		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
-		"tools[].image_generation":         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
+		"messages[].assistant.thinking_blocks[]":           skippedSidecarRow,
+		"stop":                                             {Decision: Mapped},
+		"parallel_tool_calls":                              {Decision: Mapped},
+		"messages[].tool.tool_call_id":                     {Decision: Mapped},
+		"messages[].content[].file":                        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support file content"},
+		"messages[].content[].input_audio":                 {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support input audio"},
+		"response_format.json_object":                      {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support JSON object response format", TranslatorRefuses: true},
+		"response_format.text":                             {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages ignores unconstrained text format"},
+		"service_tier":                                     {Decision: Unsupported, Class: Hint, Reason: "Anthropic Messages on Vertex AI has no OpenAI service tier field"},
+		"tools[].custom":                                   {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support custom tools", TranslatorRefuses: true},
+		"tools[].google_search":                            {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support google_search tools", TranslatorRefuses: true},
+		"tools[].enterprise_search":                        {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support enterprise_search tools", TranslatorRefuses: true},
+		"tools[].image_generation":                         {Decision: Unsupported, Class: Content, Reason: "Anthropic Messages does not support image_generation tools", TranslatorRefuses: true},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"opus-4-5", "opus-4-6", "opus-4-7", "opus-4-8", "opus-5", "opus-5-5", "sonnet-4-6", "sonnet-5", "sonnet-5-5", "haiku-5-5", "fable-5", "mythos-5", "mythos-preview"},
 			FallbackClass:   Hint,
@@ -423,6 +425,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			MatchModelValue: func(_, _ string, value any) bool { return !isBase64String(value) },
 			MatchMessage:    func(message map[string]any) bool { return !hasInlineThinking(message["content"]) },
 		},
+		"messages[].assistant.thinking_blocks[]": skippedSidecarRow,
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                                  {Decision: Mapped},
@@ -617,6 +620,55 @@ func converseDropsToolChoice(model, bodyModel string, value any) bool {
 }
 
 // anthropicRedactedContentRow mirrors RedactedContentUnion: base64 strings decode to bytes, which Anthropic translation refuses.
+// skippedSidecarRow covers thinking_blocks the translators skip because the content holds inline thinking.
+var skippedSidecarRow = FieldCoverage{
+	Decision: Unsupported, Class: Content, Reason: "thinking_blocks are not replayed when the content holds thinking",
+	MatchMessage: skipsDistinctSidecar,
+	MatchModelValue: func(_, _ string, value any) bool {
+		block, _ := value.(map[string]any)
+		key, _ := sidecarKey(block)
+		return key != ""
+	},
+}
+
+// skipsDistinctSidecar reports inline thinking beside a sidecar block whose opaque value the content lacks.
+func skipsDistinctSidecar(message map[string]any) bool {
+	if !hasInlineThinking(message["content"]) {
+		return false
+	}
+	parts, ok := message["content"].([]any)
+	if !ok {
+		parts = []any{message["content"]}
+	}
+	blocks, _ := message["thinking_blocks"].([]any)
+	for _, b := range blocks {
+		block, _ := b.(map[string]any)
+		key, field := sidecarKey(block)
+		if key == "" || slices.ContainsFunc(parts, func(part any) bool {
+			inline, _ := part.(map[string]any)
+			v, _ := inline[field].(string)
+			return v == key
+		}) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// sidecarKey returns the opaque value a replayed block carries and the inline field holding the same value.
+func sidecarKey(block map[string]any) (string, string) {
+	switch block["type"] {
+	case "redacted_thinking":
+		data, _ := block["data"].(string)
+		return data, "redactedContent"
+	case "thinking":
+		signature, _ := block["signature"].(string)
+		return signature, "signature"
+	}
+	return "", ""
+}
+
 var anthropicRedactedContentRow = FieldCoverage{
 	Decision: Unsupported, Class: Content, Reason: "Anthropic Messages translation accepts only non-base64 redacted thinking", TranslatorRefuses: true,
 	MatchModelValue: func(_, _ string, value any) bool { return base64RedactedContent(value) },
