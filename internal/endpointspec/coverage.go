@@ -166,6 +166,7 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 			Reason:        backend + " does not preserve serial tool use",
 			MatchValues:   []any{true},
 			FallbackClass: Hint,
+			MootWhen:      map[string]any{"tools": nil},
 		}
 	}
 	add(Content, "does not carry citations", "system[].citations[]", "messages[].content[].text.citations[]", "messages[].content[].tool_result.content[].text.citations[]")
@@ -257,7 +258,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].content[].image.source.url":                         {Decision: Unsupported, Class: Content, Reason: "Converse accepts only base64 image sources", TranslatorRefuses: true},
 		"messages[].content[].image.source.file":                        {Decision: Unsupported, Class: Content, Reason: "Converse accepts only base64 image sources", TranslatorRefuses: true},
 		"messages[].content[].type":                                     {Decision: Unsupported, Class: Content, Reason: "Converse does not support file and audio content", MatchValuePrefixes: []string{"file", "audio"}},
-		"tool_choice.none":                                              {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use"},
+		"tool_choice.none":                                              {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use", MootWhen: map[string]any{"tools": nil}},
 	},
 	{endpoint: "messages", schema: filterapi.APISchemaOpenAI}: {
 		"messages[].system":                                             {Decision: Unsupported, Class: Content, Reason: "OpenAI translation drops system turns inside messages"},
@@ -303,7 +304,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		}, TranslatorRefuses: true},
 		"structured_outputs.json": {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply structured output"},
 		"guided_json":             {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided JSON output"},
-		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output"},
+		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output", IgnoreValues: []any{""}},
 		"guided_choice":           {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided choice output"},
 		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
@@ -329,7 +330,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		}, TranslatorRefuses: true},
 		"structured_outputs.json": {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply structured output"},
 		"guided_json":             {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided JSON output"},
-		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output"},
+		"guided_regex":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided regex output", IgnoreValues: []any{""}},
 		"guided_choice":           {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not apply guided choice output"},
 		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
@@ -348,7 +349,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tools[].function.function.strict": {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
 		"structured_outputs.json":          {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply structured output"},
 		"guided_json":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided JSON output"},
-		"guided_regex":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided regex output"},
+		"guided_regex":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided regex output", IgnoreValues: []any{""}},
 		"guided_choice":                    {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not apply guided choice output"},
 		"modalities[]":                     {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 		"tools[].google_search":            {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},

@@ -315,9 +315,9 @@ func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
 		for _, tc := range []struct {
 			name, path, body string
 		}{
-			{"auto", "tool_choice.auto.disable_parallel_tool_use", `{"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`},
-			{"any", "tool_choice.any.disable_parallel_tool_use", `{"tool_choice":{"type":"any","disable_parallel_tool_use":true}}`},
-			{"tool", "tool_choice.tool.disable_parallel_tool_use", `{"tool_choice":{"type":"tool","name":"lookup","disable_parallel_tool_use":true}}`},
+			{"auto", "tool_choice.auto.disable_parallel_tool_use", `{"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`},
+			{"any", "tool_choice.any.disable_parallel_tool_use", `{"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"any","disable_parallel_tool_use":true}}`},
+			{"tool", "tool_choice.tool.disable_parallel_tool_use", `{"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"tool","name":"lookup","disable_parallel_tool_use":true}}`},
 		} {
 			t.Run(string(schema)+"/"+tc.name, func(t *testing.T) {
 				result, err := AssessFieldCoverage([]byte(tc.body), rows, "", true)
@@ -328,7 +328,7 @@ func TestAssessFieldCoverageStrictlyRejectsDroppedSerialToolUse(t *testing.T) {
 	}
 	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
 	require.True(t, found)
-	result, err := AssessFieldCoverage([]byte(`{"tool_choice":{"type":"auto","disable_parallel_tool_use":false}}`), rows, "", true)
+	result, err := AssessFieldCoverage([]byte(`{"tools":[{"name":"lookup","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":false}}`), rows, "", true)
 	require.NoError(t, err)
 	require.Empty(t, result.Rejected)
 	require.Equal(t, []string{"tool_choice.auto.disable_parallel_tool_use"}, result.Ignored)
@@ -685,5 +685,44 @@ func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
 				require.Equal(t, tc.wantIgnored, result.Ignored)
 			})
 		}
+	}
+}
+
+func TestAssessFieldCoverageMessagesToolChoiceWithoutTools(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, body := range []string{
+			`{"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`,
+			`{"tools":[],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`,
+		} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, "%s %s", schema, body)
+		}
+		result, err := AssessFieldCoverage([]byte(`{"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"tool_choice.auto.disable_parallel_tool_use"}, result.Rejected, schema)
+	}
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	result, err := AssessFieldCoverage([]byte(`{"tool_choice":{"type":"none"}}`), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	result, err = AssessFieldCoverage([]byte(`{"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":{"type":"none"}}`), rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"tool_choice.none"}, result.Rejected)
+}
+
+func TestAssessFieldCoverageIgnoresEmptyGuidedRegex(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		result, err := AssessFieldCoverage([]byte(`{"guided_regex":""}`), rows, "", true)
+		require.NoError(t, err)
+		require.Empty(t, result.Rejected, schema)
+		result, err = AssessFieldCoverage([]byte(`{"guided_regex":"a+"}`), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"guided_regex"}, result.Rejected, schema)
 	}
 }
