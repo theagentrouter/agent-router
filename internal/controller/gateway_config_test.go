@@ -398,3 +398,23 @@ func TestGatewayConfigController_updateGatewayConfigStatus(t *testing.T) {
 		require.Equal(t, int64(1), current.Status.Conditions[0].ObservedGeneration)
 	}
 }
+
+func TestGatewayConfigController_Reconcile_InvalidGlobalCostCEL(t *testing.T) {
+	fakeClient := requireNewFakeClientForGatewayConfig(t)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewGatewayConfigController(fakeClient, ctrl.Log, eventCh.Ch)
+	expr := "input_tokens +"
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.GatewayConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "bad-cost", Namespace: "default"},
+		Spec: aigv1b1.GatewayConfigSpec{
+			GlobalLLMRequestCosts: []aigv1b1.LLMRequestCost{{MetadataKey: "cost", Type: aigv1b1.LLMRequestCostTypeCEL, CEL: &expr}},
+		},
+	}))
+	_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: client.ObjectKey{Name: "bad-cost", Namespace: "default"}})
+	require.ErrorContains(t, err, "invalid CEL expression")
+
+	var updated aigv1b1.GatewayConfig
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "bad-cost", Namespace: "default"}, &updated))
+	require.Len(t, updated.Status.Conditions, 1)
+	require.Equal(t, aigv1b1.ConditionTypeNotAccepted, updated.Status.Conditions[0].Type)
+}

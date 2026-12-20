@@ -71,6 +71,15 @@ func (c *GatewayConfigController) Reconcile(ctx context.Context, req reconcile.R
 
 // syncGatewayConfig is the main logic for reconciling the GatewayConfig resource.
 func (c *GatewayConfigController) syncGatewayConfig(ctx context.Context, gatewayConfig *aigv1b1.GatewayConfig) error {
+	// The gateway controller fails the filter config of every referencing Gateway on a
+	// cost expression that does not compile, so report it on this resource.
+	for _, cost := range gatewayConfig.Spec.GlobalLLMRequestCosts {
+		if cost.Type == aigv1b1.LLMRequestCostTypeCEL {
+			if _, err := validateCELExpression(cost); err != nil {
+				return fmt.Errorf("globalLLMRequestCosts %q: %w", cost.MetadataKey, err)
+			}
+		}
+	}
 	// Find all Gateways that reference this GatewayConfig.
 	referencingGateways, err := c.findReferencingGateways(ctx, gatewayConfig)
 	if err != nil {
