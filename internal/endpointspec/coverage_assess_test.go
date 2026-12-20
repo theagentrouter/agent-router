@@ -1170,3 +1170,31 @@ func TestAssessFieldCoverageSingletonAssistantContent(t *testing.T) {
 		require.Equal(t, []string{path}, result.Rejected, content)
 	}
 }
+
+func TestAssessFieldCoverageUnreplayedReasoningContent(t *testing.T) {
+	const path = "messages[].assistant.reasoning_content"
+	for _, tc := range []struct {
+		name   string
+		schema filterapi.APISchemaName
+		extra  string
+		want   []string
+	}{
+		{name: "converse without blocks", schema: filterapi.APISchemaAWSBedrock, want: []string{path}},
+		{name: "anthropic without blocks", schema: filterapi.APISchemaGCPAnthropic, want: []string{path}},
+		{name: "vertex", schema: filterapi.APISchemaGCPVertexAI, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`, want: []string{path}},
+		{name: "converse fills signed block", schema: filterapi.APISchemaAWSBedrock, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"}]`},
+		{name: "anthropic fills signed block", schema: filterapi.APISchemaAWSAnthropic, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"},{"type":"redacted_thinking","data":"YWJj"}]`},
+		{name: "converse with two blocks", schema: filterapi.APISchemaAWSBedrock, extra: `,"thinking_blocks":[{"type":"thinking","signature":"sig"},{"type":"redacted_thinking","data":"YWJj"}]`, want: []string{path}},
+		{name: "signed block has own text", schema: filterapi.APISchemaAWSAnthropic, extra: `,"thinking_blocks":[{"type":"thinking","thinking":"own","signature":"sig"}]`, want: []string{path}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+			require.True(t, found)
+			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","reasoning_content":"why"` + tc.extra + `},{"role":"user","content":"go"}]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected)
+			require.Equal(t, tc.want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }))
+		})
+	}
+}

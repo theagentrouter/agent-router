@@ -126,6 +126,14 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	add(Content, "does not support web search options", "web_search_options")
 	add(Content, "does not support legacy function calling", "functions[]", "function_call", "messages[].assistant.function_call")
 	add(Content, "does not carry assistant refusals", "messages[].assistant.refusal")
+	reasoning := FieldCoverage{
+		Decision: Unsupported, Class: Hint, Reason: backend + " cannot replay reasoning text without a signature", IgnoreValues: []any{""},
+		MatchMessage: func(message map[string]any) bool { return !reasoningFillsSignedBlock(message, backend == "Converse") },
+	}
+	if vertex {
+		reasoning.MatchMessage = nil
+	}
+	rows["messages[].assistant.reasoning_content"] = reasoning
 	refusal := rows["messages[].assistant.refusal"]
 	refusal.IgnoreValues = []any{""}
 	rows["messages[].assistant.refusal"] = refusal
@@ -763,4 +771,27 @@ func hasInlineThinking(content any) bool {
 		}
 	}
 	return false
+}
+
+// reasoningFillsSignedBlock mirrors the translators, which use reasoning_content as the text of the
+// only signed thinking block when that block has none; Converse also needs it to be the only block
+// and the content to hold no thinking.
+func reasoningFillsSignedBlock(message map[string]any, converse bool) bool {
+	blocks, _ := message["thinking_blocks"].([]any)
+	if converse && (len(blocks) != 1 || hasInlineThinking(message["content"])) {
+		return false
+	}
+	var signed []map[string]any
+	for _, item := range blocks {
+		block, _ := item.(map[string]any)
+		if signature, _ := block["signature"].(string); block["type"] == "thinking" && signature != "" {
+			signed = append(signed, block)
+		}
+	}
+	if len(signed) != 1 {
+		return false
+	}
+	text, _ := signed[0]["thinking"].(string)
+	data, _ := signed[0]["data"].(string)
+	return text == "" && data == ""
 }
