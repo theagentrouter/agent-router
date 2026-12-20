@@ -115,6 +115,16 @@ mohitgurnani:
   socials:
     github: mohitgurnani
     linkedin: https://www.linkedin.com/in/mohitgurnani94/
+hritik003:
+  name: Hritik Raj
+  title: Member of Technical Staff - Nutanix
+  url: https://github.com/Hritik003
+  image_url: https://github.com/Hritik003.png
+  page: true
+  socials:
+    github: Hritik003
+    linkedin: https://www.linkedin.com/in/hritik-raj-08176920a/
+
 arif:
   name: Nurul Arif Setiawan
   title: Product Manager - Tetrate
