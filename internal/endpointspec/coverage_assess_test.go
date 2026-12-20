@@ -483,6 +483,11 @@ func TestAssessFieldCoverageConverseReplaysRedactedThinking(t *testing.T) {
 	const body = `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"redacted_thinking","data":"T1BQUEVFTkJMT0NL"}]},{"role":"user","content":"continue"}]}`
 	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
 	require.True(t, found)
+	const inlineThinking = `[{"type":"redacted_thinking","redactedContent":"b3BhcXVlIQ=="}]`
+	result, err := AssessFieldCoverage([]byte(`{"model":"m","messages":[{"role":"assistant","content":`+inlineThinking+`,"thinking_blocks":[{"type":"redacted_thinking","data":"opaque!"}]},{"role":"user","content":"continue"}]}`), rows, "", false)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected, "content thinking wins, so the sidecar is never read")
+
 	for data, want := range map[string][]string{"T1BQUEVFTkJMT0NL": nil, "opaque!": {path}} {
 		body := `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"redacted_thinking","data":"` + data + `"}]},{"role":"user","content":"continue"}]}`
 		for _, strict := range []bool{true, false} {

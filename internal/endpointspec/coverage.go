@@ -56,6 +56,8 @@ type FieldCoverage struct {
 	MatchModelValue func(model, bodyModel string, value any) bool
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
+	// MatchMessage further limits a messages[] row to messages it accepts.
+	MatchMessage func(message map[string]any) bool
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
 	// arms that decoding selects by default.
 	MatchUntyped bool
@@ -401,6 +403,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {
 			Decision: Unsupported, Class: Content, Reason: "Converse replays only base64 redacted thinking", TranslatorRefuses: true,
 			MatchModelValue: func(_, _ string, value any) bool { return !isBase64String(value) },
+			MatchMessage:    func(message map[string]any) bool { return !hasInlineThinking(message["content"]) },
 		},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
@@ -516,8 +519,12 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 			continue
 		}
 		scope := request
-		if len(row.MatchRoles) > 0 {
-			scope = messagesWithRoles(request, row.MatchRoles)
+		if len(row.MatchRoles) > 0 || row.MatchMessage != nil {
+			scope = messagesWhere(request, func(message map[string]any) bool {
+				role, _ := message["role"].(string)
+				return (len(row.MatchRoles) == 0 || slices.Contains(row.MatchRoles, role)) &&
+					(row.MatchMessage == nil || row.MatchMessage(message))
+			})
 		}
 		parts := strings.Split(path, ".")
 		leaf := row.matchesValue
@@ -679,13 +686,13 @@ type FieldCoverageProvider interface {
 	FieldCoverage(filterapi.VersionedAPISchema) (map[string]FieldCoverage, bool)
 }
 
-func messagesWithRoles(request any, roles []string) any {
+func messagesWhere(request any, keep func(map[string]any) bool) any {
 	object, _ := request.(map[string]any)
 	messages, _ := object["messages"].([]any)
 	var kept []any
 	for _, item := range messages {
 		message, _ := item.(map[string]any)
-		if role, ok := message["role"].(string); ok && slices.Contains(roles, role) {
+		if message != nil && keep(message) {
 			kept = append(kept, message)
 		}
 	}
@@ -741,4 +748,19 @@ func pathMatches(value any, parts []string, leaf func(any) bool, matchUntyped bo
 		return pathMatches(object, parts[1:], leaf, matchUntyped) || matched
 	}
 	return matched
+}
+
+// hasInlineThinking mirrors the Converse translator, which replays thinking_blocks only when content holds no thinking.
+func hasInlineThinking(content any) bool {
+	parts, ok := content.([]any)
+	if !ok {
+		parts = []any{content}
+	}
+	for _, part := range parts {
+		block, _ := part.(map[string]any)
+		if typ, _ := block["type"].(string); typ == "thinking" || typ == "redacted_thinking" {
+			return true
+		}
+	}
+	return false
 }
