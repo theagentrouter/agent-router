@@ -944,3 +944,18 @@ func TestAssessFieldCoverageMessagesStrictToolsWithNoneChoice(t *testing.T) {
 		require.Equal(t, tc.want, result.Rejected, "%s %s", tc.schema, tc.choice)
 	}
 }
+
+func TestAssessFieldCoverageBedrockEmbeddingMessages(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for body, want := range map[string][]string{
+		`{"model":"amazon.titan-embed-text-v2:0","messages":[{"role":"user","content":"hi"}]}`: {"messages"},
+		`{"model":"amazon.titan-embed-text-v2:0","input":"hi"}`:                                nil,
+	} {
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "amazon.titan-embed-text-v2:0", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, body)
+		}
+	}
+}

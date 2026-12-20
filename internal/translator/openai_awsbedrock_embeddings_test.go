@@ -574,3 +574,10 @@ func TestEmbeddingOpenAIToAWSBedrockTranslator_ResponseError(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIToAWSBedrockTranslatorV1Embedding_RequestBody_RejectsMessages(t *testing.T) {
+	var req openai.EmbeddingRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"amazon.titan-embed-text-v2:0","messages":[{"role":"user","content":"hi"}]}`), &req))
+	_, _, err := NewEmbeddingOpenAIToAWSBedrockTranslator("").RequestBody(nil, &req, false)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}

@@ -422,6 +422,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
 		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
+		"messages":        {Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take only input", TranslatorRefuses: true},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
 		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
