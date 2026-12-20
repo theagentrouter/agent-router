@@ -1565,6 +1565,14 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_PromptBlocked(t *testing.
 	})
 }
 
+func TestAnthropicToGCPVertexAITranslator_RequestBody_RejectsMalformedImage(t *testing.T) {
+	raw := []byte(`{"model":"gemini-2.5-flash","max_tokens":10,"messages":[{"role":"user","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"not-base64!"}}]}]}`)
+	var req anthropicschema.MessagesRequest
+	require.NoError(t, json.Unmarshal(raw, &req))
+	_, _, err := NewAnthropicToGCPVertexAITranslator("").RequestBody(raw, &req, false)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}
+
 func TestAnthropicToGCPVertexAITranslator_RequestBody_DisableParallelToolUse(t *testing.T) {
 	for _, tt := range []struct {
 		toolChoice string

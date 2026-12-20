@@ -261,7 +261,7 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 			}
 			decoded, err := base64.StdEncoding.DecodeString(block.Image.Source.Base64.Data)
 			if err != nil {
-				return nil, fmt.Errorf("failed to decode base64 image data: %w", err)
+				return nil, fmt.Errorf("%w: invalid base64 image data: %w", internalapi.ErrInvalidRequestBody, err)
 			}
 			parts = append(parts, genai.NewPartFromBytes(decoded, block.Image.Source.Base64.MediaType))
 		case block.ToolUse != nil:
