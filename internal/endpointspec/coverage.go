@@ -56,6 +56,8 @@ type FieldCoverage struct {
 	// arms that decoding selects by default.
 	MatchUntyped bool
 	ModelGate    *ModelGate
+	// MootWhen skips the row when a top-level request field equals the value, because the translation already satisfies the field.
+	MootWhen map[string]any
 	// TranslatorRefuses marks a row whose requests the translator already fails with a user-facing error.
 	TranslatorRefuses bool
 }
@@ -105,8 +107,10 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 		add(Hint, "has no equivalent field", "frequency_penalty", "presence_penalty", "seed")
 		add(OutputContract, "does not apply safety settings", "safetySettings")
 		for path, harmless := range map[string]any{"logprobs": false, "top_logprobs": float64(0), "n": float64(1)} {
-			rows[path] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not return this result shape",
-				IgnoreValues: []any{harmless}, FallbackClass: Hint}
+			rows[path] = FieldCoverage{
+				Decision: Unsupported, Class: OutputContract, Reason: backend + " does not return this result shape",
+				IgnoreValues: []any{harmless}, FallbackClass: Hint,
+			}
 		}
 	}
 	add(Hint, "has no equivalent field", "audio", "modalities", "prediction", "prompt_cache_key", "prompt_cache_retention",
@@ -327,7 +331,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
-		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use", MatchValuePrefixes: []string{"none"}},
+		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use", MatchValues: []any{"none"}},
 		"parallel_tool_calls":              {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint},
 		"response_format.json_schema":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply structured output"},
 		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply JSON output"},
@@ -356,7 +360,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"service_tier":                             {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no service tier field"},
 		"tools[].custom":                           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
-		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint},
+		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"tools[].function.strict":                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
 		"modalities[]":                             {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 		"tools[].function.function.strict":         {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
@@ -411,6 +415,9 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	var result CoverageResult
 	for path := range coverage {
 		row := coverage[path]
+		if row.mootIn(request) {
+			continue
+		}
 		scope := request
 		if len(row.MatchRoles) > 0 {
 			scope = messagesWithRoles(request, row.MatchRoles)
@@ -455,7 +462,17 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	return result, nil
 }
 
-func (row FieldCoverage) matchesValue(value any) bool {
+func (row *FieldCoverage) mootIn(request any) bool {
+	object, _ := request.(map[string]any)
+	for key, value := range row.MootWhen {
+		if reflect.DeepEqual(object[key], value) {
+			return true
+		}
+	}
+	return false
+}
+
+func (row *FieldCoverage) matchesValue(value any) bool {
 	if slices.ContainsFunc(row.IgnoreValues, func(ignored any) bool { return reflect.DeepEqual(value, ignored) }) {
 		return false
 	}

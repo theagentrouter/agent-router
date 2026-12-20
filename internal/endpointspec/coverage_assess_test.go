@@ -130,6 +130,32 @@ func TestAssessFieldCoverageFixedRows(t *testing.T) {
 			wantRejected: []string{"tool_choice"},
 		},
 		{
+			name:     "Converse forces a tool whose name starts with none",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaAWSBedrock,
+			body:     `{"tool_choice":"none_tool","tools":[{"type":"function","function":{"name":"none_tool"}}]}`,
+		},
+		{
+			name:     "Vertex tool_choice none satisfies serial tool use",
+			endpoint: "chat.completions",
+			schema:   filterapi.APISchemaGCPVertexAI,
+			body:     `{"tool_choice":"none","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"f"}}]}`,
+		},
+		{
+			name:         "Vertex auto tool use still rejects serial tool use",
+			endpoint:     "chat.completions",
+			schema:       filterapi.APISchemaGCPVertexAI,
+			body:         `{"tool_choice":"auto","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"f"}}]}`,
+			wantRejected: []string{"parallel_tool_calls"},
+		},
+		{
+			name:         "Converse tool_choice none does not satisfy serial tool use",
+			endpoint:     "chat.completions",
+			schema:       filterapi.APISchemaAWSBedrock,
+			body:         `{"tool_choice":"none","parallel_tool_calls":false,"tools":[{"type":"function","function":{"name":"f"}}]}`,
+			wantRejected: []string{"parallel_tool_calls", "tool_choice"},
+		},
+		{
 			name:     "Converse honors tool_choice auto",
 			endpoint: "chat.completions",
 			schema:   filterapi.APISchemaAWSBedrock,
@@ -545,6 +571,7 @@ func TestAssessFieldCoverageResultShapeOptionsAreOutputContracts(t *testing.T) {
 	require.Empty(t, result.Rejected)
 	require.Empty(t, result.Ignored)
 }
+
 func TestAssessFieldCoverageValueSensitiveParallelToolCalls(t *testing.T) {
 	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI} {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
