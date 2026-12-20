@@ -426,13 +426,15 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			MatchMessage:    func(message map[string]any) bool { return !hasInlineThinking(message["content"]) },
 		},
 		"messages[].assistant.thinking_blocks[]": skippedSidecarRow,
+		"messages[].content[].cache_control.ttl": {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"tools[].function.cache_control.ttl":     {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                                  {Decision: Mapped},
 		"stop":                                             {Decision: Mapped},
 		"messages[].content[].file":                        {Decision: Mapped},
 		"messages[].content[].input_audio":                 {Decision: Mapped},
-		"messages[].assistant.content[].refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant refusal content"},
+		"messages[].assistant.content[].refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant refusal content", MatchModelValue: nonEmptyBlockField("refusal")},
 		"structured_outputs.json":                          {Decision: Mapped},
 		"structured_outputs.regex":                         {Decision: Mapped},
 		"structured_outputs.choice":                        {Decision: Mapped},
@@ -883,12 +885,17 @@ func hasUnsignedThinkingBlock(message map[string]any) bool {
 }
 
 // hasThinkingText reports a nonempty thinking string; the thinking.thinking path hands over the whole block.
-func hasThinkingText(_, _ string, value any) bool {
-	if block, ok := value.(map[string]any); ok {
-		value = block["thinking"]
+var hasThinkingText = nonEmptyBlockField("thinking")
+
+// nonEmptyBlockField matches a nonempty string, reading key when the path hands over the whole block.
+func nonEmptyBlockField(key string) func(_, _ string, value any) bool {
+	return func(_, _ string, value any) bool {
+		if block, ok := value.(map[string]any); ok {
+			value = block[key]
+		}
+		text, _ := value.(string)
+		return text != ""
 	}
-	text, _ := value.(string)
-	return text != ""
 }
 
 // anthropicEffortRefuses mirrors mapReasoningEffortToOutputConfigEffort.

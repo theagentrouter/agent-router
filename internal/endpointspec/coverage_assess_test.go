@@ -1320,3 +1320,25 @@ func TestAssessFieldCoverageSkippedDistinctSidecarBesideInlineThinking(t *testin
 		require.NotContains(t, result.Rejected, path, schema)
 	}
 }
+
+func TestAssessFieldCoverageVertexEmptyInlineRefusal(t *testing.T) {
+	const path = "messages[].assistant.content[].refusal"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for refusal, want := range map[string]bool{`""`: false, `"no"`: true} {
+		body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"ok"},{"type":"refusal","refusal":` + refusal + `}]},{"role":"user","content":"go"}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want, slices.Contains(result.Rejected, path), refusal)
+	}
+}
+
+func TestAssessFieldCoverageConverseChatCacheTTL(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	body := `{"model":"anthropic.claude-sonnet-4-5","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral","ttl":"1h"}}]}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"},"cache_control":{"type":"ephemeral","ttl":"1h"}}}]}`
+	result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Subset(t, result.Ignored, []string{"messages[].content[].cache_control.ttl", "tools[].function.cache_control.ttl"})
+}
