@@ -96,6 +96,10 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 	if err != nil {
 		return nil, fmt.Errorf("invalid tools: %w", err)
 	}
+	toolConfig, err := anthropicToolChoiceToGeminiToolConfig(body.ToolChoice)
+	if err != nil {
+		return nil, err
+	}
 
 	generationConfig := anthropicReqToGeminiGenerationConfig(body, model)
 	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Effort != "" {
@@ -128,7 +132,7 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 	gcr := &gcp.GenerateContentRequest{
 		Contents:          contents,
 		Tools:             tools,
-		ToolConfig:        anthropicToolChoiceToGeminiToolConfig(body.ToolChoice),
+		ToolConfig:        toolConfig,
 		GenerationConfig:  generationConfig,
 		SystemInstruction: anthropicSystemToGeminiInstruction(body.System),
 	}
@@ -373,25 +377,32 @@ func anthropicToolsToGeminiTools(tools []anthropicschema.ToolUnion) ([]genai.Too
 	return []genai.Tool{{FunctionDeclarations: functionDecls}}, nil
 }
 
-func anthropicToolChoiceToGeminiToolConfig(toolChoice *anthropicschema.ToolChoice) *genai.ToolConfig {
+func anthropicToolChoiceToGeminiToolConfig(toolChoice *anthropicschema.ToolChoice) (*genai.ToolConfig, error) {
 	if toolChoice == nil {
-		return nil
+		return nil, nil
 	}
+	var disableParallel *bool
+	var config *genai.FunctionCallingConfig
 	switch {
 	case toolChoice.Auto != nil:
-		return &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAuto}}
+		disableParallel = toolChoice.Auto.DisableParallelToolUse
+		config = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAuto}
 	case toolChoice.Any != nil:
-		return &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny}}
+		disableParallel = toolChoice.Any.DisableParallelToolUse
+		config = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny}
 	case toolChoice.Tool != nil:
-		return &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{
-			Mode:                 genai.FunctionCallingConfigModeAny,
-			AllowedFunctionNames: []string{toolChoice.Tool.Name},
-		}}
+		disableParallel = toolChoice.Tool.DisableParallelToolUse
+		config = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeAny, AllowedFunctionNames: []string{toolChoice.Tool.Name}}
 	case toolChoice.None != nil:
-		return &genai.ToolConfig{FunctionCallingConfig: &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}}
+		config = &genai.FunctionCallingConfig{Mode: genai.FunctionCallingConfigModeNone}
 	default:
-		return nil
+		return nil, nil
 	}
+	// genai.FunctionCallingConfig has no single-call limit.
+	if ptr.Deref(disableParallel, false) {
+		return nil, fmt.Errorf("%w: tool_choice.disable_parallel_tool_use is not supported on GCP Vertex AI", internalapi.ErrInvalidRequestBody)
+	}
+	return &genai.ToolConfig{FunctionCallingConfig: config}, nil
 }
 
 func anthropicReqToGeminiGenerationConfig(body *anthropicschema.MessagesRequest, model internalapi.RequestModel) *genai.GenerationConfig {
@@ -527,6 +538,9 @@ func (a *anthropicToGCPVertexAITranslator) geminiResponseToAnthropicMessage(gcpR
 
 	sawToolUse := false
 	var finishReason genai.FinishReason
+	if geminiPromptBlocked(gcpResp) {
+		finishReason = genai.FinishReasonSafety
+	}
 	if len(gcpResp.Candidates) > 0 && gcpResp.Candidates[0] != nil {
 		candidate := gcpResp.Candidates[0]
 		finishReason = candidate.FinishReason
@@ -588,6 +602,11 @@ func geminiPromptTokens(usage *genai.GenerateContentResponseUsageMetadata) (unca
 		cached = 0
 	}
 	return usage.PromptTokenCount - cached, cached
+}
+
+// geminiPromptBlocked reports a blocked prompt, which Vertex returns with no candidates.
+func geminiPromptBlocked(resp *genai.GenerateContentResponse) bool {
+	return resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != ""
 }
 
 func geminiFinishReasonToAnthropicStopReason(reason genai.FinishReason, sawToolUse bool) anthropicschema.StopReason {
@@ -708,6 +727,9 @@ func (a *anthropicToGCPVertexAITranslator) convertGeminiChunkToAnthropicSSE(chun
 	if !a.messageStartSent {
 		a.responseID = cmp.Or(chunk.ResponseID, "msg_"+uuid.NewString())
 		a.emitMessageStart(out)
+	}
+	if geminiPromptBlocked(chunk) {
+		a.finishReason = genai.FinishReasonSafety
 	}
 
 	if len(chunk.Candidates) == 0 || chunk.Candidates[0] == nil {

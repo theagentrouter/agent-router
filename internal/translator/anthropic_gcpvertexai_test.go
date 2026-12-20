@@ -1547,6 +1547,52 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingRefusal(t *testi
 	}
 }
 
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_PromptBlocked(t *testing.T) {
+	const blocked = `{"promptFeedback":{"blockReason":"OTHER"},"usageMetadata":{"promptTokenCount":3}}`
+	t.Run("buffered", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash"}
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(blocked), true, nil)
+		require.NoError(t, err)
+		var response anthropicschema.MessagesResponse
+		require.NoError(t, json.Unmarshal(body, &response))
+		require.Equal(t, anthropicschema.StopReasonRefusal, *response.StopReason)
+	})
+	t.Run("streaming", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash", stream: true}
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: "+blocked+"\n\n"), true, nil)
+		require.NoError(t, err)
+		require.Contains(t, string(body), `"stop_reason":"refusal"`)
+	})
+}
+
+func TestAnthropicToGCPVertexAITranslator_RequestBody_DisableParallelToolUse(t *testing.T) {
+	for _, tt := range []struct {
+		toolChoice string
+		wantErr    bool
+	}{
+		{`{"type":"auto","disable_parallel_tool_use":true}`, true},
+		{`{"type":"any","disable_parallel_tool_use":true}`, true},
+		{`{"type":"tool","name":"f","disable_parallel_tool_use":true}`, true},
+		{`{"type":"any","disable_parallel_tool_use":false}`, false},
+		{`{"type":"any"}`, false},
+	} {
+		t.Run(tt.toolChoice, func(t *testing.T) {
+			raw := []byte(`{"model":"gemini-2.5-flash","max_tokens":10,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"f","input_schema":{"type":"object"}}],"tool_choice":` + tt.toolChoice + `}`)
+			var req anthropicschema.MessagesRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			_, body, err := NewAnthropicToGCPVertexAITranslator("").RequestBody(raw, &req, false)
+			if tt.wantErr {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				return
+			}
+			require.NoError(t, err)
+			var gcr gcp.GenerateContentRequest
+			require.NoError(t, json.Unmarshal(body, &gcr))
+			require.Equal(t, genai.FunctionCallingConfigModeAny, gcr.ToolConfig.FunctionCallingConfig.Mode)
+		})
+	}
+}
+
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_EmptyThought(t *testing.T) {
 	translator := NewAnthropicToGCPVertexAITranslator("")
 	req := &anthropicschema.MessagesRequest{
