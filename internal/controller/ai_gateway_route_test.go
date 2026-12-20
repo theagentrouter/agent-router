@@ -2334,3 +2334,25 @@ func TestAIGatewayRouteController_syncAIGatewayRoute_deletionKeepsFinalizerOnFil
 	var r aigv1b1.AIGatewayRoute
 	require.True(t, apierrors.IsNotFound(fakeClient.Get(t.Context(), client.ObjectKeyFromObject(route), &r)))
 }
+
+func TestAIGatewayRouteController_Reconcile_InvalidCostCEL(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewAIGatewayRouteController(fakeClient, fake2.NewClientset(), ctrl.Log, eventCh.Ch, "/v1")
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+	expr := "input_tokens +"
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "badcost", Namespace: "default"},
+		Spec: aigv1b1.AIGatewayRouteSpec{
+			ParentRefs:      []gwapiv1a2.ParentReference{{Name: "gw"}},
+			LLMRequestCosts: []aigv1b1.LLMRequestCost{{MetadataKey: "cost", Type: aigv1b1.LLMRequestCostTypeCEL, CEL: &expr}},
+		},
+	}))
+	_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "badcost"}})
+	require.ErrorContains(t, err, "invalid CEL expression")
+
+	var updated aigv1b1.AIGatewayRoute
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: "default", Name: "badcost"}, &updated))
+	require.Len(t, updated.Status.Conditions, 1)
+	require.Equal(t, aigv1b1.ConditionTypeNotAccepted, updated.Status.Conditions[0].Type)
+}

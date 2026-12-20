@@ -560,6 +560,15 @@ func generateHTTPRouteFilters(aiGatewayRoute *aigv1b1.AIGatewayRoute) []*egv1a1.
 // syncAIGatewayRoute is the main logic for reconciling the AIGatewayRoute resource.
 // This is decoupled from the Reconcile method to centralize the error handling and status updates.
 func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGatewayRoute *aigv1b1.AIGatewayRoute) error {
+	// The gateway controller fails the filter config of the whole Gateway on a cost
+	// expression that does not compile, so reject it here, on this route's status.
+	for _, cost := range aiGatewayRoute.Spec.LLMRequestCosts {
+		if cost.Type == aigv1b1.LLMRequestCostTypeCEL {
+			if _, err := validateCELExpression(cost); err != nil {
+				return fmt.Errorf("llmRequestCosts %q: %w", cost.MetadataKey, err)
+			}
+		}
+	}
 	// Delete the shared backendPriority HTTPRouteFilters that no other AIGatewayRoute uses before the finalizer
 	// is removed. They have no owner, and once this AIGatewayRoute is gone nothing guarantees another reconcile
 	// in the namespace, so a failure is returned here to keep the finalizer and retry.
