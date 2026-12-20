@@ -11,6 +11,7 @@ package translator
 // Bedrock message/tool conversion logic in both translators.
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"strconv"
@@ -207,6 +208,17 @@ func openAIMessageToBedrockMessageRoleAssistant(
 		// Signed reasoning is carried separately in thinking_blocks unless the content holds it.
 		for i := range openAiMessage.ThinkingBlocks {
 			block := &openAiMessage.ThinkingBlocks[i]
+			if block.Type == "redacted_thinking" && block.Data != "" {
+				data, err := base64.StdEncoding.DecodeString(block.Data)
+				if err != nil {
+					return nil, fmt.Errorf("%w: thinking_blocks redacted_thinking data must be base64", internalapi.ErrInvalidRequestBody)
+				}
+				contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
+					Type:            openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking,
+					RedactedContent: &openai.RedactedContentUnion{Value: data},
+				})
+				continue
+			}
 			if block.Type == "thinking" && block.Signature != "" {
 				text := block.Thinking
 				// A streamed message can carry the text separately from its signature.

@@ -169,6 +169,7 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(Hint, "has no diagnostics field", "diagnostics")
 	add(Hint, "has no container field", "container")
 	add(Content, "does not support Anthropic MCP servers", "mcp_servers[]")
+	add(Content, "translation drops tools of unknown type", "tools[].function")
 	add(Hint, "does not preserve the thinking display setting", "thinking.enabled.display")
 	for _, path := range []string{
 		"tool_choice.auto.disable_parallel_tool_use",
@@ -288,7 +289,6 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	},
 	{endpoint: "messages", schema: filterapi.APISchemaOpenAI}: {
 		"messages[].system":                                             {Decision: Unsupported, Class: Content, Reason: "OpenAI translation drops system turns inside messages"},
-		"tools[].function":                                              {Decision: Unsupported, Class: Content, Reason: "Messages decoding drops tools of unknown type"},
 		"output_config.format":                                          {Decision: Unsupported, Class: OutputContract, Reason: "OpenAI translation sends the schema without strict enforcement"},
 		"output_config.effort":                                          {Decision: Mapped},
 		"thinking.adaptive.display":                                     {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat does not preserve the thinking display setting"},
@@ -398,7 +398,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tools[].enterprise_search":        {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},
 		"tools[].web_search_20260209":      {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in search tools"},
 		"tools[].image_generation":         {Decision: Unsupported, Class: Content, Reason: "Converse does not run built-in image generation"},
-		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not replay redacted thinking", IgnoreValues: []any{""}},
+		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {
+			Decision: Unsupported, Class: Content, Reason: "Converse replays only base64 redacted thinking", TranslatorRefuses: true,
+			MatchModelValue: func(_, _ string, value any) bool { return !isBase64String(value) },
+		},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                                  {Decision: Mapped},
@@ -582,6 +585,15 @@ var anthropicRedactedContentRow = FieldCoverage{
 func base64RedactedContent(block any) bool {
 	object, _ := block.(map[string]any)
 	text, ok := object["redactedContent"].(string)
+	if !ok {
+		return false
+	}
+	_, err := base64.StdEncoding.DecodeString(text)
+	return err == nil
+}
+
+func isBase64String(value any) bool {
+	text, ok := value.(string)
 	if !ok {
 		return false
 	}

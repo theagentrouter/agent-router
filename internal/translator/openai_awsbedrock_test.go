@@ -1571,23 +1571,34 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinking
 				"tool_calls": [{"id": "call_clock_01", "function": {"arguments": "{\"timezone\":\"UTC\"}", "name": "get_time"}, "type": "function", "index": 0}]
 			}`,
 		},
-		// The gateway emits redacted_thinking blocks in responses, but Converse replay drops them until
-		// this arm is translated; only the signed thinking arm survives.
 		{
-			name:    "top-level redacted thinking block is dropped",
+			name:    "top-level redacted thinking block is replayed",
 			request: textRequest,
-			want:    `{"role": "assistant", "content": [{"text": "Hello!"}]}`,
+			want:    `{"role": "assistant", "content": [{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}}, {"text": "Hello!"}]}`,
 			assistant: `{"role": "assistant", "content": "Hello!",
 				"thinking_blocks": [{"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]
 			}`,
 		},
 		{
-			name:    "redacted thinking block dropped beside replayed signed thinking",
+			name:    "redacted thinking block replayed beside signed thinking in order",
 			request: textRequest,
-			want:    wantText,
+			want: `{"role": "assistant", "content": [
+				{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+				{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}},
+				{"text": "Hello!"}
+			]}`,
 			assistant: `{"role": "assistant", "content": "Hello!",
 				"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}, {"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]
 			}`,
+		},
+		{
+			name:    "redacted sidecar beside the same inline block is replayed once",
+			request: textRequest,
+			want:    `{"role": "assistant", "content": [{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}}, {"text": "Hello!"}]}`,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "redacted_thinking", "redactedContent": "UkVEQUNURUQ="},
+				{"type": "text", "text": "Hello!"}
+			], "thinking_blocks": [{"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]}`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1600,6 +1611,14 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinking
 			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages.1").Raw)
 		})
 	}
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RejectsNonBase64RedactedSidecar(t *testing.T) {
+	raw := []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"redacted_thinking","data":"opaque!"}]},{"role":"user","content":"go"}]}`)
+	var req openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(raw, &req))
+	_, _, err := NewChatCompletionOpenAIToAWSBedrockTranslator("").RequestBody(raw, &req, false)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 }
 
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {

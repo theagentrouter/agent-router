@@ -478,17 +478,20 @@ func TestAssessFieldCoverageDroppedSafetySettings(t *testing.T) {
 	require.Empty(t, result.Ignored)
 }
 
-func TestAssessFieldCoverageConverseDropsReplayedRedactedThinking(t *testing.T) {
+func TestAssessFieldCoverageConverseReplaysRedactedThinking(t *testing.T) {
 	const path = "messages[].assistant.thinking_blocks[].redacted_thinking.data"
 	const body = `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"redacted_thinking","data":"T1BQUEVFTkJMT0NL"}]},{"role":"user","content":"continue"}]}`
 	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
 	require.True(t, found)
-	strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
-	require.NoError(t, err)
-	require.Equal(t, []string{path}, strict.Rejected)
-	report, err := AssessFieldCoverage([]byte(body), rows, "", false)
-	require.NoError(t, err)
-	require.Equal(t, []string{path}, report.Ignored)
+	for data, want := range map[string][]string{"T1BQUEVFTkJMT0NL": nil, "opaque!": {path}} {
+		body := `{"model":"m","messages":[{"role":"assistant","content":"answer","thinking_blocks":[{"type":"redacted_thinking","data":"` + data + `"}]},{"role":"user","content":"continue"}]}`
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, data)
+			require.Empty(t, result.Ignored, data)
+		}
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -1108,5 +1111,16 @@ func TestAssessFieldCoverageVertexEmbeddingAssistantOnlyTurns(t *testing.T) {
 		result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-exp", true)
 		require.NoError(t, err)
 		require.Equal(t, want, result.Rejected, assistant)
+	}
+}
+
+func TestAssessFieldCoverageMessagesFunctionToolOnConverse(t *testing.T) {
+	const body = `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"tools":[{"name":"Bash","input_schema":{"type":"object"}},{"type":"function","function":{"name":"lost","parameters":{"type":"object"}}}]}`
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaOpenAI} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"tools[].function"}, result.Rejected, schema)
 	}
 }

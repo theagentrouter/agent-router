@@ -96,6 +96,7 @@ var inventoryArms = map[string]map[string]string{
 		"messages[].content[].type=file":                                             `[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQ=","filename":"x"}}]}]`,
 		"messages[].role=assistant.content[].type=redacted_thinking":                 `[{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"YWJj"}]}]`,
 		"messages[].role=assistant.content[].type=redacted_thinking.redactedContent": `[{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"opaque!"}]}]`,
+		"messages[].role=assistant.thinking_blocks[].type=redacted_thinking.data":    `[{"role":"assistant","content":"ok","thinking_blocks":[{"type":"redacted_thinking","data":"opaque!"}]}]`,
 		"messages[].content[].type=file.file.file_id":                                `[{"role":"user","content":[{"type":"file","file":{"file_id":"file-abc123"}}]}]`,
 		"tools[].type=image_generation":                                              `[{"type":"image_generation"}]`,
 		"tools[].type=google_search":                                                 `[{"type":"google_search"}]`,
