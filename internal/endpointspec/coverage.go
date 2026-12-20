@@ -399,7 +399,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tools[].web_search_20260209":              {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support Anthropic web search tools", TranslatorRefuses: true},
 		"messages[].content[].file.file_id":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, IgnoreValues: []any{""}},
 		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
-		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": nil}},
+		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": noFunctionTools{}}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
 		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", IgnoreValues: []any{""}},
 		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
@@ -419,6 +419,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 		"messages[].content[].audio_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
 		"messages[].content[].video_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
+		"messages[].content[].file.file_id": {
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
+			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
+		},
 		"messages[].content": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages",
 			MatchRoles: []string{"system", "developer", "assistant", "tool"}, IgnoreValues: []any{"", []any{}},
@@ -531,11 +535,19 @@ func converseDropsToolChoice(model string, value any) bool {
 	return !strings.Contains(model, "anthropic") || !strings.Contains(model, "claude")
 }
 
+// noFunctionTools as a MootWhen value matches a tools array without function tools.
+type noFunctionTools struct{}
+
 func (row *FieldCoverage) mootIn(request any) bool {
 	object, _ := request.(map[string]any)
 	for key, value := range row.MootWhen {
 		field := object[key]
-		if value == nil {
+		if _, ok := value.(noFunctionTools); ok {
+			items, _ := field.([]any)
+			if !slices.ContainsFunc(items, func(item any) bool { tool, _ := item.(map[string]any); return tool["type"] == "function" }) {
+				return true
+			}
+		} else if value == nil {
 			if items, _ := field.([]any); len(items) == 0 {
 				return true
 			}

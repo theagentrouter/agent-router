@@ -960,7 +960,8 @@ func TestTranslatorFieldCoverageGuard(t *testing.T) {
 		for path, row := range rows {
 			observations := refusals[coverageRowKey{key, path}]
 			// structured_outputs is a vLLM field with no SDK fixture; gemini_helper_test.go covers the Vertex refusal.
-			if len(observations) == 0 && strings.HasPrefix(path, "structured_outputs.") {
+			// The sweep has no embeddings fixtures; openai_gcpvertexai_embeddings_test.go covers the file_id refusal.
+			if len(observations) == 0 && (strings.HasPrefix(path, "structured_outputs.") || key.endpoint == "embeddings") {
 				continue
 			}
 			observed := observedRefusal(observations)

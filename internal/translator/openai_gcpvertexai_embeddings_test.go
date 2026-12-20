@@ -1614,3 +1614,10 @@ func TestCollectPartsFromMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIToGCPVertexAITranslatorV1Embedding_RequestBody_RejectsFileID(t *testing.T) {
+	var req openai.EmbeddingRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"model":"gemini-embedding-2-preview","messages":[{"role":"user","content":[{"type":"file","file":{"file_id":"file-abc"}}]}]}`), &req))
+	_, _, err := NewEmbeddingOpenAIToGCPVertexAITranslator("gemini-embedding-2-preview", "").RequestBody(nil, &req, false)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}

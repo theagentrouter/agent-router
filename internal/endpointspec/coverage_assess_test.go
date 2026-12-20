@@ -893,3 +893,33 @@ func TestAssessFieldCoverageConverseNamedToolChoiceWithOpaqueOverride(t *testing
 		require.Equal(t, want, result.Rejected, body)
 	}
 }
+
+func TestAssessFieldCoverageVertexSerialToolsWithGroundingOnly(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for tools, want := range map[string][]string{
+		`[{"type":"google_search"},{"type":"enterprise_search"}]`:                                nil,
+		`[{"type":"google_search"},{"type":"function","function":{"name":"f","parameters":{}}}]`: {"parallel_tool_calls"},
+	} {
+		result, err := AssessFieldCoverage([]byte(`{"tools":`+tools+`,"parallel_tool_calls":false}`), rows, "gemini-2.5-flash", true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, tools)
+	}
+}
+
+func TestAssessFieldCoverageVertexEmbeddingFileID(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for file, want := range map[string][]string{
+		`{"file_id":"file-abc"}`:                      {"messages[].content[].file.file_id"},
+		`{"file_id":""}`:                              nil,
+		`{"file_data":"data:text/plain;base64,aGk="}`: nil,
+	} {
+		body := `{"model":"gemini-embedding-2-preview","messages":[{"role":"user","content":[{"type":"file","file":` + file + `}]}]}`
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-preview", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, file)
+		}
+	}
+}
