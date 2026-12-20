@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"net/http"
 	"strconv"
 	"strings"
 
@@ -85,7 +86,8 @@ func (a *anthropicToGCPVertexAITranslator) RequestBody(_ []byte, body *anthropic
 }
 
 func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body *anthropicschema.MessagesRequest) (*gcp.GenerateContentRequest, error) {
-	contents, err := anthropicMessagesToGeminiContents(body.Messages)
+	model := gcpFeatureModel(a.requestModel)
+	contents, err := anthropicMessagesToGeminiContents(body.Messages, multimodalFunctionResponseAvailable(model))
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +97,6 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 		return nil, fmt.Errorf("invalid tools: %w", err)
 	}
 
-	model := gcpFeatureModel(a.requestModel)
 	generationConfig := anthropicReqToGeminiGenerationConfig(body, model)
 	if outputConfig := body.OutputConfig; outputConfig != nil && outputConfig.Effort != "" {
 		effort, err := anthropicEffortToOpenAI(outputConfig.Effort)
@@ -151,7 +152,7 @@ func anthropicSystemToGeminiInstruction(system *anthropicschema.SystemPrompt) *g
 	}
 }
 
-func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) ([]genai.Content, error) {
+func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam, multimodalToolResults bool) ([]genai.Content, error) {
 	// Gemini functionResponse matches by function name, not call id, so parallel
 	// calls to the same function cannot be told apart.
 	toolUseIDToName := make(map[string]string)
@@ -175,7 +176,7 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam) 
 		default:
 			return nil, fmt.Errorf("%w: unexpected role: %s", internalapi.ErrInvalidRequestBody, msg.Role)
 		}
-		parts, err := anthropicContentToGeminiParts(&msg.Content, toolUseIDToName)
+		parts, err := anthropicContentToGeminiParts(&msg.Content, toolUseIDToName, multimodalToolResults)
 		if err != nil {
 			return nil, err
 		}
@@ -239,7 +240,7 @@ func anthropicMessageBlocks(content anthropicschema.MessageContent) []anthropics
 	return content.Array
 }
 
-func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, toolUseIDToName map[string]string) ([]*genai.Part, error) {
+func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, toolUseIDToName map[string]string, multimodalToolResults bool) ([]*genai.Part, error) {
 	if content.Text != "" {
 		return []*genai.Part{genai.NewPartFromText(content.Text)}, nil
 	}
@@ -270,7 +271,7 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 			}
 			parts = append(parts, callPart)
 		case block.ToolResult != nil:
-			part, err := anthropicToolResultToGeminiPart(block.ToolResult, toolUseIDToName)
+			part, err := anthropicToolResultToGeminiPart(block.ToolResult, toolUseIDToName, multimodalToolResults)
 			if err != nil {
 				return nil, err
 			}
@@ -289,7 +290,7 @@ func anthropicContentToGeminiParts(content *anthropicschema.MessageContent, tool
 	return parts, nil
 }
 
-func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, toolUseIDToName map[string]string) (*genai.Part, error) {
+func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, toolUseIDToName map[string]string, multimodal bool) (*genai.Part, error) {
 	// An unknown id falls back to itself so the request stays well-formed.
 	name := toolUseIDToName[tr.ToolUseID]
 	if name == "" {
@@ -306,6 +307,9 @@ func anthropicToolResultToGeminiPart(tr *anthropicschema.ToolResultBlockParam, t
 				case item.Text != nil:
 					sb.WriteString(item.Text.Text)
 				case item.Image != nil:
+					if !multimodal {
+						return nil, fmt.Errorf("%w: images in tool results require Gemini 3 or later on GCP Vertex AI", internalapi.ErrInvalidRequestBody)
+					}
 					source := item.Image.Source.Base64
 					if source == nil {
 						return nil, fmt.Errorf("%w: only base64 image sources are supported in Vertex tool results", internalapi.ErrInvalidRequestBody)
@@ -646,7 +650,7 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 				Message: upstreamErr.Message,
 			},
 		}, &newBody)
-		err = &StreamResponseError{Err: fmt.Errorf("Vertex AI error (%d): %s", upstreamErr.Code, upstreamErr.Message)}
+		err = &StreamResponseError{Err: fmt.Errorf("error from Vertex AI (%d): %s", upstreamErr.Code, upstreamErr.Message)}
 	} else if endOfStream {
 		// Gemini streams have no terminal event; clients wait for message_stop.
 		a.finalizeAnthropicSSE(&newBody)
@@ -680,7 +684,7 @@ func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Re
 		if payload, ok := cutSSEDataPrefix(frame); ok {
 			frame = payload
 		}
-		if len(frame) == 0 {
+		if len(frame) == 0 || frame[0] == ':' {
 			continue
 		}
 		if value := gjson.GetBytes(frame, "error"); value.IsObject() {
@@ -690,7 +694,10 @@ func (a *anthropicToGCPVertexAITranslator) parseGeminiStreamingChunks(body io.Re
 			}
 		}
 		var chunk *genai.GenerateContentResponse
-		if json.Unmarshal(frame, &chunk) == nil && chunk != nil {
+		if json.Unmarshal(frame, &chunk) != nil {
+			return chunks, &gcpVertexAIErrorDetails{Code: http.StatusBadGateway, Message: "undecodable Vertex AI stream data"}, nil
+		}
+		if chunk != nil {
 			chunks = append(chunks, *chunk)
 		}
 	}

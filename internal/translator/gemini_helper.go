@@ -640,6 +640,12 @@ func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
 	return geminiMajorVersion(requestModel) >= 3
 }
 
+// multimodalFunctionResponseAvailable reports whether functionResponse may carry parts such as images.
+// https://ai.google.dev/gemini-api/docs/function-calling#multimodal
+func multimodalFunctionResponseAvailable(requestModel internalapi.RequestModel) bool {
+	return geminiMajorVersion(requestModel) >= 3
+}
+
 // reasoningEffortAvailable checks if the model supports reasoning effort.
 // Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth.
 // https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
