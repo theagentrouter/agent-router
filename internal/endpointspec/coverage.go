@@ -122,6 +122,9 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	add(Content, "does not support web search options", "web_search_options")
 	add(Content, "does not support legacy function calling", "functions[]", "function_call", "messages[].assistant.function_call")
 	add(Content, "does not carry assistant refusals", "messages[].assistant.refusal")
+	refusal := rows["messages[].assistant.refusal"]
+	refusal.IgnoreValues = []any{""}
+	rows["messages[].assistant.refusal"] = refusal
 	add(Content, "does not support custom tools", "messages[].assistant.tool_calls[].custom")
 	add(Content, "does not support URL audio content", "messages[].content[].audio_url")
 	add(Content, "does not support URL video content", "messages[].content[].video_url")
@@ -187,6 +190,9 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	rows["tools[].strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint}
 	rows["tools[].custom.strict"] = FieldCoverage{Decision: Unsupported, Class: OutputContract, Reason: backend + " does not preserve strict tool contracts", MatchValues: []any{true}, FallbackClass: Hint, MatchUntyped: true}
 	add(Content, "does not carry tool caller restrictions", "tools[].custom.allowed_callers[]")
+	callers := rows["tools[].custom.allowed_callers[]"]
+	callers.IgnoreValues = []any{"direct"}
+	rows["tools[].custom.allowed_callers[]"] = callers
 	add(Content, "does not carry tool input examples", "tools[].custom.input_examples[]")
 	add(Hint, "has no deferred tool loading", "tools[].custom.defer_loading")
 	add(Hint, "has no eager tool input streaming", "tools[].custom.eager_input_streaming")
@@ -558,7 +564,8 @@ func pathMatches(value any, parts []string, leaf func(any) bool, matchUntyped bo
 
 	child, hasChild := object[key]
 	if !hasChild {
-		if _, typed := object["type"]; !array && matchUntyped && !typed {
+		// ToolUnion.UnmarshalJSON decodes an empty type as custom.
+		if typ, _ := object["type"].(string); !array && matchUntyped && typ == "" {
 			return pathMatches(object, parts[1:], leaf, false)
 		}
 		return !array && (object["type"] == key || object["role"] == key) &&

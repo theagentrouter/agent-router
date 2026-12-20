@@ -743,3 +743,36 @@ func TestAssessFieldCoverageLegacyFunctionCallWithoutFunctions(t *testing.T) {
 		require.Equal(t, []string{"function_call", "functions[]"}, result.Rejected, schema)
 	}
 }
+
+func TestAssessFieldCoverageAssistantRefusalByValue(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for refusal, want := range map[string][]string{
+		``:                nil,
+		`,"refusal":""`:   nil,
+		`,"refusal":"no"`: {"messages[].assistant.refusal"},
+	} {
+		body := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x"` + refusal + `}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, refusal)
+	}
+}
+
+func TestAssessFieldCoverageCustomToolCallersAndEmptyType(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for tool, want := range map[string][]string{
+			`{"name":"f","input_schema":{},"allowed_callers":["direct"]}`:                    nil,
+			`{"name":"f","input_schema":{},"allowed_callers":["code_execution_20250825"]}`:   {"tools[].custom.allowed_callers[]"},
+			`{"type":"","name":"f","input_schema":{},"input_examples":[{"input":{}}]}`:       {"tools[].custom.input_examples[]"},
+			`{"type":"custom","name":"f","input_schema":{},"input_examples":[{"input":{}}]}`: {"tools[].custom.input_examples[]"},
+		} {
+			body := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"tools":[` + tool + `]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, "%s %s", schema, tool)
+		}
+	}
+}
