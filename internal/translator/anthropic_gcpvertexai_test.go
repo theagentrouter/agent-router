@@ -1547,6 +1547,36 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingRefusal(t *testi
 	}
 }
 
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_FunctionCallFailure(t *testing.T) {
+	for _, reason := range []string{"MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL"} {
+		resp := `{"candidates":[{"content":{"role":"model","parts":[]},"finishReason":"` + reason + `"}]}`
+		t.Run(reason+"/buffered", func(t *testing.T) {
+			translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash"}
+			_, _, _, _, err := translator.ResponseBody(nil, strings.NewReader(resp), true, nil)
+			require.ErrorContains(t, err, reason)
+		})
+		t.Run(reason+"/streaming", func(t *testing.T) {
+			translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash", stream: true}
+			_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: "+resp+"\n\n"), true, nil)
+			var streamErr *StreamResponseError
+			require.ErrorAs(t, err, &streamErr)
+			require.Contains(t, string(body), "event: error")
+			require.NotContains(t, string(body), "message_stop")
+		})
+	}
+}
+
+func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingModelVersion(t *testing.T) {
+	translator := &anthropicToGCPVertexAITranslator{requestModel: "chat", stream: true}
+	_, body, _, model, err := translator.ResponseBody(nil, strings.NewReader(`data: {"modelVersion":"gemini-2.5-flash-001","candidates":[{"content":{"role":"model","parts":[{"text":"hi"}]}}]}`+"\n\n"), false, nil)
+	require.NoError(t, err)
+	require.Equal(t, "gemini-2.5-flash-001", model)
+	require.Contains(t, string(body), `"model":"gemini-2.5-flash-001"`)
+	_, _, _, model, err = translator.ResponseBody(nil, strings.NewReader(`data: {"candidates":[{"content":{"role":"model","parts":[{"text":"!"}]},"finishReason":"STOP"}]}`+"\n\n"), true, nil)
+	require.NoError(t, err)
+	require.Equal(t, "gemini-2.5-flash-001", model)
+}
+
 func TestAnthropicToGCPVertexAITranslator_ResponseBody_PromptBlocked(t *testing.T) {
 	const blocked = `{"promptFeedback":{"blockReason":"OTHER"},"usageMetadata":{"promptTokenCount":3}}`
 	t.Run("buffered", func(t *testing.T) {

@@ -37,6 +37,7 @@ func NewAnthropicToGCPVertexAITranslator(modelNameOverride internalapi.ModelName
 type anthropicToGCPVertexAITranslator struct {
 	modelNameOverride internalapi.ModelNameOverride
 	requestModel      internalapi.RequestModel
+	responseModel     internalapi.ResponseModel
 	stream            bool
 	streamDelimiter   []byte
 	bufferedBody      []byte
@@ -508,6 +509,9 @@ func (a *anthropicToGCPVertexAITranslator) ResponseBody(_ map[string]string, bod
 	if gcpResp == nil {
 		gcpResp = &genai.GenerateContentResponse{}
 	}
+	if len(gcpResp.Candidates) > 0 && gcpResp.Candidates[0] != nil && geminiFinishFailed(gcpResp.Candidates[0].FinishReason) {
+		return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("generation failed on Vertex AI: %s", gcpResp.Candidates[0].FinishReason)
+	}
 
 	// Vertex AI maps models deterministically, so the request model is a safe fallback.
 	responseModel = cmp.Or(gcpResp.ModelVersion, a.requestModel)
@@ -609,6 +613,11 @@ func geminiPromptBlocked(resp *genai.GenerateContentResponse) bool {
 	return resp.PromptFeedback != nil && resp.PromptFeedback.BlockReason != ""
 }
 
+// geminiFinishFailed reports finish reasons that end generation without a usable tool call.
+func geminiFinishFailed(reason genai.FinishReason) bool {
+	return reason == genai.FinishReasonMalformedFunctionCall || reason == genai.FinishReasonUnexpectedToolCall
+}
+
 func geminiFinishReasonToAnthropicStopReason(reason genai.FinishReason, sawToolUse bool) anthropicschema.StopReason {
 	// A truncated tool call must not look runnable.
 	if reason == genai.FinishReasonMaxTokens {
@@ -642,7 +651,6 @@ func geminiUsageToAnthropicTokenUsage(usage *genai.GenerateContentResponseUsageM
 func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reader, endOfStream bool, span tracingapi.MessageSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
-	responseModel = a.requestModel
 	chunks, upstreamErr, err := a.parseGeminiStreamingChunks(body, endOfStream)
 	if err != nil {
 		return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("error parsing GCP streaming chunks: %w", err)
@@ -654,6 +662,9 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 
 	for i := range chunks {
 		chunk := &chunks[i]
+		if chunk.ModelVersion != "" {
+			a.responseModel = chunk.ModelVersion
+		}
 		a.convertGeminiChunkToAnthropicSSE(chunk, &newBody)
 		if chunk.UsageMetadata != nil {
 			a.streamUsage = chunk.UsageMetadata
@@ -661,6 +672,10 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 		}
 	}
 
+	responseModel = cmp.Or(a.responseModel, a.requestModel)
+	if upstreamErr == nil && geminiFinishFailed(a.finishReason) {
+		upstreamErr = &gcpVertexAIErrorDetails{Code: http.StatusBadGateway, Message: "Vertex AI generation failed: " + string(a.finishReason)}
+	}
 	if upstreamErr != nil {
 		a.writeSSEEvent("error", anthropicschema.ErrorResponse{
 			Type: "error",
@@ -807,7 +822,7 @@ func (a *anthropicToGCPVertexAITranslator) emitMessageStart(out *[]byte) {
 			"type":          "message",
 			"role":          "assistant",
 			"content":       []any{},
-			"model":         a.requestModel,
+			"model":         cmp.Or(a.responseModel, a.requestModel),
 			"stop_reason":   nil,
 			"stop_sequence": nil,
 			"usage": map[string]any{
