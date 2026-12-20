@@ -1236,3 +1236,15 @@ func TestAssessFieldCoverageMessagesAssistantImage(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageConverseAssistantURLImageIsIgnoredNotRefused(t *testing.T) {
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	image := `{"type":"image","source":{"type":"url","url":"https://example.invalid/a.png"}}`
+	for role, rejected := range map[string]bool{"assistant": false, "user": true} {
+		body := `{"model":"m","max_tokens":1,"messages":[{"role":"` + role + `","content":[{"type":"text","text":"see"},` + image + `]},{"role":"user","content":"go"}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		require.Equal(t, rejected, slices.Contains(result.Rejected, "messages[].content[].image.source.url"), role)
+	}
+}
