@@ -490,11 +490,17 @@ func openAIMessageToAnthropicMessageRoleAssistant(openAiMessage *openai.ChatComp
 			contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
 		}
 	case openai.ChatCompletionAssistantMessageParamContent:
+		if !hasInlineThinking([]openai.ChatCompletionAssistantMessageParamContent{content}) {
+			contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		}
 		contentBlocks, err = processAssistantContent(contentBlocks, content)
 		if err != nil {
 			return
 		}
 	case []openai.ChatCompletionAssistantMessageParamContent:
+		if !hasInlineThinking(content) {
+			contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		}
 		for _, item := range content {
 			contentBlocks, err = processAssistantContent(contentBlocks, item)
 			if err != nil {

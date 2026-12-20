@@ -454,10 +454,13 @@ func TestAssessFieldCoverageDroppedSafetySettings(t *testing.T) {
 			require.True(t, found)
 			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
 			require.NoError(t, err)
-			require.Equal(t, []string{"safetySettings"}, strict.Rejected)
+			require.Equal(t, []string{"safetySettings[]"}, strict.Rejected)
 			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
 			require.NoError(t, err)
-			require.Equal(t, []string{"safetySettings"}, report.Ignored)
+			require.Equal(t, []string{"safetySettings[]"}, report.Ignored)
+			empty, err := AssessFieldCoverage([]byte(`{"model":"m","messages":[{"role":"user","content":"hello"}],"safetySettings":[]}`), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, empty.Rejected)
 		})
 	}
 	// Vertex forwards the decoded vendor extension.

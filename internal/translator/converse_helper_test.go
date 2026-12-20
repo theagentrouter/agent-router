@@ -401,6 +401,27 @@ func TestOpenAIMessageToBedrockMessageRoleAssistant(t *testing.T) {
 		}, msg)
 	})
 
+	t.Run("thinking_blocks replayed ahead of array text content", func(t *testing.T) {
+		msg, err := openAIMessageToBedrockMessageRoleAssistant(&openai.ChatCompletionAssistantMessageParam{
+			Content: openai.StringOrAssistantRoleContentUnion{
+				Value: []openai.ChatCompletionAssistantMessageParamContent{
+					{Type: openai.ChatCompletionAssistantMessageParamContentTypeText, Text: ptr.To("answer")},
+				},
+			},
+			ThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Thinking: "reasoning...", Signature: "sig"}},
+		}, openai.ChatMessageRoleAssistant)
+		require.NoError(t, err)
+		require.Equal(t, &awsbedrock.Message{
+			Role: openai.ChatMessageRoleAssistant,
+			Content: []*awsbedrock.ContentBlock{
+				{ReasoningContent: &awsbedrock.ReasoningContentBlock{
+					ReasoningText: &awsbedrock.ReasoningTextBlock{Text: "reasoning...", Signature: "sig"},
+				}},
+				{Text: ptr.To("answer")},
+			},
+		}, msg)
+	})
+
 	t.Run("redacted thinking with bytes content", func(t *testing.T) {
 		msg, err := openAIMessageToBedrockMessageRoleAssistant(&openai.ChatCompletionAssistantMessageParam{
 			Content: openai.StringOrAssistantRoleContentUnion{

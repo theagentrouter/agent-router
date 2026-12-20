@@ -107,7 +107,7 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	}
 	if !vertex {
 		add(Hint, "has no equivalent field", "frequency_penalty", "presence_penalty", "seed")
-		add(OutputContract, "does not apply safety settings", "safetySettings")
+		add(OutputContract, "does not apply safety settings", "safetySettings[]")
 		for path, harmless := range map[string]any{"logprobs": false, "top_logprobs": float64(0), "n": float64(1)} {
 			rows[path] = FieldCoverage{
 				Decision: Unsupported, Class: OutputContract, Reason: backend + " does not return this result shape",

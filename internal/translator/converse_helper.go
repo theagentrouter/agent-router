@@ -178,6 +178,15 @@ func unmarshalToolCallArguments(arguments string) (map[string]any, error) {
 	return input, nil
 }
 
+func hasInlineThinking(parts []openai.ChatCompletionAssistantMessageParamContent) bool {
+	for i := range parts {
+		if parts[i].Type == openai.ChatCompletionAssistantMessageParamContentTypeThinking || parts[i].Type == openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking {
+			return true
+		}
+	}
+	return false
+}
+
 // openAIMessageToBedrockMessageRoleAssistant converts openai assistant role message
 // The tool content is appended to the bedrock message content list if tool_call is in openai message.
 func openAIMessageToBedrockMessageRoleAssistant(
@@ -187,9 +196,15 @@ func openAIMessageToBedrockMessageRoleAssistant(
 	contentBlocks := make([]*awsbedrock.ContentBlock, 0)
 
 	var contentParts []openai.ChatCompletionAssistantMessageParamContent
+	var inline []openai.ChatCompletionAssistantMessageParamContent
 	switch content := openAiMessage.Content.Value.(type) {
-	case nil, string:
-		// With string or omitted content, signed reasoning is carried separately in thinking_blocks.
+	case openai.ChatCompletionAssistantMessageParamContent:
+		inline = []openai.ChatCompletionAssistantMessageParamContent{content}
+	case []openai.ChatCompletionAssistantMessageParamContent:
+		inline = content
+	}
+	if !hasInlineThinking(inline) {
+		// Signed reasoning is carried separately in thinking_blocks unless the content holds it.
 		for i := range openAiMessage.ThinkingBlocks {
 			block := &openAiMessage.ThinkingBlocks[i]
 			if block.Type == "thinking" && block.Signature != "" {
@@ -209,16 +224,13 @@ func openAIMessageToBedrockMessageRoleAssistant(
 				})
 			}
 		}
-		if text, ok := content.(string); ok && text != "" {
-			contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
-				Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
-				Text: &text,
-			})
-		}
-	case openai.ChatCompletionAssistantMessageParamContent:
-		contentParts = append(contentParts, content)
-	case []openai.ChatCompletionAssistantMessageParamContent:
-		contentParts = content
+	}
+	contentParts = append(contentParts, inline...)
+	if text, ok := openAiMessage.Content.Value.(string); ok && text != "" {
+		contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
+			Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
+			Text: &text,
+		})
 	}
 
 	for _, content := range contentParts {

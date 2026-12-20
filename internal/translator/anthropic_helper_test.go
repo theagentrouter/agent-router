@@ -2660,6 +2660,22 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 			wantBlocks: []string{"thinking:STREAMED:SIG", "redacted_thinking:OPAQUE", "tool_use"},
 		},
 		{
+			name: "thinking_blocks replayed ahead of array text content",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":[{"type":"text","text":"ANSWER"}],
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "text:ANSWER"},
+		},
+		{
+			name: "inline thinking content is not duplicated by thinking_blocks",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":[{"type":"thinking","text":"THINK","signature":"SIG"},{"type":"text","text":"ANSWER"}],
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "text:ANSWER"},
+		},
+		{
 			name: "unsigned thinking block is skipped",
 			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
 				{"role":"user","content":"hi"},
