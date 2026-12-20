@@ -1031,3 +1031,42 @@ func TestAssessFieldCoverageInlineRedactedThinkingEncoding(t *testing.T) {
 		require.Equal(t, tc.wantRejection, slices.Contains(result.Rejected, path), "%s %s", tc.schema, tc.data)
 	}
 }
+
+func TestAssessFieldCoverageMessagesToOpenAIOutputFormat(t *testing.T) {
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.True(t, found)
+	body := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"}],"output_config":{"format":{"type":"json_schema","schema":{"type":"object"}}}}`
+	strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"output_config.format"}, strict.Rejected)
+	report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+	require.NoError(t, err)
+	require.Empty(t, report.Rejected)
+	require.Equal(t, []string{"output_config.format"}, report.Ignored)
+}
+
+func TestAssessFieldCoverageVertexEmbeddingAssistantAudio(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := `{"model":"gemini-embedding-2-exp","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"audio":{"id":"audio_123"}}]}`
+	result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-exp", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"messages[].assistant.audio"}, result.Rejected)
+}
+
+func TestAssessFieldCoverageBedrockEmbeddingBatchInput(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for input, want := range map[string][]string{
+		`"one"`:              nil,
+		`["one"]`:            nil,
+		`["first","second"]`: {"input"},
+		`[1,2]`:              {"input"},
+	} {
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(`{"model":"amazon.titan-embed-text-v2:0","input":`+input+`}`), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, input)
+		}
+	}
+}

@@ -289,7 +289,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "messages", schema: filterapi.APISchemaOpenAI}: {
 		"messages[].system":                                             {Decision: Unsupported, Class: Content, Reason: "OpenAI translation drops system turns inside messages"},
 		"tools[].function":                                              {Decision: Unsupported, Class: Content, Reason: "Messages decoding drops tools of unknown type"},
-		"output_config.format":                                          {Decision: Mapped},
+		"output_config.format":                                          {Decision: Unsupported, Class: OutputContract, Reason: "OpenAI translation sends the schema without strict enforcement"},
 		"output_config.effort":                                          {Decision: Mapped},
 		"thinking.adaptive.display":                                     {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat does not preserve the thinking display setting"},
 		"top_k":                                                         {Decision: Unsupported, Class: Hint, Reason: "OpenAI Chat has no top_k field"},
@@ -432,6 +432,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
 		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 		"messages":        {Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take only input", TranslatorRefuses: true},
+		"input": {
+			Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take one text input", TranslatorRefuses: true,
+			MatchModelValue: func(_, _ string, value any) bool { return !singleTextInput(value) },
+		},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
 		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
@@ -442,6 +446,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
 		},
 		"messages[].assistant.tool_calls": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
+		"messages[].assistant.audio":      {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
 		"messages[].content[].file.file_id": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
 			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
@@ -573,6 +578,15 @@ func base64RedactedContent(block any) bool {
 	}
 	_, err := base64.StdEncoding.DecodeString(text)
 	return err == nil
+}
+
+// singleTextInput mirrors openAIToAWSBedrockTranslatorV1Embedding: a string or a one-string array.
+func singleTextInput(value any) bool {
+	if values, ok := value.([]any); ok && len(values) == 1 {
+		value = values[0]
+	}
+	_, ok := value.(string)
+	return ok
 }
 
 // vertexEmbedContentModel mirrors isEmbedContentModel in internal/translator/openai_gcpvertexai_embeddings.go.

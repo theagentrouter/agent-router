@@ -805,6 +805,11 @@ func setTopLevel(base, name, value string) string {
 
 const refusedOutcome = "error:refused:"
 
+// weakenedRows are forwarded without the guarantee their row reports, so the translated request still changes.
+var weakenedRows = map[coverageRowKey]bool{
+	{coverageKey{"messages", filterapi.APISchemaOpenAI}, "output_config.format"}: true,
+}
+
 type coverageRowKey struct {
 	key  coverageKey
 	path string
@@ -934,7 +939,7 @@ func TestTranslatorFieldCoverageGuard(t *testing.T) {
 					switch {
 					case outcome == "unchanged" && !declared:
 						guardFailures = append(guardFailures, fmt.Sprintf("%s %s %s: unchanged without Hint/Passthrough coverage", input, name, fixture.leaf))
-					case outcome == "changed" && (hasCoveragePathOrAncestor(append(newRejected, newIgnored...), fixture.leaf) ||
+					case outcome == "changed" && !weakenedRows[coverageRowKey{coverageKey{endpoint, schema.Name}, stripTypeSelectors(fixture.leaf)}] && (hasCoveragePathOrAncestor(append(newRejected, newIgnored...), fixture.leaf) ||
 						hasCoveragePathOrAncestor(append(newRejected, newIgnored...), stripTypeSelectors(fixture.leaf))):
 						guardFailures = append(guardFailures, fmt.Sprintf("%s %s %s: changed despite unsupported coverage", input, name, fixture.leaf))
 					case strings.HasPrefix(outcome, "error:") && !hasCoveragePathOrAncestor(after.Rejected, fixture.leaf) &&

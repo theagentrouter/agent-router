@@ -265,7 +265,7 @@ func TestClaudeCodeRequestShapesDoNotBecome400AcrossMessagesTranslators(t *testi
 			switch {
 			case schema == filterapi.APISchemaAWSBedrock && bodyIndex == 0:
 				require.Equal(t, "context_management.edits[], metadata.user_id, output_config.effort", ignored)
-			case schema == filterapi.APISchemaAWSBedrock && bodyIndex == 1:
+			case (schema == filterapi.APISchemaAWSBedrock || schema == filterapi.APISchemaOpenAI) && bodyIndex == 1:
 				require.Equal(t, "output_config.format", ignored)
 			case schema == filterapi.APISchemaOpenAI && bodyIndex == 0:
 				require.Equal(t, "context_management.edits[], metadata.user_id, system[].cache_control, and 1 more", ignored)
