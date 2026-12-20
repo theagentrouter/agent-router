@@ -689,8 +689,12 @@ func (a *anthropicToGCPVertexAITranslator) handleStreamingResponse(body io.Reade
 	}
 
 	responseModel = cmp.Or(a.responseModel, a.requestModel)
-	if upstreamErr == nil && geminiFinishFailed(a.finishReason) {
+	switch {
+	case upstreamErr != nil:
+	case geminiFinishFailed(a.finishReason):
 		upstreamErr = &gcpVertexAIErrorDetails{Code: http.StatusBadGateway, Message: "Vertex AI generation failed: " + string(a.finishReason)}
+	case endOfStream && a.finishReason == "":
+		upstreamErr = &gcpVertexAIErrorDetails{Code: http.StatusBadGateway, Message: "Vertex AI stream ended without a finish reason"}
 	}
 	if upstreamErr != nil {
 		a.writeSSEEvent("error", anthropicschema.ErrorResponse{

@@ -712,9 +712,9 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_NullAndStreamingNull(t *t
 
 	t.Run("streaming", func(t *testing.T) {
 		translator := &anthropicToGCPVertexAITranslator{requestModel: "gemini-2.5-flash", stream: true}
-		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: null\n\n"), true, nil)
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader("data: null\n\n"), false, nil)
 		require.NoError(t, err)
-		require.Contains(t, string(body), "event: message_stop")
+		require.Empty(t, body)
 	})
 }
 
@@ -1068,9 +1068,20 @@ func TestAnthropicToGCPVertexAITranslator_ResponseBody_StreamingError(t *testing
 
 	t.Run("SSE comments are skipped", func(t *testing.T) {
 		translator := &anthropicToGCPVertexAITranslator{stream: true, requestModel: "gemini-2.5-flash"}
-		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(": keepalive\n\n"+text+"\n\n"), true, nil)
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(": keepalive\n\n"+text+"\n\n"), false, nil)
 		require.NoError(t, err)
 		require.Equal(t, "partial answer", anthropicSSETextDeltas(t, body))
+	})
+
+	t.Run("stream ending without a finish reason is an error", func(t *testing.T) {
+		translator := &anthropicToGCPVertexAITranslator{stream: true, requestModel: "gemini-2.5-flash"}
+		_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(text+"\n\n"), true, nil)
+		var streamErr *StreamResponseError
+		require.ErrorAs(t, err, &streamErr)
+		require.Equal(t, "partial answer", anthropicSSETextDeltas(t, body))
+		events := anthropicSSEEventNames(t, body)
+		require.Equal(t, "error", events[len(events)-1])
+		require.NotContains(t, events, "message_stop")
 	})
 
 	t.Run("error before any content does not start a message", func(t *testing.T) {
