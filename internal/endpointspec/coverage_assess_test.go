@@ -1248,3 +1248,19 @@ func TestAssessFieldCoverageConverseAssistantURLImageIsIgnoredNotRefused(t *test
 		require.Equal(t, rejected, slices.Contains(result.Rejected, "messages[].content[].image.source.url"), role)
 	}
 }
+
+func TestAssessFieldCoverageVertexThoughtSummaryNeedsText(t *testing.T) {
+	const path = "messages[].assistant.thinking_blocks[].thinking.thinking"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for block, want := range map[string][]string{
+		`{"type":"thinking","signature":"c2ln"}`:                   nil,
+		`{"type":"thinking","thinking":"","signature":"c2ln"}`:     nil,
+		`{"type":"thinking","thinking":"plan","signature":"c2ln"}`: {path},
+	} {
+		body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,"thinking_blocks":[` + block + `],"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},{"role":"tool","tool_call_id":"c1","content":"ok"}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want, slices.DeleteFunc(result.Ignored, func(p string) bool { return p != path }), block)
+	}
+}

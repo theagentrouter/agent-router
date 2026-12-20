@@ -329,6 +329,7 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 
 	// Fall back to the first non-empty signature echoed back via thinking_blocks (see
 	// https://docs.litellm.ai/docs/reasoning_content) when no content-part signature was found.
+	sidecarSignature := false
 	if thoughtSignature == nil {
 		for _, block := range msg.ThinkingBlocks {
 			if block.Signature != "" {
@@ -337,6 +338,7 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 					return nil, nil, fmt.Errorf("failed to decode thought signature: %w", err)
 				}
 				thoughtSignature = sigBytes
+				sidecarSignature = true
 				break // Only use first signature.
 			}
 		}
@@ -411,6 +413,11 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 		// No content provided, this is valid.
 	default:
 		return nil, nil, fmt.Errorf("%w: message 'content' must be a string or an array", internalapi.ErrInvalidRequestBody)
+	}
+
+	// Without tool calls, a sidecar signature goes back on the text part, where geminiCandidatesToOpenAIChoices read it.
+	if sidecarSignature && len(msg.ToolCalls) == 0 && len(parts) > 0 && parts[0].ThoughtSignature == nil {
+		parts[0].ThoughtSignature = thoughtSignature
 	}
 
 	return parts, knownToolCalls, nil

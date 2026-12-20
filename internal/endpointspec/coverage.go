@@ -438,7 +438,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.content[].redacted_thinking": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not accept inline redacted thinking", TranslatorRefuses: true},
 		"parallel_tool_calls":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": noFunctionTools{}}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
-		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", IgnoreValues: []any{""}},
+		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", MatchModelValue: hasThinkingText},
 		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"modalities[]":                                                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
@@ -813,4 +813,13 @@ func hasUnsignedThinkingBlock(message map[string]any) bool {
 		}
 	}
 	return false
+}
+
+// hasThinkingText reports a nonempty thinking string; the thinking.thinking path hands over the whole block.
+func hasThinkingText(_, _ string, value any) bool {
+	if block, ok := value.(map[string]any); ok {
+		value = block["thinking"]
+	}
+	text, _ := value.(string)
+	return text != ""
 }
