@@ -517,8 +517,9 @@ func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string]
 // whose endpoint group is not present (nil LoadAssignment for EDS clusters, or a stale revision with
 // fewer groups than BackendRefs) does not, on its own, trigger wrapping: an unstamped host carries an
 // empty backend_name and host_allowlist always allows it (its empty-primary escape hatch), so a wrap
-// with no stamped host is inert and would only add a no-op policy. Once the endpoint groups appear on
-// a later reconcile the endpoints get stamped and the wrap is applied then.
+// with no stamped host is inert and would only add a no-op policy. Once the endpoint groups of a stale
+// revision appear on a later reconcile, the endpoints get stamped and the wrap is applied then. An EDS
+// cluster gets its endpoints separately on every reconcile, so it is not wrapped (#3040).
 //
 // Per-rule and per-backend clusters are wrapped, merged clusters are not. The endpoints of a merged cluster
 // are shared across routes, so they cannot carry a route's backend, and with a single backend there is
@@ -526,6 +527,12 @@ func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string]
 // fail over out of merging. When Envoy Gateway still splits such a rule into per-backend clusters,
 // host_allowlist cannot fail over across them: a request routed to the cluster of a backend without quota
 // left gets a 429, instead of being served past that backend's quota.
+//
+// That 429 needs both of the following. Without them, the request is still served past the quota:
+//   - the endpoints inline in the cluster, as for fqdn endpoints. Envoy Gateway puts ip endpoints in an
+//     EDS cluster, which is not wrapped (see above).
+//   - an Envoy that includes host_allowlist (envoyproxy/envoy#47805). Envoy v1.40.2, which Envoy Gateway
+//     v1.10.0 ships, does not, and falls back to the original picker.
 func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *clusterv3.Cluster, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) {
 	if cluster.Name == quotaRateLimitClusterName {
 		return
