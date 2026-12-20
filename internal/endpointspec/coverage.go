@@ -402,9 +402,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": nil}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
 		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", IgnoreValues: []any{""}},
-		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"modalities[]":                                                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
-		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"gemini-3", "gemini-4"},
 			FallbackClass:   Hint,
@@ -459,6 +459,8 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	if err := json.Unmarshal(body, &request); err != nil {
 		return CoverageResult{}, err
 	}
+	object, _ := request.(map[string]any)
+	bodyModel, _ := object["model"].(string)
 	var result CoverageResult
 	for path := range coverage {
 		row := coverage[path]
@@ -472,7 +474,11 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 		parts := strings.Split(path, ".")
 		leaf := row.matchesValue
 		if row.MatchModelValue != nil {
-			leaf = func(value any) bool { return row.matchesValue(value) && row.MatchModelValue(modelName, value) }
+			// Translators fall back to the body model when the routed model name is opaque.
+			leaf = func(value any) bool {
+				return row.matchesValue(value) && row.MatchModelValue(modelName, value) &&
+					(bodyModel == "" || row.MatchModelValue(bodyModel, value))
+			}
 		}
 		matched := pathMatches(scope, parts, leaf, row.MatchUntyped)
 		if !matched {

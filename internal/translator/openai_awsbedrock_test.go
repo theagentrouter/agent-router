@@ -64,6 +64,18 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoic
 	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoiceWithOpaqueOverride(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:      "anthropic.claude-3-5-sonnet-20240620-v1:0",
+		Messages:   []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:      []openai.Tool{{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "f", Parameters: map[string]any{"type": "object"}}}},
+		ToolChoice: &openai.ChatCompletionToolChoiceUnion{Value: "f"},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_OmitsEmptyToolConfig(t *testing.T) {
 	req := &openai.ChatCompletionRequest{
 		Model:    "chat",

@@ -867,3 +867,29 @@ func TestAssessFieldCoverageConverseChatImageURL(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageVertexStrictToolsWithNoneChoice(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	tools := `"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"},"strict":true}}]`
+	for choice, want := range map[string][]string{`"none"`: nil, `"auto"`: {"tools[].function.function.strict", "tools[].function.strict"}} {
+		result, err := AssessFieldCoverage([]byte(`{"model":"gemini-2.5-flash",`+tools+`,"tool_choice":`+choice+`}`), rows, "gemini-2.5-flash", true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, choice)
+	}
+}
+
+func TestAssessFieldCoverageConverseNamedToolChoiceWithOpaqueOverride(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	arn := "arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc"
+	tools := `"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"}}}],"tool_choice":"f"`
+	for body, want := range map[string][]string{
+		"anthropic.claude-3-5-sonnet-20240620-v1:0": nil,
+		"meta.llama3-70b-instruct-v1:0":             {"tool_choice"},
+	} {
+		result, err := AssessFieldCoverage([]byte(`{"model":"`+body+`",`+tools+`}`), rows, arn, true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, body)
+	}
+}

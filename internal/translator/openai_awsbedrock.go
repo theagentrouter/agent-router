@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
@@ -164,7 +165,12 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 	}
 	// Convert ToolConfiguration.
 	if len(openAIReq.Tools) > 0 {
-		bedrockReq.ToolConfig, err = openAIToolsToBedrockToolConfig(openAIReq.Tools, openAIReq.ToolChoice, o.requestModel)
+		toolModel := o.requestModel
+		// An opaque override such as a provisioned-model ARN hides the model family the client named.
+		if !strings.Contains(toolModel, "claude") {
+			toolModel = openAIReq.Model
+		}
+		bedrockReq.ToolConfig, err = openAIToolsToBedrockToolConfig(openAIReq.Tools, openAIReq.ToolChoice, toolModel)
 		if err != nil {
 			return nil, nil, err
 		}
