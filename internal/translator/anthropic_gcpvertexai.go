@@ -111,7 +111,7 @@ func (a *anthropicToGCPVertexAITranslator) anthropicMessagesToGeminiRequest(body
 			return nil, err
 		}
 		if reasoningEffortAvailable(model) {
-			if effort == openai.ReasoningEffortMax {
+			if effort == openai.ReasoningEffortMax || effort == openai.ReasoningEffortXhigh {
 				// Gemini has no max level; xhigh is documented only from Gemini 4.
 				effort = openai.ReasoningEffortHigh
 				if geminiMajorVersion(model) >= 4 {
@@ -228,19 +228,26 @@ func anthropicMessagesToGeminiContents(messages []anthropicschema.MessageParam, 
 // input is left unmutated.
 func coalesceAnthropicAssistantMessages(messages []anthropicschema.MessageParam) []anthropicschema.MessageParam {
 	coalesced := make([]anthropicschema.MessageParam, 0, len(messages))
+	// owned reports whether the last coalesced message's array was allocated here and may be appended to.
+	owned := false
 	for i := range messages {
 		msg := messages[i]
 		if msg.Role != anthropicschema.MessageRoleAssistant ||
 			len(coalesced) == 0 || coalesced[len(coalesced)-1].Role != anthropicschema.MessageRoleAssistant {
 			coalesced = append(coalesced, msg)
+			owned = false
 			continue
 		}
 		prev := &coalesced[len(coalesced)-1]
-		blocks, next := anthropicMessageBlocks(prev.Content), anthropicMessageBlocks(msg.Content)
-		merged := make([]anthropicschema.ContentBlockParam, 0, len(blocks)+len(next))
-		merged = append(merged, blocks...)
-		merged = append(merged, next...)
-		prev.Content = anthropicschema.MessageContent{Array: merged}
+		next := anthropicMessageBlocks(msg.Content)
+		merged := prev.Content.Array
+		if !owned {
+			blocks := anthropicMessageBlocks(prev.Content)
+			merged = make([]anthropicschema.ContentBlockParam, 0, 2*(len(blocks)+len(next)))
+			merged = append(merged, blocks...)
+			owned = true
+		}
+		prev.Content = anthropicschema.MessageContent{Array: append(merged, next...)}
 	}
 	return coalesced
 }

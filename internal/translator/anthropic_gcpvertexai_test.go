@@ -7,6 +7,7 @@ package translator
 
 import (
 	"bytes"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -93,6 +94,37 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_PromotesSystemMessages(t *
 	assert.Equal(t, []string{"user:hi", "user:again"}, turns)
 }
 
+func TestCoalesceAnthropicAssistantMessages(t *testing.T) {
+	text := func(s string) anthropicschema.ContentBlockParam {
+		return anthropicschema.ContentBlockParam{Text: &anthropicschema.TextBlockParam{Type: "text", Text: s}}
+	}
+	first := []anthropicschema.ContentBlockParam{text("a")}
+	messages := []anthropicschema.MessageParam{
+		{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "q"}},
+		{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: first}},
+		{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Text: "b"}},
+		{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Array: []anthropicschema.ContentBlockParam{text("c")}}},
+		{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "q2"}},
+		{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Text: "d"}},
+	}
+	got := coalesceAnthropicAssistantMessages(messages)
+	require.Len(t, got, 4)
+	require.Equal(t, []anthropicschema.ContentBlockParam{text("a"), text("b"), text("c")}, got[1].Content.Array)
+	require.Equal(t, "d", got[3].Content.Text)
+	require.Len(t, first, 1)
+	require.Equal(t, "b", messages[2].Content.Text)
+
+	long := make([]anthropicschema.MessageParam, 8000)
+	for i := range long {
+		long[i] = anthropicschema.MessageParam{Role: anthropicschema.MessageRoleAssistant, Content: anthropicschema.MessageContent{Text: "x"}}
+	}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	coalesceAnthropicAssistantMessages(long)
+	runtime.ReadMemStats(&after)
+	require.Less(t, after.TotalAlloc-before.TotalAlloc, uint64(64<<20))
+}
+
 func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -108,6 +140,8 @@ func TestAnthropicToGCPVertexAITranslator_RequestBody_Effort(t *testing.T) {
 		{name: "effort is omitted for unsupported model", model: "gemini-2.5-flash", effort: anthropicschema.OutputConfigEffortHigh},
 		{name: "max effort maps to high thinking before Gemini 4", model: "gemini-3-pro", effort: anthropicschema.OutputConfigEffortMax, wantLevel: genai.ThinkingLevelHigh},
 		{name: "max effort maps to xhigh thinking on Gemini 4", model: "gemini-4-neon", effort: anthropicschema.OutputConfigEffortMax, wantLevel: genai.ThinkingLevelXhigh},
+		{name: "xhigh effort is capped to high before Gemini 4", model: "gemini-3-flash", effort: anthropicschema.OutputConfigEffortXhigh, wantLevel: genai.ThinkingLevelHigh},
+		{name: "xhigh effort maps to xhigh thinking on Gemini 4", model: "gemini-4-neon", effort: anthropicschema.OutputConfigEffortXhigh, wantLevel: genai.ThinkingLevelXhigh},
 		{
 			name:      "effort preserves thoughts requested by adaptive thinking",
 			model:     "gemini-3.6-flash",
