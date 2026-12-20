@@ -388,9 +388,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.tool_calls[].custom": {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"parallel_tool_calls":                      {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": nil}},
 		"messages[].assistant.thinking_blocks[].redacted_thinking.data": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not replay redacted thinking", IgnoreValues: []any{""}},
-		"tools[].function.strict":          {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
-		"modalities[]":                     {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
-		"tools[].function.function.strict": {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"messages[].assistant.thinking_blocks[].thinking.thinking":      {Decision: Unsupported, Class: Hint, Reason: "Vertex AI translation does not replay thought summaries", IgnoreValues: []any{""}},
+		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
+		"modalities[]":                                                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
+		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"gemini-3", "gemini-4"},
 			FallbackClass:   Hint,

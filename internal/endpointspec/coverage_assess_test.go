@@ -776,3 +776,15 @@ func TestAssessFieldCoverageCustomToolCallersAndEmptyType(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageThinkingReplayOnVertex(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := `{"messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"x","thinking_blocks":[{"type":"thinking","thinking":"reasoning","signature":"c2ln"}]}]}`
+	for _, strict := range []bool{true, false} {
+		result, err := AssessFieldCoverage([]byte(body), rows, "", strict)
+		require.NoError(t, err)
+		require.Empty(t, result.Rejected)
+		require.Equal(t, []string{"messages[].assistant.thinking_blocks[].thinking.thinking"}, result.Ignored)
+	}
+}
