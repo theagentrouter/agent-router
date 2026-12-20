@@ -130,12 +130,6 @@ func TestAssessFieldCoverageFixedRows(t *testing.T) {
 			wantRejected: []string{"tool_choice"},
 		},
 		{
-			name:     "Converse forces a tool whose name starts with none",
-			endpoint: "chat.completions",
-			schema:   filterapi.APISchemaAWSBedrock,
-			body:     `{"tool_choice":"none_tool","tools":[{"type":"function","function":{"name":"none_tool"}}]}`,
-		},
-		{
 			name:     "Vertex tool_choice none satisfies serial tool use",
 			endpoint: "chat.completions",
 			schema:   filterapi.APISchemaGCPVertexAI,
@@ -583,6 +577,37 @@ func TestAssessFieldCoverageResultShapeOptionsAreOutputContracts(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Rejected)
 	require.Empty(t, result.Ignored)
+}
+
+func TestAssessFieldCoverageConverseNamedToolChoiceByModel(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	body := []byte(`{"tool_choice":"get_current_weather","tools":[{"type":"function","function":{"name":"get_current_weather"}}]}`)
+	for model, want := range map[string][]string{
+		"amazon.nova-pro-v1:0":                 {"tool_choice"},
+		"anthropic.claude-3-5-sonnet-20240620": nil,
+	} {
+		t.Run(model+"/none prefix", func(t *testing.T) {
+			named := []byte(`{"tool_choice":"none_tool","tools":[{"type":"function","function":{"name":"none_tool"}}]}`)
+			result, err := AssessFieldCoverage(named, rows, model, true)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected)
+		})
+		t.Run(model, func(t *testing.T) {
+			result, err := AssessFieldCoverage(body, rows, model, true)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected)
+		})
+	}
+}
+
+func TestAssessFieldCoverageMessagesSystemTurnOnOpenAI(t *testing.T) {
+	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
+	require.True(t, found)
+	body := []byte(`{"messages":[{"role":"user","content":"hi"},{"role":"system","content":"be brief"}]}`)
+	result, err := AssessFieldCoverage(body, rows, "", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"messages[].system"}, result.Rejected)
 }
 
 func TestAssessFieldCoverageIgnoresEmptyStructuredOutputConstraints(t *testing.T) {

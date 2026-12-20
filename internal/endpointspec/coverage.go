@@ -50,6 +50,8 @@ type FieldCoverage struct {
 	// IgnoreValues are values that change nothing in the translated request; they use FallbackClass.
 	IgnoreValues  []any
 	FallbackClass UnsupportedClass
+	// MatchModelValue further limits matching values by the request model.
+	MatchModelValue func(model string, value any) bool
 	// MatchRoles limits a messages[] row to messages with one of these roles.
 	MatchRoles []string
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
@@ -258,6 +260,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tool_choice.none":                                              {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use"},
 	},
 	{endpoint: "messages", schema: filterapi.APISchemaOpenAI}: {
+		"messages[].system":                                             {Decision: Unsupported, Class: Content, Reason: "OpenAI translation drops system turns inside messages"},
 		"tools[].function":                                              {Decision: Unsupported, Class: Content, Reason: "Messages decoding drops tools of unknown type"},
 		"output_config.format":                                          {Decision: Mapped},
 		"output_config.effort":                                          {Decision: Mapped},
@@ -336,7 +339,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
-		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use", MatchValues: []any{"none"}, MootWhen: map[string]any{"tools": nil}},
+		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use or force a named tool on this model", MatchModelValue: converseDropsToolChoice, MootWhen: map[string]any{"tools": nil}},
 		"parallel_tool_calls":              {Decision: Unsupported, Class: OutputContract, Reason: "Converse does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tools": nil}},
 		"response_format.json_schema":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply structured output"},
 		"response_format.json_object":      {Decision: Unsupported, Class: OutputContract, Reason: "Converse translation does not apply JSON output"},
@@ -429,7 +432,11 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 			scope = messagesWithRoles(request, row.MatchRoles)
 		}
 		parts := strings.Split(path, ".")
-		matched := pathMatches(scope, parts, row.matchesValue, row.MatchUntyped)
+		leaf := row.matchesValue
+		if row.MatchModelValue != nil {
+			leaf = func(value any) bool { return row.matchesValue(value) && row.MatchModelValue(modelName, value) }
+		}
+		matched := pathMatches(scope, parts, leaf, row.MatchUntyped)
 		if !matched {
 			if row.FallbackClass == Hint && pathMatches(scope, parts, func(any) bool { return true }, row.MatchUntyped) {
 				result.Ignored = append(result.Ignored, path)
@@ -466,6 +473,18 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	sort.Strings(result.Rejected)
 	sort.Strings(result.Ignored)
 	return result, nil
+}
+
+// converseDropsToolChoice mirrors openAIToolsToBedrockToolConfig: none is dropped, and a named string choice applies only to Claude.
+func converseDropsToolChoice(model string, value any) bool {
+	choice, _ := value.(string)
+	switch choice {
+	case "", "auto", "required":
+		return false
+	case "none":
+		return true
+	}
+	return !strings.Contains(model, "anthropic") || !strings.Contains(model, "claude")
 }
 
 func (row *FieldCoverage) mootIn(request any) bool {
