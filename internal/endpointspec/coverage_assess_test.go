@@ -835,3 +835,35 @@ func TestAssessFieldCoverageVertexEmbeddingURLMedia(t *testing.T) {
 		require.Equal(t, []string{"messages[].content[]." + arm}, report.Ignored)
 	}
 }
+
+func TestAssessFieldCoverageVertexEmbeddingNonUserTurns(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for role, want := range map[string][]string{"system": {"messages[].content"}, "assistant": {"messages[].content"}, "user": nil} {
+		body := `{"model":"gemini-embedding-2-preview","messages":[{"role":"user","content":"hi"},{"role":"` + role + `","content":"more"}]}`
+		strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, want, strict.Rejected, role)
+		report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		require.Equal(t, want, report.Ignored, role)
+	}
+	empty, err := AssessFieldCoverage([]byte(`{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":""}]}`), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, empty.Rejected)
+}
+
+func TestAssessFieldCoverageConverseChatImageURL(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for url, want := range map[string][]string{
+		"https://example.invalid/a.png": {"messages[].content[].image_url.url"},
+		"data:image/png;base64,AA==":    nil,
+	} {
+		for _, strict := range []bool{true, false} {
+			result, err := AssessFieldCoverage([]byte(`{"messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"`+url+`"}}]}]}`), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, want, result.Rejected, url)
+		}
+	}
+}

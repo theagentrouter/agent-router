@@ -357,9 +357,13 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"modalities[]":            {Decision: Unsupported, Class: OutputContract, Reason: "Anthropic Messages does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}: {
-		"service_tier":                     {Decision: Mapped},
-		"tools[].custom.custom":            {Decision: Unsupported, Class: Content, Reason: "Converse does not support custom tools"},
-		"messages[].content[].file":        {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
+		"service_tier":              {Decision: Mapped},
+		"tools[].custom.custom":     {Decision: Unsupported, Class: Content, Reason: "Converse does not support custom tools"},
+		"messages[].content[].file": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry file content"},
+		"messages[].content[].image_url.url": {
+			Decision: Unsupported, Class: Content, Reason: "Converse translation accepts only data URI images", TranslatorRefuses: true,
+			MatchModelValue: func(_ string, value any) bool { url, _ := value.(string); return !strings.HasPrefix(url, "data:") },
+		},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
 		"tool_choice":                      {Decision: Unsupported, Class: OutputContract, Reason: "Converse cannot disable tool use or force a named tool on this model", MatchModelValue: converseDropsToolChoice, MootWhen: map[string]any{"tools": nil}},
@@ -415,6 +419,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
 		"messages[].content[].audio_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
 		"messages[].content[].video_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
+		"messages[].content": {
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages",
+			MatchRoles: []string{"system", "developer", "assistant", "tool"}, IgnoreValues: []any{"", []any{}},
+		},
 	},
 }
 
