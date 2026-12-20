@@ -1093,3 +1093,20 @@ func TestAssessFieldCoverageVertexEmbeddingInputShapes(t *testing.T) {
 		require.Equal(t, tc.want, result.Rejected, "%s %s", tc.model, tc.input)
 	}
 }
+
+func TestAssessFieldCoverageVertexEmbeddingAssistantOnlyTurns(t *testing.T) {
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for assistant, want := range map[string][]string{
+		`"refusal":"I cannot help with that request."`: {"messages[].assistant.refusal"},
+		`"refusal":""`:                  nil,
+		`"reasoning_content":"thought"`: {"messages[].assistant.reasoning_content"},
+		`"thinking_blocks":[{"type":"thinking","thinking":"t","signature":"s"}]`: {"messages[].assistant.thinking_blocks"},
+		`"thinking_blocks":[]`: nil,
+	} {
+		body := `{"model":"gemini-embedding-2-exp","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":null,` + assistant + `}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-exp", true)
+		require.NoError(t, err)
+		require.Equal(t, want, result.Rejected, assistant)
+	}
+}

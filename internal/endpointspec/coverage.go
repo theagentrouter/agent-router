@@ -451,8 +451,11 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 				return vertexRefusesInput(vertexEmbedContentModel(model), value)
 			},
 		},
-		"messages[].assistant.tool_calls": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
-		"messages[].assistant.audio":      {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
+		"messages[].assistant.tool_calls":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
+		"messages[].assistant.audio":             {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
+		"messages[].assistant.refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{""}},
+		"messages[].assistant.reasoning_content": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{"", nil}},
+		"messages[].assistant.thinking_blocks":   {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
 		"messages[].content[].file.file_id": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
 			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
