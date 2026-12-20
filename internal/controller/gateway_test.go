@@ -866,48 +866,46 @@ func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *test
 	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
 		ObjectMeta: metav1.ObjectMeta{Name: "openai-backend", Namespace: namespace},
 	}))
-	matchModel := func(id string, typ *gwapiv1.HeaderMatchType) aigv1b1.AIGatewayRouteRuleMatch {
-		return aigv1b1.AIGatewayRouteRuleMatch{Headers: []gwapiv1.HTTPHeaderMatch{
-			{Name: internalapi.ModelNameHeaderKeyDefault, Value: id, Type: typ},
-		}}
+	matchModel := func(id, label string, typ *gwapiv1.HeaderMatchType) aigv1b1.AIGatewayRouteRuleMatch {
+		return aigv1b1.AIGatewayRouteRuleMatch{
+			Headers:          []gwapiv1.HTTPHeaderMatch{{Name: internalapi.ModelNameHeaderKeyDefault, Value: id, Type: typ}},
+			ModelDisplayName: label,
+		}
 	}
+	// A separate match for the same ID must not inherit the first match's label.
+	duplicate := matchModel(publicID, "", nil)
+	duplicate.Headers = append(duplicate.Headers, gwapiv1.HTTPHeaderMatch{Name: "x-tier", Value: "premium"})
 	routes := []aigv1b1.AIGatewayRoute{
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "astra", Namespace: namespace},
 			Spec: aigv1b1.AIGatewayRouteSpec{
 				Hostnames: []gwapiv1.Hostname{firstHost},
-				ModelDisplayNames: map[string]string{
-					publicID:            "  GPT-6.3 Astra  ",
-					opaqueID:            "Provider V2",
-					"empty-label":       " \t\n ",
-					"Provider/Model:v2": "Different Case",
-					"regex-.*":          "Regex",
-					"excluded-model":    "Excluded",
-					backendID:           "Backend Deployment",
-				},
 				Rules: []aigv1b1.AIGatewayRouteRule{
 					{
 						Matches: []aigv1b1.AIGatewayRouteRuleMatch{
-							matchModel(publicID, ptr.To(gwapiv1.HeaderMatchExact)),
-							matchModel(opaqueID, nil),
-							matchModel("empty-label", nil),
-							matchModel("regex-.*", ptr.To(gwapiv1.HeaderMatchRegularExpression)),
+							matchModel(publicID, "  GPT-6.3 Astra  ", ptr.To(gwapiv1.HeaderMatchExact)),
+							matchModel(opaqueID, "Provider V2", nil),
+							matchModel("empty-label", " \t\n ", nil),
+							matchModel("regex-.*", "Regex", ptr.To(gwapiv1.HeaderMatchRegularExpression)),
+							{
+								Headers:          []gwapiv1.HTTPHeaderMatch{{Name: "x-tier", Value: "standard"}},
+								ModelDisplayName: "No model header",
+							},
 						},
 						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
 							{Name: "openai-backend", ModelNameOverride: backendID},
 						},
 					},
-					{ExcludeFromModelsEndpoint: true, Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel("excluded-model", nil)}},
-					{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, nil)}},
+					{ExcludeFromModelsEndpoint: true, Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel("excluded-model", "Excluded", nil)}},
+					{Matches: []aigv1b1.AIGatewayRouteRuleMatch{duplicate}},
 				},
 			},
 		},
 		{
 			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace},
 			Spec: aigv1b1.AIGatewayRouteSpec{
-				Hostnames:         []gwapiv1.Hostname{secondHost},
-				ModelDisplayNames: map[string]string{publicID: "Other App"},
-				Rules:             []aigv1b1.AIGatewayRouteRule{{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, nil)}}},
+				Hostnames: []gwapiv1.Hostname{secondHost},
+				Rules:     []aigv1b1.AIGatewayRouteRule{{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, "Other App", nil)}}},
 			},
 		},
 	}
@@ -922,21 +920,22 @@ func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *test
 	astra := filterapi.Model{Name: publicID, DisplayName: "GPT-6.3 Astra", OwnedBy: defaultOwnedBy}
 	opaque := filterapi.Model{Name: opaqueID, DisplayName: "Provider V2", OwnedBy: defaultOwnedBy}
 	blank := filterapi.Model{Name: "empty-label", OwnedBy: defaultOwnedBy}
+	unlabeled := filterapi.Model{Name: publicID, OwnedBy: defaultOwnedBy}
 	other := filterapi.Model{Name: publicID, DisplayName: "Other App", OwnedBy: defaultOwnedBy}
-	require.Equal(t, []filterapi.Model{astra, opaque, blank, astra, other}, fc.Models)
-	require.Equal(t, map[string][]filterapi.Model{firstHost: {astra, opaque, blank, astra}, secondHost: {other}}, fc.ModelsByHost)
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled, other}, fc.Models)
+	require.Equal(t, map[string][]filterapi.Model{firstHost: {astra, opaque, blank, unlabeled}, secondHost: {other}}, fc.ModelsByHost)
 	require.Empty(t, fc.UnscopedModels)
 	require.Len(t, fc.Backends, 1)
 	require.Equal(t, backendID, fc.Backends[0].ModelNameOverride)
 	require.Equal(t, "ns/openai-backend", fc.Backends[0].AIServiceBackendName)
 
 	// A label-only edit can update and remove labels in the same filter configuration bundle.
-	delete(routes[0].Spec.ModelDisplayNames, publicID)
-	routes[0].Spec.ModelDisplayNames[opaqueID] = "Updated Provider V2"
+	routes[0].Spec.Rules[0].Matches[0].ModelDisplayName = ""
+	routes[0].Spec.Rules[0].Matches[1].ModelDisplayName = "Updated Provider V2"
 	updated := reconcile()
 	astra.DisplayName = ""
 	opaque.DisplayName = "Updated Provider V2"
-	require.Equal(t, []filterapi.Model{astra, opaque, blank, astra}, updated.ModelsByHost[firstHost])
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled}, updated.ModelsByHost[firstHost])
 	require.Equal(t, fc.ModelsByHost[secondHost], updated.ModelsByHost[secondHost])
 	require.Equal(t, fc.Backends, updated.Backends)
 }

@@ -102,13 +102,6 @@ spec:
                   type: object
                 maxItems: 36
                 type: array
-              modelDisplayNames:
-                additionalProperties:
-                  type: string
-                description: |-
-                  ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
-                  for the model listing endpoints. IDs are case-sensitive.
-                type: object
               parentRefs:
                 description: |-
                   ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
@@ -412,6 +405,12 @@ spec:
                             x-kubernetes-list-map-keys:
                             - name
                             x-kubernetes-list-type: map
+                          modelDisplayName:
+                            description: |-
+                              ModelDisplayName is the optional label for the model listed by this match.
+                              It only applies to exact x-ai-eg-model header matches and does not affect routing.
+                              Blank labels are ignored.
+                            type: string
                         type: object
                       maxItems: 128
                       type: array
@@ -633,13 +632,6 @@ spec:
                   type: object
                 maxItems: 36
                 type: array
-              modelDisplayNames:
-                additionalProperties:
-                  type: string
-                description: |-
-                  ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
-                  for the model listing endpoints. IDs are case-sensitive.
-                type: object
               parentRefs:
                 description: |-
                   ParentRefs are the names of the Gateway resources this AIGatewayRoute is being attached to.
@@ -943,6 +935,12 @@ spec:
                             x-kubernetes-list-map-keys:
                             - name
                             x-kubernetes-list-type: map
+                          modelDisplayName:
+                            description: |-
+                              ModelDisplayName is the optional label for the model listed by this match.
+                              It only applies to exact x-ai-eg-model header matches and does not affect routing.
+                              Blank labels are ignored.
+                            type: string
                         type: object
                       maxItems: 128
                       type: array

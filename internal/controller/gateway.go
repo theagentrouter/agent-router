@@ -477,7 +477,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 					}
 					model := filterapi.Model{
 						Name:        h.Value,
-						DisplayName: strings.TrimSpace(spec.ModelDisplayNames[h.Value]),
+						DisplayName: strings.TrimSpace(m.ModelDisplayName),
 						CreatedAt:   ptr.Deref(rule.ModelsCreatedAt, aiGatewayRoute.CreationTimestamp).UTC(),
 						OwnedBy:     ptr.Deref(rule.ModelsOwnedBy, defaultOwnedBy),
 					}

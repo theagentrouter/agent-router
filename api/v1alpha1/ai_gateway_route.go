@@ -74,12 +74,6 @@ type AIGatewayRouteSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	Hostnames []gwapiv1.Hostname `json:"hostnames,omitempty"`
 
-	// ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names
-	// for the model listing endpoints. IDs are case-sensitive. Empty or whitespace-only names
-	// and entries for models that are not listed are ignored.
-	// +optional
-	ModelDisplayNames map[string]string `json:"modelDisplayNames,omitempty"`
-
 	// Rules is the list of AIGatewayRouteRule that this AIGatewayRoute will match the traffic to.
 	// Each rule is a subset of the HTTPRoute in the Gateway API (https://gateway-api.sigs.k8s.io/api-types/httproute/).
 	//
@@ -426,6 +420,13 @@ type AIGatewayRouteRuleMatch struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	Headers []gwapiv1.HTTPHeaderMatch `json:"headers,omitempty"`
+
+	// ModelDisplayName is the optional label for the model listed by this match.
+	// It only applies to exact x-ai-eg-model header matches and does not affect routing.
+	// Blank labels are ignored.
+	//
+	// +optional
+	ModelDisplayName string `json:"modelDisplayName,omitempty"`
 }
 
 // HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request

@@ -763,6 +763,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPHeaderMatch](https://gateway-api.sigs.k8s.io/reference/spec/?h=httproutetimeouts#httpheadermatch) array"
   required="false"
   description="Headers specifies HTTP request header matchers. See HeaderMatch in the Gateway API for the details:<br />https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPHeaderMatch"
+/><ApiField
+  name="modelDisplayName"
+  type="string"
+  required="false"
+  description="ModelDisplayName is the optional label for the model listed by this match.<br />It only applies to exact x-ai-eg-model header matches and does not affect routing.<br />Blank labels are ignored."
 />
 
 
@@ -789,11 +794,6 @@ AIGatewayRouteSpec details the AIGatewayRoute configuration.
   type="Hostname array"
   required="false"
   description="Hostnames is a list of hostnames matched against the HTTP Host header to select an AIGatewayRoute<br />used to process the request. This is equivalent to the Hostnames field in the Gateway API HTTPRouteSpec.<br />When specified, the generated HTTPRoute will include these hostnames for hostname-based filtering.<br />See https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPRouteSpec<br />for the details of the Hostnames field in the Gateway API."
-/><ApiField
-  name="modelDisplayNames"
-  type="object (keys:string, values:string)"
-  required="false"
-  description="ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names<br />for the model listing endpoints. IDs are case-sensitive. Empty or whitespace-only names<br />and entries for models that are not listed are ignored."
 /><ApiField
   name="rules"
   type="[AIGatewayRouteRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-aigatewayrouterule) array"
@@ -3386,6 +3386,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPHeaderMatch](https://gateway-api.sigs.k8s.io/reference/spec/?h=httproutetimeouts#httpheadermatch) array"
   required="false"
   description="Headers specifies HTTP request header matchers. See HeaderMatch in the Gateway API for the details:<br />https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPHeaderMatch"
+/><ApiField
+  name="modelDisplayName"
+  type="string"
+  required="false"
+  description="ModelDisplayName is the optional label for the model listed by this match.<br />It only applies to exact x-ai-eg-model header matches and does not affect routing.<br />Blank labels are ignored."
 />
 
 
@@ -3412,11 +3417,6 @@ AIGatewayRouteSpec details the AIGatewayRoute configuration.
   type="Hostname array"
   required="false"
   description="Hostnames is a list of hostnames matched against the HTTP Host header to select an AIGatewayRoute<br />used to process the request. This is equivalent to the Hostnames field in the Gateway API HTTPRouteSpec.<br />When specified, the generated HTTPRoute will include these hostnames for hostname-based filtering.<br />See https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPRouteSpec<br />for the details of the Hostnames field in the Gateway API."
-/><ApiField
-  name="modelDisplayNames"
-  type="object (keys:string, values:string)"
-  required="false"
-  description="ModelDisplayNames maps public model IDs from exact x-ai-eg-model matches to display names<br />for the model listing endpoints. IDs are case-sensitive. Empty or whitespace-only names<br />and entries for models that are not listed are ignored."
 /><ApiField
   name="rules"
   type="[AIGatewayRouteRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-aigatewayrouterule) array"
