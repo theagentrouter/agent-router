@@ -133,6 +133,16 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 		row.IgnoreValues = []any{""}
 		rows[path] = row
 	}
+	if vertex {
+		for _, path := range []string{"structured_outputs.grammar", "structured_outputs.structural_tag", "structured_outputs.whitespace_pattern"} {
+			row := rows[path]
+			row.TranslatorRefuses = true
+			rows[path] = row
+		}
+	}
+	functionCall := rows["function_call"]
+	functionCall.MootWhen = map[string]any{"functions": nil}
+	rows["function_call"] = functionCall
 	add(OutputContract, "does not support this tool choice", "tool_choice.allowed_tools", "tool_choice.custom")
 	return rows
 }

@@ -397,7 +397,8 @@ func buildSDKFixture(requestType reflect.Type, leaf string) (string, error) {
 			}
 		}
 	}
-	if strings.HasPrefix(leaf, "tool_choice.function") {
+	switch {
+	case strings.HasPrefix(leaf, "tool_choice.function"):
 		name := "f"
 		if leaf == "tool_choice.function.name" {
 			name = "g"
@@ -407,7 +408,9 @@ func buildSDKFixture(requestType reflect.Type, leaf string) (string, error) {
 			map[string]any{"type": "function", "function": map[string]any{"name": "f", "parameters": map[string]any{"type": "object"}}},
 			map[string]any{"type": "function", "function": map[string]any{"name": "g", "parameters": map[string]any{"type": "object"}}},
 		}
-	} else if strings.HasPrefix(leaf, "tool_choice") {
+	case strings.HasPrefix(leaf, "function_call"):
+		root["functions"] = []any{map[string]any{"name": "f", "parameters": map[string]any{"type": "object"}}}
+	case strings.HasPrefix(leaf, "tool_choice"):
 		if requestType == reflect.TypeOf(anthropicsdk.MessageNewParams{}) {
 			root["tools"] = []any{map[string]any{"name": "f", "input_schema": map[string]any{"type": "object"}}}
 		} else {
@@ -948,7 +951,12 @@ func TestTranslatorFieldCoverageGuard(t *testing.T) {
 	}
 	for key, rows := range translatorFieldCoverage {
 		for path, row := range rows {
-			observed := observedRefusal(refusals[coverageRowKey{key, path}])
+			observations := refusals[coverageRowKey{key, path}]
+			// structured_outputs is a vLLM field with no SDK fixture; gemini_helper_test.go covers the Vertex refusal.
+			if len(observations) == 0 && strings.HasPrefix(path, "structured_outputs.") {
+				continue
+			}
+			observed := observedRefusal(observations)
 			if row.TranslatorRefuses != observed {
 				guardFailures = append(guardFailures, fmt.Sprintf("%s %s %s: TranslatorRefuses=%t but the translator refused every fixture=%t (%d fixtures)",
 					key.endpoint, key.schema, path, row.TranslatorRefuses, observed, len(refusals[coverageRowKey{key, path}])))

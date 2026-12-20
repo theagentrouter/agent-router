@@ -280,7 +280,11 @@ func TestAssessFieldCoverageReportsDroppedMediaAndStructuredOutput(t *testing.T)
 			t.Run(string(schema)+"/structured_outputs."+tc.field, func(t *testing.T) {
 				body := []byte(`{"structured_outputs":{"` + tc.field + `":` + tc.value + `}}`)
 				var strictWant, reportWant CoverageResult
-				if schema != filterapi.APISchemaGCPVertexAI || !tc.vertexMapped {
+				switch {
+				case schema == filterapi.APISchemaGCPVertexAI && !tc.vertexMapped:
+					strictWant.Rejected = []string{"structured_outputs." + tc.field}
+					reportWant.Rejected = strictWant.Rejected
+				case schema != filterapi.APISchemaGCPVertexAI:
 					strictWant.Rejected = []string{"structured_outputs." + tc.field}
 					reportWant.Ignored = strictWant.Rejected
 				}
@@ -724,5 +728,18 @@ func TestAssessFieldCoverageIgnoresEmptyGuidedRegex(t *testing.T) {
 		result, err = AssessFieldCoverage([]byte(`{"guided_regex":"a+"}`), rows, "", true)
 		require.NoError(t, err)
 		require.Equal(t, []string{"guided_regex"}, result.Rejected, schema)
+	}
+}
+
+func TestAssessFieldCoverageLegacyFunctionCallWithoutFunctions(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSBedrock, filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic, filterapi.APISchemaGCPVertexAI} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		result, err := AssessFieldCoverage([]byte(`{"function_call":"none"}`), rows, "", true)
+		require.NoError(t, err)
+		require.Empty(t, result.Rejected, schema)
+		result, err = AssessFieldCoverage([]byte(`{"functions":[{"name":"f"}],"function_call":"none"}`), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, []string{"function_call", "functions[]"}, result.Rejected, schema)
 	}
 }
