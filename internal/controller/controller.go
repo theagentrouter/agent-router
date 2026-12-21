@@ -184,8 +184,8 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 			handler.EnqueueRequestsFromMapFunc(routeC.backendPriorityFilterToAIGatewayRoutes),
 			builder.WithPredicates(backendPriorityFilterChangedPredicate()),
 		).
-		// Whether a rule that repeats a Backend gets the priority 0 filter depends on the Backends'
-		// spec.fallback (see keepRuleOutOfMergeBackendsIfBackendRepeats), so redo it when that changes.
+		// Whether a rule kept out of MergeBackends gets the priority 0 filter depends on the Backends'
+		// spec.fallback (see keepRuleOutOfMergeBackends), so redo it when that changes.
 		Watches(&egv1a1.Backend{},
 			handler.EnqueueRequestsFromMapFunc(routeC.backendToAIGatewayRoutes),
 			builder.WithPredicates(backendFallbackChangedPredicate()),
@@ -571,12 +571,12 @@ func aiGatewayRouteToBackendPriorityIndexFunc(o client.Object) []string {
 			}
 		}
 		// The controller also attaches the priority 0 filter, without any priority set, to a rule whose
-		// backendRefs reference the same backend twice, to keep it out of MergeBackends (see
-		// keepRuleOutOfMergeBackendsIfBackendRepeats). Whether they do depends on the AIServiceBackends,
-		// which an index function cannot read, and an index is only recomputed when the AIGatewayRoute
-		// changes, so it could not follow a change to them either. So 0 is kept for every rule with more
-		// than one backendRef. At worst an unused priority 0 filter stays in the namespace, which no
-		// HTTPRoute references and so changes nothing.
+		// backendRefs reference the same backend twice or a backend targeted by a QuotaPolicy, to keep it
+		// out of MergeBackends (see keepRuleOutOfMergeBackends). Whether they do depends on the
+		// AIServiceBackends and QuotaPolicies, which an index function cannot read, and an index is only
+		// recomputed when the AIGatewayRoute changes, so it could not follow a change to them either. So 0
+		// is kept for every rule with more than one backendRef. At worst an unused priority 0 filter stays
+		// in the namespace, which no HTTPRoute references and so changes nothing.
 		if backendRefs > 1 {
 			priorities.Insert("0")
 		}
