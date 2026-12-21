@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -851,8 +852,15 @@ type costEstimate struct {
 	writtenOutput, reportedOutput            uint32
 	// outputReported is set once the upstream reports a new output count after text was estimated.
 	outputReported bool
-	midLine        bool
+	// midLine, skipping and skipLine track the SSE framing across chunks: whether the last chunk ended inside a
+	// line, whether the current event is a cumulative snapshot, and whether the current line is dropped.
+	midLine, skipping, skipLine bool
+	// pending is the unfinished last line, completed by the next chunk before it is scanned.
+	pending, scratch []byte
 }
+
+// maxPendingLine bounds the carried partial line; a longer one is scanned as if it started fresh.
+const maxPendingLine = 64 << 10
 
 func (e *costEstimate) outputTokens() uint32 {
 	if e.sampledBytes == 0 {
@@ -865,34 +873,99 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 	if e.outputReported {
 		return
 	}
-	if output, _ := reported.OutputTokens(); output != e.reportedOutput {
-		e.reportedOutput = output
-		if e.outputTokens() > 0 {
-			e.outputReported = true
-			return
-		}
+	output, _ := reported.OutputTokens()
+	changed := output != e.reportedOutput
+	e.reportedOutput = output
+	if changed && e.outputTokens() > 0 {
+		e.outputReported = true
+		return
 	}
 	if len(streamed) == 0 {
 		return
 	}
 	e.chunks++
-	midLine := e.midLine
-	e.midLine = streamed[len(streamed)-1] != '\n'
+	kept := e.dropSnapshots(streamed)
+	defer e.carryLine(kept)
+	if len(kept) == 0 {
+		return
+	}
 	warmup := e.sampledText == 0 && e.chunks < costEstimateSampleInterval
 	if warmup || e.chunks%costEstimateSampleInterval == 0 {
-		lines := streamed
-		if midLine {
-			_, lines, _ = bytes.Cut(lines, []byte{'\n'})
+		lines := kept
+		if len(e.pending) > 0 {
+			e.scratch = append(append(e.scratch[:0], e.pending...), kept...)
+			lines = e.scratch
 		}
-		text := streamedTextBytes(lines)
+		lines = lines[:bytes.LastIndexByte(lines, '\n')+1]
+		text, textEnd := scanStreamedText(lines)
 		// A scanned chunk without text is known to add nothing, so it must not dilute the text share.
 		if warmup && text == 0 {
 			return
 		}
 		e.sampledBytes += uint32(len(lines)) // #nosec G115
 		e.sampledText += uint32(text)        // #nosec G115
+		// Usage that follows the text is the final count; usage ahead of it (Anthropic message_start) is a floor.
+		if changed && text > 0 && bytes.LastIndex(lines, []byte(`"usage`)) > textEnd {
+			e.outputReported = true
+		}
 	}
-	e.streamedBytes += uint32(len(streamed)) // #nosec G115
+	e.streamedBytes += uint32(len(kept)) // #nosec G115
+}
+
+// carryLine keeps the unfinished last line of kept for the next scan.
+func (e *costEstimate) carryLine(kept []byte) {
+	if i := bytes.LastIndexByte(kept, '\n'); i >= 0 {
+		e.pending = append(e.pending[:0], kept[i+1:]...)
+	} else {
+		e.pending = append(e.pending, kept...)
+	}
+	if len(e.pending) > maxPendingLine {
+		e.pending = e.pending[:0]
+	}
+}
+
+var snapshotMarkers = [][]byte{[]byte(".done"), []byte("response.completed"), []byte("response.incomplete"), []byte("response.failed")}
+
+// isSnapshotEvent reports the Responses events that repeat the text already streamed as deltas.
+func isSnapshotEvent(name []byte) bool {
+	switch string(name) {
+	case "response.completed", "response.incomplete", "response.failed":
+		return true
+	}
+	return bytes.HasSuffix(name, []byte(".done"))
+}
+
+// dropSnapshots removes the Responses events that repeat the accumulated text, which would count it twice.
+func (e *costEstimate) dropSnapshots(streamed []byte) []byte {
+	if !e.skipping && !e.skipLine && !slices.ContainsFunc(snapshotMarkers, func(m []byte) bool { return bytes.Contains(streamed, m) }) {
+		e.midLine = streamed[len(streamed)-1] != '\n'
+		return streamed
+	}
+	kept := streamed[:0:0]
+	for b := streamed; len(b) > 0; {
+		seg := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			seg = b[:i+1]
+		}
+		b = b[len(seg):]
+		if !e.midLine {
+			line := bytes.TrimRight(seg, "\r\n")
+			switch {
+			case len(line) == 0:
+				e.skipLine, e.skipping = e.skipping, false
+			case bytes.HasPrefix(line, []byte("event:")):
+				e.skipping = isSnapshotEvent(bytes.TrimSpace(line[len("event:"):]))
+				e.skipLine = e.skipping
+			default:
+				e.skipLine = e.skipping
+			}
+		}
+		if !e.skipLine {
+			kept = append(kept, seg...)
+		}
+		e.midLine = seg[len(seg)-1] != '\n'
+	}
+	return kept
 }
 
 func (e *costEstimate) due() bool {
@@ -922,15 +995,22 @@ func (e *costEstimate) charge(reported metrics.TokenUsage) (metrics.TokenUsage, 
 }
 
 // streamedTextBytes sums the JSON string values under generated-text keys in SSE data starting at a line.
-func streamedTextBytes(b []byte) (n int) {
+func streamedTextBytes(b []byte) int {
+	n, _ := scanStreamedText(b)
+	return n
+}
+
+// scanStreamedText also returns the offset just past the last generated-text value.
+func scanStreamedText(b []byte) (n, end int) {
+	full := len(b)
 	for {
 		q := bytes.IndexByte(b, '"')
 		if q < 0 {
-			return n
+			return n, end
 		}
 		key, rest, ok := cutJSONString(b[q+1:])
 		if !ok {
-			return n
+			return n, end
 		}
 		rest = trimJSONSpace(rest)
 		if len(rest) == 0 || rest[0] != ':' {
@@ -945,9 +1025,10 @@ func streamedTextBytes(b []byte) (n int) {
 		value, rest, ok := cutJSONString(rest[1:])
 		if isGeneratedTextKey(key) {
 			n += len(value)
+			end = full - len(rest)
 		}
 		if !ok {
-			return n
+			return n, end
 		}
 		b = rest
 	}

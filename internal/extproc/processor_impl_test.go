@@ -3034,7 +3034,7 @@ func Test_streamedTextBytes(t *testing.T) {
 	}
 }
 
-func Test_costEstimate_sampledChunkStartingInsideALine(t *testing.T) {
+func Test_costEstimate_sampledChunkCompletesTheCarriedLine(t *testing.T) {
 	event := openAIDeltaEvent(strings.Repeat("abcd", 4))
 	half := len(event) / 2
 	var none metrics.TokenUsage
@@ -3044,7 +3044,7 @@ func Test_costEstimate_sampledChunkStartingInsideALine(t *testing.T) {
 	}
 	e.observe(&none, event[:half])
 	e.observe(&none, append(slices.Clone(event[half:]), event...))
-	require.Equal(t, uint32(32), e.sampledText)
+	require.Equal(t, uint32(48), e.sampledText)
 }
 
 func Test_costEstimate_textlessFirstChunkDoesNotLowerTheEstimate(t *testing.T) {
@@ -3088,4 +3088,53 @@ func BenchmarkUpstreamProcessor_ProcessResponseBody_streamChunk(b *testing.B) {
 			}
 		})
 	}
+}
+
+func reportedOutput(n uint32) *metrics.TokenUsage {
+	var u metrics.TokenUsage
+	u.SetOutputTokens(n)
+	return &u
+}
+
+func Test_costEstimate_finalUsageCoalescedWithFirstText(t *testing.T) {
+	usage := []byte(`data: {"id":"c","choices":[],"usage":{"completion_tokens":100}}` + "\n\n")
+	t.Run("usage after the text is final", func(t *testing.T) {
+		e := &costEstimate{}
+		e.observe(reportedOutput(100), append(openAIDeltaEvent(strings.Repeat("abcd", 300)), usage...))
+		require.True(t, e.outputReported)
+		got, _ := e.charge(*reportedOutput(100))
+		out, _ := got.OutputTokens()
+		require.Equal(t, uint32(100), out)
+	})
+	t.Run("usage before the text is a floor", func(t *testing.T) {
+		e := &costEstimate{}
+		start := []byte(`data: {"type":"message_start","message":{"usage":{"input_tokens":5,"output_tokens":1}}}` + "\n\n")
+		e.observe(reportedOutput(1), append(start, openAIDeltaEvent(strings.Repeat("abcd", 300))...))
+		require.False(t, e.outputReported)
+	})
+}
+
+func Test_costEstimate_ignoresCumulativeResponsesSnapshots(t *testing.T) {
+	var none metrics.TokenUsage
+	e := &costEstimate{}
+	text := strings.Repeat("abcd", 64)
+	for range 31 {
+		e.observe(&none, []byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\""+text+"\"}\n\n"))
+	}
+	before := e.outputTokens()
+	all := strings.Repeat(text, 31)
+	for _, name := range []string{"response.output_text.done", "response.content_part.done", "response.output_item.done"} {
+		e.observe(&none, []byte("event: "+name+"\ndata: {\"type\":\""+name+"\",\"text\":\""+all+"\"}\n\n"))
+	}
+	require.Equal(t, before, e.outputTokens())
+}
+
+func Test_costEstimate_textAfterAChunkBoundaryInsideAnEvent(t *testing.T) {
+	var none metrics.TokenUsage
+	e := &costEstimate{}
+	for range 100 {
+		e.observe(&none, []byte(`data: {"id":"c","choices":[{"index":0,"delta":{`))
+		e.observe(&none, []byte(`"content":"`+strings.Repeat("abcd", 64)+`"},"finish_reason":null}]}`+"\n\n"))
+	}
+	require.InEpsilon(t, 6400, e.outputTokens(), 0.1)
 }
