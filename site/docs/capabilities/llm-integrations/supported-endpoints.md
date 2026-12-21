@@ -83,6 +83,9 @@ curl -H "Content-Type: application/json" \
 - GCP Anthropic
 - AWS Anthropic
 - AWS Bedrock
+- AWS Bedrock OpenAI-compatible Chat Completions (`AWSOpenAI`, with automatic translation)
+
+For Bedrock OpenAI-compatible Chat Completions, Agent Router maps adaptive thinking to `enabled` without setting a token budget. This also applies to direct Chat Completions requests when Agent Router replaces the request body. Use `AWSOpenAI` if an `OpenAI` passthrough route needs this behavior.
 
 **Example:**
 
@@ -328,6 +331,10 @@ curl -F "model=whisper-1" \
 - OpenAI
 - Azure OpenAI with an API version that supports Responses, such as `2025-04-01-preview`
 - Any OpenAI-compatible provider (Groq, Together AI, Mistral, Tetrate Agent Router Service, etc.)
+
+Responses requests can also use AWS-hosted Claude (`AWSAnthropic`), Vertex AI Gemini (`GCPVertexAI`), and Vertex AI Claude (`GCPAnthropic`) through their Chat Completions translators.
+
+For `OpenAI`, `AWSOpenAI`, and `AzureOpenAI` backends without a native Responses API, opt in with `schema.responsesTranslation: ChatCompletions`. See [Responses Through Chat Completions](./connect-providers.md#responses-through-chat-completions) for configuration and limitations. Bridged backends do not support all native Responses features listed above.
 
 **Example:**
 

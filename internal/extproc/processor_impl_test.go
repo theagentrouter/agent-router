@@ -398,34 +398,42 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders(t *testin
 func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T) {
 	const overloadEvent = "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
 
-	t.Run("overload as first response event", func(t *testing.T) {
-		inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
-		mm := &mockMetrics{}
-		mt := &mockTranslator{
-			t:               t,
-			expResponseBody: inBody,
-			retBodyMutation: []byte(overloadEvent),
-			retErr:          &translator.StreamOverloadedError{Err: errors.New("overloaded")},
-		}
-		p := &chatCompletionProcessorUpstreamFilter{
-			translator:      mt,
-			metrics:         mm,
-			parent:          &chatCompletionProcessorRouterFilter{stream: true},
-			responseHeaders: map[string]string{":status": "200"},
-		}
+	for _, tc := range []struct {
+		name, event string
+		err         error
+	}{
+		{"overload", overloadEvent, &translator.StreamOverloadedError{Err: errors.New("overloaded")}},
+		{"api error", "data: {\"error\":{\"type\":\"api_error\",\"message\":\"failed\"}}\n\n", &translator.StreamResponseError{Err: errors.New("failed")}},
+	} {
+		t.Run(tc.name+" as first response event", func(t *testing.T) {
+			inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
+			mm := &mockMetrics{}
+			mt := &mockTranslator{
+				t:               t,
+				expResponseBody: inBody,
+				retBodyMutation: []byte(tc.event),
+				retErr:          tc.err,
+			}
+			p := &chatCompletionProcessorUpstreamFilter{
+				translator:      mt,
+				metrics:         mm,
+				parent:          &chatCompletionProcessorRouterFilter{stream: true},
+				responseHeaders: map[string]string{":status": "200"},
+			}
 
-		res, err := p.ProcessResponseBody(t.Context(), inBody)
-		require.NoError(t, err)
-		require.Nil(t, res.GetImmediateResponse())
-		require.Equal(t, overloadEvent, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
-		require.True(t, p.responseStreamTerminated)
-		mm.RequireRequestFailure(t)
+			res, err := p.ProcessResponseBody(t.Context(), inBody)
+			require.NoError(t, err)
+			require.Nil(t, res.GetImmediateResponse())
+			require.Equal(t, tc.event, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
+			require.True(t, p.responseStreamTerminated)
+			mm.RequireRequestFailure(t)
 
-		res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
-		require.NoError(t, err)
-		require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
-		mm.RequireRequestFailure(t)
-	})
+			res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
+			require.NoError(t, err)
+			require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
+			mm.RequireRequestFailure(t)
+		})
+	}
 
 	t.Run("overload after response content", func(t *testing.T) {
 		firstBody := &extprocv3.HttpBody{Body: []byte("first")}
@@ -748,7 +756,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	immediateResp, ok := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
 	require.True(t, ok)
 	require.Equal(t, typev3.StatusCode(422), immediateResp.ImmediateResponse.Status.Code)
-	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0 }"}}`,
+	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
 	mm.RequireRequestFailure(t)
@@ -2166,17 +2174,42 @@ func Test_buildDynamicMetadata(t *testing.T) {
 	})
 }
 
+func Test_buildContentLengthDynamicMetadataOnRequest(t *testing.T) {
+	// Round lengths are the regression: as numeric metadata Envoy rendered them as "1e+05" etc.,
+	// producing an invalid content-length header on the upstream request.
+	for _, n := range []int{0, 1, 99_999, 100_000, 100_001, 150_000, 200_000, 1_000_000, 90_896_542} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			md := buildContentLengthDynamicMetadataOnRequest(n)
+			v := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["content_length"]
+			require.NotNil(t, v)
+			_, isString := v.GetKind().(*structpb.Value_StringValue)
+			require.True(t, isString, "content_length must be a string so Envoy copies it verbatim, got %T", v.GetKind())
+			require.Equal(t, strconv.Itoa(n), v.GetStringValue())
+		})
+	}
+}
+
 func Test_buildBackendDynamicMetadata(t *testing.T) {
 	t.Run("empty backend name yields no metadata", func(t *testing.T) {
-		require.Nil(t, buildBackendDynamicMetadata(""))
+		require.Nil(t, buildBackendDynamicMetadata("", "gpt-5"))
 	})
 
-	t.Run("emits the full per-route rule ref name", func(t *testing.T) {
+	t.Run("emits the full per-route rule ref name and the model", func(t *testing.T) {
 		name := internalapi.PerRouteRuleRefBackendName("ns", "backend", "route", 0, 1)
-		md := buildBackendDynamicMetadata(name)
+		md := buildBackendDynamicMetadata(name, "gpt-5")
 		require.NotNil(t, md)
-		require.Equal(t, name, md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
-			GetStructValue().Fields["backend_name"].GetStringValue())
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Equal(t, name, inner.Fields["backend_name"].GetStringValue())
+		require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
+	})
+
+	t.Run("sets an empty model_name_override when there is no model", func(t *testing.T) {
+		// An empty value replaces the model of a previous attempt, which omitting the key would keep.
+		md := buildBackendDynamicMetadata("ns/backend", "")
+		require.NotNil(t, md)
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Contains(t, inner.Fields, "model_name_override")
+		require.Empty(t, inner.Fields["model_name_override"].GetStringValue())
 	})
 }
 
@@ -2203,7 +2236,8 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 					originalRequestBody:    &expBody,
 					originalModel:          "some-model",
 				},
-				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "some-model"},
+				// SetBackend has replaced the client's model with the backend's modelNameOverride.
+				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-5"},
 				metrics:        &mockMetrics{},
 				translator:     &mockTranslator{t: t, expRequestBody: &expBody, retBodyMutation: tc.retBodyMutation},
 				backendName:    backendName,
@@ -2212,9 +2246,9 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
 			require.NoError(t, err)
 			require.NotNil(t, resp.DynamicMetadata)
-			require.Equal(t, backendName, resp.DynamicMetadata.
-				Fields[internalapi.AIGatewayFilterMetadataNamespace].
-				GetStructValue().Fields["backend_name"].GetStringValue())
+			inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+			require.Equal(t, backendName, inner.Fields["backend_name"].GetStringValue())
+			require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
 		})
 	}
 }

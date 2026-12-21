@@ -195,6 +195,12 @@ func TestServePOST_InitializeRequest(t *testing.T) {
 	require.Equal(t, "application/json", rr.Header().Get("Content-Type"))
 	require.NotEmpty(t, rr.Header().Get(sessionIDHeader))
 
+	var initResp struct {
+		Result mcp.InitializeResult `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(rr.Body.Bytes(), &initResp))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 1 backends\n\n[backend1]\nOptional instructions for the client", initResp.Result.Instructions)
+
 	decrypted, err := proxy.sessionCrypto.Decrypt(rr.Header().Get(sessionIDHeader))
 	require.NoError(t, err)
 	perBackendSessions, _, _, err := clientToGatewaySessionID(decrypted).backendSessionIDs()

@@ -718,3 +718,79 @@ html.blog-post-page .markdown img {
 
 /* blockquotes carry a quiet marquee edge */
 .markdown blockquote { border-left: 3px solid var(--ar-marquee-300); }
+
+/* ============================================================
+   Brand Mermaid diagrams — wrap a mermaid fence in
+   <div className="ar-diagram"> and tag nodes with the classes
+   below (arNode, arBrand, arZone). Colours come from the semantic
+   --ar-* tokens, so light and dark mode follow the site theme.
+   Mermaid's generated styles are ID-scoped, hence !important.
+   ============================================================ */
+
+.ar-diagram {
+  margin-bottom: var(--ifm-leading);
+}
+.ar-diagram svg {
+  font-family: var(--ar-font-ui) !important;
+}
+
+/* text */
+.ar-diagram .nodeLabel,
+.ar-diagram .nodeLabel p,
+.ar-diagram .node .label {
+  color: var(--ar-fg) !important;
+  fill: var(--ar-fg) !important;
+}
+
+/* neutral boxes: clients, models */
+.ar-diagram .node.arNode > rect,
+.ar-diagram .node.arNode > path {
+  fill: var(--ar-bg) !important;
+  stroke: var(--ar-fg-subtle) !important;
+  stroke-width: 1px !important;
+}
+
+/* the highlighted component: Marquee edge on a tint, never a solid
+   orange fill behind text */
+.ar-diagram .node.arBrand > rect,
+.ar-diagram .node.arBrand > path {
+  fill: var(--ar-bg-tint) !important;
+  stroke: var(--ar-brand) !important;
+  stroke-width: 2px !important;
+}
+.ar-diagram .node > rect,
+.ar-diagram .cluster > rect {
+  rx: 6px;
+  ry: 6px;
+}
+
+/* a boundary such as "inside Envoy": a quiet dashed zone */
+.ar-diagram .cluster.arZone > rect {
+  fill: var(--ar-bg-subtle) !important;
+  stroke: var(--ar-fg-subtle) !important;
+  stroke-width: 1px !important;
+  stroke-dasharray: 6 4;
+}
+.ar-diagram .cluster.arZone .nodeLabel,
+.ar-diagram .cluster.arZone .nodeLabel p,
+.ar-diagram .cluster-label span {
+  color: var(--ar-fg-muted) !important;
+}
+
+/* edges and arrowheads */
+.ar-diagram .flowchart-link {
+  stroke: var(--ar-fg-muted) !important;
+  stroke-width: 1.5px !important;
+}
+.ar-diagram marker path {
+  fill: var(--ar-fg-muted) !important;
+  stroke: var(--ar-fg-muted) !important;
+}
+.ar-diagram .edgeLabel,
+.ar-diagram .edgeLabel p,
+.ar-diagram .edgeLabel rect,
+.ar-diagram .labelBkg {
+  background-color: var(--ar-bg) !important;
+  fill: var(--ar-bg) !important;
+  color: var(--ar-fg-muted) !important;
+}

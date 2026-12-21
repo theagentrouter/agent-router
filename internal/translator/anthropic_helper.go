@@ -19,9 +19,9 @@ import (
 	anthropicParam "github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	openAIconstant "github.com/openai/openai-go/shared/constant"
+	"github.com/tidwall/gjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
-	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -363,28 +363,36 @@ func openAIToAnthropicContent(content any) ([]anthropic.ContentBlockParamUnion, 
 	return nil, fmt.Errorf("unsupported OpenAI content type: %T", content)
 }
 
-// extractSystemPromptFromDeveloperMsg flattens content and checks for cache flags.
-// It returns the combined string and a boolean indicating if any part was cacheable.
-func extractSystemPromptFromDeveloperMsg(msg openai.ChatCompletionDeveloperMessageParam) (msgValue string, cacheParam *anthropic.CacheControlEphemeralParam) {
+// extractSystemPromptFromDeveloperMsg converts a developer message into one or
+// more Anthropic TextBlockParams, preserving per-block cache_control so that
+// Anthropic's prompt caching breakpoints survive the translation.
+func extractSystemPromptFromDeveloperMsg(msg openai.ChatCompletionDeveloperMessageParam) []anthropic.TextBlockParam {
 	switch v := msg.Content.Value.(type) {
 	case nil:
-		return
+		return nil
 	case string:
-		msgValue = v
-		return
-	case []openai.ChatCompletionContentPartTextParam:
-		// Concatenate all text parts and check for caching.
-		var sb strings.Builder
-		for _, part := range v {
-			sb.WriteString(part.Text)
-			if isCacheEnabled(part.AnthropicContentFields) {
-				cacheParam = &part.CacheControl
-			}
+		if v == "" {
+			return nil
 		}
-		msgValue = sb.String()
-		return
+		return []anthropic.TextBlockParam{{Text: v}}
+	case []openai.ChatCompletionContentPartTextParam:
+		blocks := make([]anthropic.TextBlockParam, 0, len(v))
+		for _, part := range v {
+			if part.Text == "" {
+				continue
+			}
+			block := anthropic.TextBlockParam{Text: part.Text}
+			if isCacheEnabled(part.AnthropicContentFields) {
+				block.CacheControl = part.CacheControl
+			}
+			blocks = append(blocks, block)
+		}
+		if len(blocks) == 0 {
+			return nil
+		}
+		return blocks
 	default:
-		return
+		return nil
 	}
 }
 
@@ -434,20 +442,65 @@ func processAssistantContent(contentBlocks []anthropic.ContentBlockParamUnion, c
 	return contentBlocks, nil
 }
 
+// appendAssistantThinkingBlocks translates OpenAI thinking_blocks into Anthropic
+// thinking and redacted_thinking content blocks. When a streamed response separates
+// reasoning_content from a single signature-only thinking block, reasoning_content
+// is paired back into that block.
+func appendAssistantThinkingBlocks(contentBlocks []anthropic.ContentBlockParamUnion, openAiMessage *openai.ChatCompletionAssistantMessageParam) []anthropic.ContentBlockParamUnion {
+	if len(openAiMessage.ThinkingBlocks) == 0 {
+		return contentBlocks
+	}
+
+	signedThinkingCount := 0
+	for i := range openAiMessage.ThinkingBlocks {
+		b := &openAiMessage.ThinkingBlocks[i]
+		if b.Type == string(openai.ChatCompletionAssistantMessageParamContentTypeThinking) && b.Signature != "" {
+			signedThinkingCount++
+		}
+	}
+
+	for i := range openAiMessage.ThinkingBlocks {
+		b := &openAiMessage.ThinkingBlocks[i]
+		switch b.Type {
+		case string(openai.ChatCompletionAssistantMessageParamContentTypeThinking):
+			if b.Signature == "" {
+				continue
+			}
+			text := b.Thinking
+			if signedThinkingCount == 1 && text == "" && b.Data == "" {
+				reasoning := gjson.ParseBytes(openAiMessage.ReasoningContent)
+				if reasoning.Type == gjson.String {
+					text = reasoning.Str
+				}
+			}
+			contentBlocks = append(contentBlocks, anthropic.NewThinkingBlock(b.Signature, text))
+		case string(openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking):
+			if b.Data != "" {
+				contentBlocks = append(contentBlocks, anthropic.NewRedactedThinkingBlock(b.Data))
+			}
+		}
+	}
+	return contentBlocks
+}
+
 // openAIMessageToAnthropicMessageRoleAssistant converts an OpenAI assistant message to Anthropic content blocks.
 // The tool_use content is appended to the Anthropic message content list if tool_calls are present.
 func openAIMessageToAnthropicMessageRoleAssistant(openAiMessage *openai.ChatCompletionAssistantMessageParam) (anthropicMsg anthropic.MessageParam, err error) {
 	contentBlocks := make([]anthropic.ContentBlockParamUnion, 0)
-	if v, ok := openAiMessage.Content.Value.(string); ok && len(v) > 0 {
-		contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
-	} else if content, ok := openAiMessage.Content.Value.(openai.ChatCompletionAssistantMessageParamContent); ok {
+	switch content := openAiMessage.Content.Value.(type) {
+	case nil, string:
+		contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		if v, ok := content.(string); ok && len(v) > 0 {
+			contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
+		}
+	case openai.ChatCompletionAssistantMessageParamContent:
 		contentBlocks, err = processAssistantContent(contentBlocks, content)
 		if err != nil {
 			return
 		}
-	} else if contents, ok := openAiMessage.Content.Value.([]openai.ChatCompletionAssistantMessageParamContent); ok {
-		for _, content := range contents {
-			contentBlocks, err = processAssistantContent(contentBlocks, content)
+	case []openai.ChatCompletionAssistantMessageParamContent:
+		for _, item := range content {
+			contentBlocks, err = processAssistantContent(contentBlocks, item)
 			if err != nil {
 				return
 			}
@@ -493,20 +546,10 @@ func openAIToAnthropicMessages(openAIMsgs []openai.ChatCompletionMessageParamUni
 		switch {
 		case msg.OfSystem != nil:
 			devParam := systemMsgToDeveloperMsg(*msg.OfSystem)
-			systemText, cacheControl := extractSystemPromptFromDeveloperMsg(devParam)
-			systemBlock := anthropic.TextBlockParam{Text: systemText}
-			if cacheControl != nil {
-				systemBlock.CacheControl = *cacheControl
-			}
-			systemBlocks = append(systemBlocks, systemBlock)
+			systemBlocks = append(systemBlocks, extractSystemPromptFromDeveloperMsg(devParam)...)
 			i++
 		case msg.OfDeveloper != nil:
-			systemText, cacheControl := extractSystemPromptFromDeveloperMsg(*msg.OfDeveloper)
-			systemBlock := anthropic.TextBlockParam{Text: systemText}
-			if cacheControl != nil {
-				systemBlock.CacheControl = *cacheControl
-			}
-			systemBlocks = append(systemBlocks, systemBlock)
+			systemBlocks = append(systemBlocks, extractSystemPromptFromDeveloperMsg(*msg.OfDeveloper)...)
 			i++
 		case msg.OfUser != nil:
 			message := *msg.OfUser
@@ -747,6 +790,10 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 	}
 }
 
+// defaultAnthropicMaxTokens supplies the required Anthropic limit when OpenAI omits it.
+// https://docs.anthropic.com/en/api/messages
+const defaultAnthropicMaxTokens int64 = 4096
+
 // buildAnthropicParams is a helper function that translates an OpenAI request
 // into the parameter struct required by the Anthropic SDK.
 // The apiSchema parameter indicates the backend API schema (e.g., APISchemaAWSAnthropic,
@@ -754,8 +801,8 @@ func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort)
 func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema filterapi.APISchemaName, modelNameOverride internalapi.ModelNameOverride) (params *anthropic.MessageNewParams, err error) {
 	// 1. Handle simple parameters.
 	// max_tokens is required by the Anthropic API but optional in the OpenAI API.
-	// If not set, pass 0 and let the Anthropic API reject the request.
-	var maxTokensVal int64
+	// Use the same default for Chat Completions and Responses requests.
+	maxTokensVal := defaultAnthropicMaxTokens
 	if maxTokens := cmp.Or(openAIReq.MaxCompletionTokens, openAIReq.MaxTokens); maxTokens != nil {
 		maxTokensVal = *maxTokens
 	}
@@ -791,7 +838,10 @@ func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema fil
 	if modelNameOverride != "" {
 		featureCheckModel = modelNameOverride
 	}
-	if openAIReq.ResponseFormat != nil && openAIReq.ResponseFormat.OfJSONSchema != nil && outputConfigAvailable(apiSchema, featureCheckModel) {
+	if format := openAIReq.ResponseFormat; format != nil && (format.OfJSONObject != nil || (format.OfJSONSchema != nil && !outputConfigAvailable(apiSchema, featureCheckModel))) {
+		return nil, fmt.Errorf("%w: requested response format is not supported by Anthropic model %q on %s", internalapi.ErrInvalidRequestBody, featureCheckModel, apiSchema)
+	}
+	if openAIReq.ResponseFormat != nil && openAIReq.ResponseFormat.OfJSONSchema != nil {
 		// Validate that the OpenAI JSON schema is an object while retaining its
 		// original bytes. Anthropic's SDK sorts map keys when marshaling, which
 		// would otherwise change the property order seen by Claude.
@@ -923,11 +973,14 @@ func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error
 	chunk, err := p.parseAndHandleEvent(eventBlock)
 	if err != nil {
 		var streamErr *anthropicStreamError
-		if errors.As(err, &streamErr) && streamErr.Type == overloadedErrorType {
-			if serializeErr := serializeOpenAIOverloadedStreamError(streamErr.Message, buf); serializeErr != nil {
+		if errors.As(err, &streamErr) {
+			if serializeErr := serializeOpenAIStreamError(streamErr, buf); serializeErr != nil {
 				return serializeErr
 			}
-			return &StreamOverloadedError{Err: streamErr}
+			if streamErr.Type == overloadedErrorType {
+				return &StreamOverloadedError{Err: streamErr}
+			}
+			return &StreamResponseError{Err: streamErr}
 		}
 		return err
 	}
@@ -940,15 +993,14 @@ func (p *anthropicStreamParser) writeChunk(eventBlock []byte, buf *[]byte) error
 	return nil
 }
 
-// serializeOpenAIOverloadedStreamError writes an OpenAI-style SSE error event for a mid-stream overload.
-func serializeOpenAIOverloadedStreamError(message string, buf *[]byte) error {
+func serializeOpenAIStreamError(streamErr *anthropicStreamError, buf *[]byte) error {
 	errorBytes, err := json.Marshal(struct {
 		Error openai.ErrorType `json:"error"`
 	}{
-		Error: openai.ErrorType{Type: overloadedErrorType, Message: message},
+		Error: openai.ErrorType{Type: streamErr.Type, Message: streamErr.Message},
 	})
 	if err != nil {
-		return fmt.Errorf("failed to marshal overloaded stream error: %w", err)
+		return fmt.Errorf("failed to marshal stream error: %w", err)
 	}
 
 	*buf = append(*buf, sseDataPrefixSpace...)
@@ -1442,6 +1494,7 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		choice.Message.Refusal, choice.Message.RefusalCategory = refusalFields(anthropicResp.StopDetails.Explanation, string(anthropicResp.StopDetails.Category))
 	}
 
+	var reasoningText strings.Builder
 	for i := range anthropicResp.Content { // NOTE: Content structure is massive, do not range over values.
 		output := &anthropicResp.Content[i]
 		switch output.Type {
@@ -1461,28 +1514,27 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 			}
 		case string(constant.ValueOf[constant.Thinking]()):
 			if output.Thinking != "" {
-				choice.Message.ReasoningContent = &openai.ReasoningContentUnion{
-					Value: &openai.ReasoningContent{
-						ReasoningContent: &awsbedrock.ReasoningContentBlock{
-							ReasoningText: &awsbedrock.ReasoningTextBlock{
-								Text:      output.Thinking,
-								Signature: output.Signature,
-							},
-						},
-					},
-				}
+				reasoningText.WriteString(output.Thinking)
+			}
+			if output.Thinking != "" || output.Signature != "" {
+				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, openai.ThinkingBlock{
+					Type:      string(openai.ChatCompletionAssistantMessageParamContentTypeThinking),
+					Thinking:  output.Thinking,
+					Signature: output.Signature,
+				})
 			}
 		case string(constant.ValueOf[constant.RedactedThinking]()):
 			if output.Data != "" {
-				choice.Message.ReasoningContent = &openai.ReasoningContentUnion{
-					Value: &openai.ReasoningContent{
-						ReasoningContent: &awsbedrock.ReasoningContentBlock{
-							RedactedContent: []byte(output.Data),
-						},
-					},
-				}
+				choice.Message.ThinkingBlocks = append(choice.Message.ThinkingBlocks, redactedThinkingBlock(output.Data))
 			}
 		}
+	}
+	if reasoningText.Len() > 0 {
+		choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: reasoningText.String()}
+	}
+	if anthropicResp.StopReason == anthropic.StopReasonRefusal && choice.Message.Refusal == nil {
+		choice.Message.Refusal = choice.Message.Content
+		choice.Message.Content = nil
 	}
 	openAIResp.Choices = append(openAIResp.Choices, choice)
 	return openAIResp, tokenUsage, nil
