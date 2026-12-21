@@ -10,7 +10,7 @@ metadata:
   namespace: default
 spec:
   forwardProxy:
-    address: proxy.corp:3128
+    address: 192.0.2.10:3128
     noProxy:
       - "*.internal.corp"
       - "has space.corp"

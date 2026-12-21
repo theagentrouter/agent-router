@@ -8,10 +8,7 @@ package extensionserver
 import (
 	"context"
 	"fmt"
-	"net"
 	"slices"
-	"strconv"
-	"strings"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -21,6 +18,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
+	"github.com/envoyproxy/ai-gateway/internal/forwardproxy"
 )
 
 const (
@@ -59,12 +57,12 @@ func (s *Server) applyForwardProxy(cluster *clusterv3.Cluster, forwardProxy *aig
 	if err != nil {
 		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", forwardProxy.Address, cluster.Name, err)
 	}
-	var noProxy *noProxyMatcher
+	var noProxy *forwardproxy.Matcher
 	if len(forwardProxy.NoProxy) > 0 {
 		var invalid []string
-		noProxy, invalid = parseNoProxyEntries(forwardProxy.NoProxy)
+		noProxy, invalid = forwardproxy.ParseNoProxy(forwardProxy.NoProxy)
 		if len(invalid) > 0 {
-			s.log.Info("ignoring invalid forwardProxy.noProxy entries; their traffic is proxied",
+			s.log.V(1).Info("ignoring invalid forwardProxy.noProxy entries",
 				"cluster", cluster.Name, "entries", invalid)
 		}
 	}
@@ -166,131 +164,32 @@ func (s *Server) forwardProxyConfigForGateway(ctx context.Context, gatewayName, 
 // parseForwardProxyAddress parses a "host:port" proxy address into an Envoy Address. Unlike
 // parseHostPort, the port is mandatory: a forward proxy has no meaningful default port.
 func parseForwardProxyAddress(addr string) (*corev3.Address, error) {
-	host, portStr, err := net.SplitHostPort(addr)
+	proxy, err := forwardproxy.ParseAddress(addr)
 	if err != nil {
-		return nil, fmt.Errorf("expected host:port: %w", err)
-	}
-	if host == "" {
-		return nil, fmt.Errorf("host must not be empty")
-	}
-	// Parse as uint16 so out-of-range ports (> 65535) are rejected here rather than by Envoy.
-	port, err := strconv.ParseUint(portStr, 10, 16)
-	if err != nil {
-		return nil, fmt.Errorf("invalid port %q: %w", portStr, err)
-	}
-	if port == 0 {
-		return nil, fmt.Errorf("port must be non-zero")
+		return nil, err
 	}
 	return &corev3.Address{
 		Address: &corev3.Address_SocketAddress{
 			SocketAddress: &corev3.SocketAddress{
-				Address:       host,
+				Address:       proxy.Addr().String(),
 				Protocol:      corev3.SocketAddress_TCP,
-				PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: uint32(port)},
+				PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: uint32(proxy.Port())},
 			},
 		},
 	}, nil
 }
 
-// noProxyMatcher decides, per upstream endpoint, whether it bypasses the forward proxy. It is the
-// equivalent of the no_proxy environment variable, resolved once per cluster translation.
-type noProxyMatcher struct {
-	// bypassAll is set when any entry is "*" and short-circuits all matching.
-	bypassAll bool
-	// ipNets are the IP/CIDR entries, with exact-IP entries normalized to single-host networks.
-	ipNets []*net.IPNet
-	// domains are the domain entries, lowercased and without the leading dot.
-	domains []string
+func bypassesEndpoint(m *forwardproxy.Matcher, ep *endpointv3.LbEndpoint) bool {
+	return m.Matches(ep.GetEndpoint().GetAddress().GetSocketAddress().GetAddress(), endpointUpstreamHost(ep))
 }
 
-// parseNoProxyEntries parses noProxy entries into a matcher. Entries that are neither a
-// wildcard nor a parsable IP, CIDR, or domain (e.g. an out-of-range prefix length) are returned
-// as invalid: they are dropped from the matcher, so traffic to them stays proxied.
-func parseNoProxyEntries(entries []string) (*noProxyMatcher, []string) {
-	m := &noProxyMatcher{}
-	var invalid []string
-	for _, entry := range entries {
-		switch {
-		case entry == "*":
-			m.bypassAll = true
-			return m, invalid
-		case strings.Contains(entry, "/"):
-			if _, ipNet, err := net.ParseCIDR(entry); err == nil {
-				m.ipNets = append(m.ipNets, ipNet)
-				continue
-			}
-			invalid = append(invalid, entry)
-		default:
-			if ip := net.ParseIP(entry); ip != nil {
-				m.ipNets = append(m.ipNets, ipHostNetwork(ip))
-				continue
-			}
-			domain := strings.TrimPrefix(strings.ToLower(entry), ".")
-			if domain == "" {
-				invalid = append(invalid, entry)
-				continue
-			}
-			m.domains = append(m.domains, domain)
-		}
-	}
-	return m, invalid
-}
-
-// ipHostNetwork normalizes an exact-IP entry into a single-host IPNet.
-func ipHostNetwork(ip net.IP) *net.IPNet {
-	if v4 := ip.To4(); v4 != nil {
-		return &net.IPNet{IP: v4, Mask: net.CIDRMask(net.IPv4len*8, net.IPv4len*8)}
-	}
-	return &net.IPNet{IP: ip, Mask: net.CIDRMask(net.IPv6len*8, net.IPv6len*8)}
-}
-
-// bypassesEndpoint reports whether the endpoint's destination matches a noProxy entry and must
-// connect directly. IP-literal endpoints match IP/CIDR entries; DNS-named endpoints match domain
-// entries. Endpoints with neither a hostname nor a resolvable address never match, so they are
-// proxied.
-func (m *noProxyMatcher) bypassesEndpoint(lbEndpoint *endpointv3.LbEndpoint) bool {
-	if m.bypassAll {
-		return true
-	}
-	address := lbEndpoint.GetEndpoint().GetAddress().GetSocketAddress().GetAddress()
-	if ip := net.ParseIP(address); ip != nil {
-		for _, ipNet := range m.ipNets {
-			if ipNet.Contains(ip) {
-				return true
-			}
-		}
-	}
-	// Envoy Gateway translates a Backend fqdn endpoint so that the FQDN lands in the socket
-	// address, while Endpoint.Hostname is populated only from the Backend's optional top-level
-	// hostname field (see endpointUpstreamHost).
-	host := lbEndpoint.GetEndpoint().GetHostname()
-	if host == "" {
-		host = address
-	}
-	host = strings.ToLower(host)
-	for _, domain := range m.domains {
-		if host == domain || strings.HasSuffix(host, "."+domain) {
-			return true
-		}
-	}
-	return false
-}
-
-// wrapClusterInForwardProxy routes the cluster's upstream egress through the HTTP CONNECT proxy
-// at proxyAddress, honouring the noProxy exclusions when noProxy is non-nil.
-//
-// Without exclusions the cluster is wrapped with the proxy as the wrapper's default proxy
-// address, so every endpoint tunnels through it. With exclusions the decisions are per
-// endpoint: when every endpoint bypasses (or "*" is configured) the cluster is left untouched;
-// otherwise the wrapper carries no default proxy address and each endpoint that must be proxied
-// is stamped with the proxy address in its endpoint metadata. An unstamped endpoint then
-// resolves no proxy address in Envoy and connects directly, while a stamped one tunnels through
-// the proxy.
-func wrapClusterInForwardProxy(cluster *clusterv3.Cluster, proxyAddress *corev3.Address, noProxy *noProxyMatcher) error {
+// Only mixed clusters need per-endpoint proxy metadata. Without a default proxy address,
+// Envoy connects directly to endpoints without that metadata.
+func wrapClusterInForwardProxy(cluster *clusterv3.Cluster, proxyAddress *corev3.Address, noProxy *forwardproxy.Matcher) error {
 	if noProxy == nil {
 		return wrapClusterTransportSockets(cluster, proxyAddress)
 	}
-	if noProxy.bypassAll {
+	if noProxy.BypassAll {
 		// "*" bypasses everything: leave the cluster's egress untouched.
 		return nil
 	}
@@ -300,21 +199,21 @@ func wrapClusterInForwardProxy(cluster *clusterv3.Cluster, proxyAddress *corev3.
 		// yet has nothing to match: proxy everything, so the exclusions fail closed.
 		return wrapClusterTransportSockets(cluster, proxyAddress)
 	}
-	allBypass := true
-	for _, lbEndpoint := range endpoints {
-		if !noProxy.bypassesEndpoint(lbEndpoint) {
-			allBypass = false
-			break
+	var proxied []*endpointv3.LbEndpoint
+	for _, ep := range endpoints {
+		if !bypassesEndpoint(noProxy, ep) {
+			proxied = append(proxied, ep)
 		}
 	}
-	if allBypass {
+	if len(proxied) == len(endpoints) {
+		return wrapClusterTransportSockets(cluster, proxyAddress)
+	}
+	if len(proxied) == 0 {
 		return nil
 	}
-	for _, lbEndpoint := range endpoints {
-		if !noProxy.bypassesEndpoint(lbEndpoint) {
-			if err := stampEndpointProxyAddress(lbEndpoint, proxyAddress); err != nil {
-				return err
-			}
+	for _, ep := range proxied {
+		if err := stampEndpointProxyAddress(ep, proxyAddress); err != nil {
+			return err
 		}
 	}
 	return wrapClusterTransportSockets(cluster, nil)
