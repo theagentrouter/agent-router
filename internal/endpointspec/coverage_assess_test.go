@@ -1852,3 +1852,107 @@ func TestAssessFieldCoverageChatReviewedRows(t *testing.T) {
 	require.Contains(t, assess(filterapi.APISchemaAWSBedrock, thoughts).Ignored, "thinking.enabled.includeThoughts")
 	require.Empty(t, assess(filterapi.APISchemaGCPVertexAI, thoughts).Ignored)
 }
+
+// vertexEmbeddingRequest translates an embeddings body for Vertex AI and returns the outgoing request.
+func vertexEmbeddingRequest(t *testing.T, body string) string {
+	t.Helper()
+	_, req, _, _, err := (EmbeddingsEndpointSpec{}).ParseBody([]byte(body), false)
+	require.NoError(t, err)
+	tr, err := (EmbeddingsEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, "")
+	require.NoError(t, err)
+	_, out, err := tr.RequestBody([]byte(body), req, false)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func TestAssessFieldCoverageVertexEmbeddingItemTitle(t *testing.T) {
+	const (
+		path     = "input[].title"
+		lost     = `{"content":"body","title":"Lost title"`
+		kept     = `{"content":"body","title":"Kept title"`
+		document = `,"task_type":"RETRIEVAL_DOCUMENT"`
+		query    = `,"task_type":"RETRIEVAL_QUERY"`
+	)
+	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	// An item title named "Lost" is one the translator clears; "Kept" survives, or is replaced by the global title.
+	for _, tc := range []struct {
+		name, model, input, extra string
+	}{
+		{"no task type", "text-embedding-005", lost + `}`, ""},
+		{"retrieval document item", "text-embedding-005", kept + document + `}`, ""},
+		{"other item task type", "text-embedding-005", lost + query + `}`, ""},
+		{"global query overrides item document", "text-embedding-005", lost + document + `}`, `,"task_type":"RETRIEVAL_QUERY"`},
+		{"global document overrides item query", "text-embedding-005", kept + query + `}`, `,"task_type":"RETRIEVAL_DOCUMENT"`},
+		{"global title keeps titles", "text-embedding-005", kept + `}`, `,"title":"Global title"`},
+		{"empty global title", "text-embedding-005", lost + `}`, `,"title":""`},
+		{"empty item title", "text-embedding-005", `{"content":"body","title":""}`, ""},
+		{"no item title", "text-embedding-005", `{"content":"body"}`, ""},
+		{"array one dropped", "text-embedding-005", `[` + kept + document + `},` + lost + `}]`, ""},
+		{"array all kept", "text-embedding-005", `[` + kept + document + `},` + kept + document + `}]`, ""},
+		{"array global document", "text-embedding-005", `[` + kept + `},` + kept + query + `}]`, `,"task_type":"RETRIEVAL_DOCUMENT"`},
+		{"string content array", "text-embedding-005", `{"content":["a","b"],"title":"Lost title"}`, ""},
+		{"plain string input", "text-embedding-005", `"body"`, ""},
+		{"gemini-embedding-001", "gemini-embedding-001", lost + `}`, ""},
+	} {
+		body := `{"model":"` + tc.model + `","input":` + tc.input + tc.extra + `}`
+		dropped := strings.Contains(tc.input, "Lost title")
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(body), rows, tc.model, strict)
+			require.NoError(t, err)
+			var wantRejected, wantIgnored []string
+			switch {
+			case dropped && strict:
+				wantRejected = []string{path}
+			case dropped:
+				wantIgnored = []string{path}
+			}
+			require.Equal(t, wantRejected, result.Rejected, "%s strict=%t", tc.name, strict)
+			require.Equal(t, wantIgnored, result.Ignored, "%s strict=%t", tc.name, strict)
+		}
+		sent := vertexEmbeddingRequest(t, body)
+		require.NotContains(t, sent, "Lost title", "%s translator", tc.name)
+		if strings.Contains(tc.input, "Kept title") {
+			title := "Kept title"
+			if strings.Contains(tc.extra, "Global title") {
+				title = "Global title"
+			}
+			require.Contains(t, sent, title, "%s translator", tc.name)
+		}
+	}
+
+	body := `{"model":"gemini-embedding-2-preview","input":` + lost + `}}`
+	result, err := AssessFieldCoverage([]byte(body), rows, "gemini-embedding-2-preview", true)
+	require.NoError(t, err)
+	require.Equal(t, []string{"input"}, result.Rejected, "embedContent models refuse object input instead")
+}
+
+func TestAssessFieldCoverageChatToolCacheControl(t *testing.T) {
+	const (
+		path = "messages[].tool.cache_control"
+		tool = `{"role":"tool","tool_call_id":"c1","content":"result","cache_control":{"type":"ephemeral"}}`
+	)
+	body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},` +
+		`{"role":"assistant","tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]},` + tool + `]}`
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		body   string
+		want   []string
+	}{
+		{filterapi.APISchemaAWSBedrock, body, []string{path}},
+		{filterapi.APISchemaGCPVertexAI, body, []string{path}},
+		{filterapi.APISchemaAWSAnthropic, body, nil},
+		{filterapi.APISchemaGCPAnthropic, body, nil},
+		{filterapi.APISchemaAWSBedrock, strings.Replace(body, `,"cache_control":{"type":"ephemeral"}`, "", 1), nil},
+		{filterapi.APISchemaGCPVertexAI, strings.Replace(body, `,"cache_control":{"type":"ephemeral"}`, "", 1), nil},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(tc.body), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Ignored, "%s strict=%t", tc.schema, strict)
+			require.Empty(t, result.Rejected, "%s strict=%t", tc.schema, strict)
+		}
+	}
+}

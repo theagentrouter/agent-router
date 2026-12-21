@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
@@ -59,6 +60,8 @@ type FieldCoverage struct {
 	MatchRoles []string
 	// MatchMessage further limits a messages[] row to messages it accepts.
 	MatchMessage func(message map[string]any) bool
+	// MatchRequest further limits the row to requests it accepts, for fields whose effect depends on other top-level fields.
+	MatchRequest func(request map[string]any) bool
 	// MatchUntyped also matches elements that omit type for the row's type segment, for union
 	// arms that decoding selects by default.
 	MatchUntyped bool
@@ -477,6 +480,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.content[].image_url": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry assistant images"},
 		"messages[].assistant.thinking_blocks[]":   skippedSidecarRow,
 		"messages[].content[].cache_control.ttl":   {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"messages[].tool.cache_control":            {Decision: Unsupported, Class: Hint, Reason: "Converse translation drops tool message cache control"},
 		"tools[].function.cache_control.ttl":       {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
@@ -504,6 +508,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.thinking_blocks[]":                        vertexUnreplayedSignatureRow,
 		"messages[].assistant.content[].thinking.signature":             vertexUnreplayedInlineSignatureRow,
 		"messages[].content[].cache_control":                            {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
+		"messages[].tool.cache_control":                                 {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"tools[].function.cache_control":                                {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"messages[].assistant.content[].image_url":                      {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant images", TranslatorRefuses: true},
 		"tools[].function.eager_input_streaming":                        {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no eager tool input streaming"},
@@ -554,7 +559,12 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.refusal":           {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{""}},
 		"messages[].assistant.reasoning_content": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{"", nil}},
 		"messages[].assistant.thinking_blocks":   {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
-		"messages[].assistant.function_call":     {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
+		"input[].title": {
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embeddings drop item titles unless the task type is RETRIEVAL_DOCUMENT", IgnoreValues: []any{""},
+			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
+			MatchRequest:    vertexDropsItemTitle,
+		},
+		"messages[].assistant.function_call": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages"},
 		"messages[].content[].file.file_id": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true,
 			MatchRoles: []string{"user"}, IgnoreValues: []any{""},
@@ -604,7 +614,7 @@ func AssessFieldCoverage(body []byte, coverage map[string]FieldCoverage, modelNa
 	var result CoverageResult
 	for path := range coverage {
 		row := coverage[path]
-		if row.mootIn(request) {
+		if row.mootIn(request) || (row.MatchRequest != nil && !row.MatchRequest(object)) {
 			continue
 		}
 		scope := request
@@ -876,6 +886,22 @@ func vertexRefusesInput(embedContent bool, value any) bool {
 		}
 	}
 	return false
+}
+
+// vertexDropsItemTitle reports an input item whose title openAIEmbeddingToGeminiMessage clears.
+func vertexDropsItemTitle(request map[string]any) bool {
+	globalTaskType, _ := request["task_type"].(string)
+	globalTitle, _ := request["title"].(string)
+	items := []any{request["input"]}
+	if values, ok := request["input"].([]any); ok {
+		items = values
+	}
+	return slices.ContainsFunc(items, func(item any) bool {
+		object, _ := item.(map[string]any)
+		title, _ := object["title"].(string)
+		taskType, _ := object["task_type"].(string)
+		return title != "" && translator.VertexEmbeddingDropsItemTitle(openai.EmbeddingTaskType(cmp.Or(globalTaskType, taskType)), globalTitle)
+	})
 }
 
 // vertexEmbedContentModel mirrors isEmbedContentModel in internal/translator/openai_gcpvertexai_embeddings.go.

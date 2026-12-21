@@ -148,13 +148,14 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 			}
 		}
 	}
-	// Item titles are valid only with task_type=RETRIEVAL_DOCUMENT, checked after the global task type applies.
-	// See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
-	if openAIReq.GCPVertexAIEmbeddingVendorFields == nil || openAIReq.Title == "" {
-		for _, instance := range instances {
-			if instance.TaskType != openai.EmbeddingTaskTypeRetrievalDocument {
-				instance.Title = ""
-			}
+	// Checked after the global task type applies.
+	globalTitle := ""
+	if openAIReq.GCPVertexAIEmbeddingVendorFields != nil {
+		globalTitle = openAIReq.Title
+	}
+	for _, instance := range instances {
+		if VertexEmbeddingDropsItemTitle(instance.TaskType, globalTitle) {
+			instance.Title = ""
 		}
 	}
 
@@ -165,6 +166,14 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 	}
 
 	return gcr, nil
+}
+
+// VertexEmbeddingDropsItemTitle reports whether predict conversion clears an instance title, given the instance's
+// effective task type (the global one overrides the item's) and the global title, which keeps all titles.
+// Item titles are valid only with task_type=RETRIEVAL_DOCUMENT.
+// See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
+func VertexEmbeddingDropsItemTitle(taskType openai.EmbeddingTaskType, globalTitle string) bool {
+	return globalTitle == "" && taskType != openai.EmbeddingTaskTypeRetrievalDocument
 }
 
 // isEmbedContentModel returns true if the model should use the embedContent endpoint
