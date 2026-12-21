@@ -198,7 +198,7 @@ Requests served without the endpoint picker succeed, but they aren't scheduled: 
 If a Service named `<pool name>-epp-fallback` already exists and wasn't created by Agent Router, the pool is not accepted and its status says which Service is in the way. Envoy still resolves that name, so rename or delete the Service, or rename the pool.
 :::
 
-An endpoint picker that accepts connections but stops answering isn't covered: requests wait for the ext_proc message timeout.
+FailOpen covers an endpoint picker that Envoy can't connect to. In the default `duplex` processing body mode, Envoy hands the request body to the endpoint picker without keeping a copy, so it can't fail open once it has sent the body: if the endpoint picker accepts the connection and then fails, for example with a gRPC `Unavailable` error, the request still fails with `500`. Envoy doesn't apply the ext_proc message timeout in this mode either, so an endpoint picker that accepts connections but stops answering doesn't trigger FailOpen. With the `aigateway.envoyproxy.io/processing-body-mode: "buffered"` annotation, Envoy keeps the body and fails open in these cases too, after 300 seconds for an endpoint picker that stops answering. The annotation also applies to responses, though: Envoy buffers each response until it is complete, so a streamed response reaches the client all at once.
 
 ## Next Steps
 
