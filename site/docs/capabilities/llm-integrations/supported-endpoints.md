@@ -615,7 +615,35 @@ For OpenAI-compatible backends that natively support tokenization (e.g., vLLM), 
 
 - ✅ Returns models declared in AIGatewayRoute configurations
 - ✅ OpenAI-compatible response format
-- ✅ Model metadata (ID, owned_by, created timestamp)
+- ✅ Model metadata (ID, optional display name, owned_by, created timestamp)
+
+Set `modelDisplayName` alongside `headers` in an `AIGatewayRoute` match to give
+each model in a rule its own label. Only exact `x-ai-eg-model` matches contribute
+to the model list. The match type defaults to `Exact`.
+
+```yaml
+spec:
+  rules:
+    - matches:
+        - headers:
+            - name: x-ai-eg-model
+              value: gpt-4o-mini
+          modelDisplayName: "GPT-4o mini"
+        - headers:
+            - name: x-ai-eg-model
+              value: gpt-4o
+          modelDisplayName: "GPT-4o"
+      backendRefs:
+        - name: openai-backend
+```
+
+If several matches publish the same ID, use the same label on each or set
+`excludeFromModelsEndpoint: true` on rules that should stay out of the list.
+
+Clients still send `gpt-4o-mini` in requests. Agent Router trims surrounding
+whitespace and returns the label as `name` on `/v1/models` and `display_name`
+on `/anthropic/v1/models`. If the label is missing or blank, the OpenAI response
+omits `name` and the Anthropic response uses the ID as `display_name`.
 
 **Example:**
 
@@ -631,6 +659,14 @@ curl $GATEWAY_URL/v1/models
   "data": [
     {
       "id": "gpt-4o-mini",
+      "name": "GPT-4o mini",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "openai"
+    },
+    {
+      "id": "gpt-4o",
+      "name": "GPT-4o",
       "object": "model",
       "created": 1677610602,
       "owned_by": "openai"
