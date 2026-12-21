@@ -59,9 +59,14 @@ func loggerFromContext(ctx context.Context) *slog.Logger {
 
 // Server implements the external processor server.
 type Server struct {
-	logger                        *slog.Logger
-	debugLogEnabled               bool
-	enableRedaction               bool
+	logger          *slog.Logger
+	debugLogEnabled bool
+	enableRedaction bool
+	// redactionExemptHeader and redactionExemptHeaderValues exempt a request from body-content redaction
+	// when the request header named redactionExemptHeader exactly equals one of the configured values.
+	// See [Server.SetRedactionExemption].
+	redactionExemptHeader         string
+	redactionExemptHeaderValues   map[string]struct{}
 	config                        atomic.Pointer[filterapi.RuntimeConfig] // nil until the first LoadConfig.
 	processorFactories            map[string]ProcessorFactory
 	prefixProcessorFactories      []prefixProcessorFactory
@@ -90,6 +95,34 @@ func NewServer(logger *slog.Logger, enableRedaction bool) (*Server, error) {
 		uuidFn:                   uuid.NewString,
 	}
 	return srv, nil
+}
+
+// SetRedactionExemption exempts requests from body-content redaction in debug logs when the request header
+// named header exactly equals one of values. It only has an effect when enableRedaction is true. Credential
+// headers stay redacted for exempt requests. An empty header or empty values disables the exemption.
+//
+// The header must be set by a trusted component in front of the external processor (for example an
+// authenticating filter that overwrites any client-supplied value); otherwise a client can choose to have its
+// own request bodies logged.
+func (s *Server) SetRedactionExemption(header string, values []string) {
+	s.redactionExemptHeader = strings.ToLower(header)
+	s.redactionExemptHeaderValues = make(map[string]struct{}, len(values))
+	for _, v := range values {
+		s.redactionExemptHeaderValues[v] = struct{}{}
+	}
+}
+
+// redactionEnabledFor reports whether body content of the request with the given headers is redacted in debug logs.
+func (s *Server) redactionEnabledFor(requestHeaders map[string]string) bool {
+	if !s.enableRedaction || s.redactionExemptHeader == "" || len(s.redactionExemptHeaderValues) == 0 {
+		return s.enableRedaction
+	}
+	value, ok := requestHeaders[s.redactionExemptHeader]
+	if !ok || value == "" {
+		return true
+	}
+	_, exempt := s.redactionExemptHeaderValues[value]
+	return !exempt
 }
 
 // LoadConfig updates the configuration of the external processor.
@@ -127,7 +160,7 @@ var errConfigNotLoaded = errors.New("the filter config is not loaded yet, retry 
 // processorForPath returns the processor for the given path.
 // Exact path matching is tried first; if no exact match exists, the longest registered
 // prefix (see RegisterPrefix) that matches the path on a segment boundary is used.
-func (s *Server) processorForPath(requestHeaders map[string]string, isUpstreamFilter bool, logger *slog.Logger) (Processor, error) {
+func (s *Server) processorForPath(requestHeaders map[string]string, isUpstreamFilter bool, logger *slog.Logger, enableRedaction bool) (Processor, error) {
 	pathHeader := ":path"
 	if isUpstreamFilter {
 		pathHeader = originalPathHeader
@@ -160,7 +193,7 @@ func (s *Server) processorForPath(requestHeaders map[string]string, isUpstreamFi
 	if config == nil {
 		return nil, errConfigNotLoaded
 	}
-	return newProcessor(config, requestHeaders, logger, isUpstreamFilter, s.enableRedaction)
+	return newProcessor(config, requestHeaders, logger, isUpstreamFilter, enableRedaction)
 }
 
 // originalPathHeader is the header used to pass the original path to the processor.
@@ -194,6 +227,8 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	var internalReqID string
 	var originalReqID string
 	var logger *slog.Logger
+	// enableRedaction is decided per stream from the request headers; see [Server.redactionEnabledFor].
+	enableRedaction := s.enableRedaction
 	// Seed the context with the server-level logger as a fallback so that loggerFromContext never returns nil in processMsg.
 	ctx = context.WithValue(ctx, loggerContextKey, s.logger)
 	defer func() {
@@ -227,6 +262,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		if headers := req.GetRequestHeaders().GetHeaders(); headers != nil {
 			headersMap := headersToMap(headers)
 			originalReqID = headersMap["x-request-id"]
+			enableRedaction = s.redactionEnabledFor(headersMap)
 			// Assume that when attributes are set, this stream is for the upstream filter level.
 			isUpstreamFilter = req.GetAttributes() != nil
 
@@ -240,7 +276,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 					logger = s.logger.With("request_id", originalReqID, "is_upstream_filter", true)
 				}
 				ctx = context.WithValue(ctx, loggerContextKey, logger)
-				resp, procErr := s.processMsg(ctx, p, req, "", true)
+				resp, procErr := s.processMsg(ctx, p, req, "", true, enableRedaction)
 				if procErr != nil {
 					return status.Errorf(codes.Unknown, "error processing request message: %v", procErr)
 				}
@@ -272,7 +308,12 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			// Add logger to context so processMsg can access it
 			ctx = context.WithValue(ctx, loggerContextKey, logger)
 
-			p, err = s.processorForPath(headersMap, isUpstreamFilter, logger)
+			if s.debugLogEnabled && s.enableRedaction && !enableRedaction {
+				logger.Debug("body redaction disabled for this request by the redaction exemption header",
+					slog.String("header", s.redactionExemptHeader))
+			}
+
+			p, err = s.processorForPath(headersMap, isUpstreamFilter, logger, enableRedaction)
 			if err != nil {
 				if errors.Is(err, errConfigNotLoaded) {
 					// No processor can work without a config: answer with a retryable 503 instead.
@@ -311,7 +352,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 		}
 
 		// At this point, p is guaranteed to be a valid processor either from the concrete processor or the passThroughProcessor.
-		resp, err := s.processMsg(ctx, p, req, internalReqID, isUpstreamFilter)
+		resp, err := s.processMsg(ctx, p, req, internalReqID, isUpstreamFilter, enableRedaction)
 		if err != nil {
 			s.logger.Error("error processing request message", slog.String("error", err.Error()))
 			return status.Errorf(codes.Unknown, "error processing request message: %v", err)
@@ -323,7 +364,9 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 	}
 }
 
-func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.ProcessingRequest, internalReqID string, isUpstreamFilter bool) (*extprocv3.ProcessingResponse, error) {
+// processMsg processes one message of a stream. enableRedaction is the stream's redaction decision; it replaces
+// [Server.enableRedaction] so that the redaction exemption applies per request.
+func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.ProcessingRequest, internalReqID string, isUpstreamFilter bool, enableRedaction bool) (*extprocv3.ProcessingResponse, error) {
 	l := loggerFromContext(ctx)
 	switch value := req.Request.(type) {
 	case *extprocv3.ProcessingRequest_RequestHeaders:
@@ -376,7 +419,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 			var logContent any
 			switch val := resp.Response.(type) {
 			case *extprocv3.ProcessingResponse_RequestHeaders:
-				logContent = redactProcessingResponseRequestHeaders(val, s.logger, sensitiveHeaderKeys, s.enableRedaction)
+				logContent = redactProcessingResponseRequestHeaders(val, s.logger, sensitiveHeaderKeys, enableRedaction)
 			case *extprocv3.ProcessingResponse_ImmediateResponse:
 				logContent = redactImmediateResponse(val, l, sensitiveHeaderKeys)
 			}
@@ -384,7 +427,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 		}
 		return resp, nil
 	case *extprocv3.ProcessingRequest_RequestBody:
-		if s.debugLogEnabled && !s.enableRedaction {
+		if s.debugLogEnabled && !enableRedaction {
 			l.Debug("request body processing", slog.Any("request", req))
 		}
 		resp, err := p.ProcessRequestBody(ctx, value.RequestBody)
@@ -395,7 +438,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 		if s.debugLogEnabled && resp != nil && resp.Response != nil {
 			switch val := resp.Response.(type) {
 			case *extprocv3.ProcessingResponse_RequestBody:
-				logContent := redactRequestBodyResponse(val, l, sensitiveHeaderKeys, s.enableRedaction)
+				logContent := redactRequestBodyResponse(val, l, sensitiveHeaderKeys, enableRedaction)
 				l.Debug("request body processed", slog.Any("response", logContent))
 			case *extprocv3.ProcessingResponse_ImmediateResponse:
 				// ImmediateResponse (e.g., for malformed requests) doesn't need request body redaction,
@@ -418,7 +461,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 		}
 		return resp, nil
 	case *extprocv3.ProcessingRequest_ResponseBody:
-		if s.debugLogEnabled && !s.enableRedaction {
+		if s.debugLogEnabled && !enableRedaction {
 			l.Debug("response body processing", slog.Any("request", req))
 		}
 		resp, err := p.ProcessResponseBody(ctx, value.ResponseBody)
@@ -429,7 +472,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 		// If the DEBUG log level is enabled, filter the sensitive data before logging.
 		if s.debugLogEnabled && resp != nil && resp.Response != nil {
 			var logContent any
-			if s.enableRedaction {
+			if enableRedaction {
 				switch val := resp.Response.(type) {
 				case *extprocv3.ProcessingResponse_ResponseBody:
 					logContent = redactResponseBodyResponseFull(val, l, sensitiveHeaderKeys)

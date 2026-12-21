@@ -13,6 +13,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -246,7 +247,7 @@ func TestServer_processMsg(t *testing.T) {
 	t.Run("unknown request type", func(t *testing.T) {
 		s, p := requireNewServerWithMockProcessor(t)
 		ctx := context.WithValue(t.Context(), loggerContextKey, slog.Default())
-		_, err := s.processMsg(ctx, p, &extprocv3.ProcessingRequest{}, "test-req-id", false)
+		_, err := s.processMsg(ctx, p, &extprocv3.ProcessingRequest{}, "test-req-id", false, s.enableRedaction)
 		require.ErrorContains(t, err, "unknown request type")
 	})
 	t.Run("request headers", func(t *testing.T) {
@@ -261,7 +262,7 @@ func TestServer_processMsg(t *testing.T) {
 		req := &extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
 		}
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -278,7 +279,7 @@ func TestServer_processMsg(t *testing.T) {
 		req := &extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: reqBody},
 		}
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -304,7 +305,7 @@ func TestServer_processMsg(t *testing.T) {
 			Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
 		}
 		// This should not panic even though response type is ImmediateResponse
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -334,7 +335,7 @@ func TestServer_processMsg(t *testing.T) {
 			Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: reqBody},
 		}
 		// This should not panic even though response type is ImmediateResponse
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -354,7 +355,7 @@ func TestServer_processMsg(t *testing.T) {
 		req := &extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extprocv3.HttpHeaders{Headers: hm}},
 		}
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -371,7 +372,7 @@ func TestServer_processMsg(t *testing.T) {
 		req := &extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_ResponseHeaders{ResponseHeaders: &extprocv3.HttpHeaders{Headers: hm}},
 		}
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -388,7 +389,7 @@ func TestServer_processMsg(t *testing.T) {
 		req := &extprocv3.ProcessingRequest{
 			Request: &extprocv3.ProcessingRequest_ResponseBody{ResponseBody: reqBody},
 		}
-		resp, err := s.processMsg(ctx, p, req, "test-req-id", false)
+		resp, err := s.processMsg(ctx, p, req, "test-req-id", false, s.enableRedaction)
 		require.NoError(t, err)
 		require.NotNil(t, resp)
 		require.Equal(t, expResponse, resp)
@@ -1018,7 +1019,7 @@ func TestServer_processMsg_RedactsCredentialMutation(t *testing.T) {
 		Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
 	}
 	// Upstream filter path is where the backend Authorization is injected.
-	resp, err := s.processMsg(ctx, m, req, "test-req-id", true)
+	resp, err := s.processMsg(ctx, m, req, "test-req-id", true, s.enableRedaction)
 	require.NoError(t, err)
 	require.NotNil(t, resp)
 
@@ -1469,7 +1470,7 @@ func TestServer_ProcessorForPath_QueryParameterStripping(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			processor, err := s.processorForPath(tt.requestHeaders, tt.isUpstream, slog.Default())
+			processor, err := s.processorForPath(tt.requestHeaders, tt.isUpstream, slog.Default(), s.enableRedaction)
 
 			if tt.expectSuccess {
 				require.NoError(t, err)
@@ -1526,7 +1527,7 @@ func TestServer_ProcessorForPath_Prefix(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			p, pErr := s.processorForPath(tt.headers, tt.isUpstream, slog.Default())
+			p, pErr := s.processorForPath(tt.headers, tt.isUpstream, slog.Default(), s.enableRedaction)
 			require.NoError(t, pErr)
 			require.Same(t, tt.exp, p)
 		})
@@ -1535,14 +1536,14 @@ func TestServer_ProcessorForPath_Prefix(t *testing.T) {
 	// Paths that merely share the prefix string, but not on a segment boundary, do not match.
 	for _, path := range []string{"/v1/filesx", "/v1/file", "/v2/files", "/prefix/v1/filesx/1"} {
 		t.Run("no match "+path, func(t *testing.T) {
-			p, pErr := s.processorForPath(map[string]string{":path": path}, false, slog.Default())
+			p, pErr := s.processorForPath(map[string]string{":path": path}, false, slog.Default(), s.enableRedaction)
 			require.ErrorIs(t, pErr, errNoProcessor)
 			require.Nil(t, p)
 		})
 	}
 
 	// The upstream filter must not fall back to :path when the original path header is absent.
-	p, err := s.processorForPath(map[string]string{":path": "/v1/files"}, true, slog.Default())
+	p, err := s.processorForPath(map[string]string{":path": "/v1/files"}, true, slog.Default(), s.enableRedaction)
 	require.ErrorIs(t, err, errNoProcessor)
 	require.Nil(t, p)
 }
@@ -1568,7 +1569,7 @@ func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
 		{"/root/v1/batches/batch-x/cancel", &batchesProcessor{}},
 	} {
 		t.Run(tc.path, func(t *testing.T) {
-			p, pErr := s.processorForPath(map[string]string{":path": tc.path}, false, slog.Default())
+			p, pErr := s.processorForPath(map[string]string{":path": tc.path}, false, slog.Default(), s.enableRedaction)
 			require.NoError(t, pErr)
 			require.IsType(t, tc.wantType, p)
 		})
@@ -1577,10 +1578,202 @@ func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
 	// Upstream filter resolves the batches processor from the original (gateway) path.
 	p, err := s.processorForPath(map[string]string{
 		":path": "/root/v1/batches/batch_native", originalPathHeader: "/root/v1/batches/batch-gw",
-	}, true, slog.Default())
+	}, true, slog.Default(), s.enableRedaction)
 	require.NoError(t, err)
 	require.IsType(t, &batchesProcessor{}, p)
 
-	_, err = s.processorForPath(map[string]string{":path": "/root/v1/batchesx"}, false, slog.Default())
+	_, err = s.processorForPath(map[string]string{":path": "/root/v1/batchesx"}, false, slog.Default(), s.enableRedaction)
 	require.ErrorIs(t, err, errNoProcessor)
+}
+
+func TestServer_redactionEnabledFor(t *testing.T) {
+	const header = "x-principal"
+	for _, tc := range []struct {
+		name            string
+		enableRedaction bool
+		exemptHeader    string
+		exemptValues    []string
+		requestHeaders  map[string]string
+		want            bool
+	}{
+		{name: "redaction off", enableRedaction: false, exemptHeader: header, exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{header: "svc-b"}, want: false},
+		{name: "no exemption configured", enableRedaction: true, requestHeaders: map[string]string{header: "svc-a"}, want: true},
+		{name: "exempt value", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a", "svc-b"}, requestHeaders: map[string]string{header: "svc-b"}, want: false},
+		{name: "other value", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{header: "svc-c"}, want: true},
+		{name: "header missing", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{}, want: true},
+		{name: "header empty", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a", ""}, requestHeaders: map[string]string{header: ""}, want: true},
+		{name: "value match is exact", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{header: "SVC-A"}, want: true},
+		{name: "value prefix does not match", enableRedaction: true, exemptHeader: header, exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{header: "svc-a,svc-b"}, want: true},
+		{name: "configured header name is case-insensitive", enableRedaction: true, exemptHeader: "X-Principal", exemptValues: []string{"svc-a"}, requestHeaders: map[string]string{header: "svc-a"}, want: false},
+		{name: "header without values disables exemption", enableRedaction: true, exemptHeader: header, requestHeaders: map[string]string{header: "svc-a"}, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, err := NewServer(slog.New(slog.NewTextHandler(io.Discard, nil)), tc.enableRedaction)
+			require.NoError(t, err)
+			s.SetRedactionExemption(tc.exemptHeader, tc.exemptValues)
+			require.Equal(t, tc.want, s.redactionEnabledFor(tc.requestHeaders))
+		})
+	}
+}
+
+// sequenceProcessingStream returns the given requests in order and then io.EOF, ignoring what is sent back.
+type sequenceProcessingStream struct {
+	mockExternalProcessingStream
+	reqs []*extprocv3.ProcessingRequest
+}
+
+func (m *sequenceProcessingStream) Send(*extprocv3.ProcessingResponse) error { return nil }
+
+func (m *sequenceProcessingStream) Recv() (*extprocv3.ProcessingRequest, error) {
+	if len(m.reqs) == 0 {
+		return nil, io.EOF
+	}
+	req := m.reqs[0]
+	m.reqs = m.reqs[1:]
+	return req, nil
+}
+
+// TestServer_Process_RedactionExemption runs a whole stream (request headers, request body, response body) through
+// Process and checks that the redaction decision comes from the request headers of that stream: raw bodies reach the
+// debug log only for an exempt header value, and the processor factory receives the same decision.
+func TestServer_Process_RedactionExemption(t *testing.T) {
+	const (
+		exemptHeader = "x-principal"
+		bodySecret   = "secret-prompt-content"
+	)
+	for _, tc := range []struct {
+		name            string
+		upstreamFilter  bool
+		principal       string
+		wantRedaction   bool
+		wantExemptedLog bool
+	}{
+		{name: "router filter, exempt principal", principal: "svc-a", wantRedaction: false, wantExemptedLog: true},
+		{name: "router filter, other principal", principal: "svc-other", wantRedaction: true},
+		{name: "router filter, no principal", wantRedaction: true},
+		{name: "upstream filter, exempt principal", upstreamFilter: true, principal: "svc-a", wantRedaction: false, wantExemptedLog: true},
+		{name: "upstream filter, other principal", upstreamFilter: true, principal: "svc-other", wantRedaction: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := internaltesting.CaptureOutput("test")[0]
+			logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s, err := NewServer(logger, true)
+			require.NoError(t, err)
+			s.SetRedactionExemption(exemptHeader, []string{"svc-a", "svc-b"})
+			s.config.Store(&filterapi.RuntimeConfig{})
+
+			body := &extprocv3.HttpBody{Body: []byte(bodySecret)}
+			headers := []*corev3.HeaderValue{{Key: ":path", Value: "/"}}
+			if tc.upstreamFilter {
+				headers = append(headers, &corev3.HeaderValue{Key: originalPathHeader, Value: "/"}, &corev3.HeaderValue{Key: internalReqIDHeader, Value: "req-1"})
+			}
+			if tc.principal != "" {
+				headers = append(headers, &corev3.HeaderValue{Key: exemptHeader, Value: tc.principal})
+			}
+			hm := &corev3.HeaderMap{Headers: headers}
+			m := &mockProcessor{t: t, expHeaderMap: hm, expBody: body, retProcessingResponse: &extprocv3.ProcessingResponse{
+				Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{}},
+			}}
+			var factoryRedaction []bool
+			s.Register("/", func(_ *filterapi.RuntimeConfig, _ map[string]string, _ *slog.Logger, _ bool, enableRedaction bool) (Processor, error) {
+				factoryRedaction = append(factoryRedaction, enableRedaction)
+				return m, nil
+			})
+
+			headersReq := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}}}
+			if tc.upstreamFilter {
+				headersReq.Attributes = map[string]*structpb.Struct{"envoy.filters.http.ext_proc": {Fields: map[string]*structpb.Value{
+					internalapi.XDSUpstreamHostMetadataBackendNamePath: structpb.NewStringValue("backend"),
+				}}}
+				s.routerProcessorsPerReqID["req-1"] = m
+			}
+			ms := &sequenceProcessingStream{
+				mockExternalProcessingStream: mockExternalProcessingStream{t: t, ctx: t.Context()},
+				reqs: []*extprocv3.ProcessingRequest{
+					headersReq,
+					{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: body}},
+					{Request: &extprocv3.ProcessingRequest_ResponseBody{ResponseBody: body}},
+				},
+			}
+			err = s.Process(ms)
+			if tc.upstreamFilter {
+				// setBackend looks up a backend that the empty runtime config does not have; the processor factory and
+				// the request headers phase have run by then, which is what this case checks.
+				require.ErrorContains(t, err, "backend")
+				require.Equal(t, []bool{tc.wantRedaction}, factoryRedaction)
+				require.Equal(t, tc.wantExemptedLog, strings.Contains(buf.String(), "body redaction disabled for this request"))
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, []bool{tc.wantRedaction}, factoryRedaction)
+			logs := buf.String()
+			require.Equal(t, tc.wantExemptedLog, strings.Contains(logs, "body redaction disabled for this request"))
+			require.Equal(t, !tc.wantRedaction, strings.Contains(logs, "request body processing"))
+			require.Equal(t, !tc.wantRedaction, strings.Contains(logs, "response body processing"))
+			require.Equal(t, !tc.wantRedaction, strings.Contains(logs, bodySecret))
+		})
+	}
+}
+
+// TestServer_Process_RedactionExemption_ForeignRoute checks that a request on a route AI Gateway does not own, which
+// the upstream filter passes through untouched on a merged cluster, follows the same redaction decision.
+func TestServer_Process_RedactionExemption_ForeignRoute(t *testing.T) {
+	const bodySecret = "secret-prompt-content"
+	for _, tc := range []struct {
+		name          string
+		principal     string
+		wantRawBodies bool
+	}{
+		{name: "exempt principal", principal: "svc-a", wantRawBodies: true},
+		{name: "other principal", principal: "svc-other", wantRawBodies: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := internaltesting.CaptureOutput("test")[0]
+			logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+			s, err := NewServer(logger, true)
+			require.NoError(t, err)
+			s.SetRedactionExemption("x-principal", []string{"svc-a"})
+			s.config.Store(&filterapi.RuntimeConfig{})
+
+			body := &extprocv3.HttpBody{Body: []byte(bodySecret)}
+			hm := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":path", Value: "/"}, {Key: "x-principal", Value: tc.principal}}}
+			ms := &sequenceProcessingStream{
+				mockExternalProcessingStream: mockExternalProcessingStream{t: t, ctx: t.Context()},
+				reqs: []*extprocv3.ProcessingRequest{
+					{
+						Attributes: map[string]*structpb.Struct{extProcFilterAttributeNamespace: {Fields: map[string]*structpb.Value{
+							internalapi.XDSClusterMetadataMergedBackendPath: structpb.NewBoolValue(true),
+						}}},
+						Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}},
+					},
+					{Request: &extprocv3.ProcessingRequest_RequestBody{RequestBody: body}},
+				},
+			}
+			require.NoError(t, s.Process(ms))
+			require.Equal(t, tc.wantRawBodies, strings.Contains(buf.String(), bodySecret))
+		})
+	}
+}
+
+// TestServer_processMsg_ExemptRequestStillRedactsCredentials checks that a request exempt from body redaction still
+// has the credential headers of the header mutation redacted in the debug log.
+func TestServer_processMsg_ExemptRequestStillRedactsCredentials(t *testing.T) {
+	buf := internaltesting.CaptureOutput("test")[0]
+	logger := slog.New(slog.NewTextHandler(buf, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	s, err := NewServer(logger, true)
+	require.NoError(t, err)
+	hm := &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: "foo", Value: "bar"}}}
+	m := &mockProcessor{t: t, expHeaderMap: hm, retProcessingResponse: &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_RequestHeaders{RequestHeaders: &extprocv3.HeadersResponse{Response: &extprocv3.CommonResponse{
+			HeaderMutation: &extprocv3.HeaderMutation{SetHeaders: []*corev3.HeaderValueOption{{
+				Header: &corev3.HeaderValue{Key: "Authorization", RawValue: []byte("Bearer secret-backend-key")},
+			}}},
+		}}},
+	}}
+	ctx := context.WithValue(t.Context(), loggerContextKey, logger)
+	req := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{RequestHeaders: &extprocv3.HttpHeaders{Headers: hm}}}
+	_, err = s.processMsg(ctx, m, req, "test-req-id", true, false) // exempt: body redaction off for this request
+	require.NoError(t, err)
+	require.Contains(t, buf.String(), "[REDACTED]")
+	require.NotContains(t, buf.String(), "secret-backend-key")
 }

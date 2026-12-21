@@ -60,6 +60,8 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		logLevel:                               options.ExtProcLogLevel,
 		logFormat:                              options.ExtProcLogFormat,
 		enableRedaction:                        options.ExtProcEnableRedaction,
+		redactionExemptHeader:                  options.ExtProcRedactionExemptHeader,
+		redactionExemptHeaderValues:            options.ExtProcRedactionExemptHeaderValues,
 		udsPath:                                options.UDSPath,
 		requestHeaderAttributes:                options.RequestHeaderAttributes,
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
@@ -92,6 +94,9 @@ type extProcBuilder struct {
 	logFormat       string
 	enableRedaction bool
 	udsPath         string
+
+	redactionExemptHeader       string
+	redactionExemptHeaderValues string
 
 	requestHeaderAttributes        *string
 	spanRequestHeaderAttributes    *string
@@ -279,8 +284,12 @@ type extProcConfigDigest struct {
 	LogLevel        string
 	// LogFormat is omitted when it is the default, so deployments that never asked for JSON keep
 	// the same hash as before this field existed and are not rolled on upgrade.
-	LogFormat                      string `json:",omitempty"`
-	EnableRedaction                bool
+	LogFormat       string `json:",omitempty"`
+	EnableRedaction bool
+	// RedactionExemptHeader and RedactionExemptHeaderValues are omitted when unset, so deployments that do not use
+	// the redaction exemption keep the same hash as before these fields existed and are not rolled on upgrade.
+	RedactionExemptHeader          string `json:",omitempty"`
+	RedactionExemptHeaderValues    string `json:",omitempty"`
 	UDSPath                        string
 	RequestHeaderAttributes        *string
 	SpanRequestHeaderAttributes    *string
@@ -308,6 +317,8 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		LogLevel:                       b.logLevel,
 		LogFormat:                      b.nonDefaultLogFormat(),
 		EnableRedaction:                b.enableRedaction,
+		RedactionExemptHeader:          b.redactionExemptHeader,
+		RedactionExemptHeaderValues:    b.redactionExemptHeaderValues,
 		UDSPath:                        b.udsPath,
 		RequestHeaderAttributes:        b.requestHeaderAttributes,
 		SpanRequestHeaderAttributes:    b.spanRequestHeaderAttributes,
@@ -390,6 +401,9 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	}
 	if b.enableRedaction {
 		args = append(args, "-enableRedaction")
+	}
+	if b.redactionExemptHeader != "" {
+		args = append(args, "-redactionExemptHeader", b.redactionExemptHeader, "-redactionExemptHeaderValues", b.redactionExemptHeaderValues)
 	}
 	return args
 }
