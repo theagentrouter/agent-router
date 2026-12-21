@@ -894,7 +894,7 @@ func hasTextlessInlineThinking(message map[string]any) bool {
 	parts, _ := message["content"].([]any)
 	for _, part := range parts {
 		block, _ := part.(map[string]any)
-		if _, hasText := block["thinking"].(string); block["type"] == "thinking" && !hasText {
+		if _, hasText := block["text"].(string); block["type"] == "thinking" && !hasText {
 			return true
 		}
 	}

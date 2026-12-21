@@ -1350,7 +1350,8 @@ func TestAssessFieldCoverageTextlessInlineThinking(t *testing.T) {
 		require.True(t, found)
 		for part, want := range map[string]bool{
 			`{"type":"thinking","signature":"c2ln"}`:                    true,
-			`{"type":"thinking","thinking":"prior","signature":"c2ln"}`: false,
+			`{"type":"thinking","thinking":"prior","signature":"c2ln"}`: true,
+			`{"type":"thinking","text":"prior","signature":"c2ln"}`:     false,
 		} {
 			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[` + part + `,{"type":"text","text":"ok"}]},{"role":"user","content":"go"}]}`
 			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
