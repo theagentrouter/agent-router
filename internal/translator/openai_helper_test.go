@@ -73,7 +73,7 @@ func accumulateAnthropicMessage(t *testing.T, sse []byte) anthropicsdk.Message {
 
 func mustBuildOpenAIChatCompletionRequest(t *testing.T, body *anthropic.MessagesRequest, modelNameOverride string) *openai.ChatCompletionRequest {
 	t.Helper()
-	req, err := buildOpenAIChatCompletionRequest(body, modelNameOverride)
+	req, err := buildOpenAIChatCompletionRequest(body, modelNameOverride, false)
 	require.NoError(t, err)
 	return req
 }
@@ -245,7 +245,7 @@ func TestBuildOpenAIChatCompletionRequest(t *testing.T) {
 
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
-				_, err := buildOpenAIChatCompletionRequest(&anthropic.MessagesRequest{OutputConfig: tt.outputConfig}, "")
+				_, err := buildOpenAIChatCompletionRequest(&anthropic.MessagesRequest{OutputConfig: tt.outputConfig}, "", false)
 				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 				require.ErrorContains(t, err, tt.wantError)
 			})
@@ -1445,6 +1445,62 @@ func TestBuildOpenAIChatCompletionRequest_ThinkingConfig(t *testing.T) {
 			assert.Equal(t, tc.expectedEffort, req.ReasoningEffort)
 			// Chat Completions has no thinking parameter: OpenAI rejects it with 400.
 			assert.Nil(t, req.Thinking)
+		})
+	}
+}
+
+func TestBuildOpenAIChatCompletionRequest_ThinkingPassthrough(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		thinking         *anthropic.Thinking
+		effort           anthropic.OutputConfigEffort
+		expectedThinking *openai.ThinkingUnion
+		expectedEffort   openai.ReasoningEffort
+	}{
+		{name: "no thinking config"},
+		{
+			name:             "enabled keeps the budget",
+			thinking:         &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
+			expectedThinking: &openai.ThinkingUnion{OfEnabled: &openai.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
+		},
+		{
+			name:             "disabled",
+			thinking:         &anthropic.Thinking{Disabled: &anthropic.ThinkingDisabled{Type: "disabled"}},
+			expectedThinking: &openai.ThinkingUnion{OfDisabled: &openai.ThinkingDisabled{Type: "disabled"}},
+		},
+		{
+			name:             "adaptive",
+			thinking:         &anthropic.Thinking{Adaptive: &anthropic.ThinkingAdaptive{Type: "adaptive"}},
+			expectedThinking: &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{Type: "adaptive"}},
+		},
+		{
+			name:             "between_tools",
+			thinking:         &anthropic.Thinking{BetweenTools: &anthropic.ThinkingBetweenTools{Type: "between_tools"}},
+			expectedThinking: &openai.ThinkingUnion{OfBetweenTools: &openai.ThinkingBetweenTools{Type: "between_tools"}},
+		},
+		{
+			name:             "effort is still mapped",
+			thinking:         &anthropic.Thinking{Adaptive: &anthropic.ThinkingAdaptive{Type: "adaptive"}},
+			effort:           anthropic.OutputConfigEffortLow,
+			expectedThinking: &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{Type: "adaptive"}},
+			expectedEffort:   openai.ReasoningEffortLow,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := &anthropic.MessagesRequest{
+				Model:     "claude-3",
+				MaxTokens: 65536,
+				Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think hard"}}},
+				Thinking:  tc.thinking,
+			}
+			if tc.effort != "" {
+				body.OutputConfig = &anthropic.OutputConfig{Effort: tc.effort}
+			}
+			req, err := buildOpenAIChatCompletionRequest(body, "", true)
+			require.NoError(t, err)
+			assert.Equal(t, tc.expectedThinking, req.Thinking)
+			// The budget is not bucketed into reasoning_effort when thinking is forwarded.
+			assert.Equal(t, tc.expectedEffort, req.ReasoningEffort)
 		})
 	}
 }

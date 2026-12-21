@@ -26,7 +26,7 @@ const anthropicOutputFormatName = "structured_output"
 
 // buildOpenAIChatCompletionRequest converts an Anthropic MessagesRequest into an OpenAI ChatCompletionRequest.
 // It handles model override, system prompts, message conversion, tools, and tool choice.
-func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride) (*openai.ChatCompletionRequest, error) {
+func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride, thinkingPassthrough bool) (*openai.ChatCompletionRequest, error) {
 	model := cmp.Or(modelNameOverride, body.Model)
 	messages := anthropicMessagesToOpenAI(body)
 	tools := anthropicToolsToOpenAI(body.Tools)
@@ -88,9 +88,11 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 		}
 	}
 
-	// Chat Completions rejects thinking, so map it to reasoning_effort unless
-	// output_config.effort already set it.
-	if req.ReasoningEffort == "" {
+	// Chat Completions has no thinking parameter and OpenAI rejects it, so map it to
+	// reasoning_effort unless output_config.effort already set it.
+	if thinkingPassthrough {
+		req.Thinking = anthropicThinkingToOpenAI(body.Thinking)
+	} else if req.ReasoningEffort == "" {
 		req.ReasoningEffort = anthropicThinkingToReasoningEffort(body.Thinking)
 	}
 
@@ -115,6 +117,34 @@ func anthropicEffortToOpenAI(effort anthropic.OutputConfigEffort) (openai.Reason
 		return openai.ReasoningEffortMax, nil
 	default:
 		return "", fmt.Errorf("%w: unsupported output_config.effort %q (supported: low, medium, high, xhigh, max)", internalapi.ErrInvalidRequestBody, effort)
+	}
+}
+
+// anthropicThinkingToOpenAI converts an Anthropic Thinking config to OpenAI ThinkingUnion.
+func anthropicThinkingToOpenAI(t *anthropic.Thinking) *openai.ThinkingUnion {
+	if t == nil {
+		return nil
+	}
+	switch {
+	case t.Enabled != nil:
+		return &openai.ThinkingUnion{OfEnabled: &openai.ThinkingEnabled{
+			Type:         "enabled",
+			BudgetTokens: int64(t.Enabled.BudgetTokens),
+		}}
+	case t.Disabled != nil:
+		return &openai.ThinkingUnion{OfDisabled: &openai.ThinkingDisabled{
+			Type: "disabled",
+		}}
+	case t.Adaptive != nil:
+		return &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{
+			Type: "adaptive",
+		}}
+	case t.BetweenTools != nil:
+		return &openai.ThinkingUnion{OfBetweenTools: &openai.ThinkingBetweenTools{
+			Type: "between_tools",
+		}}
+	default:
+		return nil
 	}
 }
 

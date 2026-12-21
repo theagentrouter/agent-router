@@ -132,6 +132,12 @@ type RequestHeadersSetter interface {
 	SetRequestHeaders(headers map[string]string)
 }
 
+// ThinkingPassthroughSetter is an optional interface for translators that forward the Anthropic
+// thinking config as is when the upstream accepts it, instead of mapping it to reasoning_effort.
+type ThinkingPassthroughSetter interface {
+	SetThinkingPassthrough(passthrough bool)
+}
+
 // HeaderValueFilterSetter is an optional interface for translators that can filter individual
 // values out of a multi-valued request header before forwarding upstream.
 //

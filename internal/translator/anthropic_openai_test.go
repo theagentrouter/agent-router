@@ -986,6 +986,26 @@ func TestAnthropicToOpenAITranslator_RequestBody_ThinkingConfig(t *testing.T) {
 	assert.Equal(t, "medium", req["reasoning_effort"])
 }
 
+func TestAnthropicToOpenAITranslator_RequestBody_ThinkingPassthrough(t *testing.T) {
+	translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+	setter, ok := translator.(ThinkingPassthroughSetter)
+	require.True(t, ok)
+	setter.SetThinkingPassthrough(true)
+	body := &anthropic.MessagesRequest{
+		Model:     "claude-3",
+		MaxTokens: 8192,
+		Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think"}}},
+		Thinking:  &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
+	}
+	_, newBody, err := translator.RequestBody(nil, body, false)
+	require.NoError(t, err)
+
+	var req map[string]any
+	require.NoError(t, json.Unmarshal(newBody, &req))
+	assert.Equal(t, map[string]any{"type": "enabled", "budget_tokens": float64(4096)}, req["thinking"])
+	assert.NotContains(t, req, "reasoning_effort")
+}
+
 func TestAnthropicToOpenAITranslator_RequestBody_MultiTurnWithThinking(t *testing.T) {
 	// Multi-turn conversation with thinking blocks in history should not error.
 	// This is the primary regression scenario from vLLM's test suite.
