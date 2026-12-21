@@ -7,9 +7,13 @@ package translator
 
 import (
 	"bytes"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
+	anthropicsdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2128,4 +2132,188 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+// writeEventStreamFrame encodes one AWS EventStream message with arbitrary headers.
+func writeEventStreamFrame(t *testing.T, buf *bytes.Buffer, headers map[string]string, payload []byte) {
+	t.Helper()
+	var hs eventstream.Headers
+	for name, value := range headers {
+		hs = append(hs, eventstream.Header{Name: name, Value: eventstream.StringValue(value)})
+	}
+	var msgBuf bytes.Buffer
+	require.NoError(t, eventstream.NewEncoder().Encode(&msgBuf, eventstream.Message{Headers: hs, Payload: payload}))
+	buf.Write(msgBuf.Bytes())
+}
+
+func writeEventStreamException(t *testing.T, buf *bytes.Buffer, exceptionType string, payload []byte) {
+	t.Helper()
+	writeEventStreamFrame(t, buf, map[string]string{
+		":message-type":   "exception",
+		":exception-type": exceptionType,
+		":content-type":   "application/json",
+	}, payload)
+}
+
+func parseSSE(t *testing.T, body []byte) []sseEvent {
+	t.Helper()
+	return parseSSEEventsFromBytes(body)
+}
+
+func sseData(t *testing.T, e sseEvent) map[string]any {
+	t.Helper()
+	var data map[string]any
+	require.NoError(t, json.Unmarshal([]byte(e.data), &data))
+	return data
+}
+
+func newStreamingBedrockTranslator(t *testing.T) AnthropicMessagesTranslator {
+	t.Helper()
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 100,
+		Stream:    true,
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}},
+		},
+	}
+	rawBody, _ := json.Marshal(req)
+	_, _, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+	_, err = translator.ResponseHeaders(map[string]string{
+		"content-type":     "application/vnd.amazon.eventstream",
+		"x-amzn-requestid": "stream-req-123",
+	})
+	require.NoError(t, err)
+	return translator
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptions(t *testing.T) {
+	tests := []struct {
+		exceptionType string
+		payload       string
+		wantType      string
+		wantMessage   string
+	}{
+		{"throttlingException", `{"message":"Too many requests"}`, "rate_limit_error", "Too many requests"},
+		{"validationException", `{"message":"bad input"}`, "invalid_request_error", "bad input"},
+		{"serviceUnavailableException", `{"message":"try later"}`, "overloaded_error", "try later"},
+		{"internalServerException", `{"message":"boom"}`, "api_error", "boom"},
+		{"modelStreamErrorException", `{"message":"stream failed","originalStatusCode":500,"originalMessage":"upstream detail"}`, "api_error", "stream failed"},
+		{"modelTimeoutException", `{"message":"too slow"}`, "timeout_error", "too slow"},
+		{"accessDeniedException", `{"message":"denied"}`, "permission_error", "denied"},
+		{"resourceNotFoundException", `{"message":"no such model"}`, "not_found_error", "no such model"},
+		{"someFutureException", `{"message":"new failure"}`, "api_error", "new failure"},
+		{"internalServerException", `{}`, "api_error", "internalServerException"},
+		{"throttlingException", ``, "rate_limit_error", "throttlingException"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.exceptionType+"/"+tc.wantMessage, func(t *testing.T) {
+			translator := newStreamingBedrockTranslator(t)
+
+			var stream bytes.Buffer
+			writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+			writeEventStreamMessage(t, &stream, "contentBlockStart", []byte(`{"contentBlockIndex":0}`))
+			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"partial"}}`))
+			writeEventStreamException(t, &stream, tc.exceptionType, []byte(tc.payload))
+			// Frames after an exception must never reach the client.
+			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"after-exception"}}`))
+			writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+
+			_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+			require.NoError(t, err)
+
+			events := parseSSE(t, body)
+			require.Equal(t, []string{"message_start", "content_block_start", "content_block_delta", "error"}, sseNames(events))
+			errEvent := sseData(t, events[len(events)-1])
+			assert.Equal(t, "error", errEvent["type"])
+			assert.Equal(t, map[string]any{"type": tc.wantType, "message": tc.wantMessage}, errEvent["error"])
+			assert.Equal(t, "stream-req-123", errEvent["request_id"])
+			assert.NotContains(t, string(body), "after-exception")
+		})
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionFirstFrame(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	require.NoError(t, err)
+	events := parseSSE(t, body)
+	require.Len(t, events, 1)
+	assert.Equal(t, "error", events[0].eventType)
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcrossChunks(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+	raw := stream.Bytes()
+	// Split in the middle of the exception frame.
+	cut := len(raw) - 10
+
+	_, first, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[:cut]), false, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"message_start"}, sseNames(parseSSE(t, first)))
+
+	_, second, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[cut:]), true, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"error"}, sseNames(parseSSE(t, second)))
+
+	// The stream is finished: later chunks are dropped.
+	var late bytes.Buffer
+	writeEventStreamMessage(t, &late, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	_, third, _, _, err := translator.ResponseBody(nil, &late, true, nil)
+	require.NoError(t, err)
+	assert.Empty(t, third)
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingErrorFrame(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamFrame(t, &stream, map[string]string{
+		":message-type":  "error",
+		":error-code":    "InternalFailure",
+		":error-message": "something broke",
+	}, nil)
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	require.NoError(t, err)
+	events := parseSSE(t, body)
+	require.Equal(t, []string{"message_start", "error"}, sseNames(events))
+	assert.Equal(t, map[string]any{"type": "api_error", "message": "something broke"}, sseData(t, events[1])["error"])
+}
+
+func sseNames(events []sseEvent) []string {
+	names := make([]string, 0, len(events))
+	for _, e := range events {
+		names = append(names, e.eventType)
+	}
+	return names
+}
+
+// A real Anthropic client must see the in-stream exception as a stream error, not a healthy stream.
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSurfacesInSDK(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	require.NoError(t, err)
+
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:   io.NopCloser(bytes.NewReader(body)),
+	}
+	sdkStream := ssestream.NewStream[anthropicsdk.MessageStreamEventUnion](ssestream.NewDecoder(resp), nil)
+	for sdkStream.Next() {
+	}
+	require.Error(t, sdkStream.Err())
+	assert.Contains(t, sdkStream.Err().Error(), "slow down")
 }

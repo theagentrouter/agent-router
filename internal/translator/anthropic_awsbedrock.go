@@ -45,6 +45,9 @@ type anthropicToAWSBedrockTranslator struct {
 	pendingBlockStartIdx int
 	// streamingUsage tracks the latest usage from metadata events for emission in SSE.
 	streamingUsage *awsbedrock.TokenUsage
+	// streamFailed is set once an in-stream exception has been turned into an error event.
+	// Nothing after it is forwarded, so the client sees one clean end of stream.
+	streamFailed bool
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -504,6 +507,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 	responseModel = a.requestModel
 	if a.stream {
 		newBody = make([]byte, 0)
+		if a.streamFailed {
+			return
+		}
 		var buf []byte
 		buf, err = io.ReadAll(body)
 		if err != nil {
@@ -526,6 +532,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
+			if a.streamFailed {
+				break
+			}
 		}
 		return
 	}
@@ -638,6 +647,13 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 			return
 		}
 		var event awsbedrock.ConverseStreamEvent
+		if exception := streamException(&msg); exception != nil {
+			event.Exception = exception
+			a.events = append(a.events, event)
+			// Nothing after an exception is forwarded.
+			a.bufferedBody = nil
+			return
+		}
 		eventType := msg.Headers.Get(":event-type")
 		if eventType != nil {
 			event.EventType = eventType.String()
@@ -649,7 +665,67 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 	}
 }
 
+// streamException returns the failure carried by an exception or error frame, or nil for a regular event.
+func streamException(msg *eventstream.Message) *awsbedrock.ConverseStreamException {
+	header := func(name string) string {
+		if v := msg.Headers.Get(name); v != nil {
+			return v.String()
+		}
+		return ""
+	}
+	switch header(":message-type") {
+	case "exception":
+		var payload awsbedrock.BedrockException
+		_ = json.Unmarshal(msg.Payload, &payload)
+		return &awsbedrock.ConverseStreamException{Type: header(":exception-type"), Message: payload.Message}
+	case "error":
+		return &awsbedrock.ConverseStreamException{Type: header(":error-code"), Message: header(":error-message")}
+	}
+	return nil
+}
+
+// bedrockStreamExceptionToAnthropicErrorType maps a Bedrock in-stream exception to an Anthropic error type
+// (https://platform.claude.com/docs/en/api/errors). Unknown exceptions are api_error.
+func bedrockStreamExceptionToAnthropicErrorType(exceptionType string) string {
+	switch exceptionType {
+	case "throttlingException":
+		return "rate_limit_error"
+	case "validationException":
+		return "invalid_request_error"
+	case "accessDeniedException":
+		return "permission_error"
+	case "resourceNotFoundException":
+		return "not_found_error"
+	case "serviceUnavailableException":
+		return "overloaded_error"
+	case "modelTimeoutException":
+		return "timeout_error"
+	default:
+		// internalServerException, modelStreamErrorException and anything Bedrock adds later.
+		return "api_error"
+	}
+}
+
 func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsbedrock.ConverseStreamEvent, out *[]byte) {
+	if event.Exception != nil {
+		a.streamFailed = true
+		message := event.Exception.Message
+		if message == "" {
+			message = event.Exception.Type
+		}
+		errEvent := map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    bedrockStreamExceptionToAnthropicErrorType(event.Exception.Type),
+				"message": message,
+			},
+		}
+		if a.responseID != "" {
+			errEvent["request_id"] = a.responseID
+		}
+		a.writeSSEEvent("error", errEvent, out)
+		return
+	}
 	switch event.EventType {
 	case awsbedrock.ConverseStreamEventTypeMessageStart.String():
 		if event.Role == nil {
