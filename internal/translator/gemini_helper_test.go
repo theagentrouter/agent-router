@@ -3661,6 +3661,20 @@ func TestAssistantMsgToGeminiParts_SingletonContentObject(t *testing.T) {
 	require.Equal(t, []*genai.Part{genai.NewPartFromText("previous answer")}, parts)
 }
 
+func TestAssistantMsgToGeminiParts_TextlessInlineSignatureOnTextWithoutToolCalls(t *testing.T) {
+	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
+		Role: openai.ChatMessageRoleAssistant,
+		Content: openai.StringOrAssistantRoleContentUnion{Value: []openai.ChatCompletionAssistantMessageParamContent{
+			{Type: openai.ChatCompletionAssistantMessageParamContentTypeThinking, Signature: ptr.To("c2ln")},
+			{Type: openai.ChatCompletionAssistantMessageParamContentTypeText, Text: ptr.To("answer")},
+		}},
+	})
+	require.NoError(t, err)
+	want := genai.NewPartFromText("answer")
+	want.ThoughtSignature = []byte("sig")
+	require.Equal(t, []*genai.Part{want}, parts)
+}
+
 func TestAssistantMsgToGeminiParts_SidecarSignatureOnTextWithoutToolCalls(t *testing.T) {
 	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
 		Role:           openai.ChatMessageRoleAssistant,

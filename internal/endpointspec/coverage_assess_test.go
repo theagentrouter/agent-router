@@ -1353,10 +1353,12 @@ func TestAssessFieldCoverageTextlessInlineThinking(t *testing.T) {
 			`{"type":"thinking","thinking":"prior","signature":"c2ln"}`: true,
 			`{"type":"thinking","text":"prior","signature":"c2ln"}`:     false,
 		} {
-			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[` + part + `,{"type":"text","text":"ok"}]},{"role":"user","content":"go"}]}`
-			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
-			require.NoError(t, err)
-			require.Equal(t, want, slices.Contains(result.Rejected, path), "%s %s", schema, part)
+			for _, content := range []string{`[` + part + `,{"type":"text","text":"ok"}]`, part} {
+				body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":` + content + `},{"role":"user","content":"go"}]}`
+				result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, want, slices.Contains(result.Rejected, path), "%s %s", schema, content)
+			}
 		}
 	}
 }

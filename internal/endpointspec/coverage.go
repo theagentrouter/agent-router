@@ -891,7 +891,10 @@ func hasUnsignedThinkingBlock(message map[string]any) bool {
 
 // hasTextlessInlineThinking mirrors the translators, which drop an inline thinking part whose text is absent.
 func hasTextlessInlineThinking(message map[string]any) bool {
-	parts, _ := message["content"].([]any)
+	parts, ok := message["content"].([]any)
+	if !ok {
+		parts = []any{message["content"]}
+	}
 	for _, part := range parts {
 		block, _ := part.(map[string]any)
 		if _, hasText := block["text"].(string); block["type"] == "thinking" && !hasText {
