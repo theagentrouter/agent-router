@@ -2179,6 +2179,21 @@ func Test_buildDynamicMetadata(t *testing.T) {
 	})
 }
 
+func Test_buildContentLengthDynamicMetadataOnRequest(t *testing.T) {
+	// Round lengths are the regression: as numeric metadata Envoy rendered them as "1e+05" etc.,
+	// producing an invalid content-length header on the upstream request.
+	for _, n := range []int{0, 1, 99_999, 100_000, 100_001, 150_000, 200_000, 1_000_000, 90_896_542} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			md := buildContentLengthDynamicMetadataOnRequest(n)
+			v := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["content_length"]
+			require.NotNil(t, v)
+			_, isString := v.GetKind().(*structpb.Value_StringValue)
+			require.True(t, isString, "content_length must be a string so Envoy copies it verbatim, got %T", v.GetKind())
+			require.Equal(t, strconv.Itoa(n), v.GetStringValue())
+		})
+	}
+}
+
 func Test_buildBackendDynamicMetadata(t *testing.T) {
 	t.Run("empty backend name yields no metadata", func(t *testing.T) {
 		require.Nil(t, buildBackendDynamicMetadata("", "gpt-5"))
