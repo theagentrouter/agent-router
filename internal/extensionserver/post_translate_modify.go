@@ -1111,9 +1111,13 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 // gatewayConfigForGateway returns the GatewayConfig named by the Gateway's
 // "aigateway.envoyproxy.io/gateway-config" annotation. It returns nil when the Gateway, the
 // annotation, or the GatewayConfig is absent.
+//
+// A Gateway or GatewayConfig missing from the cache is read from the API server: Envoy Gateway can
+// translate a Gateway before the cache sees it or its GatewayConfig, and reading that as "no
+// GatewayConfig" would leave out its forward proxy, so the provider would be dialed directly.
 func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatewayNamespace string) (*aigv1b1.GatewayConfig, error) {
 	var gateway gwapiv1.Gateway
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway, true); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -1125,7 +1129,7 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 	}
 	// The GatewayConfig must be in the same namespace as the Gateway.
 	var gatewayConfig aigv1b1.GatewayConfig
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig, true); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}

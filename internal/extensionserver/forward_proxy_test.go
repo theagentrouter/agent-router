@@ -421,6 +421,60 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 	require.ErrorContains(t, err, "boom")
 }
 
+// TestResolveForwardProxyAddr_apiReaderFallback checks that a Gateway or GatewayConfig the cache is
+// behind on is read from the API server, so its forward proxy is not left out.
+func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
+	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
+	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
+	newClient := func(objs ...client.Object) client.Client {
+		return fake.NewClientBuilder().WithScheme(controller.Scheme).WithObjects(objs...).Build()
+	}
+	for _, tc := range []struct {
+		name      string
+		cache     []client.Object
+		apiServer []client.Object
+		want      string
+	}{
+		{
+			name:      "Gateway not in the cache yet",
+			cache:     []client.Object{gwConfig("gwconfig", "proxy.corp:3128")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig"), gwConfig("gwconfig", "proxy.corp:3128")},
+			want:      "proxy.corp:3128",
+		},
+		{
+			name:      "GatewayConfig not in the cache yet",
+			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig"), gwConfig("gwconfig", "proxy.corp:3128")},
+			want:      "proxy.corp:3128",
+		},
+		{
+			name:      "GatewayConfig missing from the API server too",
+			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			want:      "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serverWithObjects(t, tc.cache...)
+			s.apiReader = newClient(tc.apiServer...)
+			got, err := s.resolveForwardProxyAddr(t.Context(), routeWithParents(gwParent), egSnapshot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("an API server error fails the lookup", func(t *testing.T) {
+		s := serverWithObjects(t, gwGateway("eg-gateway", "gwconfig"))
+		s.apiReader = fake.NewClientBuilder().WithScheme(controller.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("boom")
+			},
+		}).Build()
+		_, err := s.resolveForwardProxyAddr(t.Context(), routeWithParents(gwParent), egSnapshot)
+		require.ErrorContains(t, err, "boom")
+	})
+}
+
 func TestMaybeModifyCluster_forwardProxyInvalidAddress(t *testing.T) {
 	s := newServerWithForwardProxy(t, "missing-port") // not host:port.
 	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), egGatewaySnapshot, nil)
