@@ -188,6 +188,10 @@ For a FailOpen pool, Agent Router:
 - Sends each request to the Pod the endpoint picker chose. While the endpoint picker is unavailable, or when its choice isn't a Pod Envoy has resolved yet, Envoy picks a Pod of the pool with least-request load balancing.
 - Health-checks the endpoint picker over TCP every second.
 
+:::warning
+For a FailOpen pool, Envoy reads the endpoint picker's choice only from the `x-gateway-destination-endpoint` key of the `envoy.lb` dynamic metadata namespace, not from the `x-gateway-destination-endpoint` header: while the endpoint picker is bypassed, nothing would replace a header the client sent. Endpoint pickers that follow the [Endpoint Picker Protocol](https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/docs/proposals/004-endpoint-picker-protocol/README.md#destination-endpoint) set both. With an endpoint picker that sets only the header, requests still succeed, but its choices are ignored: Envoy picks a Pod with least-request load balancing, and no error is returned.
+:::
+
 Requests served without the endpoint picker succeed, but they aren't scheduled: prefix-cache and load-aware scheduling don't apply, and no error is returned. One failed health check is enough to bypass the endpoint picker until the next check succeeds. That keeps the window of failed requests after a real outage to about one second, at the cost of bypassing the endpoint picker for about a second when a single check is lost.
 
 :::warning
