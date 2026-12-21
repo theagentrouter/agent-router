@@ -674,6 +674,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 				code, _ := strconv.Atoi(u.responseHeaders[":status"])
 				u.parent.span.EndSpanOnError(code, newBody)
 			}
+			// An error before any output or upstream usage is charged like an error response.
+			var dm *structpb.Struct
+			if _, reported := u.costs.InputTokens(); u.estimate != nil && !reported && u.estimate.outputTokens() == 0 {
+				dm = u.dropCostEstimate()
+			}
 			return &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseBody{
 					ResponseBody: &extprocv3.BodyResponse{
@@ -683,6 +688,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 						},
 					},
 				},
+				DynamicMetadata: dm,
 			}, nil
 		}
 		return nil, fmt.Errorf("failed to transform response: %w", err)
@@ -810,17 +816,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEst
 // dropCostEstimate zeroes the estimated costs, as an upstream error response is not charged.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) dropCostEstimate() *structpb.Struct {
 	u.estimate = nil
-	metadata, err := u.costMetadata(&metrics.TokenUsage{}, "")
-	if err != nil {
-		u.logger.Warn("skipping cost metadata reset", slog.String("error", err.Error()))
-		return nil
-	}
-	// Request costs are the only numbers the cost metadata holds.
-	for _, v := range metadata.GetFields()[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().GetFields() {
-		if _, ok := v.GetKind().(*structpb.Value_NumberValue); ok {
-			v.Kind = &structpb.Value_NumberValue{NumberValue: 0}
-		}
-	}
+	// A nil usage is never evaluated, so the reset cannot fail.
+	metadata, _ := u.costMetadata(nil, "")
 	return metadata
 }
 
@@ -897,7 +894,7 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 	if len(kept) == 0 {
 		return
 	}
-	warmup := e.sampledText == 0 && e.chunks < costEstimateSampleInterval
+	warmup := e.sampledText == 0
 	if warmup || e.chunks%costEstimateSampleInterval == 0 {
 		lines := kept
 		if len(e.pending) > 0 {
@@ -1285,6 +1282,10 @@ func mergeDynamicMetadata(base, extra *structpb.Struct) *structpb.Struct {
 
 // evalCost is a helper function that computes the cost value based on the cost type and CEL program.
 func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs *metrics.TokenUsage, requestHeaders map[string]string, backendName, routeName string) (uint64, error) {
+	// A nil usage is an uncharged response; a CEL rule need not be defined at zero usage.
+	if costs == nil {
+		return 0, nil
+	}
 	var cost uint64
 	switch costType {
 	case filterapi.LLMRequestCostTypeInputToken:

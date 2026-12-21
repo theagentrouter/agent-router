@@ -2915,6 +2915,52 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 		require.Nil(t, res.DynamicMetadata)
 	})
 
+	t.Run("upstream error response zeroes a CEL cost undefined at zero usage", func(t *testing.T) {
+		config := streamCostConfig(t)
+		prog, err := llmcostcel.NewProgram("model == 'gpt-4o' ? 1000u * total_tokens / input_tokens : 0u")
+		require.NoError(t, err)
+		config.RequestCosts[3].CELProg = prog
+		p, tr := newStreamCostProcessor(t, config, true)
+		_, err = p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		tr.expHeaders = map[string]string{":status": "503"}
+		resp, err := p.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", RawValue: []byte("503")}}})
+		require.NoError(t, err)
+		require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, resp.DynamicMetadata))
+	})
+
+	t.Run("in-stream error before any output zeroes the request estimate", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			before [][]byte
+			zeroed bool
+		}{
+			{name: "first event", zeroed: true},
+			{name: "after a textless event", before: [][]byte{[]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")}, zeroed: true},
+			{name: "after streamed text", before: [][]byte{openAIDeltaEvent(text)}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+				_, err := p.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				respond200(t, p)
+				for _, b := range tc.before {
+					_, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: b})
+					require.NoError(t, err)
+				}
+				tr.retErr = &translator.StreamOverloadedError{Err: errors.New("overloaded")}
+				tr.retBodyMutation = []byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n")
+				res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("event: error\n\n")})
+				require.NoError(t, err)
+				if tc.zeroed {
+					require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, res.DynamicMetadata))
+				} else {
+					require.Nil(t, res.DynamicMetadata)
+				}
+			})
+		}
+	})
+
 	t.Run("multipart request is not estimated", func(t *testing.T) {
 		p, _ := newStreamCostProcessor(t, streamCostConfig(t), false)
 		p.parent.requestHeaders["content-type"] = "multipart/form-data; boundary=x"
@@ -3055,6 +3101,18 @@ func Test_costEstimate_textlessFirstChunkDoesNotLowerTheEstimate(t *testing.T) {
 		e.observe(&none, openAIDeltaEvent("abcde"))
 	}
 	require.InEpsilon(t, 340, e.outputTokens(), 0.02)
+}
+
+func Test_costEstimate_textAfterTextlessChunksIsCounted(t *testing.T) {
+	var none metrics.TokenUsage
+	e := &costEstimate{}
+	for range costEstimateSampleInterval {
+		e.observe(&none, []byte("event: ping\ndata: {\"type\":\"ping\"}\n\n"))
+	}
+	for range costEstimateSampleInterval - 1 {
+		e.observe(&none, openAIDeltaEvent("abcd"))
+	}
+	require.Equal(t, uint32(costEstimateSampleInterval-1), e.outputTokens())
 }
 
 // An empty delta never reaches the estimate step, so "below step" is the per-chunk cost alone.
