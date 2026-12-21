@@ -318,9 +318,9 @@ func convertContentPartsToAnthropic(parts []openai.ChatCompletionContentPartUser
 			resultContent = append(resultContent, block)
 
 		case contentPart.OfInputAudio != nil:
-			return nil, fmt.Errorf("input audio content not supported yet")
+			return nil, fmt.Errorf("%w: input audio content is not supported by Anthropic Messages", internalapi.ErrInvalidRequestBody)
 		case contentPart.OfFile != nil:
-			return nil, fmt.Errorf("file content not supported yet")
+			return nil, fmt.Errorf("%w: file content is not supported by Anthropic Messages", internalapi.ErrInvalidRequestBody)
 		}
 	}
 	return resultContent, nil

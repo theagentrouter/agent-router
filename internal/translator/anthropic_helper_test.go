@@ -2713,3 +2713,15 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 		})
 	}
 }
+
+func TestConvertContentPartsToAnthropicRefusesUnsupportedMediaAsInvalidRequest(t *testing.T) {
+	for name, part := range map[string]openai.ChatCompletionContentPartUserUnionParam{
+		"input audio": {OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{}},
+		"file":        {OfFile: &openai.ChatCompletionContentPartFileParam{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := convertContentPartsToAnthropic([]openai.ChatCompletionContentPartUserUnionParam{part})
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+		})
+	}
+}

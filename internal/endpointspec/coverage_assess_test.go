@@ -1079,6 +1079,36 @@ func TestAssessFieldCoverageJSONSchemaDescription(t *testing.T) {
 	}
 }
 
+func TestAssessFieldCoverageAnthropicChatMedia(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for path, part := range map[string]string{
+			"messages[].content[].file":        `{"type":"file","file":{"file_data":"data:application/pdf;base64,AA=="}}`,
+			"messages[].content[].input_audio": `{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}`,
+		} {
+			body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[` + part + `]}]}`
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Contains(t, report.Rejected, path, "%s %s", schema, path)
+		}
+	}
+}
+
+func TestAssessFieldCoverageAnthropicChatToolCacheTTL(t *testing.T) {
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","cache_control":{"type":"ephemeral","ttl":"1h"}}}]}`
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "", strict)
+			require.NoError(t, err)
+			require.Contains(t, result.Ignored, "tools[].function.cache_control.ttl", "%s strict=%t", schema, strict)
+			require.Empty(t, result.Rejected)
+		}
+	}
+}
+
 func TestAssessFieldCoverageMessagesToOpenAIOutputFormat(t *testing.T) {
 	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
 	require.True(t, found)
