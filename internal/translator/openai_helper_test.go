@@ -991,6 +991,149 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallStreaming(t *testing
 	require.JSONEq(t, `{"type":"message_stop"}`, events[5].data)
 }
 
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenText(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	input := "data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-read\",\"function\":{\"name\":\"Read\",\"arguments\":\"{\\\"file_path\\\":\\\"README.md\\\"}\"},\"type\":\"function\"}]}}],\"model\":\"qwen-3.6-27b\"}\n\n" +
+		"data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Reading the file.\"},\"finish_reason\":\"stop\"}]}\n\n" +
+		"data: {\"id\":\"chatcmpl-tool-text\",\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n"
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[1].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"README.md\"}"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Reading the file."}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallResumesAfterText(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	state.buffer.WriteString(`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-read","function":{"name":"Read","arguments":"{\"file_path\":"},"type":"function"}]}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"content":"Checking the file."}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"README.md\"}"}}]},"finish_reason":"tool_calls"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-resume","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call-read","name":"Read","input":{}}}`, events[1].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"file_path\":\"README.md\"}"}}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"Checking the file."}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+	require.JSONEq(t, `{"type":"message_stop"}`, events[8].data)
+	message := accumulateAnthropicMessage(t, out)
+	require.Len(t, message.Content, 2)
+	require.Equal(t, "call-read", message.Content[0].ID)
+	require.JSONEq(t, `{"file_path":"README.md"}`, string(message.Content[0].Input))
+	require.Equal(t, "Checking the file.", message.Content[1].Text)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ConsecutiveToolCalls(t *testing.T) {
+	state := &openAIStreamToAnthropicState{activeTools: make(map[int64]*streamToolCall)}
+	state.buffer.WriteString(`data: {"id":"chatcmpl-tools","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","function":{"name":"First","arguments":"{}"}},{"index":1,"id":"call-2","function":{"name":"Second","arguments":"{}"}}]}}]}` + "\n\n")
+
+	var out []byte
+	require.NoError(t, state.processBuffer(&out, true))
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 9)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"tool_use","id":"call-2","name":"Second","input":{}}}`, events[4].data)
+	require.JSONEq(t, `{"type":"content_block_delta","index":1,"delta":{"type":"input_json_delta","partial_json":"{}"}}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[6].data)
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_InterleavedToolArguments(t *testing.T) {
+	for _, ending := range []string{"finish", "usage", "end of stream"} {
+		t.Run(ending, func(t *testing.T) {
+			state := &openAIStreamToAnthropicState{activeTools: make(map[int64]*streamToolCall)}
+			var out []byte
+			for _, delta := range []string{
+				`{"tool_calls":[{"index":3,"id":"call-read","function":{"name":"Read","arguments":"{\"file_path\":"}}]}`,
+				`{"content":"Checking the file."}`,
+				`{"tool_calls":[{"index":8,"id":"call-write","function":{"name":"Write","arguments":"{\"content\":"}}]}`,
+				`{"reasoning_content":{"text":"Planning","signature":"sig"}}`,
+				`{"tool_calls":[{"index":3,"function":{"arguments":"\"README.md\"}"}},{"index":8,"function":{"arguments":"\"hello\"}"}}]}`,
+			} {
+				state.buffer.WriteString(`data: {"id":"chat_1","choices":[{"index":0,"delta":` + delta + `}]}` + "\n\n")
+				require.NoError(t, state.processBuffer(&out, false))
+			}
+			require.Len(t, parseSSEEventsFromBytes(out), 1, "tool arguments must not be split across blocks")
+			switch ending {
+			case "finish":
+				state.buffer.WriteString("data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n")
+			case "usage":
+				state.buffer.WriteString("data: {\"choices\":[],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":5}}\n\n")
+			}
+			require.NoError(t, state.processBuffer(&out, true))
+			message := accumulateAnthropicMessage(t, out)
+			require.Len(t, message.Content, 4)
+			require.Equal(t, "call-read", message.Content[0].ID)
+			require.JSONEq(t, `{"file_path":"README.md"}`, string(message.Content[0].Input))
+			require.Equal(t, "Checking the file.", message.Content[1].Text)
+			require.Equal(t, "call-write", message.Content[2].ID)
+			require.JSONEq(t, `{"content":"hello"}`, string(message.Content[2].Input))
+			require.Equal(t, "Planning", message.Content[3].Thinking)
+			require.Equal(t, "sig", message.Content[3].Signature)
+
+			var chunks []*anthropic.MessagesStreamChunk
+			for _, event := range parseSSEEventsFromBytes(out) {
+				var chunk anthropic.MessagesStreamChunk
+				require.NoError(t, json.Unmarshal([]byte(event.data), &chunk))
+				chunks = append(chunks, &chunk)
+			}
+			folded := anthropic.MessagesResponseFromStream(chunks)
+			require.Len(t, folded.Content, 4)
+			require.Equal(t, map[string]any{"file_path": "README.md"}, folded.Content[0].Tool.Input)
+			require.Equal(t, map[string]any{"content": "hello"}, folded.Content[2].Tool.Input)
+		})
+	}
+}
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ToolCallThenReasoning(t *testing.T) {
+	state := &openAIStreamToAnthropicState{
+		activeTools:  make(map[int64]*streamToolCall),
+		requestModel: "claude-3",
+	}
+
+	input := `data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-read","function":{"name":"Read","arguments":""},"type":"function"}]}}],"model":"qwen-3.6-27b"}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"reasoning_content":{"text":"Checking the file."}}}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[{"index":0,"delta":{"content":"Reading the file."},"finish_reason":"stop"}]}` + "\n\n" +
+		`data: {"id":"chatcmpl-tool-reasoning","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n"
+
+	state.buffer.WriteString(input)
+
+	var out []byte
+	err := state.processBuffer(&out, true)
+	require.NoError(t, err)
+
+	events := parseSSEEventsFromBytes(out)
+	require.Len(t, events, 11)
+	require.JSONEq(t, `{"type":"content_block_stop","index":0}`, events[2].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":1,"content_block":{"type":"thinking","thinking":""}}`, events[3].data)
+	require.JSONEq(t, `{"type":"content_block_stop","index":1}`, events[5].data)
+	require.JSONEq(t, `{"type":"content_block_start","index":2,"content_block":{"type":"text","text":""}}`, events[6].data)
+}
+
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_EndOfStreamClosing(t *testing.T) {
 	// Verify endOfStream triggers closing events when no usage chunk is present.
 	state := &openAIStreamToAnthropicState{
@@ -1071,9 +1214,9 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_MalformedChunkSkipped(t *tes
 
 func TestOpenAIStreamToAnthropicState_handleToolCallDelta_OpenBlock(t *testing.T) {
 	state := &openAIStreamToAnthropicState{
-		activeTools:  make(map[int64]*streamToolCall),
-		hasOpenBlock: true,
-		blockIndex:   0,
+		activeTools: make(map[int64]*streamToolCall),
+		openBlock:   anthropicStreamBlockText,
+		blockIndex:  0,
 	}
 	toolID := "test_id"
 	toolCall := &openai.ChatCompletionChunkChoiceDeltaToolCall{
@@ -1561,7 +1704,7 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenText(t *testing.
 
 func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingThenToolCall(t *testing.T) {
 	// Verify that a thinking block is properly closed when a tool call arrives,
-	// and that hasThinkingBlock is reset so subsequent text doesn't corrupt state.
+	// and that subsequent text doesn't reuse the thinking block.
 	state := &openAIStreamToAnthropicState{
 		activeTools:  make(map[int64]*streamToolCall),
 		requestModel: "claude-3",

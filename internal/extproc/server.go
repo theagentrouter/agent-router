@@ -230,13 +230,33 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			// Assume that when attributes are set, this stream is for the upstream filter level.
 			isUpstreamFilter = req.GetAttributes() != nil
 
+			// Envoy Gateway MergeBackends can put an AIGatewayRoute and a route AI Gateway does not own on
+			// one shared cluster, and the upstream filter applies to the whole cluster. Pass such a
+			// request through untouched. This has to come before the checks below: the request never
+			// passed through the router filter, so it has no internal request ID.
+			if isUpstreamFilter && onForeignRouteOnMergedCluster(req.GetAttributes()[extProcFilterAttributeNamespace]) {
+				p = passThroughProcessor{}
+				if logger == nil {
+					logger = s.logger.With("request_id", originalReqID, "is_upstream_filter", true)
+				}
+				ctx = context.WithValue(ctx, loggerContextKey, logger)
+				resp, procErr := s.processMsg(ctx, p, req, "", true)
+				if procErr != nil {
+					return status.Errorf(codes.Unknown, "error processing request message: %v", procErr)
+				}
+				if sendErr := stream.Send(resp); sendErr != nil {
+					return status.Errorf(codes.Unknown, "cannot send response: %v", sendErr)
+				}
+				continue
+			}
+
 			if isUpstreamFilter {
 				// For upstream filter, use the internal request ID passed from the router filter
 				internalReqID = headersMap[internalReqIDHeader]
 				if internalReqID == "" {
 					return status.Errorf(codes.Internal, "missing internal request ID header from router filter")
 				}
-				upstreamHostAttrs := req.GetAttributes()["envoy.filters.http.ext_proc"]
+				upstreamHostAttrs := req.GetAttributes()[extProcFilterAttributeNamespace]
 				setUpstreamHostAttributes(headersMap, upstreamHostAttrs)
 			} else {
 				// For router filter, create a unique internal request ID to avoid race conditions
@@ -432,7 +452,7 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 // setBackend retrieves the backend from the request attributes and sets it in the processor. This is only called
 // if the processor is an upstream filter.
 func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID string, isEndpointPicker bool, req *extprocv3.ProcessingRequest) error {
-	attributes := req.GetAttributes()["envoy.filters.http.ext_proc"]
+	attributes := req.GetAttributes()[extProcFilterAttributeNamespace]
 	if attributes == nil || len(attributes.Fields) == 0 { // coverage-ignore
 		return status.Error(codes.Internal, "missing attributes in request")
 	}
@@ -464,6 +484,17 @@ func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID stri
 }
 
 func resolveBackendName(isEndpointPicker bool, attributes *structpb.Struct) (string, error) {
+	// An Envoy Gateway MergeBackends cluster is shared across routes, so its backend name comes from the
+	// route's index, selected by the Backend the cluster was merged from. Endpoint metadata on such a
+	// cluster is never AI Gateway's, so do not fall back to it.
+	if merged, ok := attributes.Fields[internalapi.XDSClusterMetadataMergedBackendPath]; ok {
+		index := attributes.Fields[internalapi.XDSRouteMetadataMergedBackendNamesPath].GetStringValue()
+		if name, found := internalapi.LookupMergedBackendName(index, merged.GetStringValue()); found {
+			return name, nil
+		}
+		return "", status.Errorf(codes.Internal, "no backend for merged backend %q in the route's index", merged.GetStringValue())
+	}
+
 	var backendNamePath string
 	if isEndpointPicker {
 		backendNamePath = internalapi.XDSClusterMetadataBackendNamePath
@@ -484,6 +515,24 @@ func resolveBackendName(isEndpointPicker bool, attributes *structpb.Struct) (str
 	}
 
 	return "", status.Errorf(codes.Internal, "missing backend name in attributes at path: %s", backendNamePath)
+}
+
+// extProcFilterAttributeNamespace is the key Envoy puts the external processor's request attributes under.
+const extProcFilterAttributeNamespace = "envoy.filters.http.ext_proc"
+
+// onForeignRouteOnMergedCluster reports whether an upstream filter request reached an Envoy Gateway
+// MergeBackends cluster over a route AI Gateway does not own. Such a route carries no route name from
+// AI Gateway, which stamps it on every route it generates. A request on a cluster that is not merged
+// never matches, so it still fails closed when its backend cannot be resolved.
+func onForeignRouteOnMergedCluster(attributes *structpb.Struct) bool {
+	if attributes == nil {
+		return false
+	}
+	if _, ok := attributes.Fields[internalapi.XDSClusterMetadataMergedBackendPath]; !ok {
+		return false
+	}
+	_, ok := attributes.Fields[internalapi.XDSRouteMetadataRouteNamePath]
+	return !ok
 }
 
 func resolveRouteName(attributes *structpb.Struct) string {

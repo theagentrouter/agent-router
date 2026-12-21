@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -83,6 +84,27 @@ func Test_Examples_BackendQuotaFailover(t *testing.T) {
 	e2elib.RequireWaitForPodReady(t, "default", "app=backend-failover-a")
 	e2elib.RequireWaitForPodReady(t, "default", "app=backend-failover-b")
 	e2elib.RequireWaitForPodReady(t, "default", "app=backend-failover-c")
+
+	// The controller keeps a rule that can fail over out of MergeBackends, except a rule that references a
+	// fallback Backend, which it leaves to Envoy Gateway. Check that Envoy Gateway keeps such a rule (the
+	// second one) out of merging, so that host_allowlist can still fail over within its cluster.
+	if e2elib.EnvoyGatewayMergeBackends() {
+		t.Run("a rule with a fallback backend keeps its own cluster", func(t *testing.T) {
+			const want = "httproute/default/quota-failover/rule/1"
+			require.Eventually(t, func() bool {
+				names, err := e2elib.EnvoyClusterNames(t.Context(), egSelector)
+				if err != nil {
+					t.Logf("failed to get the Envoy cluster names: %v", err)
+					return false
+				}
+				if slices.Contains(names, want) {
+					return true
+				}
+				t.Logf("no cluster %q in %v", want, names)
+				return false
+			}, 2*time.Minute, 5*time.Second, "the rule with a fallback backend was merged")
+		})
+	}
 
 	flushQuotaKeys(t)
 
