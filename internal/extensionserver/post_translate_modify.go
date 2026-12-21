@@ -1063,6 +1063,11 @@ func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, ga
 	var namespaces []string
 	for _, key := range gateways {
 		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
+		// This runs for every Gateway of a snapshot, plain HTTPRoute ones included. A missing GatewayConfig
+		// forwards nothing here; only the forward proxy of an AIGatewayRoute fails closed.
+		if apierrors.IsNotFound(err) {
+			continue
+		}
 		if err != nil {
 			return nil, err
 		}
