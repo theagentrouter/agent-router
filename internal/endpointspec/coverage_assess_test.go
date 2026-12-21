@@ -1698,3 +1698,90 @@ func TestAssessFieldCoverageConverseAssistantImageURLIsDroppedNotRefused(t *test
 		}
 	}
 }
+
+func messagesRequest(t *testing.T, schema filterapi.APISchemaName, body string) string {
+	t.Helper()
+	_, req, _, _, err := (MessagesEndpointSpec{}).ParseBody([]byte(body), false)
+	require.NoError(t, err)
+	tr, err := (MessagesEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: schema}, "")
+	require.NoError(t, err)
+	_, out, err := tr.RequestBody([]byte(body), req, false)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func TestAssessFieldCoverageMessagesAssistantToolResult(t *testing.T) {
+	const path = "messages[].content[].tool_result"
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaOpenAI, filterapi.APISchemaAWSBedrock} {
+		rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, tc := range []struct {
+			name, content string
+			dropped       bool
+		}{
+			{"text string", `"result"`, true},
+			{"text blocks", `[{"type":"text","text":"result"}]`, true},
+			{"image block", `[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"AA=="}}]`, true},
+			{"empty string", `""`, false},
+			{"empty text block", `[{"type":"text","text":""}]`, false},
+			{"no content", `[]`, false},
+		} {
+			for _, role := range []string{"assistant", "user"} {
+				toolResult := `{"type":"tool_result","tool_use_id":"t1","content":` + tc.content + `}`
+				body := `{"model":"m","max_tokens":1,"messages":[{"role":"user","content":"hi"},{"role":"` + role + `","content":[{"type":"text","text":"answer"},` + toolResult + `]},{"role":"user","content":"go"}]}`
+				want := tc.dropped && role == "assistant"
+				result, err := AssessFieldCoverage([]byte(body), rows, "", false)
+				require.NoError(t, err)
+				require.Equal(t, want, slices.Contains(result.Ignored, path), "%s %s %s report", schema, tc.name, role)
+				strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+				require.NoError(t, err)
+				require.Equal(t, want, slices.Contains(strict.Rejected, path), "%s %s %s strict", schema, tc.name, role)
+
+				// Only a row for content the translator drops may fire: removing the block from a
+				// dropped turn leaves the translation equal, and removing it from a user turn changes it.
+				if !tc.dropped {
+					continue
+				}
+				reduced := strings.Replace(body, `,`+toolResult, "", 1)
+				require.Equal(t, role == "assistant", messagesRequest(t, schema, body) == messagesRequest(t, schema, reduced), "%s %s %s translator", schema, tc.name, role)
+			}
+		}
+	}
+}
+
+// chatRequest translates a chat body for the schema and returns the outgoing request.
+func chatRequest(t *testing.T, schema filterapi.APISchemaName, body string) string {
+	t.Helper()
+	_, req, _, _, err := (ChatCompletionsEndpointSpec{}).ParseBody([]byte(body), false)
+	require.NoError(t, err)
+	tr, err := (ChatCompletionsEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: schema}, "")
+	require.NoError(t, err)
+	_, out, err := tr.RequestBody([]byte(body), req, false)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func TestAssessFieldCoverageChatMediaResolutionDroppedOutsideVertex(t *testing.T) {
+	const path = "generationConfig.media_resolution"
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		model  string
+	}{
+		{filterapi.APISchemaAWSBedrock, "anthropic.claude-3-5-sonnet-20241022-v2:0"},
+		{filterapi.APISchemaAWSAnthropic, "anthropic.claude-sonnet-4-5-20250929-v1:0"},
+		{filterapi.APISchemaGCPAnthropic, "claude-sonnet-4-5@20250929"},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for resolution, want := range map[string]bool{"MEDIA_RESOLUTION_HIGH": true, "": false} {
+			body := `{"model":"` + tc.model + `","messages":[{"role":"user","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],"generationConfig":{"media_resolution":"` + resolution + `"}}`
+			result, err := AssessFieldCoverage([]byte(body), rows, tc.model, true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, tc.schema)
+			require.Equal(t, want, slices.Contains(result.Ignored, path), "%s %q", tc.schema, resolution)
+		}
+		high := `{"model":"` + tc.model + `","messages":[{"role":"user","content":[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}],"generationConfig":{"media_resolution":"MEDIA_RESOLUTION_HIGH"}}`
+		none := strings.Replace(high, `,"generationConfig":{"media_resolution":"MEDIA_RESOLUTION_HIGH"}`, "", 1)
+		require.Equal(t, chatRequest(t, tc.schema, none), chatRequest(t, tc.schema, high), tc.schema)
+	}
+}

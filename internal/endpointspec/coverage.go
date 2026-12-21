@@ -115,6 +115,7 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	if !vertex {
 		add(Hint, "has no equivalent field", "frequency_penalty", "presence_penalty", "seed")
 		add(OutputContract, "does not apply safety settings", "safetySettings[]")
+		rows["generationConfig.media_resolution"] = FieldCoverage{Decision: Unsupported, Class: Hint, Reason: backend + " does not apply media resolution", IgnoreValues: []any{""}}
 		for path, harmless := range map[string]any{"logprobs": false, "top_logprobs": float64(0), "n": float64(1)} {
 			rows[path] = FieldCoverage{
 				Decision: Unsupported, Class: OutputContract, Reason: backend + " does not return this result shape",
@@ -230,6 +231,10 @@ func droppedMessagesFieldCoverage(backend string) map[string]FieldCoverage {
 	add(Content, "does not carry citations", "system[].citations[]", "messages[].content[].text.citations[]", "messages[].content[].tool_result.content[].text.citations[]")
 	add(Content, "does not carry file-backed images", "messages[].content[].image.source.file")
 	rows["messages[].content[].image"] = FieldCoverage{Decision: Unsupported, Class: Content, Reason: backend + " does not carry assistant images", MatchRoles: []string{"assistant"}}
+	rows["messages[].content[].tool_result"] = FieldCoverage{
+		Decision: Unsupported, Class: Content, Reason: backend + " carries tool results only in user messages", MatchRoles: []string{"assistant"},
+		MatchModelValue: func(_, _ string, value any) bool { return toolResultHasContent(value) },
+	}
 	add(Hint, "does not apply image transformations", "messages[].content[].image.transformations", "messages[].content[].tool_result.content[].image.transformations")
 	add(Content, "does not carry tool-set results", "messages[].content[].tool_result.toolset_name")
 	add(OutputContract, "does not preserve strict tool contracts", "tools[].strict", "tools[].custom.strict")
@@ -740,6 +745,21 @@ func unreplayedSignatures(message map[string]any, inlineOnly bool) bool {
 		candidates = inline
 	}
 	return slices.ContainsFunc(candidates, func(signature string) bool { return !slices.Contains(replayed, signature) })
+}
+
+// toolResultHasContent reports a tool_result block that carries model-facing content: non-empty text or any non-text block.
+func toolResultHasContent(block any) bool {
+	object, _ := block.(map[string]any)
+	content := object["content"]
+	if text, ok := content.(string); ok {
+		return text != ""
+	}
+	items, _ := content.([]any)
+	return slices.ContainsFunc(items, func(item any) bool {
+		entry, _ := item.(map[string]any)
+		text, _ := entry["text"].(string)
+		return entry["type"] != "text" || text != ""
+	})
 }
 
 // skipsDistinctSidecar reports inline thinking beside a sidecar block whose opaque value the content lacks.
