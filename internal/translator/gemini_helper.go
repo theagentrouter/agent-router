@@ -225,7 +225,7 @@ func userMsgToGeminiParts(msg openai.ChatCompletionUserMessageParam, requestMode
 				}
 
 				// Handle media resolution for both data URI and regular URL cases
-				if content.OfImageURL.ImageURL.Detail != "" && mediaResolutionAvailable(requestModel) {
+				if content.OfImageURL.ImageURL.Detail != "" && MediaResolutionAvailable(requestModel) {
 					mediaResolution, err := mapDetailMediaResolution(content.OfImageURL.ImageURL.Detail)
 					if err != nil {
 						return nil, fmt.Errorf("%w: invalid detail", internalapi.ErrInvalidRequestBody)
@@ -638,10 +638,10 @@ func geminiMajorVersion(requestModel internalapi.RequestModel) int {
 	return v
 }
 
-// mediaResolutionAvailable checks if the model supports media resolution settings.
+// MediaResolutionAvailable checks if the model supports media resolution settings.
 // Gemini 3 and later models support this feature for controlling image/video quality.
 // https://ai.google.dev/gemini-api/docs/media-resolution
-func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
+func MediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
 	return geminiMajorVersion(requestModel) >= 3
 }
 

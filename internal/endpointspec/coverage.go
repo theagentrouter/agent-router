@@ -16,6 +16,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
 
 // CoverageDecision describes how a translator handles an input field.
@@ -157,6 +158,10 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	add(Content, "does not support custom tools", "messages[].assistant.tool_calls[].custom")
 	add(Content, "does not support URL audio content", "messages[].content[].audio_url")
 	add(Content, "does not support URL video content", "messages[].content[].video_url")
+	rows["messages[].content[].image_url.detail"] = FieldCoverage{
+		Decision: Unsupported, Class: Hint, Reason: backend + " does not carry image detail", IgnoreValues: []any{"", "auto"},
+		MatchModelValue: func(model, _ string, _ any) bool { return !vertex || !translator.MediaResolutionAvailable(model) },
+	}
 	add(OutputContract, "does not apply structured output",
 		"structured_outputs.json", "structured_outputs.regex", "structured_outputs.choice",
 		"structured_outputs.grammar", "structured_outputs.structural_tag", "structured_outputs.whitespace_pattern")

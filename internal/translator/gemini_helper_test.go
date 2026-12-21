@@ -3568,7 +3568,7 @@ func TestGeminiVersionGates(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.model, func(t *testing.T) {
 			assert.Equal(t, tc.available, reasoningEffortAvailable(tc.model), "reasoningEffortAvailable")
-			assert.Equal(t, tc.available, mediaResolutionAvailable(tc.model), "mediaResolutionAvailable")
+			assert.Equal(t, tc.available, MediaResolutionAvailable(tc.model), "MediaResolutionAvailable")
 		})
 	}
 }
@@ -3644,7 +3644,7 @@ func TestGCPEndpointFeatureModel(t *testing.T) {
 	model := internalapi.GCPFeatureModel("endpoints/1234567890")
 	require.Equal(t, internalapi.GCPEndpointFeatureModel, model)
 	require.True(t, reasoningEffortAvailable(model))
-	require.True(t, mediaResolutionAvailable(model))
+	require.True(t, MediaResolutionAvailable(model))
 	require.True(t, isGeminiFlashModel(model))
 	require.True(t, supportsMediumThinkingLevel(model))
 }

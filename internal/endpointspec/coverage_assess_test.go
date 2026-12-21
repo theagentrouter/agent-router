@@ -1369,6 +1369,31 @@ func TestAssessFieldCoverageTextlessInlineThinking(t *testing.T) {
 	}
 }
 
+func TestAssessFieldCoverageChatImageDetail(t *testing.T) {
+	const path = "messages[].content[].image_url.detail"
+	for _, tc := range []struct {
+		schema  filterapi.APISchemaName
+		model   string
+		dropped bool
+	}{
+		{filterapi.APISchemaAWSBedrock, "anthropic.claude-sonnet-4-5", true},
+		{filterapi.APISchemaAWSAnthropic, "claude-sonnet-4-5", true},
+		{filterapi.APISchemaGCPAnthropic, "claude-sonnet-4-5", true},
+		{filterapi.APISchemaGCPVertexAI, "gemini-2.5-pro", true},
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", false},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for detail, want := range map[string]bool{"high": tc.dropped, "auto": false} {
+			body := `{"model":"` + tc.model + `","messages":[{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,AA==","detail":"` + detail + `"}}]}]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, tc.model, true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, tc.model)
+			require.Equal(t, want, slices.Contains(result.Ignored, path), "%s %s %s", tc.schema, tc.model, detail)
+		}
+	}
+}
+
 func TestAssessFieldCoverageVertexEmbeddingImageDetail(t *testing.T) {
 	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
 	require.True(t, found)
