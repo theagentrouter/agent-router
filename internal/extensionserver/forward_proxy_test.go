@@ -320,13 +320,6 @@ func TestResolveForwardProxyAddr(t *testing.T) {
 			want:     "",
 		},
 		{
-			name:     "annotation to missing gatewayconfig",
-			objs:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
-			route:    routeWithParents(gwParent),
-			gateways: egSnapshot,
-			want:     "",
-		},
-		{
 			name:     "gatewayconfig without forwardProxy",
 			objs:     []client.Object{gwGateway("eg-gateway", "gwconfig"), gwConfig("gwconfig", "")},
 			route:    routeWithParents(gwParent),
@@ -422,7 +415,8 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 }
 
 // TestResolveForwardProxyAddr_apiReaderFallback checks that a Gateway or GatewayConfig the cache is
-// behind on is read from the API server, so its forward proxy is not left out.
+// behind on is read from the API server, so its forward proxy is not left out, and that a GatewayConfig
+// missing from the API server too fails the lookup instead of dialing the provider directly.
 func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
 	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
@@ -434,6 +428,7 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 		cache     []client.Object
 		apiServer []client.Object
 		want      string
+		wantErr   string
 	}{
 		{
 			name:      "Gateway not in the cache yet",
@@ -451,6 +446,11 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 			name:      "GatewayConfig missing from the API server too",
 			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
 			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			wantErr:   "failed to get GatewayConfig default/gwconfig",
+		},
+		{
+			name:      "Gateway missing from the API server too",
+			apiServer: []client.Object{gwConfig("gwconfig", "proxy.corp:3128")},
 			want:      "",
 		},
 	} {
@@ -458,6 +458,10 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 			s := serverWithObjects(t, tc.cache...)
 			s.apiReader = newClient(tc.apiServer...)
 			got, err := s.resolveForwardProxyAddr(t.Context(), routeWithParents(gwParent), egSnapshot)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				return
+			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
