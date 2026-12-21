@@ -2034,3 +2034,84 @@ func TestOpenAIStreamToAnthropicState_ProcessBuffer_ReasoningPrecedence(t *testi
 	assert.NotContains(t, thinkingDeltas[0], `"from reasoning"`)
 	assert.Contains(t, thinkingDeltas[1], `"fallback to reasoning"`)
 }
+
+func TestOpenAIStreamToAnthropicState_ProcessBuffer_ThinkingBlocksPrecedence(t *testing.T) {
+	// A delta can carry the same thinking text both as plain `reasoning` and as
+	// structured thinking_blocks. The structured block supplies the text once; a
+	// block with only a signature still needs the plain text fallback.
+	tests := []struct {
+		name           string
+		input          string
+		wantThinking   []string
+		wantSignatures []string
+	}{
+		{
+			name: "block text wins over reasoning in the same delta",
+			input: `data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"plan","thinking_blocks":[{"type":"thinking","thinking":"plan","signature":"sig"}]}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"content":"Answer"}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantThinking:   []string{"plan"},
+			wantSignatures: []string{"sig"},
+		},
+		{
+			name: "signature-only block in the same delta keeps the reasoning text",
+			input: `data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"plan","thinking_blocks":[{"type":"thinking","signature":"sig"}]}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"content":"Answer"}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantThinking:   []string{"plan"},
+			wantSignatures: []string{"sig"},
+		},
+		{
+			name: "signature-only block in a later delta keeps the reasoning text",
+			input: `data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"role":"assistant","reasoning":"plan"}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"thinking_blocks":[{"type":"thinking","signature":"sig"}]}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{"content":"Answer"}}],"model":"qwen3"}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-p","choices":[],"usage":{"prompt_tokens":10,"completion_tokens":5}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantThinking:   []string{"plan"},
+			wantSignatures: []string{"sig"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			state := &openAIStreamToAnthropicState{
+				activeTools:  make(map[int64]*streamToolCall),
+				requestModel: "qwen3",
+			}
+			state.buffer.WriteString(tc.input)
+
+			var out []byte
+			require.NoError(t, state.processBuffer(&out, true))
+
+			events := parseSSEEventsFromBytes(out)
+			var thinkingDeltas, signatures []string
+			for _, e := range events {
+				if e.eventType != "content_block_delta" {
+					continue
+				}
+				var payload struct {
+					Delta struct {
+						Type      string `json:"type"`
+						Thinking  string `json:"thinking"`
+						Signature string `json:"signature"`
+					} `json:"delta"`
+				}
+				require.NoError(t, json.Unmarshal([]byte(e.data), &payload))
+				switch payload.Delta.Type {
+				case "thinking_delta":
+					thinkingDeltas = append(thinkingDeltas, payload.Delta.Thinking)
+				case "signature_delta":
+					signatures = append(signatures, payload.Delta.Signature)
+				}
+			}
+			assert.Equal(t, tc.wantThinking, thinkingDeltas)
+			assert.Equal(t, tc.wantSignatures, signatures)
+		})
+	}
+}

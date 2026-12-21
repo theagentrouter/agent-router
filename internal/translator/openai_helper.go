@@ -962,13 +962,25 @@ func (s *openAIStreamToAnthropicState) flushDeferredDeltas(out *[]byte) error {
 // handleDelta emits reasoning, text and tool content in an OpenAI delta.
 func (s *openAIStreamToAnthropicState) handleDelta(delta *openai.ChatCompletionResponseChunkChoiceDelta, out *[]byte) error {
 	// Emit reasoning before text. vLLM (>= v0.16.0) can send it as `reasoning`.
-	rc := delta.ReasoningContent
-	if (rc == nil || (rc.Text == "" && rc.Signature == "")) && delta.Reasoning != nil && *delta.Reasoning != "" {
-		rc = &openai.StreamReasoningContent{Text: *delta.Reasoning}
+	// A thinking block that supplies text in this delta takes precedence over
+	// the plain text fields, matching appendThinkingBlocks on the non-streaming
+	// path; a block with only a signature still needs that plain text fallback.
+	blockText := false
+	for i := range delta.ThinkingBlocks {
+		if delta.ThinkingBlocks[i].Thinking != "" {
+			blockText = true
+			break
+		}
 	}
-	if rc != nil {
-		if err := s.handleReasoningDelta(rc, out); err != nil {
-			return err
+	if !blockText {
+		rc := delta.ReasoningContent
+		if (rc == nil || (rc.Text == "" && rc.Signature == "")) && delta.Reasoning != nil && *delta.Reasoning != "" {
+			rc = &openai.StreamReasoningContent{Text: *delta.Reasoning}
+		}
+		if rc != nil {
+			if err := s.handleReasoningDelta(rc, out); err != nil {
+				return err
+			}
 		}
 	}
 	// Signatures ride on thinking_blocks (reasoning_content is a plain string).
