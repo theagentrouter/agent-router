@@ -289,6 +289,8 @@ func TestInferencePoolFailureMode_EndpointPicker(t *testing.T) {
 	require.True(t, filter.FailureModeAllow)
 	// Without this, Envoy drops the endpoint picker's choice and the pool's cluster ignores it.
 	require.Equal(t, []string{"envoy.lb"}, filter.MetadataOptions.GetReceivingNamespaces().GetUntyped())
+	// Without this, the endpoint picker never learns which Pod served the request.
+	require.Equal(t, []string{"envoy.lb"}, filter.MetadataOptions.GetForwardingNamespaces().GetUntyped())
 	filter.FailureModeAllow, filter.MetadataOptions = false, nil
 	require.True(t, proto.Equal(buildHTTPFilterForInferencePool(failClose), filter))
 	require.True(t, proto.Equal(buildHTTPFilterForInferencePool(failClose), buildHTTPFilterForInferencePool(unset)))

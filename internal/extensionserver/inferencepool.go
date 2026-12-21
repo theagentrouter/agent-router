@@ -508,9 +508,12 @@ func buildHTTPFilterForInferencePool(pool *gwaiev1.InferencePool) *extprocv3.Ext
 	}
 	if inferencepool.FailsOpen(pool) {
 		// A FailOpen pool's cluster reads the endpoint picker's choice from this dynamic metadata
-		// (configureFailOpenCluster), which Envoy drops unless its namespace is listed here.
+		// (configureFailOpenCluster), which Envoy drops unless its namespace is received here. The
+		// cluster writes the Pod that served the request to the same namespace, which reaches the
+		// endpoint picker only if it is forwarded.
 		filter.MetadataOptions = &extprocv3.MetadataOptions{
-			ReceivingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{Untyped: []string{internalapi.EndpointPickerMetadataNamespace}},
+			ReceivingNamespaces:  &extprocv3.MetadataOptions_MetadataNamespaces{Untyped: []string{internalapi.EndpointPickerMetadataNamespace}},
+			ForwardingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{Untyped: []string{internalapi.EndpointPickerMetadataNamespace}},
 		}
 	}
 	return filter
