@@ -9,6 +9,7 @@ import (
 	"cmp"
 	"slices"
 	"sort"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -1349,11 +1350,16 @@ func TestAssessFieldCoverageTextlessInlineThinking(t *testing.T) {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
 		require.True(t, found)
 		for part, want := range map[string]bool{
-			`{"type":"thinking","signature":"c2ln"}`:                    true,
-			`{"type":"thinking","thinking":"prior","signature":"c2ln"}`: true,
-			`{"type":"thinking","text":"prior","signature":"c2ln"}`:     false,
+			`{"type":"thinking","signature":"c2ln"}`:                                    true,
+			`{"type":"thinking","thinking":"prior","signature":"c2ln"}`:                 true,
+			`{"type":"thinking","text":"prior","signature":"c2ln"}`:                     false,
+			`{"type":"thinking","text":"prior","signature":"c2ln"},{"type":"thinking"}`: false,
 		} {
-			for _, content := range []string{`[` + part + `,{"type":"text","text":"ok"}]`, part} {
+			contents := []string{`[` + part + `,{"type":"text","text":"ok"}]`}
+			if !strings.Contains(part, "},{") {
+				contents = append(contents, part)
+			}
+			for _, content := range contents {
 				body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":` + content + `},{"role":"user","content":"go"}]}`
 				result, err := AssessFieldCoverage([]byte(body), rows, "", true)
 				require.NoError(t, err)
@@ -1371,4 +1377,22 @@ func TestAssessFieldCoverageVertexEmbeddingImageDetail(t *testing.T) {
 	require.NoError(t, err)
 	require.Empty(t, result.Rejected)
 	require.Contains(t, result.Ignored, "messages[].content[].image_url.detail")
+}
+
+func TestAssessFieldCoverageUnsignedInlineThinking(t *testing.T) {
+	const path = "messages[].assistant.content[].thinking.text"
+	for schema, dropped := range map[filterapi.APISchemaName]bool{filterapi.APISchemaAWSAnthropic: true, filterapi.APISchemaGCPAnthropic: true, filterapi.APISchemaAWSBedrock: false} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for part, want := range map[string]bool{
+			`{"type":"thinking","text":"prior reasoning"}`:                    dropped,
+			`{"type":"thinking","text":"prior reasoning","signature":"c2ln"}`: false,
+		} {
+			body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[` + part + `,{"type":"text","text":"answer"}]},{"role":"user","content":"go"}]}`
+			result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, schema)
+			require.Equal(t, want, slices.Contains(result.Ignored, path), "%s %s", schema, part)
+		}
+	}
 }

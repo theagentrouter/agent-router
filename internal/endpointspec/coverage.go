@@ -141,7 +141,13 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 		}
 		rows["messages[].assistant.content[].thinking.signature"] = FieldCoverage{
 			Decision: Unsupported, Class: Content, Reason: backend + " replays inline thinking only with its text", IgnoreValues: []any{""},
-			MatchMessage: hasTextlessInlineThinking,
+			MatchMessage: func(message map[string]any) bool { return hasInlineThinkingPart(message, textlessSigned) },
+		}
+		if backend != "Converse" {
+			rows["messages[].assistant.content[].thinking.text"] = FieldCoverage{
+				Decision: Unsupported, Class: Hint, Reason: backend + " replays inline thinking only with its signature", IgnoreValues: []any{""},
+				MatchMessage: func(message map[string]any) bool { return hasInlineThinkingPart(message, unsignedWithText) },
+			}
 		}
 	}
 	rows["messages[].assistant.reasoning_content"] = reasoning
@@ -889,20 +895,28 @@ func hasUnsignedThinkingBlock(message map[string]any) bool {
 	return false
 }
 
-// hasTextlessInlineThinking mirrors the translators, which drop an inline thinking part whose text is absent.
-func hasTextlessInlineThinking(message map[string]any) bool {
+// hasInlineThinkingPart reports whether one inline thinking part, array or singleton, satisfies match.
+func hasInlineThinkingPart(message map[string]any, match func(text, signature string, hasText bool) bool) bool {
 	parts, ok := message["content"].([]any)
 	if !ok {
 		parts = []any{message["content"]}
 	}
 	for _, part := range parts {
 		block, _ := part.(map[string]any)
-		if _, hasText := block["text"].(string); block["type"] == "thinking" && !hasText {
+		text, hasText := block["text"].(string)
+		signature, _ := block["signature"].(string)
+		if block["type"] == "thinking" && match(text, signature, hasText) {
 			return true
 		}
 	}
 	return false
 }
+
+// textlessSigned matches the signature translators drop when Text is nil.
+func textlessSigned(_, signature string, hasText bool) bool { return !hasText && signature != "" }
+
+// unsignedWithText matches the text processAssistantContent drops without a signature.
+func unsignedWithText(text, signature string, _ bool) bool { return text != "" && signature == "" }
 
 // hasThinkingText reports a nonempty thinking string; the thinking.thinking path hands over the whole block.
 var hasThinkingText = nonEmptyBlockField("thinking")
