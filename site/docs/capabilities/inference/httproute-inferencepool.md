@@ -178,6 +178,8 @@ metadata:
 spec:
   endpointPickerRef:
     name: my-pool-epp
+    port:
+      number: 9002
     failureMode: FailOpen
   # ... other configuration ...
 ```
