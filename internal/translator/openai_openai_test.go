@@ -23,6 +23,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/redaction"
+	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
 )
 
@@ -887,4 +888,48 @@ data:[DONE]
 	total, ok := tokenUsage.TotalTokens()
 	require.True(t, ok)
 	require.Equal(t, uint32(25), total)
+}
+
+func TestChatMutationLimits(t *testing.T) {
+	plan, err := responsemutator.Compile(&responsemutator.Config{ToolCallArguments: responsemutator.Fields{Remove: []string{"x"}}})
+	require.NoError(t, err)
+	m := chatMutation{tools: plan.ToolCallArguments.Bind(t.Context(), nil)}
+	call := &openai.ChatCompletionChunkChoiceDeltaToolCall{}
+	call.Function.Arguments = "{}"
+	for n := range maxMutationCalls {
+		_, err = m.fragment(toolPosition{tool: int64(n)}, call)
+		require.NoError(t, err)
+	}
+	_, err = m.fragment(toolPosition{tool: maxMutationCalls}, call)
+	require.ErrorContains(t, err, "too many")
+	m.calls = nil
+	m.buffered = maxMutationBuffer - 1
+	_, err = m.fragment(toolPosition{}, call)
+	require.ErrorContains(t, err, "too large")
+}
+
+func TestChatBodyMutationMultiline(t *testing.T) {
+	plan, err := responsemutator.Compile(&responsemutator.Config{Fields: responsemutator.Fields{
+		Remove: []string{"vendor"},
+		Set:    []responsemutator.Field{{Path: "data", Value: ptr.To("{\r\n\"id\":1,\n\"n\":2\n}")}},
+	}})
+	require.NoError(t, err)
+	o := openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+	o.SetResponseMutations(plan.Body.Bind(t.Context(), nil), nil)
+	const wire = "data: {\"vendor\":{\r\n: preserved\r\ndata: \"a\":1},\"choices\":[]}\r\n\r\ndata: [DONE]\r\n\r\n"
+	var out bytes.Buffer
+	for i := range len(wire) {
+		_, body, _, _, err := o.ResponseBody(nil, strings.NewReader(wire[i:i+1]), i == len(wire)-1, nil)
+		require.NoError(t, err)
+		if body == nil {
+			out.WriteByte(wire[i])
+		} else {
+			out.Write(body)
+		}
+	}
+	frame, rest, ok := nextSSEEvent(out.Bytes())
+	require.True(t, ok)
+	require.Contains(t, string(frame), ": preserved")
+	require.JSONEq(t, `{"choices":[],"data":{"id":1,"n":2}}`, string(chatEventData(frame)))
+	require.Equal(t, "data: [DONE]\r\n\r\n", string(rest))
 }

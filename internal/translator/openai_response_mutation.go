@@ -6,13 +6,13 @@
 package translator
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"strings"
 
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
-	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
@@ -20,11 +20,14 @@ import (
 
 // ResponseMutationSetter lets a translator apply rules to objects it already decodes.
 type ResponseMutationSetter interface {
-	SetResponseMutations(body, tools responsemutator.Apply)
+	SetResponseMutations(body, tools *responsemutator.Mutator)
 }
 
-func (o *openAIToOpenAITranslatorV1ChatCompletion) SetResponseMutations(body, tools responsemutator.Apply) {
-	o.mutation = &chatMutation{body: body, tools: tools}
+func (o *openAIToOpenAITranslatorV1ChatCompletion) SetResponseMutations(body, tools *responsemutator.Mutator) {
+	if o.mutation == nil {
+		o.mutation = &chatMutation{}
+	}
+	o.mutation.body, o.mutation.tools = body, tools
 }
 
 // Keep per-response state bounded even if a stream never completes a call.
@@ -34,8 +37,10 @@ const (
 )
 
 type chatMutation struct {
-	body, tools       responsemutator.Apply
+	body, tools       *responsemutator.Mutator
 	responseID        string
+	started           bool
+	scanFrom          int
 	calls             map[toolPosition]*streamCall
 	pending, buffered int
 }
@@ -44,7 +49,9 @@ type (
 	toolPosition struct{ choice, tool int64 }
 	streamCall   struct {
 		id, name string
-		args     strings.Builder
+		kind     openai.ChatCompletionMessageToolCallType
+		args     responsemutator.Stream
+		size     int
 		done     bool
 	}
 )
@@ -60,9 +67,12 @@ func (m *chatMutation) response(data []byte, resp *openai.ChatCompletionResponse
 				if call.Type != "" && call.Type != openai.ChatCompletionMessageToolCallTypeFunction {
 					continue
 				}
-				args, err := m.arguments(resp.ID, toolPosition{choice.Index, int64(ti)}, ptr.Deref(call.ID, ""), call.Function.Name, call.Function.Arguments)
+				args, err := m.tools.Arguments(call.Function.Arguments)
 				if err != nil {
 					return nil, err
+				}
+				if args == call.Function.Arguments {
+					continue
 				}
 				path := fmt.Sprintf("choices.%d.message.tool_calls.%d.function.arguments", ci, ti)
 				data, err = sjson.SetBytes(data, path, args)
@@ -72,32 +82,63 @@ func (m *chatMutation) response(data []byte, resp *openai.ChatCompletionResponse
 			}
 		}
 	}
-	return m.envelope(data, resp.ID)
+	return m.envelope(data)
 }
 
-func (m *chatMutation) envelope(data []byte, id string) ([]byte, error) {
+func (m *chatMutation) envelope(data []byte) ([]byte, error) {
 	if m.body == nil {
 		return data, nil
 	}
 	if !gjson.ParseBytes(data).IsObject() {
 		return nil, errors.New("expected response object")
 	}
-	out, err := m.body(responsemutator.Input{Target: responsemutator.Body, ResponseID: id, JSON: string(data)})
+	out, err := m.body.Apply(string(data))
 	return []byte(out), err
 }
 
-func (m *chatMutation) arguments(responseID string, pos toolPosition, id, name, raw string) (string, error) {
-	if !gjson.Valid(raw) || !gjson.Parse(raw).IsObject() {
-		return "", errors.New("expected function arguments to be a JSON object")
+// SSE joins the data fields of one event with LF. Keep a single data line
+// as a slice of the original buffer and allocate only for multiline events.
+func chatEventData(frame []byte) []byte {
+	var data []byte
+	for line := range bytes.SplitSeq(frame, []byte{'\n'}) {
+		field, ok := cutSSEDataPrefix(bytes.TrimSuffix(line, []byte{'\r'}))
+		if !ok {
+			continue
+		}
+		if data == nil {
+			data = field[:len(field):len(field)]
+		} else {
+			data = append(data, '\n')
+			data = append(data, field...)
+		}
 	}
-	return m.tools(responsemutator.Input{
-		Target: responsemutator.ToolCallArguments, ResponseID: responseID,
-		CallID: id, Name: name, ChoiceIndex: pos.choice, ToolIndex: pos.tool, JSON: raw,
-	})
+	return data
+}
+
+// Replacing JSON strings preserves the physical line breaks in the JSON.
+// Keep SSE comments, field order, optional spaces and original line endings.
+func appendChatEvent(out, frame, data []byte) []byte {
+	for raw := range bytes.SplitAfterSeq(frame, []byte{'\n'}) {
+		line := bytes.TrimRight(raw, "\r\n")
+		field, ok := cutSSEDataPrefix(line)
+		if !ok {
+			out = append(out, raw...)
+			continue
+		}
+		value, rest, _ := bytes.Cut(data, []byte{'\n'})
+		out = append(out, line[:len(line)-len(field)]...)
+		out = append(out, value...)
+		out = append(out, raw[len(line):]...)
+		data = rest
+	}
+	return out
 }
 
 func (m *chatMutation) event(data []byte, event *openai.ChatCompletionResponseChunk) ([]byte, error) {
 	if event.ID != "" {
+		if m.pending > 0 && m.responseID != "" && m.responseID != event.ID {
+			return nil, errors.New("response ID changed during a streamed tool call")
+		}
 		m.responseID = event.ID
 	}
 	if m.tools != nil {
@@ -108,12 +149,9 @@ func (m *chatMutation) event(data []byte, event *openai.ChatCompletionResponseCh
 			}
 			for ti := range choice.Delta.ToolCalls {
 				call := &choice.Delta.ToolCalls[ti]
-				if call.Type != "" && call.Type != openai.ChatCompletionMessageToolCallTypeFunction {
-					continue
-				}
 				path := fmt.Sprintf("choices.%d.delta.tool_calls.%d", ci, ti)
-				if !gjson.GetBytes(data, path+".index").Exists() {
-					return nil, errors.New("missing tool call index")
+				if idx := gjson.GetBytes(data, path+".index"); idx.Type != gjson.Number || call.Index < 0 {
+					return nil, errors.New("missing tool call index or invalid index")
 				}
 				args, err := m.fragment(toolPosition{choice.Index, call.Index}, call)
 				if err != nil {
@@ -128,11 +166,11 @@ func (m *chatMutation) event(data []byte, event *openai.ChatCompletionResponseCh
 			}
 		}
 	}
-	return m.envelope(data, m.responseID)
+	return m.envelope(data)
 }
 
-// Suppress partial arguments while forwarding tool IDs, names and sibling text.
-// The completing delta carries the entire modified argument object.
+// Each tool has its own incremental JSON parser. Release business argument
+// prefixes now, and hold the closing delimiter until all field lookups succeed.
 func (m *chatMutation) fragment(pos toolPosition, call *openai.ChatCompletionChunkChoiceDeltaToolCall) (string, error) {
 	if m.calls == nil {
 		m.calls = make(map[toolPosition]*streamCall)
@@ -142,14 +180,32 @@ func (m *chatMutation) fragment(pos toolPosition, call *openai.ChatCompletionChu
 		if len(m.calls) >= maxMutationCalls {
 			return "", errors.New("too many streamed tool calls")
 		}
-		f = &streamCall{}
+		f = &streamCall{kind: call.Type}
+		if f.kind == "" {
+			f.kind = openai.ChatCompletionMessageToolCallTypeFunction
+		}
 		m.calls[pos] = f
-		m.pending++
+		if f.kind == openai.ChatCompletionMessageToolCallTypeFunction {
+			m.pending++
+		}
+	}
+	if call.Type != "" && call.Type != f.kind {
+		return "", errors.New("streamed tool type changed")
+	}
+	// The type is normally sent only in the first delta.
+	if f.kind != openai.ChatCompletionMessageToolCallTypeFunction {
+		return call.Function.Arguments, nil
 	}
 	if call.ID != nil && *call.ID != "" {
+		if f.id != "" && f.id != *call.ID {
+			return "", errors.New("streamed tool call ID changed")
+		}
 		f.id = *call.ID
 	}
 	if call.Function.Name != "" {
+		if f.name != "" && f.name != call.Function.Name {
+			return "", errors.New("streamed tool name changed")
+		}
 		f.name = call.Function.Name
 	}
 	fragment := call.Function.Arguments
@@ -157,7 +213,7 @@ func (m *chatMutation) fragment(pos toolPosition, call *openai.ChatCompletionChu
 		return "", nil
 	}
 	if f.done {
-		if strings.TrimSpace(fragment) == "" {
+		if strings.Trim(fragment, " \t\r\n") == "" {
 			return "", nil
 		}
 		return "", errors.New("unexpected data after complete tool arguments")
@@ -165,18 +221,17 @@ func (m *chatMutation) fragment(pos toolPosition, call *openai.ChatCompletionChu
 	if len(fragment) > maxMutationBuffer-m.buffered {
 		return "", errors.New("streamed tool arguments too large")
 	}
-	f.args.WriteString(fragment)
+	f.size += len(fragment)
 	m.buffered += len(fragment)
-	if !strings.HasSuffix(strings.TrimSpace(fragment), "}") || !gjson.Valid(f.args.String()) {
-		return "", nil
-	}
-	out, err := m.arguments(m.responseID, pos, f.id, f.name, f.args.String())
+	out, done, err := f.args.Feed(m.tools, fragment)
 	if err != nil {
 		return "", err
 	}
-	m.buffered -= f.args.Len()
-	f.args.Reset()
-	f.done = true
-	m.pending--
+	if done {
+		m.buffered -= f.size
+		f.args = responsemutator.Stream{}
+		f.done = true
+		m.pending--
+	}
 	return out, nil
 }

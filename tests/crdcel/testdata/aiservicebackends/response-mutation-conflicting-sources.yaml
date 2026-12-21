@@ -18,12 +18,9 @@ spec:
     port: 80
   bodyMutation:
     response:
-      enabled: true
-      rules:
-        - name: identify-calls
-          target: ToolCallArguments
-          set:
-            - path: trace_id
-              value: fallback
-              valueFrom:
-                provider: call-tracker
+      toolCallArguments:
+        set:
+          - path: trace_id
+            value: fallback
+            valueFrom:
+              requestHeader: X-Request-Id

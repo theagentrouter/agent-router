@@ -138,7 +138,7 @@ func convertErrorOpenAIToOpenAIError(respHeaders map[string]string, body io.Read
 func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseHeaders(map[string]string) (newHeaders []internalapi.Header, err error) {
 	if m := o.mutation; m != nil {
 		o.buffered = nil
-		o.SetResponseMutations(m.body, m.tools)
+		o.mutation = &chatMutation{body: m.body, tools: m.tools}
 	}
 	return nil, nil
 }
@@ -229,24 +229,43 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(headers map[stri
 	return
 }
 
-// processStream consumes complete SSE lines once for usage, tracing and optional
-// response rules. With mutation enabled a partial line must stay private until
-// the translator knows whether its arguments need replacement.
+// Without a mutation, usage tracking can inspect individual lines while
+// Envoy forwards the stream. Mutation requires a complete SSE event.
 func (o *openAIToOpenAITranslatorV1ChatCompletion) processStream(span tracingapi.ChatCompletionSpan, end bool) (tokenUsage metrics.TokenUsage, out []byte, err error) {
 	m := o.mutation
 	unwritten := o.buffered
 	for len(o.buffered) > 0 {
-		n := bytes.IndexByte(o.buffered, '\n') + 1
-		if n == 0 {
-			if m == nil || !end {
+		var frame, data []byte
+		if m == nil {
+			n := bytes.IndexByte(o.buffered, '\n')
+			if n < 0 {
 				break
 			}
-			n = len(o.buffered)
+			data, _ = cutSSEDataPrefix(bytes.TrimSuffix(o.buffered[:n], []byte{'\r'}))
+			o.buffered = o.buffered[n+1:]
+		} else {
+			block, rest, ok := nextSSEEvent(o.buffered[m.scanFrom:])
+			if !ok {
+				if !end {
+					// Retain enough overlap to recognize a split CRLF pair.
+					m.scanFrom = max(0, len(o.buffered)-3)
+					break
+				}
+				block, rest = o.buffered[m.scanFrom:], nil
+			}
+			if m.scanFrom+len(block) > maxMutationBuffer {
+				return tokenUsage, nil, fmt.Errorf("response event too large")
+			}
+			m.scanFrom = 0
+			frame = o.buffered[:len(o.buffered)-len(rest)]
+			o.buffered = rest
+			if !m.started {
+				frame = bytes.TrimPrefix(frame, []byte("\uFEFF"))
+				m.started = true
+			}
+			data = chatEventData(frame)
 		}
-		line := bytes.TrimRight(o.buffered[:n], "\r\n")
-		o.buffered = o.buffered[n:]
-		data, ok := cutSSEDataPrefix(line)
-		if !ok || len(data) == 0 {
+		if len(data) == 0 {
 			continue
 		}
 		if bytes.Equal(data, sseDoneMessage) {
@@ -268,10 +287,17 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) processStream(span tracingapi
 				return tokenUsage, nil, mutateErr
 			}
 			if !bytes.Equal(data, modified) {
-				endOfData := len(unwritten) - len(o.buffered) - n + len(line)
-				out = append(out, unwritten[:endOfData-len(data)]...)
-				out = append(out, modified...)
-				unwritten = unwritten[endOfData:]
+				out = append(out, unwritten[:len(unwritten)-len(o.buffered)-len(frame)]...)
+				// A body rule may insert or remove physical newlines. Keep those
+				// inside SSE data fields without changing the event boundary.
+				if bytes.IndexByte(modified, '\r') >= 0 {
+					modified = bytes.ReplaceAll(modified, []byte{'\r'}, []byte{' '})
+				}
+				if bytes.Count(modified, []byte{'\n'}) != bytes.Count(data, []byte{'\n'}) {
+					modified = bytes.ReplaceAll(modified, []byte{'\n'}, []byte{' '})
+				}
+				out = appendChatEvent(out, frame, modified)
+				unwritten = o.buffered
 			}
 		}
 		if span != nil {

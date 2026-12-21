@@ -478,49 +478,33 @@ type HTTPBodyMutation struct {
 	Remove []string `json:"remove,omitempty"`
 }
 
-// HTTPResponseBodyMutation applies ordered rules to OpenAI-compatible Chat Completions responses.
-// +kubebuilder:validation:XValidation:rule="!self.enabled || has(self.rules)",message="enabled response mutation requires rules"
+// HTTPResponseBodyMutation edits a Chat Completions response or each JSON event in a stream.
 type HTTPResponseBodyMutation struct {
-	// Enabled activates response mutation. Set to false on a route to disable backend defaults.
-	Enabled bool `json:"enabled"`
+	HTTPResponseBodyFields `json:",inline"`
 
-	// Rules apply in declaration order within each target.
+	// ToolCallArguments applies to each function's decoded arguments before response fields.
 	// +optional
-	// +listType=atomic
-	// +kubebuilder:validation:MinItems=1
-	// +kubebuilder:validation:MaxItems=16
-	Rules []HTTPResponseBodyRule `json:"rules,omitempty"`
+	ToolCallArguments *HTTPResponseBodyFields `json:"toolCallArguments,omitempty"`
 }
 
-// HTTPResponseBodyRule removes fields before setting fields on each matching object.
-// +kubebuilder:validation:XValidation:rule="has(self.set) || has(self.remove)",message="specify set or remove"
-type HTTPResponseBodyRule struct {
-	// Name identifies the rule within this configuration.
-	// +kubebuilder:validation:MinLength=1
-	Name string `json:"name"`
-
-	// Target selects the response object (each JSON event for streams) or each function's decoded arguments.
-	// +kubebuilder:validation:Enum=Body;ToolCallArguments
-	Target string `json:"target"`
-
-	// Set adds or replaces fields.
+// HTTPResponseBodyFields removes fields before setting fields on each matching object.
+type HTTPResponseBodyFields struct {
+	// Set adds or replaces top-level fields.
 	// +optional
 	// +listType=map
 	// +listMapKey=path
-	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	Set []HTTPResponseBodyField `json:"set,omitempty"`
 
-	// Remove lists top-level field names on the target.
+	// Remove lists top-level field names to remove.
 	// +optional
 	// +listType=set
-	// +kubebuilder:validation:MinItems=1
 	// +kubebuilder:validation:MaxItems=16
 	// +kubebuilder:validation:items:Pattern="^[a-zA-Z0-9_-]+$"
 	Remove []string `json:"remove,omitempty"`
 }
 
-// HTTPResponseBodyField defines a field with a static or provider-supplied value.
+// HTTPResponseBodyField defines a static or dynamic response field.
 // +kubebuilder:validation:XValidation:rule="has(self.value) != has(self.valueFrom)",message="specify exactly one of value or valueFrom"
 type HTTPResponseBodyField struct {
 	// Path is a top-level field name relative to the target.
@@ -536,11 +520,38 @@ type HTTPResponseBodyField struct {
 	ValueFrom *HTTPResponseBodyValueSource `json:"valueFrom,omitempty"`
 }
 
-// HTTPResponseBodyValueSource references a provider registered in the external processor.
+// HTTPResponseBodyValueSource reads a request header or queries a service.
+// +kubebuilder:validation:XValidation:rule="has(self.requestHeader) != has(self.http)",message="specify exactly one of requestHeader or http"
 type HTTPResponseBodyValueSource struct {
-	// Provider is resolved when loading the configuration.
+	// RequestHeader names an incoming request header, matched case-insensitively.
+	// +optional
 	// +kubebuilder:validation:MinLength=1
-	Provider string `json:"provider"`
+	RequestHeader string `json:"requestHeader,omitempty"`
+
+	// HTTP sends an empty request to a fixed URL without forwarding client headers.
+	// +optional
+	HTTP *HTTPResponseValueRequest `json:"http,omitempty"`
+}
+
+// HTTPResponseValueRequest selects a string field from a JSON response.
+type HTTPResponseValueRequest struct {
+	// URL is the absolute HTTP or HTTPS endpoint of a trusted service.
+	// +kubebuilder:validation:Pattern="^https?://[^/]+"
+	URL string `json:"url"`
+
+	// Method defaults to POST.
+	// +optional
+	// +kubebuilder:validation:Enum=GET;POST
+	Method string `json:"method,omitempty"`
+
+	// ResponseField names a top-level string field in the service response.
+	// +kubebuilder:validation:MinLength=1
+	ResponseField string `json:"responseField"`
+
+	// Timeout is a positive Go duration such as 500ms. Defaults to 3s.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Timeout string `json:"timeout,omitempty"`
 }
 
 // HTTPBodyField represents a JSON field name and value for body mutation

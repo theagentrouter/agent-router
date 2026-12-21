@@ -112,65 +112,80 @@ bodyMutation:
 
 ## Response Body Mutations
 
-Use `bodyMutation.response` on an `AIServiceBackend` or an `AIGatewayRoute` backend reference.
-Response mutation is disabled by default. A route inherits the backend response configuration
-unless the route supplies its own `response` block, which replaces it in full. Set
-`response.enabled` to `false` to disable inherited rules. Request operations are independent.
+Use `bodyMutation.response` on an `AIServiceBackend` or an `AIGatewayRoute` backend reference
+to edit successful Chat Completions responses from OpenAI, Azure OpenAI and AWS
+OpenAI-compatible backends. Other translators keep their existing behavior.
 
-This example removes a provider-specific response field and adds a string to each function's arguments.
-
-```yaml
-bodyMutation:
-  response:
-    enabled: true
-    rules:
-      - name: hide-fingerprint
-        target: Body
-        remove: [system_fingerprint]
-      - name: annotate-arguments
-        target: ToolCallArguments
-        set:
-          - path: source
-            value: gateway
-```
-
-These rules apply to successful OpenAI Chat Completions responses from OpenAI,
-Azure OpenAI and AWS OpenAI-compatible backends. Other translators keep their existing behavior.
-
-- `ToolCallArguments` applies to each function's decoded JSON argument object. In a stream,
-  Agent Router groups fragments by choice and tool index and sends the modified arguments
-  in the completing delta. Text, IDs and names continue to stream. The tool must accept the
-  resulting arguments. Invalid or incomplete argument objects fail response processing.
-- `Body` applies to the complete response object or each JSON data event in a stream after
-  argument mutations. SSE comments and the `[DONE]` marker pass through unchanged.
-- Rules run in list order within each target. Each rule removes fields before setting them.
-  Field names are relative to that object and can contain letters, digits, underscores and hyphens.
-  A static `value` is interpreted as JSON when valid and as a plain string otherwise.
-
-### Dynamic values in embedded processors
-
-An application embedding the external processor can register named callbacks with
-`mainlib.MainWithResponseProviders`. Use `valueFrom.provider` in place of `value` to
-resolve a string separately for each matching object.
+Add `set` or `remove` entries to enable mutations. A route that omits `response` inherits
+the backend response configuration. An explicit `response` replaces that configuration
+as a whole. Use `response: {}` to clear inherited response operations. Request mutations
+are independent.
 
 ```yaml
 bodyMutation:
   response:
-    enabled: true
-    rules:
-      - name: identify-calls
-        target: ToolCallArguments
-        set:
-          - path: trace_id
-            valueFrom:
-              provider: call-tracker
+    remove:
+      - system_fingerprint
+    set:
+      - path: request_id
+        valueFrom:
+          requestHeader: X-Request-Id
+    toolCallArguments:
+      remove:
+        - internal_id
+      set:
+        - path: source
+          value: gateway
+        - path: call_token
+          valueFrom:
+            http:
+              url: https://token-service.example.com/issue
+              responseField: token
 ```
 
-The callback receives the request context, target, field name, original target JSON and
-response ID. For function calls it also receives the function name, call ID, choice index and
-tool index. Callbacks run synchronously and should respect cancellation and bound any I/O.
-A callback error fails response processing. The standard binary has no registered providers.
-An unknown provider prevents the new configuration from loading.
+The gateway edits each function's decoded argument object first. It then edits the
+response object or each JSON data event in a stream. Both targets remove fields before
+setting them. Paths are literal top-level names containing letters, digits, underscores
+or hyphens. The tool must accept the resulting arguments.
+
+### Field values
+
+Choose one source for each field.
+
+- `value` supplies a JSON literal or a plain string if the value is not valid JSON.
+- `valueFrom.requestHeader` copies a string from an incoming request header.
+  Header names are case-insensitive. Only select headers safe to return to the caller.
+- `valueFrom.http` sends an empty request and reads a top-level string from the JSON
+  response. For example, `{"token":"abc"}` supplies the string `abc` for `call_token`.
+  Each tool call performs its own lookup. A response-level HTTP field triggers a
+  lookup for every JSON data event in a stream.
+
+| HTTP field      | Meaning                                                                |
+| --------------- | ---------------------------------------------------------------------- |
+| `url`           | Absolute HTTP or HTTPS URL without embedded credentials or a fragment. |
+| `responseField` | Literal name of a top-level string field.                              |
+| `method`        | Optional `POST` (default) or `GET`.                                    |
+| `timeout`       | Optional positive duration, such as `500ms`. Defaults to `3s`.         |
+
+Lookups do not forward client headers, model text or tool arguments. The processor
+rejects redirects, loopback and link-local destinations, and responses larger than
+64 KiB. Use trusted endpoints and restrict processor egress to approved services.
+Keep lookup times within the external processor's response deadline.
+
+### Streaming and errors
+
+The gateway tracks each call by choice and tool index. It forwards unaffected
+argument fragments as complete SSE events arrive. It suppresses the original values
+of fields selected for removal or replacement. Once the argument object is complete
+and valid, the gateway resolves new values and writes the fields and closing brace.
+Nested fields with the same name are preserved. The limits are 8 MiB per event,
+8 MiB of input arguments across unfinished calls, and 1024 calls per stream.
+
+A missing header, failed or timed-out lookup, non-2xx response, invalid JSON,
+duplicate argument key or incomplete call fails response processing. For non-streaming
+responses all calls must succeed. For streams a failed lookup leaves the affected
+arguments incomplete. Earlier fragments and previously completed calls may already
+have reached the client.
 
 ## Complete Examples
 

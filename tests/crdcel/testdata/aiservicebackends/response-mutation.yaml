@@ -18,14 +18,21 @@ spec:
     port: 80
   bodyMutation:
     response:
-      enabled: true
-      rules:
-        - name: identify-calls
-          target: ToolCallArguments
-          set:
-            - path: trace_id
-              valueFrom:
-                provider: call-tracker
-        - name: remove-fingerprint
-          target: Body
-          remove: [system_fingerprint]
+      remove: [system_fingerprint]
+      set:
+        - path: request_id
+          valueFrom:
+            requestHeader: X-Request-Id
+      toolCallArguments:
+        remove: [debug]
+        set:
+          - path: source
+            value: gateway
+          - path: trace_id
+            valueFrom:
+              requestHeader: X-Request-Id
+          - path: call_token
+            valueFrom:
+              http:
+                url: http://token-service:8080/issue
+                responseField: token

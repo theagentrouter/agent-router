@@ -64,7 +64,6 @@ type Server struct {
 	debugLogEnabled               bool
 	enableRedaction               bool
 	config                        atomic.Pointer[filterapi.RuntimeConfig] // nil until the first LoadConfig.
-	responseProviders             map[string]responsemutator.Provider
 	processorFactories            map[string]ProcessorFactory
 	prefixProcessorFactories      []prefixProcessorFactory
 	routerProcessorsPerReqID      map[string]Processor
@@ -94,14 +93,6 @@ func NewServer(logger *slog.Logger, enableRedaction bool) (*Server, error) {
 	return srv, nil
 }
 
-// RegisterResponseProvider registers a named field provider before the first config load.
-func (s *Server) RegisterResponseProvider(name string, provider responsemutator.Provider) {
-	if s.responseProviders == nil {
-		s.responseProviders = make(map[string]responsemutator.Provider)
-	}
-	s.responseProviders[name] = provider
-}
-
 // LoadConfig updates the configuration of the external processor.
 func (s *Server) LoadConfig(ctx context.Context, config *filterapi.Config) error {
 	newConfig, err := filterapi.NewRuntimeConfig(ctx, config, backendauth.NewHandler)
@@ -110,7 +101,7 @@ func (s *Server) LoadConfig(ctx context.Context, config *filterapi.Config) error
 	}
 	for name, backend := range newConfig.Backends {
 		if m := backend.Backend.BodyMutation; m != nil {
-			backend.ResponseMutation, err = responsemutator.Compile(m.Response, s.responseProviders)
+			backend.ResponseMutation, err = responsemutator.Compile(m.Response)
 			if err != nil {
 				return fmt.Errorf("invalid response mutation for backend %q: %w", name, err)
 			}

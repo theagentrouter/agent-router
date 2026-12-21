@@ -114,6 +114,10 @@ func TestAIServiceBackends(t *testing.T) {
 		{name: "k8s-svc.yaml", expErr: "BackendRef must be a Backend resource of Envoy Gateway"},
 		{name: "response-mutation.yaml"},
 		{
+			name:   "response-mutation-ambiguous-source.yaml",
+			expErr: "specify exactly one of requestHeader or http",
+		},
+		{
 			name:   "response-mutation-conflicting-sources.yaml",
 			expErr: "specify exactly one of value or valueFrom",
 		},

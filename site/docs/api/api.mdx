@@ -591,9 +591,10 @@ QuotaPolicyList contains a list of QuotaPolicy
 - [HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpbodymutation)
 - [HTTPHeaderMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpheadermutation)
 - [HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfield)
+- [HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfields)
 - [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodymutation)
-- [HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyrule)
 - [HTTPResponseBodyValueSource](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyvaluesource)
+- [HTTPResponseValueRequest](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsevaluerequest)
 - [JWKS](#github-com-envoyproxy-ai-gateway-api-v1alpha1-jwks)
 - [JWTSource](#github-com-envoyproxy-ai-gateway-api-v1alpha1-jwtsource)
 - [LLMRequestCost](#github-com-envoyproxy-ai-gateway-api-v1alpha1-llmrequestcost)
@@ -1682,9 +1683,10 @@ HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to 
 
 
 **Appears in:**
-- [HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyrule)
+- [HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfields)
+- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodymutation)
 
-HTTPResponseBodyField defines a field with a static or provider-supplied value.
+HTTPResponseBodyField defines a static or dynamic response field.
 
 ##### Fields
 
@@ -1708,6 +1710,32 @@ HTTPResponseBodyField defines a field with a static or provider-supplied value.
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfields">HTTPResponseBodyFields</a>
+
+
+
+**Appears in:**
+- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodymutation)
+
+HTTPResponseBodyFields removes fields before setting fields on each matching object.
+
+##### Fields
+
+
+
+<ApiField
+  name="set"
+  type="[HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfield) array"
+  required="false"
+  description="Set adds or replaces top-level fields."
+/><ApiField
+  name="remove"
+  type="string array"
+  required="false"
+  description="Remove lists top-level field names to remove."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodymutation">HTTPResponseBodyMutation</a>
 
 
@@ -1715,58 +1743,27 @@ HTTPResponseBodyField defines a field with a static or provider-supplied value.
 **Appears in:**
 - [HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpbodymutation)
 
-HTTPResponseBodyMutation applies ordered rules to OpenAI-compatible Chat Completions responses.
+HTTPResponseBodyMutation edits a Chat Completions response or each JSON event in a stream.
 
 ##### Fields
 
 
 
 <ApiField
-  name="enabled"
-  type="boolean"
-  required="true"
-  description="Enabled activates response mutation. Set to false on a route to disable backend defaults."
-/><ApiField
-  name="rules"
-  type="[HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyrule) array"
-  required="false"
-  description="Rules apply in declaration order within each target."
-/>
-
-
-#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyrule">HTTPResponseBodyRule</a>
-
-
-
-**Appears in:**
-- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodymutation)
-
-HTTPResponseBodyRule removes fields before setting fields on each matching object.
-
-##### Fields
-
-
-
-<ApiField
-  name="name"
-  type="string"
-  required="true"
-  description="Name identifies the rule within this configuration."
-/><ApiField
-  name="target"
-  type="string"
-  required="true"
-  description="Target selects the response object (each JSON event for streams) or each function's decoded arguments."
-/><ApiField
   name="set"
   type="[HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfield) array"
   required="false"
-  description="Set adds or replaces fields."
+  description="Set adds or replaces top-level fields."
 /><ApiField
   name="remove"
   type="string array"
   required="false"
-  description="Remove lists top-level field names on the target."
+  description="Remove lists top-level field names to remove."
+/><ApiField
+  name="toolCallArguments"
+  type="[HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfields)"
+  required="false"
+  description="ToolCallArguments applies to each function's decoded arguments before response fields."
 />
 
 
@@ -1777,17 +1774,58 @@ HTTPResponseBodyRule removes fields before setting fields on each matching objec
 **Appears in:**
 - [HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyfield)
 
-HTTPResponseBodyValueSource references a provider registered in the external processor.
+HTTPResponseBodyValueSource reads a request header or queries a service.
 
 ##### Fields
 
 
 
 <ApiField
-  name="provider"
+  name="requestHeader"
+  type="string"
+  required="false"
+  description="RequestHeader names an incoming request header, matched case-insensitively."
+/><ApiField
+  name="http"
+  type="[HTTPResponseValueRequest](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsevaluerequest)"
+  required="false"
+  description="HTTP sends an empty request to a fixed URL without forwarding client headers."
+/>
+
+
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsevaluerequest">HTTPResponseValueRequest</a>
+
+
+
+**Appears in:**
+- [HTTPResponseBodyValueSource](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpresponsebodyvaluesource)
+
+HTTPResponseValueRequest selects a string field from a JSON response.
+
+##### Fields
+
+
+
+<ApiField
+  name="url"
   type="string"
   required="true"
-  description="Provider is resolved when loading the configuration."
+  description="URL is the absolute HTTP or HTTPS endpoint of a trusted service."
+/><ApiField
+  name="method"
+  type="string"
+  required="false"
+  description="Method defaults to POST."
+/><ApiField
+  name="responseField"
+  type="string"
+  required="true"
+  description="ResponseField names a top-level string field in the service response."
+/><ApiField
+  name="timeout"
+  type="string"
+  required="false"
+  description="Timeout is a positive Go duration such as 500ms. Defaults to 3s."
 />
 
 
@@ -3336,9 +3374,10 @@ MCPRouteList contains a list of MCPRoute.
 - [HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter)
 - [HTTPHeaderValueFilterMode](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefiltermode)
 - [HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfield)
+- [HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfields)
 - [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodymutation)
-- [HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyrule)
 - [HTTPResponseBodyValueSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyvaluesource)
+- [HTTPResponseValueRequest](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsevaluerequest)
 - [JWKS](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwks)
 - [JWTSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwtsource)
 - [LLMRequestCost](#github-com-envoyproxy-ai-gateway-api-v1beta1-llmrequestcost)
@@ -4662,9 +4701,10 @@ HTTPHeaderValueFilterMode specifies the filtering semantics of an HTTPHeaderValu
 
 
 **Appears in:**
-- [HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyrule)
+- [HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfields)
+- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodymutation)
 
-HTTPResponseBodyField defines a field with a static or provider-supplied value.
+HTTPResponseBodyField defines a static or dynamic response field.
 
 ##### Fields
 
@@ -4688,6 +4728,32 @@ HTTPResponseBodyField defines a field with a static or provider-supplied value.
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfields">HTTPResponseBodyFields</a>
+
+
+
+**Appears in:**
+- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodymutation)
+
+HTTPResponseBodyFields removes fields before setting fields on each matching object.
+
+##### Fields
+
+
+
+<ApiField
+  name="set"
+  type="[HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfield) array"
+  required="false"
+  description="Set adds or replaces top-level fields."
+/><ApiField
+  name="remove"
+  type="string array"
+  required="false"
+  description="Remove lists top-level field names to remove."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodymutation">HTTPResponseBodyMutation</a>
 
 
@@ -4695,58 +4761,27 @@ HTTPResponseBodyField defines a field with a static or provider-supplied value.
 **Appears in:**
 - [HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodymutation)
 
-HTTPResponseBodyMutation applies ordered rules to OpenAI-compatible Chat Completions responses.
+HTTPResponseBodyMutation edits a Chat Completions response or each JSON event in a stream.
 
 ##### Fields
 
 
 
 <ApiField
-  name="enabled"
-  type="boolean"
-  required="true"
-  description="Enabled activates response mutation. Set to false on a route to disable backend defaults."
-/><ApiField
-  name="rules"
-  type="[HTTPResponseBodyRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyrule) array"
-  required="false"
-  description="Rules apply in declaration order within each target."
-/>
-
-
-#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyrule">HTTPResponseBodyRule</a>
-
-
-
-**Appears in:**
-- [HTTPResponseBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodymutation)
-
-HTTPResponseBodyRule removes fields before setting fields on each matching object.
-
-##### Fields
-
-
-
-<ApiField
-  name="name"
-  type="string"
-  required="true"
-  description="Name identifies the rule within this configuration."
-/><ApiField
-  name="target"
-  type="string"
-  required="true"
-  description="Target selects the response object (each JSON event for streams) or each function's decoded arguments."
-/><ApiField
   name="set"
   type="[HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfield) array"
   required="false"
-  description="Set adds or replaces fields."
+  description="Set adds or replaces top-level fields."
 /><ApiField
   name="remove"
   type="string array"
   required="false"
-  description="Remove lists top-level field names on the target."
+  description="Remove lists top-level field names to remove."
+/><ApiField
+  name="toolCallArguments"
+  type="[HTTPResponseBodyFields](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfields)"
+  required="false"
+  description="ToolCallArguments applies to each function's decoded arguments before response fields."
 />
 
 
@@ -4757,17 +4792,58 @@ HTTPResponseBodyRule removes fields before setting fields on each matching objec
 **Appears in:**
 - [HTTPResponseBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyfield)
 
-HTTPResponseBodyValueSource references a provider registered in the external processor.
+HTTPResponseBodyValueSource reads a request header or queries a service.
 
 ##### Fields
 
 
 
 <ApiField
-  name="provider"
+  name="requestHeader"
+  type="string"
+  required="false"
+  description="RequestHeader names an incoming request header, matched case-insensitively."
+/><ApiField
+  name="http"
+  type="[HTTPResponseValueRequest](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsevaluerequest)"
+  required="false"
+  description="HTTP sends an empty request to a fixed URL without forwarding client headers."
+/>
+
+
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsevaluerequest">HTTPResponseValueRequest</a>
+
+
+
+**Appears in:**
+- [HTTPResponseBodyValueSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpresponsebodyvaluesource)
+
+HTTPResponseValueRequest selects a string field from a JSON response.
+
+##### Fields
+
+
+
+<ApiField
+  name="url"
   type="string"
   required="true"
-  description="Provider is resolved when loading the configuration."
+  description="URL is the absolute HTTP or HTTPS endpoint of a trusted service."
+/><ApiField
+  name="method"
+  type="string"
+  required="false"
+  description="Method defaults to POST."
+/><ApiField
+  name="responseField"
+  type="string"
+  required="true"
+  description="ResponseField names a top-level string field in the service response."
+/><ApiField
+  name="timeout"
+  type="string"
+  required="false"
+  description="Timeout is a positive Go duration such as 500ms. Defaults to 3s."
 />
 
 

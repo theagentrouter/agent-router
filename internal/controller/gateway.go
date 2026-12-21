@@ -253,18 +253,13 @@ func bodyMutationToFilterAPI(m *aigv1b1.HTTPBodyMutation) *filterapi.HTTPBodyMut
 		return nil
 	}
 	ret := &filterapi.HTTPBodyMutation{}
-	if response := m.Response; response != nil {
-		ret.Response = &responsemutator.Config{Enabled: response.Enabled}
-		for _, r := range response.Rules {
-			rule := responsemutator.Rule{Name: r.Name, Target: r.Target, Remove: r.Remove}
-			for _, f := range r.Set {
-				field := responsemutator.Field{Path: f.Path, Value: f.Value}
-				if f.ValueFrom != nil {
-					field.ValueFrom = &responsemutator.Source{Provider: f.ValueFrom.Provider}
-				}
-				rule.Set = append(rule.Set, field)
-			}
-			ret.Response.Rules = append(ret.Response.Rules, rule)
+	if r := m.Response; r != nil {
+		response := &responsemutator.Config{Fields: responseFields(&r.HTTPResponseBodyFields)}
+		if r.ToolCallArguments != nil {
+			response.ToolCallArguments = responseFields(r.ToolCallArguments)
+		}
+		if !response.Empty() {
+			ret.Response = response
 		}
 	}
 	ret.Remove = make([]string, 0, len(m.Remove))
@@ -273,6 +268,22 @@ func bodyMutationToFilterAPI(m *aigv1b1.HTTPBodyMutation) *filterapi.HTTPBodyMut
 		ret.Set = append(ret.Set, filterapi.HTTPBodyField{Path: field.Path, Value: field.Value})
 	}
 	return ret
+}
+
+func responseFields(src *aigv1b1.HTTPResponseBodyFields) responsemutator.Fields {
+	out := responsemutator.Fields{Remove: src.Remove}
+	for _, f := range src.Set {
+		field := responsemutator.Field{Path: f.Path, Value: f.Value}
+		if from := f.ValueFrom; from != nil {
+			field.ValueFrom = &responsemutator.Source{RequestHeader: from.RequestHeader}
+			if from.HTTP != nil {
+				http := responsemutator.HTTPRequest(*from.HTTP)
+				field.ValueFrom.HTTP = &http
+			}
+		}
+		out.Set = append(out.Set, field)
+	}
+	return out
 }
 
 // validateCELExpression validates and returns a CEL expression for cost calculation.
@@ -330,8 +341,7 @@ func mergeBodyMutations(routeLevel, backendLevel *aigv1b1.HTTPBodyMutation) *aig
 		return routeLevel
 	}
 
-	// Ordered response rules are an atomic override. In particular, an explicit
-	// disabled route must take precedence over an enabled backend.
+	// An explicit response block replaces the ordered backend rules, even when empty.
 	result := &aigv1b1.HTTPBodyMutation{Response: backendLevel.Response}
 	if routeLevel.Response != nil {
 		result.Response = routeLevel.Response

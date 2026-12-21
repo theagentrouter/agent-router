@@ -34,7 +34,6 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/mcpproxy"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/requestheaderattrs"
-	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 	"github.com/envoyproxy/ai-gateway/internal/tracing"
 	"github.com/envoyproxy/ai-gateway/internal/version"
 )
@@ -239,18 +238,7 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 //
 // This returns an error if the external processor fails to start, or nil otherwise. When the `ctx` is canceled,
 // the function will return nil.
-func Main(ctx context.Context, args []string, stderr io.Writer) error {
-	return MainWithResponseProviders(ctx, args, stderr, nil)
-}
-
-// ResponseProvider and ResponseInput allow embedders to supply dynamic response fields.
-type (
-	ResponseProvider = responsemutator.Provider
-	ResponseInput    = responsemutator.Input
-)
-
-// MainWithResponseProviders registers named providers before loading any configuration.
-func MainWithResponseProviders(ctx context.Context, args []string, stderr io.Writer, providers map[string]ResponseProvider) (err error) {
+func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	defer func() {
 		// Don't err the caller about normal shutdown scenarios.
 		if errors.Is(err, context.Canceled) || errors.Is(err, grpc.ErrServerStopped) {
@@ -361,9 +349,6 @@ func MainWithResponseProviders(ctx context.Context, args []string, stderr io.Wri
 	server, err := extproc.NewServer(l, flags.enableRedaction)
 	if err != nil {
 		return fmt.Errorf("failed to create external processor server: %w", err)
-	}
-	for name, provider := range providers {
-		server.RegisterResponseProvider(name, provider)
 	}
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/chat/completions"), extproc.NewFactory(
 		chatCompletionMetricsFactory, tracing.ChatCompletionTracer(), endpointspec.ChatCompletionsEndpointSpec{}))
