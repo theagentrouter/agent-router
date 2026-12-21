@@ -1584,3 +1584,39 @@ func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
 	_, err = s.processorForPath(map[string]string{":path": "/root/v1/batchesx"}, false, slog.Default())
 	require.ErrorIs(t, err, errNoProcessor)
 }
+
+func TestServer_ProcessorForPath_ConverseAndFilesPrefixes(t *testing.T) {
+	s, err := NewServer(slog.Default(), false)
+	require.NoError(t, err)
+	require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{}))
+
+	filesProc := &mockProcessor{}
+	s.RegisterPrefix("/v1/files", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
+		return filesProc, nil
+	})
+	s.RegisterPrefix("/aws-bedrock/model", NewConverseFactory("/aws-bedrock", &mockMetricsFactory{}, tracingapi.NoopConverseTracer{}))
+
+	t.Run("converse", func(t *testing.T) {
+		p, pErr := s.processorForPath(map[string]string{":method": "POST", ":path": "/aws-bedrock/model/m/converse"}, false, slog.Default())
+		require.NoError(t, pErr)
+		require.NotNil(t, p)
+		require.NotSame(t, filesProc, p)
+	})
+	t.Run("converse upstream uses the original path", func(t *testing.T) {
+		p, pErr := s.processorForPath(map[string]string{
+			":method": "POST", ":path": "/model/m/converse", originalPathHeader: "/aws-bedrock/model/m/converse",
+		}, true, slog.Default())
+		require.NoError(t, pErr)
+		require.NotNil(t, p)
+	})
+	t.Run("unsupported operation", func(t *testing.T) {
+		p, pErr := s.processorForPath(map[string]string{":method": "POST", ":path": "/aws-bedrock/model/m/invoke"}, false, slog.Default())
+		require.ErrorIs(t, pErr, errNoProcessor)
+		require.Nil(t, p)
+	})
+	t.Run("files prefix still works", func(t *testing.T) {
+		p, pErr := s.processorForPath(map[string]string{":method": "GET", ":path": "/v1/files/file-1"}, false, slog.Default())
+		require.NoError(t, pErr)
+		require.Same(t, filesProc, p)
+	})
+}
