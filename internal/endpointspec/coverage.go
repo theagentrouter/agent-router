@@ -160,7 +160,17 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	add(Content, "does not support URL video content", "messages[].content[].video_url")
 	rows["messages[].content[].image_url.detail"] = FieldCoverage{
 		Decision: Unsupported, Class: Hint, Reason: backend + " does not carry image detail", IgnoreValues: []any{"", "auto"},
-		MatchModelValue: func(model, _ string, _ any) bool { return !vertex || !translator.MediaResolutionAvailable(model) },
+		MatchModelValue: func(model, _ string, _ any) bool {
+			return !vertex || !translator.MediaResolutionAvailable(internalapi.GCPFeatureModel(model))
+		},
+	}
+	if backend != "Converse" {
+		add(Content, "does not carry the JSON schema description", "response_format.json_schema.json_schema.description")
+		add(Hint, "does not carry the JSON schema name", "response_format.json_schema.json_schema.name")
+		add(Hint, "does not carry the JSON schema strict flag", "response_format.json_schema.json_schema.strict")
+		description := rows["response_format.json_schema.json_schema.description"]
+		description.IgnoreValues = []any{""}
+		rows["response_format.json_schema.json_schema.description"] = description
 	}
 	add(OutputContract, "does not apply structured output",
 		"structured_outputs.json", "structured_outputs.regex", "structured_outputs.choice",
@@ -408,7 +418,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	{endpoint: "chat.completions", schema: filterapi.APISchemaAWSBedrock}: {
 		"messages[].assistant.content[].redacted_thinking": {
 			Decision: Unsupported, Class: Content, Reason: "Converse translation accepts only base64 redacted thinking", TranslatorRefuses: true,
-			MatchModelValue: func(_, _ string, value any) bool { return !base64RedactedContent(value) },
+			MatchModelValue: func(_, _ string, value any) bool { return nonBase64RedactedContent(value) },
 		},
 		"service_tier":              {Decision: Mapped},
 		"tools[].custom.custom":     {Decision: Unsupported, Class: Content, Reason: "Converse does not support custom tools"},
@@ -693,13 +703,20 @@ var anthropicRedactedContentRow = FieldCoverage{
 }
 
 func base64RedactedContent(block any) bool {
+	text, ok := redactedContent(block)
+	return ok && isBase64String(text)
+}
+
+// nonBase64RedactedContent excludes an absent redactedContent, which Converse translation skips instead of refusing.
+func nonBase64RedactedContent(block any) bool {
+	text, ok := redactedContent(block)
+	return ok && !isBase64String(text)
+}
+
+func redactedContent(block any) (string, bool) {
 	object, _ := block.(map[string]any)
 	text, ok := object["redactedContent"].(string)
-	if !ok {
-		return false
-	}
-	_, err := base64.StdEncoding.DecodeString(text)
-	return err == nil
+	return text, ok
 }
 
 func isBase64String(value any) bool {

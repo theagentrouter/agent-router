@@ -1505,7 +1505,7 @@ func removeFixtureField(raw []byte, leaf, input string) (any, error) {
 		special = "output_config"
 	}
 	baselineJSONPath(root, strings.Split(leaf, "."), "", input, special)
-	if strings.Contains(leaf, "=") && special == "response_format" {
+	if strings.Contains(leaf[strings.LastIndex(leaf, ".")+1:], "=") && special == "response_format" {
 		delete(root.(map[string]any), "response_format")
 	}
 	if strings.Contains(leaf, "=") && special == "output_config" {

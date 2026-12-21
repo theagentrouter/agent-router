@@ -1042,6 +1042,43 @@ func TestAssessFieldCoverageInlineRedactedThinkingEncoding(t *testing.T) {
 	}
 }
 
+func TestAssessFieldCoverageAbsentInlineRedactedContent(t *testing.T) {
+	const path = "messages[].assistant.content[].redacted_thinking"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for _, block := range []string{`{"type":"redacted_thinking","redactedContent":null}`, `{"type":"redacted_thinking"}`} {
+		body := `{"model":"m","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":[{"type":"text","text":"ok"},` + block + `]}]}`
+		result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.NotContains(t, result.Rejected, path, block)
+	}
+}
+
+func TestAssessFieldCoverageJSONSchemaDescription(t *testing.T) {
+	const path = "response_format.json_schema.json_schema.description"
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		model  string
+	}{
+		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview"},
+		{filterapi.APISchemaAWSAnthropic, "claude-sonnet-4-5"},
+		{filterapi.APISchemaGCPAnthropic, "claude-sonnet-4-5"},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for description, dropped := range map[string]bool{"Answer in French.": true, "": false} {
+			body := `{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}],"response_format":{"type":"json_schema","json_schema":{"name":"x","description":"` + description + `","schema":{"type":"object"}}}}`
+			strict, err := AssessFieldCoverage([]byte(body), rows, tc.model, true)
+			require.NoError(t, err)
+			require.Equal(t, dropped, slices.Contains(strict.Rejected, path), "%s %q", tc.schema, description)
+			report, err := AssessFieldCoverage([]byte(body), rows, tc.model, false)
+			require.NoError(t, err)
+			require.Equal(t, dropped, slices.Contains(report.Ignored, path), "%s %q", tc.schema, description)
+			require.NotContains(t, report.Rejected, path)
+		}
+	}
+}
+
 func TestAssessFieldCoverageMessagesToOpenAIOutputFormat(t *testing.T) {
 	rows, found := FieldCoverageFor("messages", filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI})
 	require.True(t, found)
@@ -1381,6 +1418,7 @@ func TestAssessFieldCoverageChatImageDetail(t *testing.T) {
 		{filterapi.APISchemaGCPAnthropic, "claude-sonnet-4-5", true},
 		{filterapi.APISchemaGCPVertexAI, "gemini-2.5-pro", true},
 		{filterapi.APISchemaGCPVertexAI, "gemini-3-pro-preview", false},
+		{filterapi.APISchemaGCPVertexAI, "endpoints/123", false},
 	} {
 		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
 		require.True(t, found)
