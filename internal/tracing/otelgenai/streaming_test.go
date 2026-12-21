@@ -238,7 +238,7 @@ func TestAnthropicStreamingMatchesUnary(t *testing.T) {
 		}},
 		{MessageDelta: &anthropicschema.MessagesStreamChunkMessageDelta{
 			Delta: anthropicschema.MessagesStreamChunkMessageDeltaDelta{StopReason: stop},
-			Usage: anthropicschema.Usage{OutputTokens: 4},
+			Usage: anthropicschema.MessageDeltaUsage{OutputTokens: 4},
 		}},
 	}
 

@@ -1739,10 +1739,17 @@ type (
 		Type MessagesStreamChunkType `json:"type"` // Type is always "message_delta".
 		// Delta contains the delta information for the message.
 		// This is cumulative per documentation.
-		Usage Usage                                `json:"usage"`
+		Usage MessageDeltaUsage                    `json:"usage"`
 		Delta MessagesStreamChunkMessageDeltaDelta `json:"delta"`
 	}
 )
+
+type MessageDeltaUsage struct {
+	CacheCreationInputTokens *float64 `json:"cache_creation_input_tokens,omitempty"`
+	CacheReadInputTokens     *float64 `json:"cache_read_input_tokens,omitempty"`
+	InputTokens              *float64 `json:"input_tokens,omitempty"`
+	OutputTokens             float64  `json:"output_tokens"`
+}
 
 type MessagesStreamChunkMessageDeltaDelta struct {
 	StopReason   StopReason `json:"stop_reason"`

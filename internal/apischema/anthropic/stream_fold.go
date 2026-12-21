@@ -46,12 +46,17 @@ func MessagesResponseFromStream(chunks []*MessagesStreamChunk) *MessagesResponse
 		case event.MessageDelta != nil:
 			delta := event.MessageDelta
 			if response.Usage == nil {
-				usage := delta.Usage
-				response.Usage = &usage
-			} else {
-				// Usage is cumulative for output tokens in message_delta.
-				// Input tokens are usually in message_start.
-				response.Usage.OutputTokens = delta.Usage.OutputTokens
+				response.Usage = &Usage{}
+			}
+			response.Usage.OutputTokens = delta.Usage.OutputTokens
+			if input := delta.Usage.InputTokens; input != nil {
+				response.Usage.InputTokens = *input
+			}
+			if cached := delta.Usage.CacheReadInputTokens; cached != nil {
+				response.Usage.CacheReadInputTokens = *cached
+			}
+			if created := delta.Usage.CacheCreationInputTokens; created != nil {
+				response.Usage.CacheCreationInputTokens = *created
 			}
 			response.StopReason = &delta.Delta.StopReason
 			response.StopSequence = &delta.Delta.StopSequence

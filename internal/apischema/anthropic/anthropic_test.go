@@ -202,7 +202,7 @@ func TestMessageContent_MessagesStreamChunk(t *testing.T) {
 						StopReason:   "tool_use",
 						StopSequence: "",
 					},
-					Usage: Usage{
+					Usage: MessageDeltaUsage{
 						OutputTokens: 89,
 					},
 				},

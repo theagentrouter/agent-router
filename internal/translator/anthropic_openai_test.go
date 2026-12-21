@@ -662,14 +662,18 @@ func TestAnthropicToOpenAITranslator_RedactAnthropicBody(t *testing.T) {
 // mockMessageSpan implements tracingapi.MessageSpan for testing.
 type mockMessageSpan struct {
 	recordedResponse *anthropic.MessagesResponse
+	recordedChunks   []*anthropic.MessagesStreamChunk
 }
 
 func (m *mockMessageSpan) RecordResponse(resp *anthropic.MessagesResponse) {
 	m.recordedResponse = resp
 }
-func (m *mockMessageSpan) RecordResponseChunk(_ *anthropic.MessagesStreamChunk) {}
-func (m *mockMessageSpan) EndSpanOnError(_ int, _ []byte)                       {}
-func (m *mockMessageSpan) EndSpan()                                             {}
+
+func (m *mockMessageSpan) RecordResponseChunk(chunk *anthropic.MessagesStreamChunk) {
+	m.recordedChunks = append(m.recordedChunks, chunk)
+}
+func (m *mockMessageSpan) EndSpanOnError(_ int, _ []byte) {}
+func (m *mockMessageSpan) EndSpan()                       {}
 
 // buildOpenAITextResponse is a helper that marshals a simple OpenAI ChatCompletionResponse
 // containing a single text choice and returns it as a bytes.Reader.
