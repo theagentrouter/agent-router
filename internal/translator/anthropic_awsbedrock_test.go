@@ -1538,6 +1538,18 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingWithoutContentBlo
 			},
 		},
 		{
+			name: "redacted reasoning split across deltas",
+			events: []bedrockEvent{
+				delta(0, map[string]any{"reasoningContent": map[string]any{"redactedContent": []byte("rsn_")}}),
+				delta(0, map[string]any{"reasoningContent": map[string]any{"redactedContent": []byte("opaque")}}),
+				stop(0),
+			},
+			expected: []string{
+				"content_block_start 0 redacted_thinking rsn_opaque",
+				"content_block_stop 0",
+			},
+		},
+		{
 			name: "reasoning text then tool use",
 			events: []bedrockEvent{
 				delta(0, map[string]any{"reasoningContent": map[string]any{"text": "Let me think"}}),

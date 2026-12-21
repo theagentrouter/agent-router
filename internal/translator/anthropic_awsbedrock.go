@@ -46,6 +46,9 @@ type anthropicToAWSBedrockTranslator struct {
 	pendingBlockStartIdx int
 	// blockOpen tracks whether content_block_start was emitted for the current block.
 	blockOpen bool
+	// redactedContent buffers a redacted reasoning block until contentBlockStop, so
+	// redactedContent split across deltas is emitted whole.
+	redactedContent []byte
 	// streamingUsage tracks the latest usage from metadata events for emission in SSE.
 	streamingUsage *awsbedrock.TokenUsage
 }
@@ -721,16 +724,13 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 			rc := event.Delta.ReasoningContent
 			if rc.RedactedContent != nil {
 				// Mirrors the non-streaming redacted_thinking block. Anthropic streams its
-				// data in content_block_start and sends no deltas for it.
-				if a.pendingBlockStart {
-					a.pendingBlockStart = false
-					a.blockOpen = true
-					a.writeSSEEvent("content_block_start", map[string]any{
-						"type":          "content_block_start",
-						"index":         a.pendingBlockStartIdx,
-						"content_block": map[string]any{"type": "redacted_thinking", "data": string(rc.RedactedContent)},
-					}, out)
+				// data in content_block_start and sends no deltas for it, so the block is
+				// emitted on contentBlockStop.
+				a.pendingBlockStart = false
+				if a.redactedContent == nil {
+					a.redactedContent = []byte{}
 				}
+				a.redactedContent = append(a.redactedContent, rc.RedactedContent...)
 				return
 			}
 			a.flushPendingBlockStart("thinking", out)
@@ -759,6 +759,14 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		}
 
 	case awsbedrock.ConverseStreamEventTypeContentBlockStop.String():
+		if a.redactedContent != nil {
+			a.writeSSEEvent("content_block_start", map[string]any{
+				"type":          "content_block_start",
+				"index":         event.ContentBlockIndex,
+				"content_block": map[string]any{"type": "redacted_thinking", "data": string(a.redactedContent)},
+			}, out)
+			a.redactedContent = nil
+		}
 		a.blockOpen = false
 		cbStop := map[string]any{
 			"type":  "content_block_stop",
