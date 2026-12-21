@@ -1843,6 +1843,7 @@ func TestAssessFieldCoverageChatReviewedRows(t *testing.T) {
 	}
 	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
 		require.Empty(t, assess(schema, system).Rejected, schema)
+		require.Equal(t, []string{"messages[].system.content[].file"}, assess(schema, system).Ignored, schema)
 		require.Contains(t, assess(schema, assistantImage).Rejected, "messages[].assistant.content[].image_url", schema)
 		require.Contains(t, assess(schema, thoughts).Ignored, "thinking.enabled.includeThoughts", schema)
 		require.Empty(t, assess(schema, tool).Ignored, schema)
@@ -1953,6 +1954,89 @@ func TestAssessFieldCoverageChatToolCacheControl(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tc.want, result.Ignored, "%s strict=%t", tc.schema, strict)
 			require.Empty(t, result.Rejected, "%s strict=%t", tc.schema, strict)
+		}
+	}
+}
+
+func TestAssessFieldCoverageChatNonUserMediaParts(t *testing.T) {
+	const (
+		file  = `{"type":"file","file":{"file_id":"file-123"}}`
+		audio = `{"type":"input_audio","input_audio":{"data":"QVVESU9EQVRB","format":"wav"}}`
+	)
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic, filterapi.APISchemaGCPVertexAI} {
+		t.Run(string(schema), func(t *testing.T) {
+			rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+			require.True(t, found)
+			for _, part := range []struct{ name, json, marker, userPath string }{
+				{"file", file, "file-123", "messages[].content[].file"},
+				{"input_audio", audio, "QVVESU9EQVRB", "messages[].content[].input_audio"},
+			} {
+				// The translators drop the media of system and developer turns and keep their text.
+				for _, role := range []string{"system", "developer"} {
+					body := `{"model":"claude-sonnet-4-5","messages":[{"role":"` + role + `","content":[{"type":"text","text":"keep me"},` + part.json + `]},{"role":"user","content":"hi"}]}`
+					sent := chatRequest(t, schema, body)
+					require.Contains(t, sent, "keep me", "%s %s %s", schema, role, part.name)
+					require.NotContains(t, sent, part.marker, "%s %s %s", schema, role, part.name)
+					want := []string{"messages[]." + role + ".content[]." + part.name}
+					report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+					require.NoError(t, err)
+					require.Empty(t, report.Rejected, "%s %s %s", schema, role, part.name)
+					require.Equal(t, want, report.Ignored, "%s %s %s", schema, role, part.name)
+					strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+					require.NoError(t, err)
+					require.Equal(t, want, strict.Rejected, "%s %s %s", schema, role, part.name)
+				}
+				// A user turn with the same part is refused by the translator, except that Vertex AI carries inline audio.
+				body := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[` + part.json + `]}]}`
+				report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+				require.NoError(t, err)
+				if schema == filterapi.APISchemaGCPVertexAI && part.name == "input_audio" {
+					require.Empty(t, report.Rejected, "%s %s", schema, part.name)
+					continue
+				}
+				path := part.userPath
+				if schema == filterapi.APISchemaGCPVertexAI {
+					path += ".file_id"
+				}
+				require.Equal(t, []string{path}, report.Rejected, "%s %s", schema, part.name)
+			}
+		})
+	}
+}
+
+func TestAssessFieldCoverageChatThinkingDisplay(t *testing.T) {
+	for _, tc := range []struct {
+		schema    filterapi.APISchemaName
+		model     string
+		forwarded bool
+	}{
+		{filterapi.APISchemaGCPVertexAI, "gemini-2.5-pro", false},
+		{filterapi.APISchemaAWSBedrock, "anthropic.claude-sonnet-4-5-20250929-v1:0", true},
+		{filterapi.APISchemaAWSAnthropic, "anthropic.claude-sonnet-4-5-20250929-v1:0", true},
+		{filterapi.APISchemaGCPAnthropic, "claude-sonnet-4-5@20250929", true},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for _, thinking := range []struct{ name, json string }{
+			{"enabled", `{"type":"enabled","budget_tokens":2048,"display":"summarized"}`},
+			{"adaptive", `{"type":"adaptive","display":"summarized"}`},
+		} {
+			body := `{"model":"` + tc.model + `","max_tokens":4096,"messages":[{"role":"user","content":"hi"}],"thinking":` + thinking.json + `}`
+			require.Equal(t, tc.forwarded, strings.Contains(chatRequest(t, tc.schema, body), "summarized"), "%s %s translator", tc.schema, thinking.name)
+			var want []string
+			if !tc.forwarded {
+				want = []string{"thinking." + thinking.name + ".display"}
+			}
+			for _, strict := range []bool{false, true} {
+				result, err := AssessFieldCoverage([]byte(body), rows, tc.model, strict)
+				require.NoError(t, err)
+				require.Equal(t, want, result.Ignored, "%s %s strict=%t", tc.schema, thinking.name, strict)
+				require.Empty(t, result.Rejected, "%s %s strict=%t", tc.schema, thinking.name, strict)
+			}
+			unset := strings.Replace(body, `,"display":"summarized"`, "", 1)
+			result, err := AssessFieldCoverage([]byte(unset), rows, tc.model, true)
+			require.NoError(t, err)
+			require.Empty(t, result.Ignored, "%s %s without display", tc.schema, thinking.name)
 		}
 	}
 }

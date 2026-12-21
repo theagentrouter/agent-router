@@ -170,6 +170,12 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	rows["messages[].assistant.tool_calls[].custom"] = FieldCoverage{
 		Decision: Unsupported, Class: Content, Reason: backend + " does not support custom tools", TranslatorRefuses: true,
 	}
+	// System and developer turns keep only text parts; user turns have their own rows, and Converse's unrestricted rows cover every role.
+	if backend != "Converse" {
+		for _, role := range []string{"system", "developer"} {
+			add(Content, "drops file and audio content of system and developer messages", "messages[]."+role+".content[].file", "messages[]."+role+".content[].input_audio")
+		}
+	}
 	add(Content, "does not support URL audio content", "messages[].content[].audio_url")
 	add(Content, "does not support URL video content", "messages[].content[].video_url")
 	rows["messages[].content[].image_url.detail"] = FieldCoverage{
@@ -496,7 +502,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tools[].custom":                                   {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"tools[].image_generation":                         {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support image generation tools", TranslatorRefuses: true},
 		"tools[].web_search_20260209":                      {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support Anthropic web search tools", TranslatorRefuses: true},
-		"messages[].content[].file.file_id":                {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, IgnoreValues: []any{""}},
+		"messages[].content[].file.file_id":                {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not resolve file IDs", TranslatorRefuses: true, MatchRoles: []string{"user"}, IgnoreValues: []any{""}},
+		"thinking.enabled.display":                         {Decision: Unsupported, Class: Hint, Reason: "Vertex AI does not apply the thinking display setting", IgnoreValues: []any{""}},
+		"thinking.adaptive.display":                        {Decision: Unsupported, Class: Hint, Reason: "Vertex AI does not apply the thinking display setting", IgnoreValues: []any{""}},
 		"messages[].assistant.tool_calls[].custom":         {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not support custom tools", TranslatorRefuses: true},
 		"messages[].assistant.content[].redacted_thinking": {Decision: Unsupported, Class: Content, Reason: "Vertex AI translation does not accept inline redacted thinking", TranslatorRefuses: true},
 		"parallel_tool_calls":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve serial tool use", MatchValues: []any{false}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none", "tools": noFunctionTools{}}},
