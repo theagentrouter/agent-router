@@ -1856,6 +1856,8 @@ type ModelList struct {
 type Model struct {
 	// ID is the model identifier, which can be referenced in the API endpoints.
 	ID string `json:"id"`
+	// Name is an optional display label provided by Agent Router.
+	Name string `json:"name,omitempty"`
 	// Created is the Unix timestamp (in seconds) when the model was created.
 	Created JSONUNIXTime `json:"created"`
 	// Object is the object type, which is always "model".
