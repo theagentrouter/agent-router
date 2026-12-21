@@ -485,7 +485,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 				},
 			},
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName),
+				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
@@ -495,7 +495,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if bm := bodyMutation.GetBody(); bm != nil {
 		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
 	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName))
+	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -858,6 +858,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) mergeWithTok
 // This is needed since the content length header is unconditionally cleared by Envoy as we use REPLACE_AND_CONTINUE
 // processing mode in the request headers phase at upstream filter. This is sort of a workaround, and it is necessary
 // for now.
+//
+// The value must be a string, not a number. Envoy renders non-string metadata through its JSON number
+// serializer (std::to_chars on libc++ builds), which picks the shortest notation: 100000 becomes "1e+05",
+// 200000 "2e+05", 1000000 "1e+06". That is not a valid content-length, so upstreams reset or stall the
+// request whenever the rewritten body length is such a round number. String values are copied verbatim.
 func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Struct {
 	metadata := &structpb.Struct{
 		Fields: map[string]*structpb.Value{
@@ -865,9 +870,7 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"content_length": {
-								Kind: &structpb.Value_NumberValue{NumberValue: float64(contentLength)},
-							},
+							"content_length": structpb.NewStringValue(strconv.Itoa(contentLength)),
 						},
 					},
 				},
@@ -878,10 +881,11 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 }
 
 // buildBackendDynamicMetadata emits the backend resolved for this request by
-// [upstreamProcessor.SetBackend]. Emitting it during decode is what makes it readable on
-// the response path: Envoy applies route-level response header mutations in the router
-// filter, which runs before this filter when encoding.
-func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
+// [upstreamProcessor.SetBackend] and the model sent to it (x-ai-eg-model after any override).
+// Emitting them during decode is what makes them readable on the response path: Envoy applies
+// route-level response header mutations in the router filter, which runs before this filter
+// when encoding.
+func buildBackendDynamicMetadata(backendName, modelNameOverride string) *structpb.Struct {
 	if backendName == "" {
 		return nil
 	}
@@ -891,7 +895,8 @@ func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"backend_name": structpb.NewStringValue(backendName),
+							"backend_name":        structpb.NewStringValue(backendName),
+							"model_name_override": structpb.NewStringValue(modelNameOverride),
 						},
 					},
 				},
