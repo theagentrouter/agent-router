@@ -37,7 +37,7 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 	}
 
 	for _, route := range aigwRoutes {
-		if err = validateParentKinds("AIGatewayRoute", route.Name, route.Spec.ParentRefs); err != nil {
+		if err = validateParentRefs("AIGatewayRoute", route.Name, route.Spec.ParentRefs); err != nil {
 			return err
 		}
 	}
@@ -45,7 +45,7 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 		if len(route.Spec.ParentRefs) == 0 {
 			return fmt.Errorf("config validation failed: MCPRoute %q spec.parentRefs must contain at least one Gateway reference", route.Name)
 		}
-		if err = validateParentKinds("MCPRoute", route.Name, route.Spec.ParentRefs); err != nil {
+		if err = validateParentRefs("MCPRoute", route.Name, route.Spec.ParentRefs); err != nil {
 			return err
 		}
 	}
@@ -64,7 +64,10 @@ func validate(ctx context.Context, c *cmdValidate, stdout, stderr io.Writer) err
 }
 
 // The fake client skips CRD admission. Both route CRDs default an omitted parent kind to Gateway.
-func validateParentKinds(routeKind, routeName string, parents []gwapiv1.ParentReference) error {
+func validateParentRefs(routeKind, routeName string, parents []gwapiv1.ParentReference) error {
+	if len(parents) > 16 {
+		return fmt.Errorf("config validation failed: %s %q spec.parentRefs must contain at most 16 Gateway references", routeKind, routeName)
+	}
 	for i, parent := range parents {
 		if parent.Kind != nil && *parent.Kind != "Gateway" {
 			return fmt.Errorf("config validation failed: %s %q spec.parentRefs[%d].kind %q: only Gateway is supported",

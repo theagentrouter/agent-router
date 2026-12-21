@@ -156,45 +156,52 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			continue
 		}
 
+		writeBack := false
 		switch obj.GetKind() {
 		case "AIGatewayRoute":
-			mustExtractAndAppend(obj, &aigwRoutes)
+			err = extractAndAppend(obj, &aigwRoutes)
 		case "MCPRoute":
-			mustExtractAndAppend(obj, &mcpRoutes)
+			err = extractAndAppend(obj, &mcpRoutes)
 		case "AIServiceBackend":
-			mustExtractAndAppend(obj, &aigwBackends)
+			err = extractAndAppend(obj, &aigwBackends)
 		case "BackendSecurityPolicy":
-			mustExtractAndAppend(obj, &backendSecurityPolicies)
+			err = extractAndAppend(obj, &backendSecurityPolicies)
 		case "Secret":
-			mustExtractAndAppend(obj, &secrets)
+			err = extractAndAppend(obj, &secrets)
 		case "Gateway":
-			mustExtractAndAppend(obj, &gws)
+			err = extractAndAppend(obj, &gws)
 		case "EnvoyProxy":
-			mustExtractAndAppend(obj, &envoyProxies)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &envoyProxies)
+			writeBack = true
 		case "BackendTLSPolicy":
 			// We need to keep track of BackendTLSPolicy objects to load them in the fake client, but we don't
 			// need to reconcile them; just create them as-is.
-			mustExtractAndAppend(obj, &backendTLSConfigs)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &backendTLSConfigs)
+			writeBack = true
 		case "Backend":
 			// Envoy Gateway Backends are written back as-is, and also kept to load them in the fake
 			// client: the extension server reads them (e.g. their fallback setting).
-			mustExtractAndAppend(obj, &egBackends)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &egBackends)
+			writeBack = true
 		case "ReferenceGrant":
 			// The controllers check cross-namespace references against these, and Envoy Gateway needs
 			// them as well, e.g. for HTTPRoute backendRefs to another namespace.
-			mustExtractAndAppend(obj, &referenceGrants)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &referenceGrants)
+			writeBack = true
 		case "GatewayConfig":
 			// GatewayConfig is gateway-scoped configuration for extproc containers.
 			// Write it back as-is to the output.
 			logger.Info("Writing GatewayConfig to output as-is", "name", obj.GetName())
-			mustWriteObj(nil, obj, out)
+			writeBack = true
 		default:
 			// Now you can inspect or manipulate the CRD.
 			logger.Info("Writing back non-target object into the output as-is", "kind", obj.GetKind(), "name", obj.GetName())
+			writeBack = true
+		}
+		if err != nil {
+			return
+		}
+		if writeBack {
 			mustWriteObj(nil, obj, out)
 		}
 	}
@@ -248,18 +255,28 @@ func translateCustomResourceObjects(
 		userDefinedSecretKeys[fmt.Sprintf("%s/%s", s.Namespace, s.Name)] = struct{}{}
 	}
 
-	// Use buffered event channels so that controllers can push gateway sync events without blocking,
-	// This mirrors the production code at controller/controller.go:128
-	const eventChanBuffer = 100
+	// Reconciliation runs explicitly below, so notifications need no further processing.
+	// Drain them to keep controller sends from blocking for large configurations.
+	events := make(chan event.GenericEvent)
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for range events {
+		}
+	}()
+	defer func() {
+		close(events)
+		<-drainDone
+	}()
 	bspC := controller.NewBackendSecurityPolicyController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer), make(chan event.GenericEvent, eventChanBuffer), controller.DefaultPreRotationWindow)
+		events, events, controller.DefaultPreRotationWindow)
 	aisbC := controller.NewAIServiceBackendController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer))
+		events)
 	airC := controller.NewAIGatewayRouteController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer), "/",
+		events, "/",
 	)
 	mcpC := controller.NewMCPRouteController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer),
+		events,
 	)
 	gwC := controller.NewGatewayController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()), "envoy-gateway-system",
 		true, func() string {
@@ -376,14 +393,15 @@ func translateCustomResourceObjects(
 	return
 }
 
-// mustExtractAndAppend extracts the object from the unstructured object and appends it to the slice.
-func mustExtractAndAppend[T any](obj *unstructured.Unstructured, slice *[]T) {
+// extractAndAppend extracts the object from the unstructured object and appends it to the slice.
+func extractAndAppend[T any](obj *unstructured.Unstructured, slice *[]T) error {
 	var item T
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &item)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("converting %s %q: %w", obj.GetKind(), obj.GetName(), err)
 	}
 	*slice = append(*slice, item)
+	return nil
 }
 
 // tryCreate creates the object in the fake client, returning any error instead of panicking.
