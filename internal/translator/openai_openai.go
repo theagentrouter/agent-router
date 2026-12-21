@@ -220,15 +220,21 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEvent(s
 			Model string        `json:"model"`
 			Usage *openai.Usage `json:"usage"`
 		}
+		decoded := false
 		if span != nil {
 			event := &openai.ChatCompletionResponseChunk{}
-			if err := json.Unmarshal(data, event); err != nil {
+			if err := json.Unmarshal(data, event); err == nil {
+				span.RecordResponseChunk(event)
+				chunk.Model, chunk.Usage = event.Model, event.Usage
+				decoded = true
+			}
+		}
+		// A chunk the full type rejects (e.g. "created": null) is not recorded, but its model and usage
+		// still count, so the metrics do not depend on whether the request is traced.
+		if !decoded {
+			if err := json.Unmarshal(data, &chunk); err != nil {
 				continue
 			}
-			span.RecordResponseChunk(event)
-			chunk.Model, chunk.Usage = event.Model, event.Usage
-		} else if err := json.Unmarshal(data, &chunk); err != nil {
-			continue
 		}
 		if chunk.Model != "" {
 			// Store the response model for future batches

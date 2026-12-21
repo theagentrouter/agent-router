@@ -930,6 +930,15 @@ func TestOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreamingWithoutSp
 			expUsage: tokenUsageFrom(0, -1, -1, 0, 4, -1),
 			expModel: "m-1",
 		},
+		{
+			name: "chunk the full type rejects",
+			chunks: []string{
+				"data: {\"created\":null,\"model\":\"resolved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4,\"total_tokens\":11}}\n\n",
+				"data: [DONE]\n\n",
+			},
+			expUsage: tokenUsageFrom(7, -1, -1, 4, 11, -1),
+			expModel: "resolved",
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			traced := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, requestModel: "request-model"}
@@ -952,6 +961,18 @@ func TestOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreamingWithoutSp
 			require.Equal(t, tc.expModel, lastModel)
 		})
 	}
+}
+
+func TestOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreamingChunkNotRecorded(t *testing.T) {
+	// "created": null fails the full decode: the span does not get the chunk, the metrics still count it.
+	o := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, requestModel: "alias"}
+	span := &testotel.MockSpan{}
+	chunk := "data: {\"created\":null,\"model\":\"resolved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4,\"total_tokens\":11}}\n\n"
+	_, _, usage, model, err := o.ResponseBody(nil, strings.NewReader(chunk), false, span)
+	require.NoError(t, err)
+	require.Equal(t, tokenUsageFrom(7, -1, -1, 4, 11, -1), usage)
+	require.Equal(t, "resolved", model)
+	require.Empty(t, span.RespChunks)
 }
 
 func BenchmarkOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreaming(b *testing.B) {
