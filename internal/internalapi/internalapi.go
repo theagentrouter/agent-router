@@ -215,6 +215,9 @@ const (
 	// EndpointPickerMetadataNamespace is the dynamic metadata namespace in which the endpoint picker
 	// repeats its choice, under the EndpointPickerHeaderKey key. Unlike the header, a client can't set it.
 	EndpointPickerMetadataNamespace = "envoy.lb"
+	// EndpointPickerServedKey is the key, in the EndpointPickerMetadataNamespace namespace, under which
+	// Envoy reports the endpoint that served the request back to the endpoint picker.
+	EndpointPickerServedKey = "x-gateway-destination-endpoint-served"
 )
 
 const (

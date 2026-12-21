@@ -340,6 +340,10 @@ func TestHandleInferencePoolCluster_FailureMode(t *testing.T) {
 	require.Empty(t, overrideHost.OverrideHostSources[0].Header)
 	require.Equal(t, "envoy.lb", overrideHost.OverrideHostSources[0].Metadata.GetKey())
 	require.Len(t, overrideHost.FallbackPolicy.GetPolicies(), 1)
+	// The Pod that served the request is reported to the endpoint picker under the protocol's key.
+	require.Equal(t, "envoy.lb", overrideHost.SelectedHostKey.GetKey())
+	require.Len(t, overrideHost.SelectedHostKey.GetPath(), 1)
+	require.Equal(t, "x-gateway-destination-endpoint-served", overrideHost.SelectedHostKey.GetPath()[0].GetKey())
 
 	// One endpoint per target port, on the fallback Service the controller creates.
 	require.Len(t, failOpen.LoadAssignment.GetEndpoints(), 1)

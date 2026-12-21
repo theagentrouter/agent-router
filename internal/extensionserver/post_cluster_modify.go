@@ -155,6 +155,12 @@ func configureFailOpenCluster(cluster *clusterv3.Cluster, pool *gwaiev1.Inferenc
 			Key:  internalapi.EndpointPickerMetadataNamespace,
 			Path: []*metadatav3.MetadataKey_PathSegment{{Segment: &metadatav3.MetadataKey_PathSegment_Key{Key: internalapi.EndpointPickerHeaderKey}}},
 		}}},
+		// Tell the endpoint picker which Pod served the request, as the endpoint picker protocol
+		// requires. It differs from the picker's choice when Envoy fell back to least-request.
+		SelectedHostKey: &metadatav3.MetadataKey{
+			Key:  internalapi.EndpointPickerMetadataNamespace,
+			Path: []*metadatav3.MetadataKey_PathSegment{{Segment: &metadatav3.MetadataKey_PathSegment_Key{Key: internalapi.EndpointPickerServedKey}}},
+		},
 		FallbackPolicy: &clusterv3.LoadBalancingPolicy{Policies: []*clusterv3.LoadBalancingPolicy_Policy{{
 			TypedExtensionConfig: &corev3.TypedExtensionConfig{Name: leastRequestPolicyName, TypedConfig: leastRequest},
 		}}},
