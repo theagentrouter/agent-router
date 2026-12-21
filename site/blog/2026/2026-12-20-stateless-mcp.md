@@ -1,4 +1,5 @@
 ---
+
 slug: stateless-mcp
 date: 2026-12-20
 title: "Stateless MCP: one gateway endpoint for every era"
