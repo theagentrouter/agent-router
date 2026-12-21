@@ -153,10 +153,20 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 		}
 	}
 	rows["messages[].assistant.reasoning_content"] = reasoning
+	// Translators replay only string reasoning_content, as text for a signed thinking_blocks entry, so an object carrying opaque data loses it.
+	for _, path := range []string{
+		"signature", "redactedContent", "reasoningContent.reasoningText.signature", "reasoningContent.redactedContent",
+	} {
+		rows["messages[].assistant.reasoning_content."+path] = FieldCoverage{
+			Decision: Unsupported, Class: Content, Reason: backend + " cannot replay opaque data from object reasoning_content", IgnoreValues: []any{""},
+		}
+	}
 	refusal := rows["messages[].assistant.refusal"]
 	refusal.IgnoreValues = []any{""}
 	rows["messages[].assistant.refusal"] = refusal
-	add(Content, "does not support custom tools", "messages[].assistant.tool_calls[].custom")
+	rows["messages[].assistant.tool_calls[].custom"] = FieldCoverage{
+		Decision: Unsupported, Class: Content, Reason: backend + " does not support custom tools", TranslatorRefuses: true,
+	}
 	add(Content, "does not support URL audio content", "messages[].content[].audio_url")
 	add(Content, "does not support URL video content", "messages[].content[].video_url")
 	rows["messages[].content[].image_url.detail"] = FieldCoverage{

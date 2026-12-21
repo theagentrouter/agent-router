@@ -2725,3 +2725,10 @@ func TestConvertContentPartsToAnthropicRefusesUnsupportedMediaAsInvalidRequest(t
 		})
 	}
 }
+
+func TestOpenAIMessageToAnthropicMessageRoleAssistantRefusesCustomToolCall(t *testing.T) {
+	_, err := openAIMessageToAnthropicMessageRoleAssistant(&openai.ChatCompletionAssistantMessageParam{
+		ToolCalls: []openai.ChatCompletionMessageToolCallParam{{ID: ptr.To("call_1"), Type: "custom"}},
+	})
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}

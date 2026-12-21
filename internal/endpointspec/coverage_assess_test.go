@@ -1785,3 +1785,46 @@ func TestAssessFieldCoverageChatMediaResolutionDroppedOutsideVertex(t *testing.T
 		require.Equal(t, chatRequest(t, tc.schema, none), chatRequest(t, tc.schema, high), tc.schema)
 	}
 }
+
+func TestAssessFieldCoverageChatCustomToolCallIsRefused(t *testing.T) {
+	const path = "messages[].assistant.tool_calls[].custom"
+	body := `{"model":"m","messages":[{"role":"assistant","content":null,"tool_calls":[{"id":"c1","type":"custom","custom":{"name":"f","input":"x"}}]},{"role":"user","content":"go"}]}`
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic, filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI,
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "", strict)
+			require.NoError(t, err)
+			require.Contains(t, result.Rejected, path, "%s strict=%t", schema, strict)
+		}
+	}
+}
+
+func TestAssessFieldCoverageObjectReasoningContentOpaqueData(t *testing.T) {
+	const path = "messages[].assistant.reasoning_content"
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic, filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI,
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for reasoning, want := range map[string][]string{
+			`"plan"`:                             nil,
+			`{"text":"plan"}`:                    nil,
+			`{"text":"plan","signature":""}`:     nil,
+			`{"text":"plan","signature":"c2ln"}`: {path + ".signature"},
+			`{"redactedContent":"YWJj"}`:         {path + ".redactedContent"},
+			`{"reasoningContent":{"reasoningText":{"text":"plan","signature":"c2ln"}}}`: {path + ".reasoningContent.reasoningText.signature"},
+			`{"reasoningContent":{"redactedContent":"YWJj"}}`:                           {path + ".reasoningContent.redactedContent"},
+		} {
+			body := `{"model":"m","messages":[{"role":"assistant","content":"answer","reasoning_content":` + reasoning + `},{"role":"user","content":"go"}]}`
+			lenient, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Empty(t, lenient.Rejected, "%s %s", schema, reasoning)
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, want, strict.Rejected, "%s %s", schema, reasoning)
+		}
+	}
+}

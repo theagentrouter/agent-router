@@ -577,3 +577,10 @@ func TestOpenAIMessageToBedrockMessageRoleTool(t *testing.T) {
 		require.ErrorContains(t, err, "message 'content' must be a string or an array")
 	})
 }
+
+func TestOpenAIMessageToBedrockMessageRoleAssistantRefusesCustomToolCall(t *testing.T) {
+	_, err := openAIMessageToBedrockMessageRoleAssistant(&openai.ChatCompletionAssistantMessageParam{
+		ToolCalls: []openai.ChatCompletionMessageToolCallParam{{ID: ptr.To("call_1"), Type: "custom"}},
+	}, openai.ChatMessageRoleAssistant)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+}

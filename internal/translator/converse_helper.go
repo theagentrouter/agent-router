@@ -326,6 +326,9 @@ func openAIMessageToBedrockMessageRoleAssistant(
 		if toolCall.ID == nil {
 			return nil, fmt.Errorf("%w: tool_call at index %d is missing required field 'id'", internalapi.ErrInvalidRequestBody, i)
 		}
+		if toolCall.Type != "" && toolCall.Type != openai.ChatCompletionMessageToolCallTypeFunction {
+			return nil, fmt.Errorf("%w: tool_call at index %d has unsupported type %q", internalapi.ErrInvalidRequestBody, i, toolCall.Type)
+		}
 		input, err := unmarshalToolCallArguments(toolCall.Function.Arguments)
 		if err != nil {
 			return nil, err
