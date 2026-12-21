@@ -3138,3 +3138,43 @@ func Test_costEstimate_textAfterAChunkBoundaryInsideAnEvent(t *testing.T) {
 	}
 	require.InEpsilon(t, 6400, e.outputTokens(), 0.1)
 }
+
+func Test_costEstimate_ignoresOpaqueAnthropicBlobs(t *testing.T) {
+	var none metrics.TokenUsage
+	e := &costEstimate{}
+	for range 20 {
+		e.observe(&none, []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"thinking_delta\",\"thinking\":\""+strings.Repeat("abcd", 64)+"\"}}\n\n"))
+	}
+	before := e.outputTokens()
+	blob := strings.Repeat("EqQB", 4096)
+	e.observe(&none, []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\""+blob+"\"}}\n\n"))
+	e.observe(&none, []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\""+blob+"\"}}\n\n"))
+	// Only the event framing of the two blobs remains.
+	require.InEpsilon(t, before, e.outputTokens(), 0.02)
+}
+
+func Test_costEstimate_echoedPromptIsNotOutput(t *testing.T) {
+	body := []byte(`{"model":"m","prompt":"` + strings.Repeat("abcd", 1024) + `","stream":true}`)
+	for _, tc := range []struct {
+		name       string
+		req        any
+		wantOutput bool
+	}{
+		{name: "completions with echo", req: &openai.CompletionRequest{Echo: true}},
+		{name: "completions", req: &openai.CompletionRequest{}, wantOutput: true},
+		{name: "chat completions", req: &openai.ChatCompletionRequest{}, wantOutput: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCostEstimate(body, tc.req)
+			var none metrics.TokenUsage
+			for range 20 {
+				e.observe(&none, []byte(`data: {"id":"c","object":"text_completion","choices":[{"index":0,"text":"`+strings.Repeat("abcd", 64)+`"}]}`+"\n\n"))
+			}
+			got, _ := e.charge(none)
+			out, _ := got.OutputTokens()
+			require.Equal(t, tc.wantOutput, out > 0)
+			in, _ := got.InputTokens()
+			require.Equal(t, estimatedTokens(len(body)), in)
+		})
+	}
+}

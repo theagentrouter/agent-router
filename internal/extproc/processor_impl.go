@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/backendauth"
 	"github.com/envoyproxy/ai-gateway/internal/bodymutator"
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
@@ -796,7 +797,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEst
 	if !hasRequestCosts(u.parent.config) || isMultipart(u.parent.requestHeaders["content-type"]) {
 		return nil
 	}
-	u.estimate = &costEstimate{inputTokens: estimatedTokens(len(u.parent.originalRequestBodyRaw))}
+	u.estimate = newCostEstimate(u.parent.originalRequestBodyRaw, u.parent.originalRequestBody)
 	usage, _ := u.estimate.charge(u.costs)
 	metadata, err := u.costMetadata(&usage, "")
 	if err != nil {
@@ -844,13 +845,20 @@ func estimatedTokens(bytes int) uint32 {
 	return uint32((bytes + estimatedBytesPerToken - 1) / estimatedBytesPerToken) // #nosec G115
 }
 
+// newCostEstimate leaves output to the upstream count when the stream echoes the prompt as generated text.
+func newCostEstimate(body []byte, req any) *costEstimate {
+	c, ok := req.(*openai.CompletionRequest)
+	return &costEstimate{inputTokens: estimatedTokens(len(body)), outputReported: ok && c.Echo}
+}
+
 // costEstimate stands in for the token usage the upstream has not reported yet.
 type costEstimate struct {
 	inputTokens                              uint32
 	chunks                                   uint32
 	streamedBytes, sampledBytes, sampledText uint32
 	writtenOutput, reportedOutput            uint32
-	// outputReported is set once the upstream reports a new output count after text was estimated.
+	// outputReported is set once the upstream reports a new output count after text was estimated, or from the
+	// start when the streamed text is not all output.
 	outputReported bool
 	// midLine, skipping and skipLine track the SSE framing across chunks: whether the last chunk ended inside a
 	// line, whether the current event is a cumulative snapshot, and whether the current line is dropped.
@@ -884,7 +892,7 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 		return
 	}
 	e.chunks++
-	kept := e.dropSnapshots(streamed)
+	kept := e.dropUncounted(streamed)
 	defer e.carryLine(kept)
 	if len(kept) == 0 {
 		return
@@ -924,7 +932,15 @@ func (e *costEstimate) carryLine(kept []byte) {
 	}
 }
 
-var snapshotMarkers = [][]byte{[]byte(".done"), []byte("response.completed"), []byte("response.incomplete"), []byte("response.failed")}
+var (
+	// opaqueMarkers name the Anthropic blocks whose payload is an opaque blob rather than generated text.
+	opaqueMarkers    = [][]byte{[]byte(`"signature_delta"`), []byte(`"redacted_thinking"`)}
+	uncountedMarkers = append([][]byte{[]byte(".done"), []byte("response.completed"), []byte("response.incomplete"), []byte("response.failed")}, opaqueMarkers...)
+)
+
+func containsAny(b []byte, markers [][]byte) bool {
+	return slices.ContainsFunc(markers, func(m []byte) bool { return bytes.Contains(b, m) })
+}
 
 // isSnapshotEvent reports the Responses events that repeat the text already streamed as deltas.
 func isSnapshotEvent(name []byte) bool {
@@ -935,9 +951,15 @@ func isSnapshotEvent(name []byte) bool {
 	return bytes.HasSuffix(name, []byte(".done"))
 }
 
-// dropSnapshots removes the Responses events that repeat the accumulated text, which would count it twice.
-func (e *costEstimate) dropSnapshots(streamed []byte) []byte {
-	if !e.skipping && !e.skipLine && !slices.ContainsFunc(snapshotMarkers, func(m []byte) bool { return bytes.Contains(streamed, m) }) {
+// isOpaqueLine checks only the head of a data line, where the Anthropic block type sits.
+func isOpaqueLine(line []byte) bool {
+	return containsAny(line[:min(len(line), 256)], opaqueMarkers)
+}
+
+// dropUncounted removes the bytes that are not new generated text: Responses events that repeat the accumulated
+// text, which would count it twice, and opaque Anthropic blobs, which would scale the estimate by their size.
+func (e *costEstimate) dropUncounted(streamed []byte) []byte {
+	if !e.skipping && !e.skipLine && !containsAny(streamed, uncountedMarkers) {
 		e.midLine = streamed[len(streamed)-1] != '\n'
 		return streamed
 	}
@@ -957,7 +979,7 @@ func (e *costEstimate) dropSnapshots(streamed []byte) []byte {
 				e.skipping = isSnapshotEvent(bytes.TrimSpace(line[len("event:"):]))
 				e.skipLine = e.skipping
 			default:
-				e.skipLine = e.skipping
+				e.skipLine = e.skipping || isOpaqueLine(line)
 			}
 		}
 		if !e.skipLine {
