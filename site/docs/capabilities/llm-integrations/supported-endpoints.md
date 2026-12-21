@@ -83,6 +83,9 @@ curl -H "Content-Type: application/json" \
 - GCP Anthropic
 - AWS Anthropic
 - AWS Bedrock
+- AWS Bedrock OpenAI-compatible Chat Completions (`AWSOpenAI`, with automatic translation)
+
+For Bedrock OpenAI-compatible Chat Completions, Agent Router maps adaptive thinking to `enabled` without setting a token budget. This also applies to direct Chat Completions requests when Agent Router replaces the request body. Use `AWSOpenAI` if an `OpenAI` passthrough route needs this behavior.
 
 **Example:**
 
