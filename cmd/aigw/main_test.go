@@ -24,6 +24,8 @@ func Test_doMain(t *testing.T) {
 	internaltesting.ClearTestEnv(t)
 	// Don't pick up a config.yaml saved in the real config home.
 	t.Setenv("AIGW_CONFIG_HOME", t.TempDir())
+	t.Setenv("AIGW_RUNTIME_DIR", "")
+	require.NoError(t, os.Unsetenv("AIGW_RUNTIME_DIR"))
 	tests := []struct {
 		name         string
 		args         []string
@@ -176,11 +178,14 @@ Flags:
 			expPanicCode: ptr.To(0),
 		},
 		{
-			name: "run listens on loopback by default",
+			name: "run defaults",
 			args: []string{"run"},
-			env:  map[string]string{"OPENAI_API_KEY": "dummy-key"},
+			env:  map[string]string{"OPENAI_API_KEY": "dummy-key", "UID": ""},
 			rf: func(_ context.Context, c *cmdRun, _ *runOpts, _, _ io.Writer) error {
 				require.Equal(t, "127.0.0.1", c.ListenAddress)
+				if want := fmt.Sprintf("/tmp/aigw-%d", os.Getuid()); c.dirs.RuntimeDir != want {
+					t.Errorf("runtime directory = %q, want %q", c.dirs.RuntimeDir, want)
+				}
 				return nil
 			},
 		},
