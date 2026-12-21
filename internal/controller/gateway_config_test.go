@@ -108,8 +108,7 @@ func TestGatewayConfigController_ForwardProxyStatus(t *testing.T) {
 		require.Equal(t, condition, gc.Status.Conditions[0].Type)
 		require.Contains(t, gc.Status.Conditions[0].Message, message)
 	}
-	check(aigv1b1.ConditionTypeNotAccepted, "spec.forwardProxy.address")
-	gc.Spec.ForwardProxy.Address = "192.0.2.10:3128"
+	check(aigv1b1.ConditionTypeAccepted, "GatewayConfig reconciled successfully")
 	for _, entries := range [][]string{{"*", "10.0.0.0/33"}, {"10.0.0.0/33", "*"}} {
 		gc.Spec.ForwardProxy.NoProxy = entries
 		require.NoError(t, fakeClient.Update(t.Context(), gc))

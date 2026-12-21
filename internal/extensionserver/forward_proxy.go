@@ -8,7 +8,9 @@ package extensionserver
 import (
 	"context"
 	"fmt"
+	"net"
 	"slices"
+	"strconv"
 
 	clusterv3 "github.com/envoyproxy/go-control-plane/envoy/config/cluster/v3"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -164,16 +166,27 @@ func (s *Server) forwardProxyConfigForGateway(ctx context.Context, gatewayName, 
 // parseForwardProxyAddress parses a "host:port" proxy address into an Envoy Address. Unlike
 // parseHostPort, the port is mandatory: a forward proxy has no meaningful default port.
 func parseForwardProxyAddress(addr string) (*corev3.Address, error) {
-	proxy, err := forwardproxy.ParseAddress(addr)
+	host, portStr, err := net.SplitHostPort(addr)
 	if err != nil {
-		return nil, err
+		return nil, fmt.Errorf("expected host:port: %w", err)
+	}
+	if host == "" {
+		return nil, fmt.Errorf("host must not be empty")
+	}
+	// Parse as uint16 so out-of-range ports (> 65535) are rejected here rather than by Envoy.
+	port, err := strconv.ParseUint(portStr, 10, 16)
+	if err != nil {
+		return nil, fmt.Errorf("invalid port %q: %w", portStr, err)
+	}
+	if port == 0 {
+		return nil, fmt.Errorf("port must be non-zero")
 	}
 	return &corev3.Address{
 		Address: &corev3.Address_SocketAddress{
 			SocketAddress: &corev3.SocketAddress{
-				Address:       proxy.Addr().String(),
+				Address:       host,
 				Protocol:      corev3.SocketAddress_TCP,
-				PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: uint32(proxy.Port())},
+				PortSpecifier: &corev3.SocketAddress_PortValue{PortValue: uint32(port)},
 			},
 		},
 	}, nil
@@ -210,6 +223,11 @@ func wrapClusterInForwardProxy(cluster *clusterv3.Cluster, proxyAddress *corev3.
 	}
 	if len(proxied) == 0 {
 		return nil
+	}
+	// Envoy dials the backend directly if it cannot parse the proxy in endpoint metadata.
+	// Keep unresolved hostnames on the existing default-address path (see #3253).
+	if net.ParseIP(proxyAddress.GetSocketAddress().GetAddress()) == nil {
+		return wrapClusterTransportSockets(cluster, proxyAddress)
 	}
 	for _, ep := range proxied {
 		if err := stampEndpointProxyAddress(ep, proxyAddress); err != nil {

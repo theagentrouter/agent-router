@@ -100,8 +100,9 @@ type GatewayConfigExtProc struct {
 
 // GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream egress.
 type GatewayConfigForwardProxy struct {
-	// Address is the literal IP address and port of the HTTP CONNECT proxy, for example
-	// "192.0.2.10:3128" or "[2001:db8::1]:3128". Envoy does not resolve proxy hostnames.
+	// Address is the "host:port" of the HTTP CONNECT proxy. The host may be a hostname or an
+	// IP address; the port is required. Upstream connections are tunnelled through this proxy
+	// via Envoy's http_11_proxy transport socket, preserving the upstream TLS session.
 	//
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1

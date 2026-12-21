@@ -69,10 +69,6 @@ func (c *GatewayConfigController) Reconcile(ctx context.Context, req reconcile.R
 	}
 	message := "GatewayConfig reconciled successfully"
 	if proxy := gatewayConfig.Spec.ForwardProxy; proxy != nil {
-		if _, err := forwardproxy.ParseAddress(proxy.Address); err != nil {
-			c.updateGatewayConfigStatus(ctx, &gatewayConfig, aigv1b1.ConditionTypeNotAccepted, "spec.forwardProxy.address: "+err.Error())
-			return ctrl.Result{}, nil
-		}
 		if _, invalid := forwardproxy.ParseNoProxy(proxy.NoProxy); len(invalid) > 0 {
 			message += ". Ignored invalid spec.forwardProxy.noProxy entries: " + strings.Join(invalid, ", ")
 		}

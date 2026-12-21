@@ -7,20 +7,10 @@
 package forwardproxy
 
 import (
-	"fmt"
 	"net/netip"
 	"regexp"
 	"strings"
 )
-
-// ParseAddress requires a literal IP because Envoy's proxy address resolver does not perform DNS lookups.
-func ParseAddress(address string) (netip.AddrPort, error) {
-	addr, err := netip.ParseAddrPort(address)
-	if err != nil || addr.Addr().Zone() != "" || addr.Port() == 0 {
-		return netip.AddrPort{}, fmt.Errorf("expected a literal IP address and port (1-65535), got %q", address)
-	}
-	return addr, nil
-}
 
 type Matcher struct {
 	BypassAll bool

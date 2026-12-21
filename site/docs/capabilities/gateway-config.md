@@ -140,7 +140,7 @@ metadata:
   namespace: default
 spec:
   forwardProxy:
-    # Use a literal IP and port. For IPv6, use brackets, e.g. "[2001:db8::1]:3128".
+    # HTTP CONNECT proxy address (host:port).
     address: 192.0.2.10:3128
     # Optional destinations that must bypass the proxy and egress directly,
     # the equivalent of the no_proxy environment variable.
@@ -149,7 +149,7 @@ spec:
       - "10.0.0.0/8" # only for IP literals in fqdn: destinations
 ```
 
-Envoy requires a literal proxy IP address. A proxy hostname causes the controller to mark the `GatewayConfig` as `NotAccepted`.
+`address` accepts a hostname or IP and a port. Use a literal IP with Envoy 1.40.2: its `http_11_proxy` transport socket rejects unresolved proxy hostnames (see [#3253](https://github.com/theagentrouter/agent-router/issues/3253)).
 
 For proxied endpoints, Envoy's `http_11_proxy` transport socket opens an HTTP/1.1 `CONNECT` tunnel to the proxy and then establishes the upstream connection through it. The upstream TLS session is preserved end-to-end inside the tunnel, so the proxy sees only the `CONNECT` and the encrypted bytes — not the request contents.
 
