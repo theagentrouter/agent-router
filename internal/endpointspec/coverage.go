@@ -428,6 +428,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].content[].image_url.url": {
 			Decision: Unsupported, Class: Content, Reason: "Converse translation accepts only data URI images", TranslatorRefuses: true,
 			MatchModelValue: func(_, _ string, value any) bool { url, _ := value.(string); return !strings.HasPrefix(url, "data:") },
+			MatchRoles:      []string{"user"},
 		},
 		"messages[].content[].input_audio": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry input audio"},
 		"messages[].tool.tool_call_id":     {Decision: Mapped},
@@ -452,9 +453,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			MatchModelValue: func(_, _ string, value any) bool { return !isBase64String(value) },
 			MatchMessage:    func(message map[string]any) bool { return !hasInlineThinking(message["content"]) },
 		},
-		"messages[].assistant.thinking_blocks[]": skippedSidecarRow,
-		"messages[].content[].cache_control.ttl": {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
-		"tools[].function.cache_control.ttl":     {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"messages[].assistant.content[].image_url": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry assistant images"},
+		"messages[].assistant.thinking_blocks[]":   skippedSidecarRow,
+		"messages[].content[].cache_control.ttl":   {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"tools[].function.cache_control.ttl":       {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                                  {Decision: Mapped},
@@ -479,6 +481,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"modalities[]":                                                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"messages[].assistant.thinking_blocks[]":                        vertexUnreplayedSignatureRow,
+		"messages[].assistant.content[].thinking.signature":             vertexUnreplayedInlineSignatureRow,
 		"messages[].content[].cache_control":                            {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"tools[].function.cache_control":                                {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
@@ -672,16 +675,23 @@ var skippedSidecarRow = FieldCoverage{
 	},
 }
 
-// vertexUnreplayedSignatureRow covers thinking_blocks signatures assistantMsgToGeminiParts replays nowhere.
-var vertexUnreplayedSignatureRow = FieldCoverage{
-	Decision: Unsupported, Class: Content, Reason: "Vertex AI replays one thought signature per assistant turn",
-	MatchMessage: dropsSidecarSignature,
-}
+// vertexUnreplayedSignatureRow and vertexUnreplayedInlineSignatureRow cover thought signatures assistantMsgToGeminiParts replays nowhere.
+var (
+	vertexUnreplayedSignatureRow = FieldCoverage{
+		Decision: Unsupported, Class: Content, Reason: "Vertex AI replays one thought signature per assistant turn",
+		MatchMessage: func(message map[string]any) bool { return unreplayedSignatures(message, false) },
+	}
+	vertexUnreplayedInlineSignatureRow = FieldCoverage{
+		Decision: Unsupported, Class: Content, Reason: "Vertex AI replays one thought signature per assistant turn", IgnoreValues: []any{""},
+		MatchMessage: func(message map[string]any) bool { return unreplayedSignatures(message, true) },
+	}
+)
 
-// dropsSidecarSignature mirrors assistantMsgToGeminiParts: the first signature (inline, else thinking_blocks) goes on
+// unreplayedSignatures mirrors assistantMsgToGeminiParts: the first signature (inline, else thinking_blocks) goes on
 // the first tool call; without tool calls, each thinking part with text keeps its own, or else the first part gets it.
-func dropsSidecarSignature(message map[string]any) bool {
-	var sidecar []string
+// It reports a signature of the inline thinking parts or of thinking_blocks that none of these carries.
+func unreplayedSignatures(message map[string]any, inlineOnly bool) bool {
+	var sidecar, inline, onParts []string
 	blocks, _ := message["thinking_blocks"].([]any)
 	for _, item := range blocks {
 		block, _ := item.(map[string]any)
@@ -689,15 +699,11 @@ func dropsSidecarSignature(message map[string]any) bool {
 			sidecar = append(sidecar, signature)
 		}
 	}
-	if len(sidecar) == 0 {
-		return false
-	}
 	parts, ok := message["content"].([]any)
 	if !ok {
 		parts = []any{message["content"]}
 	}
-	chosen, hasParts := sidecar[0], false
-	var inline, onParts []string
+	hasParts := false
 	for _, part := range parts {
 		if text, isText := part.(string); isText {
 			hasParts = hasParts || text != ""
@@ -719,8 +725,9 @@ func dropsSidecarSignature(message map[string]any) bool {
 			}
 		}
 	}
-	if len(inline) > 0 {
-		chosen = inline[0]
+	chosen := ""
+	if all := append(slices.Clone(inline), sidecar...); len(all) > 0 {
+		chosen = all[0]
 	}
 	replayed := onParts
 	if toolCalls, _ := message["tool_calls"].([]any); len(toolCalls) > 0 {
@@ -728,7 +735,11 @@ func dropsSidecarSignature(message map[string]any) bool {
 	} else if len(replayed) == 0 && hasParts {
 		replayed = []string{chosen}
 	}
-	return slices.ContainsFunc(sidecar, func(signature string) bool { return !slices.Contains(replayed, signature) })
+	candidates := sidecar
+	if inlineOnly {
+		candidates = inline
+	}
+	return slices.ContainsFunc(candidates, func(signature string) bool { return !slices.Contains(replayed, signature) })
 }
 
 // skipsDistinctSidecar reports inline thinking beside a sidecar block whose opaque value the content lacks.

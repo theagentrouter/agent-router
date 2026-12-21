@@ -1552,6 +1552,74 @@ func TestAssessFieldCoverageVertexUnreplayedSignatures(t *testing.T) {
 	}
 }
 
+func TestAssessFieldCoverageVertexUnreplayedInlineSignatures(t *testing.T) {
+	const path = "messages[].assistant.content[].thinking.signature"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	const (
+		toolCall = `,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]`
+		answer   = `{"type":"text","text":"answer"}`
+	)
+	type part struct{ text, signature string }
+	render := func(p part, withSignature bool) string {
+		out := `{"type":"thinking"`
+		if p.text != "" {
+			out += `,"text":"` + p.text + `"`
+		}
+		if withSignature {
+			out += `,"signature":"` + p.signature + `"`
+		}
+		return out + `}`
+	}
+	for _, tc := range []struct {
+		name, extra, sidecar string
+		parts                []part
+		text, single         bool
+		dropped              bool
+	}{
+		{name: "textless signature beside a signed thought", parts: []part{{"", "c2lnQQ=="}, {"plan", "c2lnQg=="}}, dropped: true},
+		{name: "two signed thoughts", parts: []part{{"one", "c2lnQQ=="}, {"two", "c2lnQg=="}}},
+		{name: "textless signature goes on the first part", parts: []part{{"", "c2lnQQ=="}}, text: true},
+		{name: "textless signature without any part", parts: []part{{"", "c2lnQQ=="}}, dropped: true},
+		{name: "second signed thought on a tool call", parts: []part{{"one", "c2lnQQ=="}, {"two", "c2lnQg=="}}, extra: toolCall, dropped: true},
+		{name: "one signed thought on a tool call", parts: []part{{"one", "c2lnQQ=="}}, extra: toolCall},
+		{name: "single signed thought object", parts: []part{{"one", "c2lnQQ=="}}, single: true},
+		{name: "sidecar signature does not displace the inline one", parts: []part{{"", "c2lnQQ=="}}, text: true, sidecar: `{"type":"thinking","signature":"c2lnQg=="}`},
+	} {
+		rendered := make([]string, len(tc.parts))
+		for i, p := range tc.parts {
+			rendered[i] = render(p, true)
+		}
+		if tc.text {
+			rendered = append(rendered, answer)
+		}
+		content := `[` + strings.Join(rendered, ",") + `]`
+		if tc.single {
+			content = rendered[0]
+		}
+		message := `"content":` + content + tc.extra
+		if tc.sidecar != "" {
+			message += `,"thinking_blocks":[` + tc.sidecar + `]`
+		}
+		body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"},{"role":"assistant",` + message + `},{"role":"user","content":"go"}]}`
+		report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		require.Equal(t, tc.dropped, slices.Contains(report.Ignored, path), "%s report", tc.name)
+		strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, tc.dropped, slices.Contains(strict.Rejected, path), "%s strict", tc.name)
+
+		// Stripping a signature leaves the translator output equal exactly when the translator never replayed it.
+		full := vertexChatRequest(t, body)
+		unchanged := false
+		for i, p := range tc.parts {
+			reduced := strings.Replace(body, rendered[i], render(p, false), 1)
+			unchanged = unchanged || vertexChatRequest(t, reduced) == full
+		}
+		require.Equal(t, tc.dropped, unchanged, "%s translator", tc.name)
+	}
+}
+
 func TestAssessFieldCoverageVertexChatCacheControl(t *testing.T) {
 	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
 	require.True(t, found)
@@ -1602,6 +1670,31 @@ func TestAssessFieldCoverageEmbeddingEndUser(t *testing.T) {
 			require.NoError(t, err)
 			require.Empty(t, result.Rejected, tc.schema)
 			require.Equal(t, want, slices.Contains(result.Ignored, "user"), "%s %s", tc.schema, user)
+		}
+	}
+}
+
+func TestAssessFieldCoverageConverseAssistantImageURLIsDroppedNotRefused(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSBedrock})
+	require.True(t, found)
+	for _, tc := range []struct {
+		role, url string
+		rejected  bool
+		dropped   bool
+	}{
+		{"user", "https://example.invalid/a.png", true, false},
+		{"user", "data:image/png;base64,AA==", false, false},
+		{"assistant", "https://example.invalid/a.png", false, true},
+		{"assistant", "data:image/png;base64,AA==", false, true},
+	} {
+		content := `[{"type":"text","text":"see"},{"type":"image_url","image_url":{"url":"` + tc.url + `"}}]`
+		body := `{"model":"anthropic.claude-sonnet-4-5","messages":[{"role":"` + tc.role + `","content":` + content + `},{"role":"user","content":"go"}]}`
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(body), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, tc.rejected, slices.Contains(result.Rejected, "messages[].content[].image_url.url"), "%s %s %v", tc.role, tc.url, strict)
+			require.Equal(t, tc.dropped && strict, slices.Contains(result.Rejected, "messages[].assistant.content[].image_url"), "%s %s %v", tc.role, tc.url, strict)
+			require.Equal(t, tc.dropped && !strict, slices.Contains(result.Ignored, "messages[].assistant.content[].image_url"), "%s %s %v", tc.role, tc.url, strict)
 		}
 	}
 }
