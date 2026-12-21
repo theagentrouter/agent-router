@@ -139,6 +139,10 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 			Decision: Unsupported, Class: Hint, Reason: backend + " replays only signed thinking", IgnoreValues: []any{""},
 			MatchMessage: hasUnsignedThinkingBlock,
 		}
+		rows["messages[].assistant.content[].thinking.signature"] = FieldCoverage{
+			Decision: Unsupported, Class: Content, Reason: backend + " replays inline thinking only with its text", IgnoreValues: []any{""},
+			MatchMessage: hasTextlessInlineThinking,
+		}
 	}
 	rows["messages[].assistant.reasoning_content"] = reasoning
 	refusal := rows["messages[].assistant.refusal"]
@@ -471,9 +475,10 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
-		"encoding_format":                {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
-		"messages[].content[].audio_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
-		"messages[].content[].video_url": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
+		"encoding_format":                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
+		"messages[].content[].audio_url":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
+		"messages[].content[].video_url":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
+		"messages[].content[].image_url.detail": {Decision: Unsupported, Class: Hint, Reason: "Vertex AI embeddings have no media resolution", IgnoreValues: []any{""}},
 		"messages": {
 			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embedding models take only input", TranslatorRefuses: true,
 			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
@@ -878,6 +883,18 @@ func hasUnsignedThinkingBlock(message map[string]any) bool {
 		signature, _ := block["signature"].(string)
 		text, _ := block["thinking"].(string)
 		if block["type"] == "thinking" && signature == "" && text != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// hasTextlessInlineThinking mirrors the translators, which drop an inline thinking part whose text is absent.
+func hasTextlessInlineThinking(message map[string]any) bool {
+	parts, _ := message["content"].([]any)
+	for _, part := range parts {
+		block, _ := part.(map[string]any)
+		if _, hasText := block["thinking"].(string); block["type"] == "thinking" && !hasText {
 			return true
 		}
 	}
