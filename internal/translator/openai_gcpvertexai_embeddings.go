@@ -169,7 +169,8 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 }
 
 // VertexEmbeddingDropsItemTitle reports whether predict conversion clears an instance title, given the instance's
-// effective task type (the global one overrides the item's) and the global title, which keeps all titles.
+// effective task type (the global one overrides the item's) and the global title, which has replaced every item
+// title and is never cleared.
 // Item titles are valid only with task_type=RETRIEVAL_DOCUMENT.
 // See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
 func VertexEmbeddingDropsItemTitle(taskType openai.EmbeddingTaskType, globalTitle string) bool {

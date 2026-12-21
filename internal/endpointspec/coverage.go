@@ -560,7 +560,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.reasoning_content": {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{"", nil}},
 		"messages[].assistant.thinking_blocks":   {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings use only user messages", IgnoreValues: []any{[]any{}}},
 		"input[].title": {
-			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embeddings drop item titles unless the task type is RETRIEVAL_DOCUMENT", IgnoreValues: []any{""},
+			Decision: Unsupported, Class: Content, Reason: "Vertex AI predict embeddings drop item titles unless the task type is RETRIEVAL_DOCUMENT, and a global title replaces them", IgnoreValues: []any{""},
 			MatchModelValue: func(model, _ string, _ any) bool { return !vertexEmbedContentModel(model) },
 			MatchRequest:    vertexDropsItemTitle,
 		},
@@ -888,7 +888,8 @@ func vertexRefusesInput(embedContent bool, value any) bool {
 	return false
 }
 
-// vertexDropsItemTitle reports an input item whose title openAIEmbeddingToGeminiMessage clears.
+// vertexDropsItemTitle reports an input item whose title openAIEmbeddingToGeminiMessage clears or replaces with the
+// global title.
 func vertexDropsItemTitle(request map[string]any) bool {
 	globalTaskType, _ := request["task_type"].(string)
 	globalTitle, _ := request["title"].(string)
@@ -900,7 +901,10 @@ func vertexDropsItemTitle(request map[string]any) bool {
 		object, _ := item.(map[string]any)
 		title, _ := object["title"].(string)
 		taskType, _ := object["task_type"].(string)
-		return title != "" && translator.VertexEmbeddingDropsItemTitle(openai.EmbeddingTaskType(cmp.Or(globalTaskType, taskType)), globalTitle)
+		if title == "" || title == globalTitle {
+			return false
+		}
+		return globalTitle != "" || translator.VertexEmbeddingDropsItemTitle(openai.EmbeddingTaskType(cmp.Or(globalTaskType, taskType)), "")
 	})
 }
 

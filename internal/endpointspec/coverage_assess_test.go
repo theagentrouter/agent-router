@@ -1875,7 +1875,7 @@ func TestAssessFieldCoverageVertexEmbeddingItemTitle(t *testing.T) {
 	)
 	rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
 	require.True(t, found)
-	// An item title named "Lost" is one the translator clears; "Kept" survives, or is replaced by the global title.
+	// An item title named "Lost" is one the translator clears or replaces with the global title; the others survive.
 	for _, tc := range []struct {
 		name, model, input, extra string
 	}{
@@ -1884,7 +1884,9 @@ func TestAssessFieldCoverageVertexEmbeddingItemTitle(t *testing.T) {
 		{"other item task type", "text-embedding-005", lost + query + `}`, ""},
 		{"global query overrides item document", "text-embedding-005", lost + document + `}`, `,"task_type":"RETRIEVAL_QUERY"`},
 		{"global document overrides item query", "text-embedding-005", kept + query + `}`, `,"task_type":"RETRIEVAL_DOCUMENT"`},
-		{"global title keeps titles", "text-embedding-005", kept + `}`, `,"title":"Global title"`},
+		{"global title replaces item title", "text-embedding-005", lost + document + `}`, `,"title":"Global title"`},
+		{"item title equals global title", "text-embedding-005", `{"content":"body","title":"Global title"}`, `,"title":"Global title"`},
+		{"global title without item title", "text-embedding-005", `{"content":"body"}`, `,"title":"Global title"`},
 		{"empty global title", "text-embedding-005", lost + `}`, `,"title":""`},
 		{"empty item title", "text-embedding-005", `{"content":"body","title":""}`, ""},
 		{"no item title", "text-embedding-005", `{"content":"body"}`, ""},
@@ -1912,12 +1914,10 @@ func TestAssessFieldCoverageVertexEmbeddingItemTitle(t *testing.T) {
 		}
 		sent := vertexEmbeddingRequest(t, body)
 		require.NotContains(t, sent, "Lost title", "%s translator", tc.name)
-		if strings.Contains(tc.input, "Kept title") {
-			title := "Kept title"
-			if strings.Contains(tc.extra, "Global title") {
-				title = "Global title"
+		for _, title := range []string{"Kept title", "Global title"} {
+			if strings.Contains(tc.input+tc.extra, title) {
+				require.Contains(t, sent, title, "%s translator", tc.name)
 			}
-			require.Contains(t, sent, title, "%s translator", tc.name)
 		}
 	}
 
