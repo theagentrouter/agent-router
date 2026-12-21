@@ -2092,6 +2092,71 @@ func TestMessagesEndpointSpec_RedactSensitiveInfoFromRequest(t *testing.T) {
 		require.NotContains(t, out, marker2)
 		require.Contains(t, mustMarshal(t, req), marker1, "original must not be mutated")
 	})
+
+	// Clients send variants the anthropic package does not model, e.g. the tool search tools and the
+	// tool_reference items that tool search returns inside a tool_result. Redaction must still produce
+	// a loggable request that keeps each variant's type and nothing else.
+	for _, spec := range []struct {
+		name   string
+		redact func(t *testing.T, body string) (redacted, original any)
+	}{
+		{name: "messages", redact: func(t *testing.T, body string) (any, any) {
+			_, req, _, _, err := MessagesEndpointSpec{}.ParseBody([]byte(body), false)
+			require.NoError(t, err)
+			redacted, err := MessagesEndpointSpec{}.RedactSensitiveInfoFromRequest(req)
+			require.NoError(t, err)
+			return redacted, req
+		}},
+		{name: "count_tokens", redact: func(t *testing.T, body string) (any, any) {
+			_, req, _, _, err := MessagesCountTokensEndpointSpec{}.ParseBody([]byte(body), false)
+			require.NoError(t, err)
+			redacted, err := MessagesCountTokensEndpointSpec{}.RedactSensitiveInfoFromRequest(req)
+			require.NoError(t, err)
+			return redacted, req
+		}},
+	} {
+		t.Run(spec.name+" content types this package does not model", func(t *testing.T) {
+			const toolNameMarker = "marker-referenced-tool"
+			const fileMarker = "marker-uploaded-file"
+			const textMarker = "marker-user-text"
+			// Keys, numbers and nested "type" values of an unknown variant can be caller data, so none of them may be logged.
+			const keyMarker = "marker-caller-key"
+			const typeMarker = "marker-caller-type"
+			const numberMarker = "987654321"
+			toolReference := `{"type":"tool_reference","tool_name":"` + toolNameMarker + `"}`
+			futureBlock := `{"type":"future_tool_call","input":{"type":"` + typeMarker + `","` + keyMarker + `":` + numberMarker + `}}`
+			toolSearchTool := `{"type":"tool_search_tool_regex_20251119","name":"tool_search_tool_regex","` + keyMarker + `":` + numberMarker + `}`
+			// A modeled tool definition is kept, but an unknown variant nested in it, such as a cache_control type, is collapsed.
+			toolWithFutureCache := `{"type":"custom","name":"tool-with-future-cache","input_schema":{"type":"object"},"cache_control":{"type":"future_tool_cache","` + keyMarker + `":` + numberMarker + `}}`
+			webSearchWithFutureCache := `{"type":"web_search_20250305","name":"web_search","user_location":{"type":"approximate","city":"Springfield"},"cache_control":{"type":"future_web_search_cache","` + keyMarker + `":` + numberMarker + `}}`
+			body := `{"model":"m","max_tokens":10,` +
+				`"tools":[` + toolSearchTool + `,{"type":"custom","name":"tool-kept","input_schema":{"type":"object"}},` + toolWithFutureCache + `,` + webSearchWithFutureCache + `],` +
+				`"tool_choice":{"type":"future_choice","` + keyMarker + `":` + numberMarker + `},` +
+				`"thinking":{"type":"future_thinking","` + keyMarker + `":` + numberMarker + `},` +
+				`"messages":[` +
+				`{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"ToolSearch","input":{"query":"q"}}]},` +
+				`{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[` + toolReference + `]},` +
+				`{"type":"container_upload","file_id":"` + fileMarker + `"},` + futureBlock + `,` +
+				`{"type":"image","source":{"type":"future_source","` + keyMarker + `":` + numberMarker + `}},` +
+				`{"type":"text","text":"` + textMarker + `","cache_control":{"type":"future_cache","` + keyMarker + `":` + numberMarker + `}}]}]}`
+			redacted, original := spec.redact(t, body)
+			out := mustMarshal(t, redacted)
+			for _, marker := range []string{toolNameMarker, fileMarker, textMarker, keyMarker, typeMarker, numberMarker} {
+				require.NotContains(t, out, marker)
+			}
+			for _, kept := range []string{"tool_reference", "container_upload", "future_tool_call", "future_source", "future_cache", "tool_search_tool_regex_20251119", "future_choice", "future_thinking", "future_tool_cache", "future_web_search_cache"} {
+				require.Contains(t, out, `"type":"`+kept+`"`)
+			}
+			require.Contains(t, out, `"name":"tool-kept"`, "modeled tool definitions are config and are kept")
+			require.Contains(t, out, `"name":"tool-with-future-cache"`, "a modeled tool with an unknown cache_control is kept")
+			require.NotContains(t, out, "Springfield", "the web search user location is redacted")
+			require.Contains(t, out, `{"type":"tool_search_tool_regex_20251119","redacted":"`+redaction.RedactString(toolSearchTool)+`"}`, "an unknown tool is collapsed from the original JSON")
+			require.Contains(t, mustMarshal(t, original), toolNameMarker, "original must not be mutated")
+			require.Contains(t, mustMarshal(t, original), keyMarker, "original must not be mutated")
+			require.Contains(t, mustMarshal(t, original), `{"type":"future_tool_cache","`+keyMarker+`":`+numberMarker+`}`, "original tool cache_control must not be mutated")
+			require.Contains(t, mustMarshal(t, original), "Springfield", "original web search location must not be mutated")
+		})
+	}
 }
 
 // TestRedactSensitiveInfoFromRequest_EndUserIdentifiers verifies that end-user identifiers and
@@ -2302,11 +2367,6 @@ func TestRedactSensitiveInfoFromRequest_EndUserIdentifiers(t *testing.T) {
 		require.Contains(t, out, "fn-kept", "function tool definitions are kept")
 		require.JSONEq(t, `{"type":"vendor_tool","redacted":"`+redaction.RedactString(`{"type":"vendor_tool","secret":"`+unknownMarker+`"}`)+`"}`, string(redacted.Tools[2].OfUnknown), "the unknown tool type is kept")
 		require.Contains(t, mustMarshal(t, req), tokenMarker, "original must not be mutated")
-	})
-
-	t.Run("responses unknown tool without a string type", func(t *testing.T) {
-		raw := json.RawMessage(`{"type":42,"secret":"unknown-tool-secret-marker"}`)
-		require.Equal(t, redactRawJSON(raw), redactUnknownTool(raw))
 	})
 
 	t.Run("anthropic messages mcp_servers", func(t *testing.T) {

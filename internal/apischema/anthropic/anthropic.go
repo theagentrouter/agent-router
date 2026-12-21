@@ -185,6 +185,8 @@ type (
 		ToolResult          *ToolResultBlockParam
 		ServerToolUse       *ServerToolUseBlockParam
 		WebSearchToolResult *WebSearchToolResultBlockParam
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// TextBlockParam represents a text content block.
@@ -276,6 +278,8 @@ type (
 		Image        *ImageBlockParam
 		SearchResult *SearchResultBlockParam
 		Document     *DocumentBlockParam
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// ServerToolUseBlockParam represents a server tool use content block.
@@ -379,7 +383,8 @@ func (m *ContentBlockParam) UnmarshalJSON(data []byte) error {
 		}
 		m.WebSearchToolResult = &blockParam
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		m.Unknown = append(json.RawMessage(nil), data...)
 		return nil
 	}
 	return nil
@@ -415,6 +420,9 @@ func (m *ContentBlockParam) MarshalJSON() ([]byte, error) {
 	}
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)
+	}
+	if len(m.Unknown) > 0 {
+		return m.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block param must have a defined type")
 }
@@ -474,7 +482,8 @@ func (item *ToolResultContentItem) UnmarshalJSON(data []byte) error {
 		}
 		item.Document = &block
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		item.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -492,6 +501,9 @@ func (item ToolResultContentItem) MarshalJSON() ([]byte, error) {
 	if item.Document != nil {
 		return json.Marshal(item.Document)
 	}
+	if len(item.Unknown) > 0 {
+		return item.Unknown, nil
+	}
 	return nil, fmt.Errorf("tool result content item must have a defined type")
 }
 
@@ -499,6 +511,8 @@ func (item ToolResultContentItem) MarshalJSON() ([]byte, error) {
 // https://platform.claude.com/docs/en/api/messages#cache_control_ephemeral
 type CacheControl struct {
 	Ephemeral *CacheControlEphemeral
+	// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+	Unknown json.RawMessage
 }
 
 // CacheControlEphemeral represents an ephemeral cache control breakpoint.
@@ -525,7 +539,8 @@ func (c *CacheControl) UnmarshalJSON(data []byte) error {
 		}
 		c.Ephemeral = &cc
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		c.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -533,6 +548,9 @@ func (c *CacheControl) UnmarshalJSON(data []byte) error {
 func (c *CacheControl) MarshalJSON() ([]byte, error) {
 	if c.Ephemeral != nil {
 		return json.Marshal(c.Ephemeral)
+	}
+	if len(c.Unknown) > 0 {
+		return c.Unknown, nil
 	}
 	return nil, fmt.Errorf("cache control must have a defined type")
 }
@@ -543,6 +561,8 @@ type (
 	ImageSource struct {
 		Base64 *Base64ImageSource
 		URL    *URLImageSource
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// Base64ImageSource represents a base64-encoded image.
@@ -591,7 +611,8 @@ func (s *ImageSource) UnmarshalJSON(data []byte) error {
 		}
 		s.URL = &src
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		s.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -602,6 +623,9 @@ func (s ImageSource) MarshalJSON() ([]byte, error) {
 	}
 	if s.URL != nil {
 		return json.Marshal(s.URL)
+	}
+	if len(s.Unknown) > 0 {
+		return s.Unknown, nil
 	}
 	return nil, fmt.Errorf("image source must have a defined type")
 }
@@ -614,6 +638,8 @@ type (
 		PlainText    *PlainTextSource
 		URL          *URLPDFSource
 		ContentBlock *ContentBlockSource
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// Base64PDFSource represents a base64-encoded PDF document.
@@ -668,6 +694,8 @@ type (
 	ContentBlockSourceItem struct {
 		Text  *TextBlockParam
 		Image *ImageBlockParam
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 )
 
@@ -710,7 +738,8 @@ func (s *DocumentSource) UnmarshalJSON(data []byte) error {
 		}
 		s.ContentBlock = &src
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		s.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -727,6 +756,9 @@ func (s DocumentSource) MarshalJSON() ([]byte, error) {
 	}
 	if s.ContentBlock != nil {
 		return json.Marshal(s.ContentBlock)
+	}
+	if len(s.Unknown) > 0 {
+		return s.Unknown, nil
 	}
 	return nil, fmt.Errorf("document source must have a defined type")
 }
@@ -776,7 +808,8 @@ func (item *ContentBlockSourceItem) UnmarshalJSON(data []byte) error {
 		}
 		item.Image = &block
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		item.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -787,6 +820,9 @@ func (item ContentBlockSourceItem) MarshalJSON() ([]byte, error) {
 	}
 	if item.Image != nil {
 		return json.Marshal(item.Image)
+	}
+	if len(item.Unknown) > 0 {
+		return item.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block source item must have a defined type")
 }
@@ -808,6 +844,8 @@ type (
 		ContentBlockLocation    *CitationContentBlockLocation
 		WebSearchResultLocation *CitationWebSearchResultLocation
 		SearchResultLocation    *CitationSearchResultLocation
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// CitationCharLocation represents a citation with character-level location in a document.
@@ -942,7 +980,8 @@ func (c *TextCitation) UnmarshalJSON(data []byte) error {
 		}
 		c.SearchResultLocation = &citation
 	default:
-		// Ignore unknown types for forward compatibility.
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		c.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -962,6 +1001,9 @@ func (c *TextCitation) MarshalJSON() ([]byte, error) {
 	}
 	if c.SearchResultLocation != nil {
 		return json.Marshal(c.SearchResultLocation)
+	}
+	if len(c.Unknown) > 0 {
+		return c.Unknown, nil
 	}
 	return nil, fmt.Errorf("text citation must have a defined type")
 }
@@ -1058,6 +1100,8 @@ type (
 		TextEditorTool20250429 *TextEditorTool20250429
 		TextEditorTool20250728 *TextEditorTool20250728
 		WebSearchTool          *WebSearchTool
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// Tool represents a custom tool definition.
@@ -1182,8 +1226,8 @@ func (t *ToolUnion) UnmarshalJSON(data []byte) error {
 		}
 		t.WebSearchTool = &tool
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		t.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1207,6 +1251,9 @@ func (t *ToolUnion) MarshalJSON() ([]byte, error) {
 	if t.WebSearchTool != nil {
 		return json.Marshal(t.WebSearchTool)
 	}
+	if len(t.Unknown) > 0 {
+		return t.Unknown, nil
+	}
 	return nil, fmt.Errorf("tool union must have a defined type")
 }
 
@@ -1218,6 +1265,8 @@ type (
 		Any  *ToolChoiceAny
 		Tool *ToolChoiceTool
 		None *ToolChoiceNone
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// ToolChoiceAuto lets the model automatically decide whether to use tools.
@@ -1288,8 +1337,8 @@ func (tc *ToolChoice) UnmarshalJSON(data []byte) error {
 		}
 		tc.None = &toolChoice
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		tc.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1307,6 +1356,9 @@ func (tc *ToolChoice) MarshalJSON() ([]byte, error) {
 	if tc.None != nil {
 		return json.Marshal(tc.None)
 	}
+	if len(tc.Unknown) > 0 {
+		return tc.Unknown, nil
+	}
 	return nil, fmt.Errorf("tool choice must have a defined type")
 }
 
@@ -1319,6 +1371,8 @@ type (
 		Disabled     *ThinkingDisabled
 		Adaptive     *ThinkingAdaptive
 		BetweenTools *ThinkingBetweenTools
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// ThinkingEnabled enables extended thinking with a token budget.
@@ -1389,8 +1443,8 @@ func (t *Thinking) UnmarshalJSON(data []byte) error {
 		}
 		t.BetweenTools = &thinking
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		t.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1407,6 +1461,9 @@ func (t *Thinking) MarshalJSON() ([]byte, error) {
 	}
 	if t.BetweenTools != nil {
 		return json.Marshal(t.BetweenTools)
+	}
+	if len(t.Unknown) > 0 {
+		return t.Unknown, nil
 	}
 	return nil, fmt.Errorf("thinking config must have a defined type")
 }
@@ -1520,6 +1577,8 @@ type (
 		RedactedThinking    *RedactedThinkingBlock
 		ServerToolUse       *ServerToolUseBlock
 		WebSearchToolResult *WebSearchToolResultBlock
+		// Unknown holds the original JSON of a variant whose type this package does not model, so it marshals back unchanged.
+		Unknown json.RawMessage
 	}
 
 	// TextBlock represents a text content block in the response.
@@ -1615,8 +1674,8 @@ func (m *MessagesContentBlock) UnmarshalJSON(data []byte) error {
 		}
 		m.WebSearchToolResult = &contentBlock
 	default:
-		// Ignore unknown types for forward compatibility.
-		return nil
+		// Keep unknown types as raw JSON for forward compatibility, so the value marshals back unchanged.
+		m.Unknown = append(json.RawMessage(nil), data...)
 	}
 	return nil
 }
@@ -1639,6 +1698,9 @@ func (m *MessagesContentBlock) MarshalJSON() ([]byte, error) {
 	}
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)
+	}
+	if len(m.Unknown) > 0 {
+		return m.Unknown, nil
 	}
 	return nil, fmt.Errorf("content block must have a defined type")
 }

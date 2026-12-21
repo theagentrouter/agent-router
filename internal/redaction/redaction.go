@@ -10,6 +10,8 @@ package redaction
 import (
 	"crypto/sha256"
 	"fmt"
+
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
 // ComputeContentHash computes a cryptographic hash for content uniqueness tracking.
@@ -106,4 +108,29 @@ func redactJSONTree(v any, keepType bool) any {
 		// Numbers, bools, nil, and any other concrete type are left unchanged.
 		return v
 	}
+}
+
+// RedactRawJSON collapses a raw JSON value into a JSON string placeholder carrying only its length and hash. Unlike [RedactJSONTree] it does not keep the JSON shape, for values whose object keys are user content (state fields, choice options). Empty values are left as they are.
+func RedactRawJSON(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+	placeholder, _ := json.Marshal(RedactString(string(raw)))
+	return placeholder
+}
+
+// RedactUnknownVariant redacts a union variant whose type the gateway does not model, such as a tool or content block type added to a provider API after the gateway's schema. The "type" value is kept so the log still shows which variant the caller sent; everything else is collapsed into one placeholder, because the gateway does not know which of the variant's fields are configuration and which are caller data. If the value is not an object with a string "type", the whole value is collapsed like [RedactRawJSON].
+func RedactUnknownVariant(raw json.RawMessage) json.RawMessage {
+	var variant struct {
+		Type string `json:"type"`
+	}
+	if err := json.Unmarshal(raw, &variant); err != nil || variant.Type == "" {
+		return RedactRawJSON(raw)
+	}
+	// A struct rather than a map keeps "type" first in every log line.
+	redacted, _ := json.Marshal(struct {
+		Type     string `json:"type"`
+		Redacted string `json:"redacted"`
+	}{Type: variant.Type, Redacted: RedactString(string(raw))})
+	return redacted
 }

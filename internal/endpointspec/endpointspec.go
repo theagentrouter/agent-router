@@ -14,6 +14,7 @@ import (
 	"io"
 	"mime"
 	"mime/multipart"
+	"reflect"
 	"strconv"
 	"strings"
 
@@ -571,7 +572,7 @@ func redactResponseTool(tool *openai.ResponseToolUnion) openai.ResponseToolUnion
 		redactInPlace(&location.City, &location.Region, &location.Country, &location.Timezone)
 		return openai.ResponseToolUnion{OfWebSearchPreview: &webSearch}
 	case tool.OfUnknown != nil:
-		return openai.ResponseToolUnion{OfUnknown: redactUnknownTool(tool.OfUnknown)}
+		return openai.ResponseToolUnion{OfUnknown: redaction.RedactUnknownVariant(tool.OfUnknown)}
 	default:
 		return *tool
 	}
@@ -606,16 +607,16 @@ func (DecisionsEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 // retaining the model, question names, and discriminators needed for debugging.
 func (DecisionsEndpointSpec) RedactSensitiveInfoFromRequest(req *openai.DecisionRequest) (*openai.DecisionRequest, error) {
 	redacted := *req
-	redacted.Input = redactRawJSON(req.Input)
+	redacted.Input = redaction.RedactRawJSON(req.Input)
 	redacted.SafetyIdentifier = redaction.RedactString(req.SafetyIdentifier)
 	redacted.Questions = make([]openai.DecisionQuestion, len(req.Questions))
 	for i := range req.Questions {
 		q := req.Questions[i]
-		q.Instructions = redactRawJSON(q.Instructions)
+		q.Instructions = redaction.RedactRawJSON(q.Instructions)
 		q.Choices = make([]openai.DecisionChoiceOption, len(req.Questions[i].Choices))
 		for j := range req.Questions[i].Choices {
 			q.Choices[j] = openai.DecisionChoiceOption{
-				Value:       redactRawJSON(req.Questions[i].Choices[j].Value),
+				Value:       redaction.RedactRawJSON(req.Questions[i].Choices[j].Value),
 				Description: redaction.RedactString(req.Questions[i].Choices[j].Description),
 			}
 		}
@@ -691,28 +692,78 @@ func (MessagesEndpointSpec) RedactSensitiveInfoFromRequest(req *anthropic.Messag
 		}
 	}
 	redacted.Tools = redactAnthropicTools(req.Tools)
+	redacted.ToolChoice, redacted.Thinking = redactUnknownAnthropicConfig(req.ToolChoice, req.Thinking)
 	// Container (a container id and skills to load) and ContextManagement (context-editing config) are provider ids and config — kept as-is.
 	return &redacted, nil
 }
 
 // redactAnthropicMessagesAndSystem returns redacted copies of Anthropic messages and system prompt.
 // Message content (text or []ContentBlockParam) and the system prompt hold user/developer
-// text. They are JSON unions, so redact every nested string leaf generically.
+// text. They are JSON unions, so redact every nested string leaf generically, then collapse
+// every variant the anthropic package does not model (see [collapseUnknownVariants]).
 func redactAnthropicMessagesAndSystem(msgs []anthropic.MessageParam, system *anthropic.SystemPrompt) ([]anthropic.MessageParam, *anthropic.SystemPrompt) {
 	redactedMsgs := make([]anthropic.MessageParam, len(msgs))
 	for i, msg := range msgs {
 		redactedMsg := msg
 		redactedMsg.Content = redactUnionField(msg.Content)
+		// redactUnionField returns a freshly unmarshaled value, so collapsing in place leaves msg untouched.
+		collapseUnknownVariants(reflect.ValueOf(&redactedMsg.Content))
 		redactedMsgs[i] = redactedMsg
 	}
 	var redactedSystem *anthropic.SystemPrompt
 	if system != nil {
 		redactedSystem = ptr.To(redactUnionField(*system))
+		collapseUnknownVariants(reflect.ValueOf(redactedSystem))
 	}
 	return redactedMsgs, redactedSystem
 }
 
-// redactAnthropicTools returns a copy of the tool definitions with the web search tool's end-user location redacted. Every other tool definition is config and is kept.
+// rawMessageType is the type of the Unknown fields that anthropic unions use to keep a variant they do not model.
+var rawMessageType = reflect.TypeFor[json.RawMessage]()
+
+// collapseUnknownVariants replaces, in place, every non-empty Unknown field reachable from v with [redaction.RedactUnknownVariant] of its value. [redaction.RedactJSONTree] keeps object keys, numbers, booleans and every nested "type" value, which is safe only where the gateway knows the variant's fields; for a variant it does not model, any of those can be caller data. It walks the struct tree rather than naming each union, so an Unknown field added to the anthropic package later is collapsed by default. For message content and the system prompt, v must come from [redactUnionField], so the placeholder hashes the string-redacted JSON rather than the caller's original. Tool definitions are config, so a variant nested in one is hashed from the original JSON, like an unknown tool type. Maps and interface values are not walked: no anthropic union is stored in one.
+func collapseUnknownVariants(v reflect.Value) {
+	switch v.Kind() {
+	case reflect.Pointer:
+		if !v.IsNil() {
+			collapseUnknownVariants(v.Elem())
+		}
+	case reflect.Slice:
+		if v.Type() == rawMessageType {
+			return
+		}
+		for i := range v.Len() {
+			collapseUnknownVariants(v.Index(i))
+		}
+	case reflect.Struct:
+		for i := range v.NumField() {
+			field := v.Field(i)
+			if !field.CanSet() {
+				continue
+			}
+			if v.Type().Field(i).Name == "Unknown" && field.Type() == rawMessageType {
+				if field.Len() > 0 {
+					field.Set(reflect.ValueOf(redaction.RedactUnknownVariant(field.Interface().(json.RawMessage))))
+				}
+				continue
+			}
+			collapseUnknownVariants(field)
+		}
+	}
+}
+
+// redactUnknownAnthropicConfig returns tool_choice and thinking with a variant the anthropic package does not model collapsed by [redaction.RedactUnknownVariant]. Modeled variants are config and are kept.
+func redactUnknownAnthropicConfig(toolChoice *anthropic.ToolChoice, thinking *anthropic.Thinking) (*anthropic.ToolChoice, *anthropic.Thinking) {
+	if toolChoice != nil && len(toolChoice.Unknown) > 0 {
+		toolChoice = &anthropic.ToolChoice{Unknown: redaction.RedactUnknownVariant(toolChoice.Unknown)}
+	}
+	if thinking != nil && len(thinking.Unknown) > 0 {
+		thinking = &anthropic.Thinking{Unknown: redaction.RedactUnknownVariant(thinking.Unknown)}
+	}
+	return toolChoice, thinking
+}
+
+// redactAnthropicTools returns a copy of the tool definitions with the web search tool's end-user location redacted and tool types the anthropic package does not model collapsed. Every other tool definition is config and is kept.
 func redactAnthropicTools(tools []anthropic.ToolUnion) []anthropic.ToolUnion {
 	if len(tools) == 0 {
 		return tools
@@ -724,16 +775,27 @@ func redactAnthropicTools(tools []anthropic.ToolUnion) []anthropic.ToolUnion {
 	return redacted
 }
 
-// redactAnthropicTool redacts the end user's location from a web search tool definition and keeps every other tool definition as-is.
+// redactAnthropicTool collapses a tool type the anthropic package does not model with [redaction.RedactUnknownVariant]. A modeled tool definition is config and is kept, except that the web search tool's end-user location is redacted and every unknown variant nested in the definition, such as a cache_control type, is collapsed by [collapseUnknownVariants].
 func redactAnthropicTool(tool *anthropic.ToolUnion) anthropic.ToolUnion {
-	if tool.WebSearchTool == nil || tool.WebSearchTool.UserLocation == nil {
-		return *tool
+	if len(tool.Unknown) > 0 {
+		return anthropic.ToolUnion{Unknown: redaction.RedactUnknownVariant(tool.Unknown)}
 	}
-	webSearch := *tool.WebSearchTool
-	location := *tool.WebSearchTool.UserLocation
-	redactInPlace(&location.City, &location.Region, &location.Country, &location.Timezone)
-	webSearch.UserLocation = &location
-	return anthropic.ToolUnion{WebSearchTool: &webSearch}
+	// The JSON round trip gives a deep copy, so collapsing and redacting in place leaves the request untouched.
+	// On error, nothing of the definition is logged.
+	var redacted anthropic.ToolUnion
+	b, err := json.Marshal(tool)
+	if err == nil {
+		err = json.Unmarshal(b, &redacted)
+	}
+	if err != nil {
+		placeholder, _ := json.Marshal(redaction.RedactString("redaction-error"))
+		return anthropic.ToolUnion{Unknown: placeholder}
+	}
+	collapseUnknownVariants(reflect.ValueOf(&redacted))
+	if ws := redacted.WebSearchTool; ws != nil && ws.UserLocation != nil {
+		redactInPlace(&ws.UserLocation.City, &ws.UserLocation.Region, &ws.UserLocation.Country, &ws.UserLocation.Timezone)
+	}
+	return redacted
 }
 
 // redactInPlace replaces each string with its redacted placeholder. Callers pass fields of a copy, never of the original request.
@@ -830,6 +892,7 @@ func (MessagesCountTokensEndpointSpec) RedactSensitiveInfoFromRequest(req *anthr
 	// Same message/system and tool shapes as /v1/messages.
 	redacted.Messages, redacted.System = redactAnthropicMessagesAndSystem(req.Messages, req.System)
 	redacted.Tools = redactAnthropicTools(req.Tools)
+	redacted.ToolChoice, redacted.Thinking = redactUnknownAnthropicConfig(req.ToolChoice, req.Thinking)
 	return &redacted, nil
 }
 
@@ -904,40 +967,16 @@ func (SystemOneEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, 
 // the model, question ids and question types are kept for debugging.
 func (SystemOneEndpointSpec) RedactSensitiveInfoFromRequest(req *typesafeschema.SystemOneRequest) (redactedReq *typesafeschema.SystemOneRequest, err error) {
 	redacted := *req
-	redacted.State = redactRawJSON(req.State)
+	redacted.State = redaction.RedactRawJSON(req.State)
 	if req.Questions != nil {
 		redacted.Questions = make(map[string]typesafeschema.SystemOneQuestion, len(req.Questions))
 		for id, q := range req.Questions {
-			q.Instructions = redactRawJSON(q.Instructions)
-			q.Criteria = redactRawJSON(q.Criteria)
+			q.Instructions = redaction.RedactRawJSON(q.Instructions)
+			q.Criteria = redaction.RedactRawJSON(q.Criteria)
 			redacted.Questions[id] = q
 		}
 	}
 	return &redacted, nil
-}
-
-// redactRawJSON collapses a raw JSON value into a JSON string placeholder
-// carrying only its length and hash. Unlike redactUnionField it does not keep
-// the JSON shape, because object keys (state fields, choice options) are user
-// content here. Empty values are left as they are.
-func redactRawJSON(raw json.RawMessage) json.RawMessage {
-	if len(raw) == 0 {
-		return raw
-	}
-	placeholder, _ := json.Marshal(redaction.RedactString(string(raw)))
-	return placeholder
-}
-
-// redactUnknownTool redacts a Responses tool whose type the gateway does not recognize. The "type" value is kept so the log still shows which tool the caller sent; everything else is collapsed into one placeholder, because the gateway does not know which of the tool's fields are configuration and which are caller data. If the tool is not an object with a string "type", the whole value is collapsed like [redactRawJSON].
-func redactUnknownTool(raw json.RawMessage) json.RawMessage {
-	var tool struct {
-		Type string `json:"type"`
-	}
-	if err := json.Unmarshal(raw, &tool); err != nil || tool.Type == "" {
-		return redactRawJSON(raw)
-	}
-	redacted, _ := json.Marshal(map[string]string{"type": tool.Type, "redacted": redaction.RedactString(string(raw))})
-	return redacted
 }
 
 // ParseBody implements [EndpointSpec.ParseBody].
