@@ -129,6 +129,7 @@ type (
 		bodyMutator              *bodymutator.BodyMutator
 		backendName              string
 		aiServiceBackendName     string
+		bedrockOpenAI            bool
 		routeName                string
 		handler                  filterapi.BackendAuthHandler
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
@@ -445,6 +446,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		u.requestHeaders[h.Header.Key] = string(h.Header.RawValue)
 	}
 
+	if u.bedrockOpenAI && wantBodyReplace {
+		if body := normalizeBedrockThinking(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
+			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
+		}
+	}
+
 	// x-ai-eg-upstream-host is an internal, controller-derived value consumed by backend auth handlers
 	// (e.g. the AWS handler, via the upstream-host metadata attribute). Strip any copy — including one a
 	// downstream client spoofed — so it never egresses to the upstream provider.
@@ -480,7 +487,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 				},
 			},
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName),
+				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
@@ -490,7 +497,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if bm := bodyMutation.GetBody(); bm != nil {
 		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
 	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName))
+	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -779,6 +786,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.aiServiceBackendName = resolveAIServiceBackendName(
 		backend.Backend.AIServiceBackendName, u.backendName,
 	)
+	u.bedrockOpenAI = isBedrockOpenAIBackend(backend.Backend.Schema.Name, u.requestHeaders[internalapi.UpstreamHostHeader])
 	u.routeName = routeName
 	u.handler = backend.Handler
 	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
@@ -876,10 +884,11 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 }
 
 // buildBackendDynamicMetadata emits the backend resolved for this request by
-// [upstreamProcessor.SetBackend]. Emitting it during decode is what makes it readable on
-// the response path: Envoy applies route-level response header mutations in the router
-// filter, which runs before this filter when encoding.
-func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
+// [upstreamProcessor.SetBackend] and the model sent to it (x-ai-eg-model after any override).
+// Emitting them during decode is what makes them readable on the response path: Envoy applies
+// route-level response header mutations in the router filter, which runs before this filter
+// when encoding.
+func buildBackendDynamicMetadata(backendName, modelNameOverride string) *structpb.Struct {
 	if backendName == "" {
 		return nil
 	}
@@ -889,7 +898,8 @@ func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"backend_name": structpb.NewStringValue(backendName),
+							"backend_name":        structpb.NewStringValue(backendName),
+							"model_name_override": structpb.NewStringValue(modelNameOverride),
 						},
 					},
 				},
