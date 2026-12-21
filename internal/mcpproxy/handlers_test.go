@@ -85,9 +85,7 @@ func TestMergeToolsList_AuthorizationFiltering(t *testing.T) {
 		if len(scopes) > 0 {
 			claims["scope"] = scopes
 		}
-		token := jwt.NewWithClaims(jwt.SigningMethodNone, claims)
-		signed, _ := token.SignedString(jwt.UnsafeAllowNoneSignatureType)
-		return signed
+		return verifiedJWTClaims(claims)
 	}
 
 	auth := &filterapi.MCPRouteAuthorization{
@@ -147,7 +145,7 @@ func TestMergeToolsList_AuthorizationFiltering(t *testing.T) {
 			// Clear static toolSelectors so only authorization rules govern visibility.
 			proxy.routes["test-route"].toolSelectors = nil
 			if tt.token != "" {
-				proxy.requestHeaders = http.Header{"Authorization": []string{"Bearer " + tt.token}}
+				proxy.requestHeaders = http.Header{jwtClaimsHeaderKey: []string{tt.token}}
 			} else {
 				proxy.requestHeaders = http.Header{}
 			}
@@ -1296,4 +1294,54 @@ func TestMergePromptsList_PerBackendPrefixMode(t *testing.T) {
 			require.ElementsMatch(t, tt.wantPrompts, got)
 		})
 	}
+}
+
+func TestMergeBackendInstructions(t *testing.T) {
+	tests := []struct {
+		name     string
+		backends []backendInstructions
+		want     string
+	}{
+		{
+			name: "no backends",
+			want: "preamble",
+		},
+		{
+			name:     "no instructions",
+			backends: []backendInstructions{{backendName: "a"}, {backendName: "b", instructions: "  \n"}},
+			want:     "preamble",
+		},
+		{
+			name: "instructions are labeled per backend, sorted by name and trimmed",
+			backends: []backendInstructions{
+				{backendName: "b", instructions: " Use b first.\n"},
+				{backendName: "c"},
+				{backendName: "a", instructions: "Then use a."},
+			},
+			want: "preamble\n\n[a]\nThen use a.\n\n[b]\nUse b first.",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, mergeBackendInstructions("preamble", tc.backends))
+		})
+	}
+}
+
+func TestSessionMergedInstructions(t *testing.T) {
+	t.Run("empty when no backend reports instructions", func(t *testing.T) {
+		s := &session{perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
+			"a": {backendName: "a"},
+			"b": {backendName: "b"},
+		}}
+		require.Empty(t, s.mergedInstructions())
+	})
+	t.Run("sorted by backend name", func(t *testing.T) {
+		s := &session{perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
+			"zeta":  {backendName: "zeta", instructions: "Z."},
+			"alpha": {backendName: "alpha", instructions: "A."},
+			"mid":   {backendName: "mid"},
+		}}
+		require.Equal(t, "Agent Router — MCP proxy aggregating 3 backends\n\n[alpha]\nA.\n\n[zeta]\nZ.", s.mergedInstructions())
+	})
 }

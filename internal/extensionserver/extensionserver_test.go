@@ -119,7 +119,7 @@ func newFakeClient() client.Client {
 const udsPath = "/tmp/uds/test.sock"
 
 func TestNew(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	require.NotNil(t, s)
 }
@@ -156,14 +156,14 @@ func TestParseHostPort(t *testing.T) {
 }
 
 func TestCheck(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	_, err = s.Check(t.Context(), nil)
 	require.NoError(t, err)
 }
 
 func TestWatch(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	err = s.Watch(nil, nil)
 	require.Error(t, err)
@@ -172,7 +172,7 @@ func TestWatch(t *testing.T) {
 
 func TestServerPostTranslateModify(t *testing.T) {
 	t.Run("existing", func(t *testing.T) {
-		s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		req := &egextension.PostTranslateModifyRequest{Clusters: []*clusterv3.Cluster{{Name: extProcUDSClusterName}}}
 		res, err := s.PostTranslateModify(t.Context(), req)
@@ -182,7 +182,7 @@ func TestServerPostTranslateModify(t *testing.T) {
 		require.NoError(t, err)
 	})
 	t.Run("not existing", func(t *testing.T) {
-		s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		res, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
 			Clusters: []*clusterv3.Cluster{{Name: "foo"}},
@@ -234,9 +234,9 @@ func Test_maybeModifyCluster(t *testing.T) {
 	} {
 		t.Run("error/"+tc.errLog, func(t *testing.T) {
 			var buf bytes.Buffer
-			s, err := New(c, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+			s, err := New(c, nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 			require.NoError(t, err)
-			err = s.maybeModifyCluster(t.Context(), tc.c, nil)
+			err = s.maybeModifyCluster(t.Context(), tc.c, nil, nil)
 			require.NoError(t, err)
 			t.Logf("buf: %s", buf.String())
 			require.Contains(t, buf.String(), tc.errLog)
@@ -249,27 +249,20 @@ func Test_maybeModifyCluster(t *testing.T) {
 		expected    *clusterv3.Cluster
 	}{
 		{
-			name: "nil LoadAssignment sets cluster metadata",
-			// In standalone mode (aigw run), EDS-managed endpoints have LoadAssignment=nil.
-			// The extension server must set cluster-level metadata so the upstream ext_proc
-			// filter can resolve the backend name via the cluster metadata fallback path.
+			name: "nil LoadAssignment with several backends does not set cluster metadata",
+			// EDS clusters (static IP endpoints, e.g. in standalone mode) have LoadAssignment=nil. Rule 0
+			// has two non-zero-weight backends sharing this cluster, so cluster-level metadata naming one
+			// of them would apply its configuration to the other's endpoints. The endpoints are
+			// stamped by PostEndpointsModify instead.
 			cluster: &clusterv3.Cluster{
 				Name: "httproute/ns/myroute/rule/0",
 			},
-			expectedLog: "msg=\"LoadAssignment is nil, setting cluster-level metadata\" logger=envoy-gateway-extension-server cluster_name=httproute/ns/myroute/rule/0\n",
+			expectedLog: "msg=\"LoadAssignment is nil and the cluster has several backends; not setting cluster-level metadata. " +
+				"Requests to this rule fail unless the Envoy Gateway \\\"Endpoints\\\" xDS translator hook is enabled " +
+				"(always in standalone mode, opt-in in the Envoy Gateway Helm values) or the Backends use fqdn endpoints\" " +
+				"logger=envoy-gateway-extension-server cluster_name=httproute/ns/myroute/rule/0\n",
 			expected: &clusterv3.Cluster{
 				Name: "httproute/ns/myroute/rule/0",
-				Metadata: &corev3.Metadata{
-					FilterMetadata: map[string]*structpb.Struct{
-						internalapi.InternalEndpointMetadataNamespace: {
-							Fields: map[string]*structpb.Value{
-								internalapi.InternalMetadataBackendNameKey: structpb.NewStringValue(
-									internalapi.PerRouteRuleRefBackendName("ns", "aaa", "myroute", 0, 0),
-								),
-							},
-						},
-					},
-				},
 				TypedExtensionProtocolOptions: map[string]*anypb.Any{
 					"envoy.extensions.upstreams.http.v3.HttpProtocolOptions": mustToAny(t, &httpv3.HttpProtocolOptions{
 						UpstreamProtocolOptions: &httpv3.HttpProtocolOptions_ExplicitHttpConfig_{ExplicitHttpConfig: &httpv3.HttpProtocolOptions_ExplicitHttpConfig{
@@ -359,6 +352,9 @@ func Test_maybeModifyCluster(t *testing.T) {
 							},
 						},
 						{
+							// Envoy Gateway already set the priority from the backendPriority HTTPRouteFilter, so the
+							// legacy rewrite is a no-op and logs nothing.
+							Priority: 1,
 							LbEndpoints: []*endpointv3.LbEndpoint{
 								{HostIdentifier: &endpointv3.LbEndpoint_Endpoint{Endpoint: &endpointv3.Endpoint{
 									Address: &corev3.Address{Address: &corev3.Address_SocketAddress{
@@ -652,9 +648,9 @@ func Test_maybeModifyCluster(t *testing.T) {
 					return a
 				},
 			})
-			s, err := New(c, logr.FromSlogHandler(handler), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+			s, err := New(c, nil, logr.FromSlogHandler(handler), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 			require.NoError(t, err)
-			err = s.maybeModifyCluster(t.Context(), tc.cluster, nil)
+			err = s.maybeModifyCluster(t.Context(), tc.cluster, nil, nil)
 			require.NoError(t, err)
 
 			require.Equal(t, tc.expectedLog, buf.String())
@@ -720,7 +716,18 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 				},
 			}}},
 		}))
-		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		for _, name := range []string{"primary", "fallback"} {
+			require.NoError(t, c.Create(t.Context(), &aigv1b1.AIServiceBackend{
+				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "ns"},
+				Spec: aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{
+					Name: gwapiv1.ObjectName(name), Kind: ptr.To[gwapiv1.Kind]("Backend"), Group: ptr.To[gwapiv1.Group]("gateway.envoyproxy.io"),
+				}},
+			}))
+		}
+		// An HTTPRoute generated before the backendPriority filters: Envoy Gateway leaves priority 0
+		// and the legacy rewrite applies the AIGatewayRoute priority.
+		createHTTPRoute(t, c, "ns", "myroute", []string{"primary", "fallback"})
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		return s
 	}
@@ -740,7 +747,7 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 				LbEndpoints: []*endpointv3.LbEndpoint{{}},
 			}}},
 		}
-		require.NoError(t, newServer(t).maybeModifyCluster(t.Context(), cluster, nil))
+		require.NoError(t, newServer(t).maybeModifyCluster(t.Context(), cluster, nil, nil))
 		require.Equal(t, uint32(1), cluster.LoadAssignment.Endpoints[0].Priority)
 		assertBackendName(t, cluster.LoadAssignment.Endpoints[0].LbEndpoints[0].Metadata,
 			internalapi.PerRouteRuleRefBackendName("ns", "fallback", "myroute", 0, 1))
@@ -749,7 +756,7 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 
 	t.Run("sets cluster metadata for EDS-managed endpoints", func(t *testing.T) {
 		cluster := &clusterv3.Cluster{Name: "httproute/ns/myroute/rule/0/backend/0"}
-		require.NoError(t, newServer(t).maybeModifyCluster(t.Context(), cluster, nil))
+		require.NoError(t, newServer(t).maybeModifyCluster(t.Context(), cluster, nil, nil))
 		assertBackendName(t, cluster.Metadata,
 			internalapi.PerRouteRuleRefBackendName("ns", "primary", "myroute", 0, 0))
 		require.Contains(t, cluster.TypedExtensionProtocolOptions, "envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
@@ -865,17 +872,17 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 
 	t.Run("AIGatewayRoute not found", func(t *testing.T) {
 		var buf bytes.Buffer
-		s, err := New(c, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		cluster := &clusterv3.Cluster{Name: "httproute/test-ns/nonexistent-route/rule/0", Metadata: &corev3.Metadata{}}
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.NoError(t, err)
 		require.Contains(t, buf.String(), "kipping non-AIGatewayRoute HTTPRoute cluster modification")
 	})
 
 	t.Run("cluster with InferencePool metadata and existing route", func(t *testing.T) {
 		var buf bytes.Buffer
-		s, err := New(c, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		cluster := &clusterv3.Cluster{
@@ -893,7 +900,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 			},
 		}
 
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.NoError(t, err)
 
 		// Verify InferencePool metadata was added to cluster.
@@ -907,7 +914,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 	})
 
 	t.Run("cluster with existing HttpProtocolOptions", func(t *testing.T) {
-		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		// Create existing HttpProtocolOptions.
@@ -936,7 +943,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 			},
 		}
 
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.NoError(t, err)
 
 		// Verify filters were added correctly.
@@ -956,7 +963,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 	})
 
 	t.Run("cluster with existing ext_proc filter", func(t *testing.T) {
-		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		// Create HttpProtocolOptions with existing ext_proc filter.
@@ -985,7 +992,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 			},
 		}
 
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.NoError(t, err)
 
 		updatedPOAny := cluster.TypedExtensionProtocolOptions["envoy.extensions.upstreams.http.v3.HttpProtocolOptions"]
@@ -1001,7 +1008,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 	})
 
 	t.Run("cluster with no existing HttpFilters", func(t *testing.T) {
-		s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		cluster := &clusterv3.Cluster{
@@ -1015,7 +1022,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 			},
 		}
 
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.NoError(t, err)
 
 		// Verify filters were added correctly.
@@ -1035,7 +1042,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 
 	t.Run("invalid HttpProtocolOptions unmarshal", func(t *testing.T) {
 		var buf bytes.Buffer
-		s, err := New(c, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(c, nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		// Create invalid Any message.
@@ -1058,7 +1065,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 			},
 		}
 
-		err = s.maybeModifyCluster(t.Context(), cluster, nil)
+		err = s.maybeModifyCluster(t.Context(), cluster, nil, nil)
 		require.Error(t, err)
 		require.Contains(t, buf.String(), "failed to unmarshal HttpProtocolOptions")
 	})
@@ -1066,7 +1073,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 
 // TestMaybeModifyListenerAndRoutes tests the maybeModifyListenerAndRoutes function.
 func TestMaybeModifyListenerAndRoutes(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	// Helper function to create a basic listener.
@@ -1302,7 +1309,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 
 // TestPatchListenerWithInferencePoolFilters tests the patchListenerWithInferencePoolFilters function.
 func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	// Helper function to create an InferencePool.
@@ -1352,7 +1359,7 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 
 	t.Run("listener with filter chains but no HCM", func(t *testing.T) {
 		var buf bytes.Buffer
-		server, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		server, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		listener := &listenerv3.Listener{
@@ -1506,7 +1513,7 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 
 	t.Run("error marshaling updated HCM", func(_ *testing.T) {
 		var buf bytes.Buffer
-		server, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		server, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		// Create a listener with an HCM that will cause marshaling issues.
@@ -1525,7 +1532,7 @@ func TestPatchListenerWithInferencePoolFilters(t *testing.T) {
 
 // TestPatchVirtualHostWithInferencePool tests the patchVirtualHostWithInferencePool function.
 func TestPatchVirtualHostWithInferencePool(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	// Helper function to create an InferencePool.
@@ -1729,7 +1736,7 @@ func TestPatchVirtualHostWithInferencePool(t *testing.T) {
 // TestPostClusterModify tests the PostClusterModify method.
 func TestPostClusterModify(t *testing.T) {
 	logger := logr.Discard()
-	s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	t.Run("nil cluster", func(t *testing.T) {
@@ -1769,7 +1776,7 @@ func TestPostClusterModify(t *testing.T) {
 		// Use a logger that captures output for debugging.
 		var buf bytes.Buffer
 		logger := logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{}))
-		debuggingServer, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		debuggingServer, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 
 		cluster := &clusterv3.Cluster{
@@ -2194,7 +2201,7 @@ func TestPostClusterModifyPreservesFiltersThroughTranslate(t *testing.T) {
 // TestPostRouteModify tests the PostRouteModify method.
 func TestPostRouteModify(t *testing.T) {
 	logger := logr.Discard()
-	s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	t.Run("nil route", func(t *testing.T) {
@@ -2454,7 +2461,7 @@ func TestMaybeSetStreamIdleTimeout(t *testing.T) {
 		},
 	})
 	require.NoError(t, err)
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	forwardingRoute := func(name string) *routev3.Route {
@@ -2547,7 +2554,7 @@ func TestApplyStreamIdleTimeouts(t *testing.T) {
 			Rules: []aigv1b1.AIGatewayRouteRule{{StreamIdleTimeout: ptr.To(gwapiv1.Duration("7s"))}},
 		},
 	}))
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	forwarding := func(name string) *routev3.Route {
@@ -2571,6 +2578,7 @@ func TestApplyStreamIdleTimeouts(t *testing.T) {
 					return errors.New("boom")
 				},
 			}).Build(),
+		nil,
 		logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	err = failing.applyStreamIdleTimeouts(context.Background(),
@@ -2583,7 +2591,7 @@ func TestApplyStreamIdleTimeouts(t *testing.T) {
 // TestConstructInferencePoolsFrom tests the constructInferencePoolsFrom method.
 func TestConstructInferencePoolsFrom(t *testing.T) {
 	logger := logr.Discard()
-	s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	t.Run("empty resources", func(t *testing.T) {
@@ -3072,7 +3080,7 @@ func TestBuildClustersForInferencePoolEndpointPickers(t *testing.T) {
 // TestPostTranslateModify tests the PostTranslateModify method.
 func TestPostTranslateModify(t *testing.T) {
 	logger := logr.Discard()
-	s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	t.Run("empty request", func(t *testing.T) {
@@ -3097,7 +3105,7 @@ func TestPostTranslateModify(t *testing.T) {
 	})
 
 	t.Run("with log header mapping inserts header_to_metadata filter", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, ptr.To("agent-session-id:session.id"), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, ptr.To("agent-session-id:session.id"), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{
 			HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: wellknown.Router}},
@@ -3134,7 +3142,7 @@ func TestPostTranslateModify(t *testing.T) {
 	})
 
 	t.Run("with existing header_to_metadata merges log mapping", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, ptr.To("agent-session-id:session.id"), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, ptr.To("agent-session-id:session.id"), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		existingCfg := &htomv3.Config{
 			RequestRules: []*htomv3.Config_Rule{
@@ -3187,7 +3195,7 @@ func TestPostTranslateModify(t *testing.T) {
 	})
 
 	t.Run("without log header mapping leaves filters untouched", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, ptr.To(""), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, ptr.To(""), "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		hcm := &httpconnectionmanagerv3.HttpConnectionManager{
 			HttpFilters: []*httpconnectionmanagerv3.HttpFilter{{Name: wellknown.Router}},
@@ -3410,7 +3418,7 @@ func TestSetInferencePoolClusterWeightFilters(t *testing.T) {
 
 func TestList(t *testing.T) {
 	logger := logr.Discard()
-	s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	t.Run("list health statuses", func(t *testing.T) {
@@ -3427,7 +3435,7 @@ func TestQuotaRateLimitConfiguration(t *testing.T) {
 	logger := logr.Discard()
 
 	t.Run("default quota rate limit configuration", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.Equal(t, int64(5), s.quotaRateLimitTimeout)
@@ -3437,7 +3445,7 @@ func TestQuotaRateLimitConfiguration(t *testing.T) {
 	})
 
 	t.Run("custom quota rate limit timeout", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "custom-ratelimit-service", 10, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "custom-ratelimit-service", 10, false)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.Equal(t, int64(10), s.quotaRateLimitTimeout)
@@ -3447,7 +3455,7 @@ func TestQuotaRateLimitConfiguration(t *testing.T) {
 	})
 
 	t.Run("quota rate limit with failure mode deny enabled", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, true)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, true)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.Equal(t, int64(5), s.quotaRateLimitTimeout)
@@ -3457,7 +3465,7 @@ func TestQuotaRateLimitConfiguration(t *testing.T) {
 	})
 
 	t.Run("custom quota rate limit with both parameters", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "my-custom-ratelimit", 30, true)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "my-custom-ratelimit", 30, true)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.Equal(t, int64(30), s.quotaRateLimitTimeout)
@@ -3467,7 +3475,7 @@ func TestQuotaRateLimitConfiguration(t *testing.T) {
 	})
 
 	t.Run("custom quota rate limit host with port", func(t *testing.T) {
-		s, err := New(newFakeClient(), logger, udsPath, false, nil, nil, "my-custom-ratelimit:9090", 5, false)
+		s, err := New(newFakeClient(), nil, logger, udsPath, false, nil, nil, "my-custom-ratelimit:9090", 5, false)
 		require.NoError(t, err)
 		require.NotNil(t, s)
 		require.Equal(t, "my-custom-ratelimit", s.quotaRateLimitServiceHost)
@@ -3680,5 +3688,44 @@ func TestSetEndpointMetadataUpstreamHost(t *testing.T) {
 		require.Equal(t, "aws-bedrock", m.Fields[internalapi.InternalMetadataBackendNameKey].GetStringValue())
 		require.Equal(t, "vpce-123.bedrock-runtime.us-east-1.vpce.amazonaws.com",
 			m.Fields[internalapi.InternalMetadataUpstreamHostKey].GetStringValue())
+	})
+}
+
+func TestApplyLegacyBackendRefPriority(t *testing.T) {
+	var buf bytes.Buffer
+	s, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+	const msg = "legacy backendRef priority rewrite changed the priority set by Envoy Gateway"
+
+	t.Run("nil priority", func(t *testing.T) {
+		buf.Reset()
+		endpoints := &endpointv3.LocalityLbEndpoints{Priority: 2}
+		s.applyLegacyBackendRefPriority(endpoints, nil, "c", "b")
+		require.Equal(t, uint32(2), endpoints.Priority)
+		require.NotContains(t, buf.String(), msg)
+	})
+	t.Run("zero priority keeps the fallback-derived priority", func(t *testing.T) {
+		buf.Reset()
+		// Envoy Gateway set 1 from the Backend's spec.fallback, which priority 0 does not override.
+		endpoints := &endpointv3.LocalityLbEndpoints{Priority: 1}
+		s.applyLegacyBackendRefPriority(endpoints, ptr.To[uint32](0), "c", "b")
+		require.Equal(t, uint32(1), endpoints.Priority)
+		require.NotContains(t, buf.String(), msg)
+	})
+	t.Run("already set by Envoy Gateway", func(t *testing.T) {
+		buf.Reset()
+		endpoints := &endpointv3.LocalityLbEndpoints{Priority: 1}
+		s.applyLegacyBackendRefPriority(endpoints, ptr.To[uint32](1), "c", "b")
+		require.Equal(t, uint32(1), endpoints.Priority)
+		require.NotContains(t, buf.String(), msg)
+	})
+	t.Run("rewritten", func(t *testing.T) {
+		buf.Reset()
+		endpoints := &endpointv3.LocalityLbEndpoints{}
+		s.applyLegacyBackendRefPriority(endpoints, ptr.To[uint32](1), "my-cluster", "my-backend")
+		require.Equal(t, uint32(1), endpoints.Priority)
+		require.Contains(t, buf.String(), msg)
+		require.Contains(t, buf.String(), "cluster_name=my-cluster")
+		require.Contains(t, buf.String(), "backend=my-backend")
 	})
 }

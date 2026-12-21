@@ -22,6 +22,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
@@ -417,7 +418,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 			}
 
 			httpRouteName := "test-http-route"
-			err = c.syncMCPRouteSecurityPolicy(t.Context(), tt.mcpRoute, httpRouteName)
+			_, err = c.syncMCPRouteSecurityPolicy(t.Context(), tt.mcpRoute, httpRouteName)
 
 			if tt.wantErr {
 				require.Error(t, err)
@@ -492,6 +493,35 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 	}
 }
 
+// TestMCPRouteController_tryGetBackendsForJWKS_order checks that the backend refs copied into the generated
+// SecurityPolicy do not depend on the order the cache lists the BackendTLSPolicies in: the policy is rewritten on
+// every reconcile and the controller owns it, so an order that changed between reconciles would re-enqueue the route.
+func TestMCPRouteController_tryGetBackendsForJWKS_order(t *testing.T) {
+	policy := func(name, backend string) *gwapiv1.BackendTLSPolicy {
+		return &gwapiv1.BackendTLSPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "default"},
+			Spec: gwapiv1.BackendTLSPolicySpec{
+				Validation: gwapiv1.BackendTLSPolicyValidation{Hostname: "jwks.example.com"},
+				TargetRefs: []gwapiv1.LocalPolicyTargetReferenceWithSectionName{{
+					LocalPolicyTargetReference: gwapiv1.LocalPolicyTargetReference{Group: "gateway.envoyproxy.io", Kind: "Backend", Name: gwapiv1.ObjectName(backend)},
+				}},
+			},
+		}
+	}
+	// The policy names sort opposite to their backend names, so a cache that lists the policies by name (the fake
+	// client does) yields backend-c, backend-b, backend-a; only the sort in tryGetBackendsForJWKS gives spec order.
+	fakeClient := fake.NewClientBuilder().WithScheme(Scheme).
+		WithObjects(policy("tls-1", "backend-c"), policy("tls-2", "backend-b"), policy("tls-3", "backend-a")).Build()
+	c := NewMCPRouteController(fakeClient, nil, logr.Discard(), nil)
+	refs, err := c.tryGetBackendsForJWKS(t.Context(), "https://jwks.example.com/.well-known/jwks.json")
+	require.NoError(t, err)
+	names := make([]string, 0, len(refs))
+	for _, ref := range refs {
+		names = append(names, string(ref.Name))
+	}
+	require.Equal(t, []string{"backend-a", "backend-b", "backend-c"}, names)
+}
+
 func TestMCPRouteControllerCleanupSecurityPolicyResources(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexesForMCP(t)
 	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
@@ -523,7 +553,7 @@ func TestMCPRouteControllerCleanupSecurityPolicyResources(t *testing.T) {
 
 	httpRouteName := "test-http-route"
 
-	err = c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName)
+	_, err = c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName)
 	require.NoError(t, err)
 
 	securityPolicyName := internalapi.MCPGeneratedResourceCommonPrefix + mcpRoute.Name
@@ -545,7 +575,7 @@ func TestMCPRouteControllerCleanupSecurityPolicyResources(t *testing.T) {
 	mcpRouteWithoutSecurityPolicy := mcpRoute.DeepCopy()
 	mcpRouteWithoutSecurityPolicy.Spec.SecurityPolicy = nil
 
-	err = c.syncMCPRouteSecurityPolicy(t.Context(), mcpRouteWithoutSecurityPolicy, httpRouteName)
+	_, err = c.syncMCPRouteSecurityPolicy(t.Context(), mcpRouteWithoutSecurityPolicy, httpRouteName)
 	require.NoError(t, err)
 
 	err = fakeClient.Get(t.Context(), client.ObjectKey{Name: securityPolicyName, Namespace: mcpRoute.Namespace}, &securityPolicy)
@@ -590,7 +620,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy_DisableOAuthKeepsAPIKey(t
 	require.NoError(t, fakeClient.Create(t.Context(), mcpRoute))
 
 	httpRouteName := "test-http-route"
-	require.NoError(t, c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName))
+	requireSyncedSecurityPolicy(t, c, mcpRoute, httpRouteName)
 
 	securityPolicyName := internalapi.MCPGeneratedResourceCommonPrefix + mcpRoute.Name
 	backendTrafficPolicyName := oauthProtectedResourceMetadataName(mcpRoute.Name)
@@ -608,7 +638,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy_DisableOAuthKeepsAPIKey(t
 	// Remove OAuth configuration and reconcile again.
 	mcpRoute.Spec.SecurityPolicy.OAuth = nil
 	require.NoError(t, fakeClient.Update(t.Context(), mcpRoute))
-	require.NoError(t, c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName))
+	requireSyncedSecurityPolicy(t, c, mcpRoute, httpRouteName)
 
 	// SecurityPolicy should remain with API key config only.
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: securityPolicyName, Namespace: mcpRoute.Namespace}, &sp))
@@ -660,7 +690,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy_ClaimToHeaders(t *testing
 	require.NoError(t, fakeClient.Create(t.Context(), mcpRoute))
 
 	httpRouteName := "test-http-route"
-	require.NoError(t, c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName))
+	requireSyncedSecurityPolicy(t, c, mcpRoute, httpRouteName)
 
 	// Verify SecurityPolicy was created with ClaimToHeaders.
 	securityPolicyName := internalapi.MCPGeneratedResourceCommonPrefix + mcpRoute.Name
@@ -678,6 +708,15 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy_ClaimToHeaders(t *testing
 	require.Equal(t, egv1a1.ClaimToHeader{Claim: "sub", Header: "X-User-Id"}, provider.ClaimToHeaders[1])
 	require.Equal(t, egv1a1.ClaimToHeader{Claim: "email", Header: "X-User-Email"}, provider.ClaimToHeaders[2])
 	require.Equal(t, egv1a1.ClaimToHeader{Claim: "realm_access.roles", Header: "X-User-Roles"}, provider.ClaimToHeaders[3])
+
+	// The provider name keys the verified payload in the jwt_authn dynamic metadata, which the
+	// extension server renders into internalapi.MCPJWTClaimsHeader for the MCP proxy.
+	require.Equal(t, internalapi.MCPJWTProviderName, provider.Name)
+	// The token must only be extracted from the Authorization Bearer header, never from the
+	// access_token query parameter.
+	require.Equal(t, &egv1a1.JWTExtractor{
+		Headers: []egv1a1.JWTHeaderExtractor{{Name: "Authorization", ValuePrefix: ptr.To("Bearer ")}},
+	}, provider.ExtractFrom)
 }
 
 func Test_buildWWWAuthenticateHeaderValue(t *testing.T) {
@@ -1241,13 +1280,13 @@ func TestMCPRouteController_deletesSupersededProtectedResourceMetadataHRF(t *tes
 		ObjectMeta: metav1.ObjectMeta{Name: staleName, Namespace: mcpRoute.Namespace},
 	}))
 
-	require.NoError(t, c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route"))
+	requireSyncedSecurityPolicy(t, c, mcpRoute, "httproute-test-route")
 
 	err := fakeClient.Get(t.Context(), client.ObjectKey{Name: staleName, Namespace: mcpRoute.Namespace}, &egv1a1.HTTPRouteFilter{})
 	require.True(t, apierrors.IsNotFound(err), "superseded HTTPRouteFilter should be deleted, got %v", err)
 
 	// Reconciling again when nothing is left behind is a no-op.
-	require.NoError(t, c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route"))
+	requireSyncedSecurityPolicy(t, c, mcpRoute, "httproute-test-route")
 }
 
 // TODO: Remove after the v2.0 release, together with deleteOAuthProtectedResourceMetadataHRF.
@@ -1281,7 +1320,7 @@ func TestMCPRouteController_deleteOAuthProtectedResourceMetadataHRF_errors(t *te
 		})
 		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
 		c := NewMCPRouteController(fakeClient, nil, logr.Discard(), eventCh.Ch)
-		err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
+		_, err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
 		require.ErrorContains(t, err, "failed to delete legacy HTTPRouteFilter")
 		require.ErrorContains(t, err, "failed to get HTTPRouteFilter")
 	})
@@ -1303,8 +1342,16 @@ func TestMCPRouteController_deleteOAuthProtectedResourceMetadataHRF_errors(t *te
 		})
 		eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
 		c := NewMCPRouteController(fakeClient, nil, logr.Discard(), eventCh.Ch)
-		err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
+		_, err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, "httproute-test-route")
 		require.ErrorContains(t, err, "failed to delete legacy HTTPRouteFilter")
 		require.ErrorContains(t, err, "failed to delete HTTPRouteFilter")
 	})
+}
+
+// requireSyncedSecurityPolicy runs syncMCPRouteSecurityPolicy and requires it to succeed with the policy applied.
+func requireSyncedSecurityPolicy(t *testing.T, c *MCPRouteController, mcpRoute *aigv1b1.MCPRoute, httpRouteName string) {
+	t.Helper()
+	applied, err := c.syncMCPRouteSecurityPolicy(t.Context(), mcpRoute, httpRouteName)
+	require.NoError(t, err)
+	require.True(t, applied)
 }

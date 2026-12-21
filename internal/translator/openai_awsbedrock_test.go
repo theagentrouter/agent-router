@@ -1460,6 +1460,95 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) 
 	})
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinkingHistory(t *testing.T) {
+	const textRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"messages": [{"role": "user", "content": "Say hello."}, %s, {"role": "user", "content": "Continue."}]
+	}`
+	const toolRequest = `{
+		"model": "something", "stream": false, "thinking": {"type": "enabled", "budget_tokens": 4096},
+		"tools": [{"type": "function", "function": {"name": "get_time", "parameters": {"type": "object", "properties": {"timezone": {"type": "string"}}, "required": ["timezone"]}}}],
+		"messages": [{"role": "user", "content": "What time is it in UTC?"}, %s, {"role": "tool", "tool_call_id": "call_clock_01", "content": "12:00:00Z"}]
+	}`
+	const toolHistoryFields = `"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}],
+		"tool_calls": [{"type": "function", "id": "call_clock_01", "function": {"name": "get_time", "arguments": "{\"timezone\":\"UTC\"}"}}]`
+	const wantText = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"text": "Hello!"}
+		]
+	}`
+	const wantTool = `{
+		"role": "assistant",
+		"content": [
+			{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+			{"toolUse": {"toolUseId": "call_clock_01", "name": "get_time", "input": {"timezone": "UTC"}}}
+		]
+	}`
+	for _, tc := range []struct {
+		name, request, assistant, want string
+	}{
+		{
+			name:    "content parts",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			]}`,
+		},
+		{
+			name:    "top-level thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": "Hello!", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]
+			}`,
+		},
+		{
+			name:    "same thinking block in content and thinking_blocks",
+			request: textRequest,
+			want:    wantText,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "thinking", "text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"},
+				{"type": "text", "text": "Hello!"}
+			], "thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}]}`,
+		},
+		{
+			name:      "tool call with empty content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", "content": "", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:      "tool call with omitted content",
+			request:   toolRequest,
+			want:      wantTool,
+			assistant: `{"role": "assistant", ` + toolHistoryFields + `}`,
+		},
+		{
+			name:    "streamed tool call with separate reasoning text and signature",
+			request: toolRequest,
+			want:    wantTool,
+			assistant: `{"role": "assistant", "content": "", "reasoning_content": "synthetic reasoning for turn one",
+				"thinking_blocks": [{"type": "thinking", "signature": "sig_local_roundtrip_01"}],
+				"tool_calls": [{"id": "call_clock_01", "function": {"arguments": "{\"timezone\":\"UTC\"}", "name": "get_time"}, "type": "function", "index": 0}]
+			}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte(fmt.Sprintf(tc.request, tc.assistant))
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			translator := NewChatCompletionOpenAIToAWSBedrockTranslator("")
+			_, body, err := translator.RequestBody(raw, &req, false)
+			require.NoError(t, err)
+			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages.1").Raw)
+		})
+	}
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {
 	t.Run("streaming", func(t *testing.T) {
 		o := &openAIToAWSBedrockTranslatorV1ChatCompletion{stream: true}
@@ -1517,47 +1606,47 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_ResponseBody(t *
 		require.Equal(t,
 			`data: {"id":"123","choices":[{"index":0,"delta":{"content":"","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"To","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"To"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" calculate the cosine","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" calculate the cosine"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" of 7,","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" of 7,"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" we can use the","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" we can use the"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" \"","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" \""}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"cosine\" function","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"cosine\" function"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" that","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" that"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" is","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" is"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" available to","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" available to"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" us.","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" us."}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" Let","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" Let"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"'s use","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"'s use"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" this","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" this"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" function to","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" function to"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" get","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" get"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":" the result","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":" the result"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":".","role":"assistant"}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":"."}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"tooluse_QklrEHKjRu6Oc4BQUfy7ZQ","function":{"arguments":"","name":"cosine"},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":null,"function":{"arguments":"","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"role":"assistant","tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": 7}","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":null,"function":{"arguments":"{\"x\": 7}","name":""},"type":"function"}]}}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
-data: {"id":"123","choices":[{"index":0,"delta":{"content":"","role":"assistant"},"finish_reason":"tool_calls"}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
+data: {"id":"123","choices":[{"index":0,"delta":{"content":""},"finish_reason":"tool_calls"}],"created":1731679200,"model":"claude-sonnet-4","object":"chat.completion.chunk"}
 
 data: {"id":"123","choices":[],"created":1731679200,"model":"claude-sonnet-4","service_tier":"default","object":"chat.completion.chunk","usage":{"prompt_tokens":386,"completion_tokens":75,"total_tokens":461}}
 
@@ -2224,6 +2313,38 @@ func TestOpenAIToAWSBedrockTranslator_convertEvent(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestOpenAIToAWSBedrockTranslator_StreamingRoleOnlyOnMessageStart(t *testing.T) {
+	translator := &openAIToAWSBedrockTranslatorV1ChatCompletion{stream: true}
+	var eventsWithRole []string
+	var deltaCount int
+	for _, event := range []struct{ eventType, payload string }{
+		{"messageStart", `{"role":"assistant"}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"reasoningContent":{"text":"synthetic reasoning for turn one"}}}`},
+		{"contentBlockDelta", `{"contentBlockIndex":0,"delta":{"reasoningContent":{"signature":"sig_local_roundtrip_01"}}}`},
+		{"contentBlockStop", `{"contentBlockIndex":0}`},
+		{"contentBlockStart", `{"contentBlockIndex":1,"start":{"toolUse":{"name":"get_time","toolUseId":"call_clock_01"}}}`},
+		{"contentBlockDelta", `{"contentBlockIndex":1,"delta":{"toolUse":{"input":"{\"timezone\":\"UTC\"}"}}}`},
+		{"contentBlockStop", `{"contentBlockIndex":1}`},
+		{"messageStop", `{"stopReason":"tool_use"}`},
+		{"metadata", `{"usage":{"inputTokens":10,"outputTokens":5,"totalTokens":15}}`},
+	} {
+		var frame bytes.Buffer
+		writeEventStreamMessage(t, &frame, event.eventType, []byte(event.payload))
+		_, body, _, _, err := translator.ResponseBody(nil, &frame, false, nil)
+		require.NoError(t, err)
+		delta := gjson.GetBytes(bytes.TrimPrefix(body, []byte("data: ")), "choices.0.delta")
+		if delta.Exists() {
+			deltaCount++
+			if role := delta.Get("role"); role.Exists() {
+				require.Equal(t, "assistant", role.String())
+				eventsWithRole = append(eventsWithRole, event.eventType)
+			}
+		}
+	}
+	require.Equal(t, 6, deltaCount)
+	require.Equal(t, []string{"messageStart"}, eventsWithRole)
 }
 
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_WithReasoning(t *testing.T) {

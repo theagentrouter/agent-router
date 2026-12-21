@@ -331,9 +331,36 @@ func TestHandleServerDiscover_MergesBackends(t *testing.T) {
 	require.Equal(t, `"public"`, string(result["cacheScope"]))
 }
 
+func TestHandleServerDiscover_MergesBackendInstructions(t *testing.T) {
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{
+			SupportedVersions: []string{protocolVersion20260728},
+			Capabilities:      &mcp.ServerCapabilities{Tools: &mcp.ToolCapabilities{}},
+			Instructions:      "Use the tools of " + backend + ".",
+		}
+	}
+	server := httptest.NewServer(modernBackendHandler(t, &perBackendCallCount{}, nil, respFn))
+	defer server.Close()
+
+	proxy := newTestMCPProxy()
+	proxy.backendListenerAddr = server.URL
+	rr := httptest.NewRecorder()
+	req := modernReq(t, "server/discover", nil)
+
+	_, err := proxy.handleServerDiscover(context.Background(), rr, req, "test-route", nil)
+	require.NoError(t, err)
+	require.Equal(t, http.StatusOK, rr.Code)
+
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 2 backends"+
+		"\n\n[backend1]\nUse the tools of backend1."+
+		"\n\n[backend2]\nUse the tools of backend2.", instructions)
+}
+
 func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
-	respFn := func(_, _ string) any {
-		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}}
+	respFn := func(backend, _ string) any {
+		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}, Instructions: "Use " + backend + "."}
 	}
 	server := httptest.NewServer(modernBackendHandler(t, nil, map[string]bool{"backend1": true}, respFn))
 	defer server.Close()
@@ -347,6 +374,11 @@ func TestHandleServerDiscover_PartialFailureStillMerges(t *testing.T) {
 
 	require.NoError(t, err)
 	require.Equal(t, http.StatusOK, rr.Code)
+
+	// The preamble counts only the backends that responded, matching the legacy path.
+	var instructions string
+	require.NoError(t, json.Unmarshal(decodeResult(t, rr)["instructions"], &instructions))
+	require.Equal(t, "Agent Router — MCP proxy aggregating 1 backends\n\n[backend2]\nUse backend2.", instructions)
 }
 
 func TestHandleServerDiscover_AllBackendsFail(t *testing.T) {
@@ -395,7 +427,7 @@ func TestHandleServerDiscover_BackendSelectorFilters(t *testing.T) {
 	proxy.backendListenerAddr = server.URL
 	proxy.routes["test-route"].backendSelector = jwtBackendSelectorAllowing(t)
 	proxy.requestHeaders = http.Header{
-		"Authorization": []string{"Bearer " + bearerTokenWithClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})},
+		jwtClaimsHeaderKey: []string{verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})},
 	}
 
 	rr := httptest.NewRecorder()
@@ -423,9 +455,9 @@ func TestHandleModernToolsList_BackendSelectorFilters(t *testing.T) {
 	delete(proxy.routes["test-route"].toolSelectors, "backend1")
 	proxy.routes["test-route"].backendSelector = jwtBackendSelectorAllowing(t)
 
-	token := bearerTokenWithClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})
+	token := verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})
 	r := newModernRequest("tools/list")
-	r.Header.Set("Authorization", "Bearer "+token)
+	r.Header.Set(internalapi.MCPJWTClaimsHeader, token)
 	rr := httptest.NewRecorder()
 	req := modernReq(t, "tools/list", nil)
 
@@ -1420,9 +1452,9 @@ func TestResolveModernRouteBackends_PerBackendHeadersOnlyForSelected(t *testing.
 	proxy := newTestMCPProxy()
 	proxy.routes["test-route"].backendSelector = jwtBackendSelectorAllowing(t)
 	proxy.requestHeaders = http.Header{
-		"Authorization": []string{"Bearer " + bearerTokenWithClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})},
-		"X-B1":          []string{"secret-b1"},
-		"X-B2":          []string{"secret-b2"},
+		jwtClaimsHeaderKey: []string{verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}})},
+		"X-B1":             []string{"secret-b1"},
+		"X-B2":             []string{"secret-b2"},
 	}
 	b1 := proxy.routes["test-route"].backends["backend1"]
 	b1.ForwardHeaders = []filterapi.MCPHeaderForward{{Name: "X-B1"}}
@@ -1698,7 +1730,7 @@ func TestHandleModernResourcesRead_RePrefixesContentURIs(t *testing.T) {
 func TestRewriteResourcesReadResult_CachingHints(t *testing.T) {
 	t.Run("injects defaults when backend omits hints", func(t *testing.T) {
 		in := []byte(`{"contents":[{"uri":"file:///a","text":"x"}]}`)
-		out, ok := rewriteResourcesReadResult(in, "backend1")
+		out, ok := rewriteResourcesReadResult(in, "backend1", false)
 		require.True(t, ok)
 
 		var m map[string]json.RawMessage
@@ -1714,7 +1746,7 @@ func TestRewriteResourcesReadResult_CachingHints(t *testing.T) {
 
 	t.Run("preserves backend-provided hints", func(t *testing.T) {
 		in := []byte(`{"contents":[{"uri":"file:///a","text":"x"}],"ttlMs":60000,"cacheScope":"public"}`)
-		out, ok := rewriteResourcesReadResult(in, "backend1")
+		out, ok := rewriteResourcesReadResult(in, "backend1", false)
 		require.True(t, ok)
 
 		var m map[string]json.RawMessage
@@ -1727,7 +1759,7 @@ func TestRewriteResourcesReadResult_CachingHints(t *testing.T) {
 		// mcp.ReadResourceResult embeds Cacheable without omitempty, so a backend
 		// that never sets hints still serializes cacheScope as "".
 		in := []byte(`{"contents":[{"uri":"file:///a","text":"x"}],"ttlMs":0,"cacheScope":""}`)
-		out, ok := rewriteResourcesReadResult(in, "backend1")
+		out, ok := rewriteResourcesReadResult(in, "backend1", false)
 		require.True(t, ok)
 
 		var m map[string]json.RawMessage
@@ -1738,7 +1770,7 @@ func TestRewriteResourcesReadResult_CachingHints(t *testing.T) {
 
 	t.Run("skips interim input_required results", func(t *testing.T) {
 		in := []byte(`{"resultType":"input_required","inputRequests":{"q":{"type":"text"}}}`)
-		out, ok := rewriteResourcesReadResult(in, "backend1")
+		out, ok := rewriteResourcesReadResult(in, "backend1", false)
 		require.False(t, ok)
 		require.Nil(t, out)
 	})
@@ -3263,7 +3295,7 @@ func TestHandleModernToolsCall_AuthorizationScopeChallenge(t *testing.T) {
 
 	// Caller only presents the "read" scope, so the "read write" rule is not satisfied.
 	r := newModernRequest("tools/call")
-	r.Header.Set("Authorization", "Bearer "+bearerTokenWithClaims(jwt.MapClaims{"scope": []string{"read"}}))
+	r.Header.Set(internalapi.MCPJWTClaimsHeader, verifiedJWTClaims(jwt.MapClaims{"scope": []string{"read"}}))
 	rr := httptest.NewRecorder()
 	req := modernReq(t, "tools/call", fmt.Appendf(nil, `{"name":%q}`, downstreamResourceName("do-it", "backend2")))
 
@@ -3316,7 +3348,7 @@ func TestHandleModernToolsCall_AuthorizationAllowed(t *testing.T) {
 	})
 
 	r := newModernRequest("tools/call")
-	r.Header.Set("Authorization", "Bearer "+bearerTokenWithClaims(jwt.MapClaims{"scope": []string{"read"}}))
+	r.Header.Set(internalapi.MCPJWTClaimsHeader, verifiedJWTClaims(jwt.MapClaims{"scope": []string{"read"}}))
 	rr := httptest.NewRecorder()
 	req := modernReq(t, "tools/call", fmt.Appendf(nil, `{"name":%q}`, downstreamResourceName("do-it", "backend2")))
 
@@ -3341,7 +3373,7 @@ func TestHandleModernToolsCall_BackendExcludedBySelector(t *testing.T) {
 
 	// Caller is only authorized for backend2, but targets backend1 (on the route).
 	r := newModernRequest("tools/call")
-	r.Header.Set("Authorization", "Bearer "+bearerTokenWithClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}}))
+	r.Header.Set(internalapi.MCPJWTClaimsHeader, verifiedJWTClaims(jwt.MapClaims{"mcp_backends": []string{"backend2"}}))
 	rr := httptest.NewRecorder()
 	req := modernReq(t, "tools/call", fmt.Appendf(nil, `{"name":%q}`, downstreamResourceName("do-it", "backend1")))
 
