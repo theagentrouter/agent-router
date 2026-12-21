@@ -37,6 +37,23 @@ func TestWithTestUpstream(t *testing.T) {
 	const egSelector = "gateway.envoyproxy.io/owning-gateway-name=translation-testupstream"
 	e2elib.RequireWaitForGatewayPodReady(t, egSelector)
 
+	if e2elib.EnvoyGatewayMergeBackends() {
+		// Make sure the AI routes really run on merged clusters, so that the tests below exercise them.
+		require.Eventually(t, func() bool {
+			names, err := e2elib.EnvoyClusterNames(t.Context(), egSelector)
+			if err != nil {
+				t.Logf("failed to get the Envoy cluster names: %v", err)
+				return false
+			}
+			for _, name := range names {
+				if strings.HasPrefix(name, "backend/default/testupstream/") {
+					return true
+				}
+			}
+			return false
+		}, 2*time.Minute, 5*time.Second, "no merged cluster for the testupstream Backend")
+	}
+
 	const dummyToken = "dummy-token"
 	t.Run("/chat/completions", func(t *testing.T) {
 		for _, tc := range []struct {
@@ -149,16 +166,17 @@ func TestWithTestUpstream(t *testing.T) {
 		}
 	})
 
-	t.Run("non-llm-route", func(t *testing.T) {
-		// We should be able to make requests to /non-llm routes as well.
-		//
-		// If this route is intercepted by the AI Gateway ExtProc, which is unexpected, it would result in 404
-		// since "/non-llm-route" is not a valid route at least for the OpenAI API.
+	// We should be able to make requests to /non-llm routes as well.
+	//
+	// If this route is intercepted by the AI Gateway ExtProc, which is unexpected, it would result in 404
+	// since "/non-llm-route" is not a valid route at least for the OpenAI API.
+	requireNonLLMRouteResponse := func(t *testing.T, path string) {
+		t.Helper()
 		require.Eventually(t, func() bool {
 			fwd := e2elib.RequireNewHTTPPortForwarder(t, e2elib.EnvoyGatewayNamespace, egSelector, e2elib.EnvoyGatewayDefaultServicePort)
 			defer fwd.Kill()
 
-			req, err := http.NewRequest(http.MethodGet, fwd.Address()+"/non-llm-route", strings.NewReader("somebody"))
+			req, err := http.NewRequest(http.MethodGet, fwd.Address()+path, strings.NewReader("somebody"))
 			require.NoError(t, err)
 
 			resp, err := http.DefaultClient.Do(req)
@@ -182,6 +200,17 @@ func TestWithTestUpstream(t *testing.T) {
 			}
 			return true
 		}, 10*time.Second, 1*time.Second)
+	}
+	t.Run("non-llm-route", func(t *testing.T) {
+		// Routed to the testupstream Service, which no AI route uses, so it gets a cluster of its own.
+		requireNonLLMRouteResponse(t, "/non-llm-route")
+	})
+	t.Run("non-llm-route on a Backend shared with AI routes", func(t *testing.T) {
+		// Routed to the testupstream Backend by non-llm-route-on-backend, the only route for this path, so
+		// the request fails until that route is programmed. With MergeBackends, it goes through the merged
+		// cluster the AI routes use, and the upstream external processor must pass it through unchanged
+		// rather than fail it for having no AI Gateway backend.
+		requireNonLLMRouteResponse(t, "/non-llm-route-on-backend")
 	})
 
 	// This is a regression test that ensures that stream=true requests are processed in a streaming manner.
@@ -336,9 +365,7 @@ func extractFilterConfigFromBundle(ctx context.Context, indexSecretName string) 
 	return string(raw), nil
 }
 
-// TestPromptCacheTranslationMatrix proves OpenAI-shim cache_control markers survive
-// translation onto the AWSAnthropic InvokeModel body for the known prompt shapes.
-func TestPromptCacheTranslationMatrix(t *testing.T) {
+func TestTranslationMatrix(t *testing.T) {
 	const manifest = "testdata/testupstream.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
 	t.Cleanup(func() {
@@ -348,6 +375,17 @@ func TestPromptCacheTranslationMatrix(t *testing.T) {
 	const egSelector = "gateway.envoyproxy.io/owning-gateway-name=translation-testupstream"
 	e2elib.RequireWaitForGatewayPodReady(t, egSelector)
 
+	t.Run("PromptCache", func(t *testing.T) {
+		testPromptCacheTranslation(t, egSelector)
+	})
+	t.Run("AnthropicBetaHeader", func(t *testing.T) {
+		testAnthropicBetaHeaderTranslation(t, egSelector)
+	})
+}
+
+// testPromptCacheTranslation proves OpenAI-shim cache_control markers survive
+// translation onto the AWSAnthropic InvokeModel body for the known prompt shapes.
+func testPromptCacheTranslation(t *testing.T, egSelector string) {
 	const (
 		expPath    = "/model/anthropic.claude-cache-matrix/invoke"
 		expHost    = "testupstream.default.svc.cluster.local"
@@ -489,7 +527,7 @@ func TestPromptCacheTranslationMatrix(t *testing.T) {
 	}
 }
 
-// TestAnthropicBetaHeaderTranslationMatrix proves anthropic-beta header flags survive
+// testAnthropicBetaHeaderTranslation proves anthropic-beta header flags survive
 // translation onto the AWSAnthropic InvokeModel body's anthropic_beta field, including
 // the rewrite of Anthropic-API-only flag names to their Bedrock equivalents.
 //
@@ -501,16 +539,7 @@ func TestPromptCacheTranslationMatrix(t *testing.T) {
 //   - tool-search-tool-2025-10-19 -> tool-search-tool-2025-10-19 (native Bedrock spelling).
 //   - code-execution-2025-08-25, files-api-2025-04-14 -> null (unsupported, must be dropped;
 //     Bedrock rejects the whole request with a 400 on unrecognized flags).
-func TestAnthropicBetaHeaderTranslationMatrix(t *testing.T) {
-	const manifest = "testdata/testupstream.yaml"
-	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), manifest))
-	t.Cleanup(func() {
-		_ = e2elib.KubectlDeleteManifest(context.Background(), manifest)
-	})
-
-	const egSelector = "gateway.envoyproxy.io/owning-gateway-name=translation-testupstream"
-	e2elib.RequireWaitForGatewayPodReady(t, egSelector)
-
+func testAnthropicBetaHeaderTranslation(t *testing.T, egSelector string) {
 	const (
 		expPath    = "/model/anthropic.claude-cache-matrix/invoke"
 		expHost    = "testupstream.default.svc.cluster.local"

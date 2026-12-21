@@ -109,6 +109,10 @@ spec:
               {{- $typesafe := .Values.endpointConfig.typesafe -}}
               {{- $endpointPrefixes = append $endpointPrefixes (printf "typesafe:%s" $typesafe) -}}
             {{- end -}}
+            {{- if .Values.endpointConfig.awsbedrock -}}
+              {{- $awsbedrock := .Values.endpointConfig.awsbedrock -}}
+              {{- $endpointPrefixes = append $endpointPrefixes (printf "awsbedrock:%s" $awsbedrock) -}}
+            {{- end -}}
             {{- if $endpointPrefixes }}
             - "--endpointPrefixes={{ join "," $endpointPrefixes }}"
             {{- end }}
@@ -125,6 +129,9 @@ spec:
             - --rootPrefix={{ .Values.endpointConfig.rootPrefix }}
             {{- if ne .Values.controller.maxRecvMsgSize nil }}
             - --maxRecvMsgSize={{ .Values.controller.maxRecvMsgSize }}
+            {{- end }}
+            {{- if ne .Values.controller.filterConfigBundleMaxSlots nil }}
+            - --filterConfigBundleMaxSlots={{ .Values.controller.filterConfigBundleMaxSlots }}
             {{- end }}
             - --cacheSyncTimeout={{ .Values.controller.watch.cacheSyncTimeout }}
             - --credentialPreRotationWindow={{ .Values.controller.credentialPreRotationWindow }}

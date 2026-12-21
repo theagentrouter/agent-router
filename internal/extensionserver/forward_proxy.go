@@ -18,6 +18,7 @@ import (
 	endpointv3 "github.com/envoyproxy/go-control-plane/envoy/config/endpoint/v3"
 	http11proxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/http_11_proxy/v3"
 	"google.golang.org/protobuf/types/known/anypb"
+	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 )
@@ -44,12 +45,16 @@ const (
 // original (TLS) transport nested inside the wrapper. Endpoints matching the forwardProxy.noProxy
 // list are left to connect directly.
 //
-// It is a no-op when no forward proxy is configured for the route's Gateway(s).
-func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute) error {
-	forwardProxy, err := s.resolveForwardProxyConfig(ctx, route)
+// It is a no-op when no forward proxy is configured for the route's Gateway(s) in the snapshot.
+func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey) error {
+	forwardProxy, err := s.resolveForwardProxyConfig(ctx, route, snapshotGateways)
 	if err != nil || forwardProxy == nil {
 		return err
 	}
+	return s.applyForwardProxy(cluster, forwardProxy)
+}
+
+func (s *Server) applyForwardProxy(cluster *clusterv3.Cluster, forwardProxy *aigv1b1.GatewayConfigForwardProxy) error {
 	proxyAddress, err := parseForwardProxyAddress(forwardProxy.Address)
 	if err != nil {
 		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", forwardProxy.Address, cluster.Name, err)
@@ -66,24 +71,58 @@ func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *cl
 	return wrapClusterInForwardProxy(cluster, proxyAddress, noProxy)
 }
 
-// resolveForwardProxyConfig returns the forward proxy configuration from the GatewayConfig
-// referenced by any of the route's parent Gateways, or nil if none is configured.
+// resolveForwardProxyConfig returns the forward proxy configuration of a per-rule cluster of the route: the
+// one configured by the route's parent Gateways that own the xDS snapshot, or nil if none is configured.
+// The route's other parent Gateways are translated into other snapshots, for other Envoys, so their
+// proxies do not apply here.
 //
-// If multiple parent Gateways resolve conflicting forward proxy configurations, the first one
-// found is used and a warning is logged.
-func (s *Server) resolveForwardProxyConfig(ctx context.Context, route *aigv1b1.AIGatewayRoute) (*aigv1b1.GatewayConfigForwardProxy, error) {
-	var resolved *aigv1b1.GatewayConfigForwardProxy
+// Under mergeGateways a snapshot has several Gateways sharing the route's clusters, so several of
+// them can be the route's parents; see forwardProxyConfigForGateways.
+func (s *Server) resolveForwardProxyConfig(ctx context.Context, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey) (*aigv1b1.GatewayConfigForwardProxy, error) {
+	var parents []client.ObjectKey
 	for i := range route.Spec.ParentRefs {
 		parentRef := &route.Spec.ParentRefs[i]
 		// AIGatewayRoute parent refs are Gateways; skip anything explicitly typed otherwise.
 		if parentRef.Kind != nil && *parentRef.Kind != "Gateway" {
 			continue
 		}
-		gwNamespace := route.Namespace
+		gateway := client.ObjectKey{Namespace: route.Namespace, Name: string(parentRef.Name)}
 		if parentRef.Namespace != nil {
-			gwNamespace = string(*parentRef.Namespace)
+			gateway.Namespace = string(*parentRef.Namespace)
 		}
-		forwardProxy, err := s.forwardProxyConfigForGateway(ctx, string(parentRef.Name), gwNamespace)
+		if slices.Contains(snapshotGateways, gateway) {
+			parents = append(parents, gateway)
+		}
+	}
+	return s.forwardProxyConfigForGateways(ctx, parents)
+}
+
+// forwardProxyConfigForSnapshot returns the forward proxy configuration of the Envoy Gateway MergeBackends
+// clusters of the xDS snapshot owned by snapshotGateways: the one configured by its Gateway, or nil if
+// none is configured.
+//
+// MergeBackends cannot be combined with mergeGateways, so the snapshot has a single Gateway, and every
+// AIGatewayRoute on its merged clusters has it as a parent: this is the proxy resolveForwardProxyConfig
+// gives the routes. Several Gateways are not expected and log an error.
+func (s *Server) forwardProxyConfigForSnapshot(ctx context.Context, snapshotGateways []client.ObjectKey) (*aigv1b1.GatewayConfigForwardProxy, error) {
+	// This relies on an Envoy Gateway restriction, so it is logged rather than assumed silently: if
+	// Envoy Gateway ever allows both, one Gateway's proxy would apply to the others' routes too.
+	if len(snapshotGateways) > 1 {
+		s.log.Error(nil, "unexpected xDS snapshot of several Gateways with merged backend clusters",
+			"gateways", snapshotGateways)
+	}
+	return s.forwardProxyConfigForGateways(ctx, snapshotGateways)
+}
+
+// forwardProxyConfigForGateways returns the forward proxy configuration from the GatewayConfigs of
+// the Gateways sharing a cluster, or nil if none is configured.
+//
+// If they configure different proxies, there is no right one for the cluster: the first one found, in
+// the order of gateways, is used and the conflict is logged.
+func (s *Server) forwardProxyConfigForGateways(ctx context.Context, gateways []client.ObjectKey) (*aigv1b1.GatewayConfigForwardProxy, error) {
+	var resolved *aigv1b1.GatewayConfigForwardProxy
+	for _, gateway := range gateways {
+		forwardProxy, err := s.forwardProxyConfigForGateway(ctx, gateway.Name, gateway.Namespace)
 		if err != nil {
 			return nil, err
 		}
@@ -93,8 +132,8 @@ func (s *Server) resolveForwardProxyConfig(ctx context.Context, route *aigv1b1.A
 		if resolved == nil {
 			resolved = forwardProxy
 		} else if resolved.Address != forwardProxy.Address || !slices.Equal(canonicalList(resolved.NoProxy), canonicalList(forwardProxy.NoProxy)) {
-			s.log.Info("multiple parent Gateways configure different forward proxies; using the first",
-				"route", route.Name, "namespace", route.Namespace,
+			s.log.Info("Gateways sharing a cluster configure different forward proxies; using the first",
+				"gateways", gateways,
 				"using", resolved.Address, "usingNoProxy", resolved.NoProxy,
 				"ignored", forwardProxy.Address, "ignoredNoProxy", forwardProxy.NoProxy)
 		}
