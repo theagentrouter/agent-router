@@ -2933,11 +2933,13 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 		for _, tc := range []struct {
 			name   string
 			before [][]byte
+			batch  []byte
 			zeroed bool
 		}{
 			{name: "first event", zeroed: true},
 			{name: "after a textless event", before: [][]byte{[]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")}, zeroed: true},
 			{name: "after streamed text", before: [][]byte{openAIDeltaEvent(text)}},
+			{name: "text in the same batch", batch: openAIDeltaEvent(text)},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
@@ -2949,7 +2951,7 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 					require.NoError(t, err)
 				}
 				tr.retErr = &translator.StreamOverloadedError{Err: errors.New("overloaded")}
-				tr.retBodyMutation = []byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n")
+				tr.retBodyMutation = slices.Concat(tc.batch, []byte("event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"overloaded_error\"}}\n\n"))
 				res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("event: error\n\n")})
 				require.NoError(t, err)
 				if tc.zeroed {

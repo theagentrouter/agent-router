@@ -675,9 +675,14 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 				u.parent.span.EndSpanOnError(code, newBody)
 			}
 			// An error before any output or upstream usage is charged like an error response.
+			// The batch carrying the error may also carry the first output, so observe it first.
 			var dm *structpb.Struct
-			if _, reported := u.costs.InputTokens(); u.estimate != nil && !reported && u.estimate.outputTokens() == 0 {
-				dm = u.dropCostEstimate()
+			u.costs.Override(tokenUsage)
+			if u.estimate != nil {
+				u.estimate.observe(&u.costs, newBody)
+				if _, reported := u.costs.InputTokens(); !reported && u.estimate.outputTokens() == 0 {
+					dm = u.dropCostEstimate()
+				}
 			}
 			return &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseBody{
