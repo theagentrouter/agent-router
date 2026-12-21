@@ -1489,3 +1489,119 @@ func TestAssessFieldCoverageUnsignedInlineThinking(t *testing.T) {
 		}
 	}
 }
+
+// vertexChatRequest translates a chat body for Vertex AI and returns the outgoing request.
+func vertexChatRequest(t *testing.T, body string) string {
+	t.Helper()
+	_, req, _, _, err := (ChatCompletionsEndpointSpec{}).ParseBody([]byte(body), false)
+	require.NoError(t, err)
+	tr, err := (ChatCompletionsEndpointSpec{}).GetTranslator(filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI}, "")
+	require.NoError(t, err)
+	_, out, err := tr.RequestBody([]byte(body), req, false)
+	require.NoError(t, err)
+	return string(out)
+}
+
+func TestAssessFieldCoverageVertexUnreplayedSignatures(t *testing.T) {
+	const path = "messages[].assistant.thinking_blocks[]"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	const (
+		sigA     = `{"type":"thinking","signature":"c2lnQQ=="}`
+		sigB     = `{"type":"thinking","signature":"c2lnQg=="}`
+		toolCall = `,"tool_calls":[{"id":"c1","type":"function","function":{"name":"f","arguments":"{}"}}]`
+	)
+	for _, tc := range []struct {
+		name, content, extra string
+		blocks               []string
+		dropped, redundant   bool
+	}{
+		{"two signatures beside text", `"answer"`, "", []string{sigA, sigB}, true, false},
+		{"one signature beside text", `"answer"`, "", []string{sigA}, false, false},
+		{"repeated signature", `"answer"`, "", []string{sigA, sigA}, false, true},
+		{"two signatures on a tool call", `"answer"`, toolCall, []string{sigA, sigB}, true, false},
+		{"one signature on a tool call", `"answer"`, toolCall, []string{sigA}, false, false},
+		{"signature beside empty turn", `""`, "", []string{sigA}, true, false},
+		{"inline signature on thinking text wins", `[{"type":"thinking","text":"plan","signature":"c2lnQg=="},{"type":"text","text":"answer"}]`, "", []string{sigA}, true, false},
+		{"sidecar equals inline signature", `[{"type":"thinking","text":"plan","signature":"c2lnQQ=="},{"type":"text","text":"answer"}]`, "", []string{sigA}, false, true},
+		{"textless inline signature falls back to sidecar", `[{"type":"thinking","signature":"c2lnQQ=="},{"type":"text","text":"answer"}]`, "", []string{sigA}, false, true},
+		{"second sidecar beside inline signature on tool call", `[{"type":"thinking","signature":"c2lnQQ=="}]`, toolCall, []string{sigA, sigB}, true, false},
+	} {
+		blocks := `[` + strings.Join(tc.blocks, ",") + `]`
+		body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":` + tc.content + tc.extra + `,"thinking_blocks":` + blocks + `},{"role":"user","content":"go"}]}`
+		report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		require.Equal(t, tc.dropped, slices.Contains(report.Ignored, path), "%s report", tc.name)
+		strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+		require.NoError(t, err)
+		require.Equal(t, tc.dropped, slices.Contains(strict.Rejected, path), "%s strict", tc.name)
+
+		// A block whose signature repeats a replayed one carries nothing, so only the other cases pin the translator:
+		// removing a dropped block must leave the output equal, and removing a replayed one must change it.
+		if tc.redundant {
+			continue
+		}
+		full := vertexChatRequest(t, body)
+		unchanged := false
+		for i := range tc.blocks {
+			rest := slices.Delete(slices.Clone(tc.blocks), i, i+1)
+			reduced := strings.Replace(body, blocks, `[`+strings.Join(rest, ",")+`]`, 1)
+			unchanged = unchanged || vertexChatRequest(t, reduced) == full
+		}
+		require.Equal(t, tc.dropped, unchanged, "%s translator", tc.name)
+	}
+}
+
+func TestAssessFieldCoverageVertexChatCacheControl(t *testing.T) {
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	body := `{"model":"gemini-2.5-pro","messages":[{"role":"user","content":[{"type":"text","text":"hi","cache_control":{"type":"ephemeral"}}]}],"tools":[{"type":"function","function":{"name":"f","parameters":{"type":"object"},"cache_control":{"type":"ephemeral"}}}]}`
+	result, err := AssessFieldCoverage([]byte(body), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Rejected)
+	require.Subset(t, result.Ignored, []string{"messages[].content[].cache_control", "tools[].function.cache_control"})
+
+	result, err = AssessFieldCoverage([]byte(strings.NewReplacer(`,"cache_control":{"type":"ephemeral"}`, "").Replace(body)), rows, "", true)
+	require.NoError(t, err)
+	require.Empty(t, result.Ignored)
+}
+
+func TestAssessFieldCoverageVertexGenerationConfigMediaResolution(t *testing.T) {
+	const path = "generationConfig.media_resolution"
+	rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPVertexAI})
+	require.True(t, found)
+	for _, tc := range []struct {
+		model, resolution string
+		dropped           bool
+	}{
+		{"gemini-2.5-pro", "MEDIA_RESOLUTION_HIGH", true},
+		{"gemini-2.5-pro", "", false},
+		{"gemini-3-pro-preview", "MEDIA_RESOLUTION_HIGH", false},
+		{"endpoints/123", "MEDIA_RESOLUTION_HIGH", false},
+	} {
+		body := `{"model":"` + tc.model + `","messages":[{"role":"user","content":"hi"}],"generationConfig":{"media_resolution":"` + tc.resolution + `"}}`
+		result, err := AssessFieldCoverage([]byte(body), rows, tc.model, true)
+		require.NoError(t, err)
+		require.Empty(t, result.Rejected, tc.model)
+		require.Equal(t, tc.dropped, slices.Contains(result.Ignored, path), "%s %q", tc.model, tc.resolution)
+	}
+}
+
+func TestAssessFieldCoverageEmbeddingEndUser(t *testing.T) {
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		model  string
+	}{
+		{filterapi.APISchemaAWSBedrock, "amazon.titan-embed-text-v2:0"},
+		{filterapi.APISchemaGCPVertexAI, "text-embedding-005"},
+	} {
+		rows, found := FieldCoverageFor("embeddings", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for user, want := range map[string]bool{`,"user":"u-1"`: true, `,"user":""`: false, ``: false} {
+			result, err := AssessFieldCoverage([]byte(`{"model":"`+tc.model+`","input":"hello"`+user+`}`), rows, tc.model, true)
+			require.NoError(t, err)
+			require.Empty(t, result.Rejected, tc.schema)
+			require.Equal(t, want, slices.Contains(result.Ignored, "user"), "%s %s", tc.schema, user)
+		}
+	}
+}

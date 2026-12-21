@@ -478,6 +478,9 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"tools[].function.strict":                                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
 		"modalities[]":                                                  {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not support audio output", MatchValuePrefixes: []string{"audio"}, FallbackClass: Hint},
 		"tools[].function.function.strict":                              {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI does not preserve strict function contracts", MatchValues: []any{true}, FallbackClass: Hint, MootWhen: map[string]any{"tool_choice": "none"}},
+		"messages[].assistant.thinking_blocks[]":                        vertexUnreplayedSignatureRow,
+		"messages[].content[].cache_control":                            {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
+		"tools[].function.cache_control":                                {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"reasoning_effort": {Decision: Mapped, ModelGate: &ModelGate{
 			SupportedModels: []string{"gemini-3", "gemini-4"},
 			FallbackClass:   Hint,
@@ -485,6 +488,12 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			FeatureModel:    internalapi.GCPFeatureModel,
 			Refuses:         geminiEffortRefuses,
 		}},
+		"generationConfig.media_resolution": {
+			Decision: Unsupported, Class: Hint, Reason: "Vertex AI applies media resolution only on Gemini 3 and later", IgnoreValues: []any{""},
+			MatchModelValue: func(model, _ string, _ any) bool {
+				return !translator.MediaResolutionAvailable(internalapi.GCPFeatureModel(model))
+			},
+		},
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaAWSBedrock}: {
 		"encoding_format": {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
@@ -492,6 +501,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"title":           {Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings have no document title", IgnoreValues: []any{""}},
 		"task_type":       {Decision: Unsupported, Class: OutputContract, Reason: "Bedrock Titan embeddings have no task type", IgnoreValues: []any{""}},
 		"auto_truncate":   {Decision: Unsupported, Class: Hint, Reason: "Bedrock Titan embeddings have no truncation switch"},
+		"user":            {Decision: Unsupported, Class: Hint, Reason: "Bedrock Titan embeddings have no end-user field", IgnoreValues: []any{""}},
 		"input": {
 			Decision: Unsupported, Class: Content, Reason: "Bedrock Titan embeddings take one text input", TranslatorRefuses: true,
 			MatchModelValue: func(_, _ string, value any) bool { return !singleTextInput(value) },
@@ -499,6 +509,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 	},
 	{endpoint: "embeddings", schema: filterapi.APISchemaGCPVertexAI}: {
 		"encoding_format":                       {Decision: Unsupported, Class: OutputContract, Reason: "Vertex AI embedding responses use float vectors", MatchValuePrefixes: []string{"base64"}, FallbackClass: Hint},
+		"user":                                  {Decision: Unsupported, Class: Hint, Reason: "Vertex AI embeddings have no end-user field", IgnoreValues: []any{""}},
 		"messages[].content[].audio_url":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL audio content", MatchRoles: []string{"user"}},
 		"messages[].content[].video_url":        {Decision: Unsupported, Class: Content, Reason: "Vertex AI embeddings do not carry URL video content", MatchRoles: []string{"user"}},
 		"messages[].content[].image_url.detail": {Decision: Unsupported, Class: Hint, Reason: "Vertex AI embeddings have no media resolution", IgnoreValues: []any{""}},
@@ -659,6 +670,65 @@ var skippedSidecarRow = FieldCoverage{
 		key, _ := sidecarKey(block)
 		return key != ""
 	},
+}
+
+// vertexUnreplayedSignatureRow covers thinking_blocks signatures assistantMsgToGeminiParts replays nowhere.
+var vertexUnreplayedSignatureRow = FieldCoverage{
+	Decision: Unsupported, Class: Content, Reason: "Vertex AI replays one thought signature per assistant turn",
+	MatchMessage: dropsSidecarSignature,
+}
+
+// dropsSidecarSignature mirrors assistantMsgToGeminiParts: the first signature (inline, else thinking_blocks) goes on
+// the first tool call; without tool calls, each thinking part with text keeps its own, or else the first part gets it.
+func dropsSidecarSignature(message map[string]any) bool {
+	var sidecar []string
+	blocks, _ := message["thinking_blocks"].([]any)
+	for _, item := range blocks {
+		block, _ := item.(map[string]any)
+		if signature, _ := block["signature"].(string); signature != "" {
+			sidecar = append(sidecar, signature)
+		}
+	}
+	if len(sidecar) == 0 {
+		return false
+	}
+	parts, ok := message["content"].([]any)
+	if !ok {
+		parts = []any{message["content"]}
+	}
+	chosen, hasParts := sidecar[0], false
+	var inline, onParts []string
+	for _, part := range parts {
+		if text, isText := part.(string); isText {
+			hasParts = hasParts || text != ""
+			continue
+		}
+		block, _ := part.(map[string]any)
+		text, _ := block["text"].(string)
+		signature, _ := block["signature"].(string)
+		switch block["type"] {
+		case "text":
+			hasParts = hasParts || text != ""
+		case "thinking":
+			hasParts = hasParts || text != ""
+			if signature != "" {
+				inline = append(inline, signature)
+				if text != "" {
+					onParts = append(onParts, signature)
+				}
+			}
+		}
+	}
+	if len(inline) > 0 {
+		chosen = inline[0]
+	}
+	replayed := onParts
+	if toolCalls, _ := message["tool_calls"].([]any); len(toolCalls) > 0 {
+		replayed = []string{chosen}
+	} else if len(replayed) == 0 && hasParts {
+		replayed = []string{chosen}
+	}
+	return slices.ContainsFunc(sidecar, func(signature string) bool { return !slices.Contains(replayed, signature) })
 }
 
 // skipsDistinctSidecar reports inline thinking beside a sidecar block whose opaque value the content lacks.
