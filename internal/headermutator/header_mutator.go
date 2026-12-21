@@ -27,6 +27,19 @@ func NewHeaderMutator(headerMutations *filterapi.HTTPHeaderMutation, originalHea
 	}
 }
 
+// SetsHeader reports whether the route's own set list writes the named header.
+func (h *HeaderMutator) SetsHeader(name string) bool {
+	if h == nil || h.headerMutations == nil {
+		return false
+	}
+	for _, s := range h.headerMutations.Set {
+		if strings.EqualFold(s.Name, name) {
+			return true
+		}
+	}
+	return false
+}
+
 // Mutate mutates the headers based on the header mutations and restores original headers if mutated previously.
 func (h *HeaderMutator) Mutate(headers map[string]string, onRetry bool) (sets []internalapi.Header, removes []string) {
 	skipRemove := h.headerMutations == nil || len(h.headerMutations.Remove) == 0

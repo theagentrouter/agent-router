@@ -70,6 +70,13 @@ func RedactJSONTree(v any) any {
 	return redactJSONTree(v, true)
 }
 
+// RedactAllJSONStrings is like [RedactJSONTree] but also redacts the value of "type" keys.
+// Use it for untyped user or tool data (tool arguments, schemas, free-form parameters), where
+// "type" is ordinary data rather than a union discriminator.
+func RedactAllJSONStrings(v any) any {
+	return redactJSONTree(v, false)
+}
+
 // toolUseBlockTypes are the content block types whose "input" holds a tool's arguments. Inside those arguments "type" is an ordinary argument chosen by the caller or the model, not a discriminator, so it is redacted like any other value.
 var toolUseBlockTypes = map[string]bool{"tool_use": true, "server_tool_use": true, "mcp_tool_use": true}
 
