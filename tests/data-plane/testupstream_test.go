@@ -92,7 +92,7 @@ func TestWithTestUpstream(t *testing.T) {
 			},
 		},
 		Models: []filterapi.Model{
-			{Name: "some-model1", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
+			{Name: "requested-model", DisplayName: "Requested Model", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 			{Name: "some-model2", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 			{Name: "some-model3", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 		},
@@ -107,7 +107,7 @@ func TestWithTestUpstream(t *testing.T) {
 	expectedModels := openai.ModelList{
 		Object: "list",
 		Data: []openai.Model{
-			{ID: "some-model1", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
+			{ID: "requested-model", Name: "Requested Model", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 			{ID: "some-model2", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 			{ID: "some-model3", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 		},
