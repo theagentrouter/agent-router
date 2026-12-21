@@ -313,7 +313,7 @@ func TestInferencePoolFailureMode_EndpointPicker(t *testing.T) {
 
 // TestHandleInferencePoolCluster_FailureMode verifies an InferencePool's cluster for each failureMode.
 func TestHandleInferencePoolCluster_FailureMode(t *testing.T) {
-	s, err := New(newFakeClient(), logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(newFakeClient(), nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	newCluster := func(failureMode gwaiev1.EndpointPickerFailureMode) *clusterv3.Cluster {
 		cluster := &clusterv3.Cluster{Name: "test-cluster"}
