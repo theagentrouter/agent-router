@@ -186,6 +186,7 @@ For a FailOpen pool, Agent Router:
 
 - Creates a headless Service named `<pool name>-epp-fallback` in the pool's namespace, with the pool's selector and target ports, so that Envoy knows the pool's Pods. A pool name that doesn't make a valid Service name gets a hashed name instead.
 - Sends each request to the Pod the endpoint picker chose. While the endpoint picker is unavailable, or when its choice isn't a Pod Envoy has resolved yet, Envoy picks a Pod of the pool with least-request load balancing.
+- Reports the Pod that served each request back to the endpoint picker, under the `x-gateway-destination-endpoint-served` key of the `envoy.lb` dynamic metadata namespace, including when Envoy didn't use the endpoint picker's choice.
 - Health-checks the endpoint picker over TCP every second.
 
 :::warning
