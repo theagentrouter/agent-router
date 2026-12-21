@@ -2356,3 +2356,60 @@ func TestAIGatewayRouteController_Reconcile_InvalidCostCEL(t *testing.T) {
 	require.Len(t, updated.Status.Conditions, 1)
 	require.Equal(t, aigv1b1.ConditionTypeNotAccepted, updated.Status.Conditions[0].Type)
 }
+
+func TestAIGatewayRouteController_Reconcile_InvalidCostCEL_DeleteAndRecover(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewAIGatewayRouteController(fakeClient, fake2.NewClientset(), ctrl.Log, eventCh.Ch, "/v1")
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default"}}))
+	key := types.NamespacedName{Namespace: "default", Name: "cost"}
+	valid, invalid := "input_tokens + output_tokens", "input_tokens +"
+	route := &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec: aigv1b1.AIGatewayRouteSpec{
+			ParentRefs:      []gwapiv1a2.ParentReference{{Name: "gw"}},
+			LLMRequestCosts: []aigv1b1.LLMRequestCost{{MetadataKey: "cost", Type: aigv1b1.LLMRequestCostTypeCEL, CEL: &valid}},
+		},
+	}
+	require.NoError(t, fakeClient.Create(t.Context(), route))
+	setCEL := func(expr *string) {
+		var cur aigv1b1.AIGatewayRoute
+		require.NoError(t, fakeClient.Get(t.Context(), key, &cur))
+		cur.Spec.LLMRequestCosts[0].CEL = expr
+		require.NoError(t, fakeClient.Update(t.Context(), &cur))
+	}
+	condition := func() aigv1b1.AIGatewayRouteStatus {
+		var cur aigv1b1.AIGatewayRoute
+		require.NoError(t, fakeClient.Get(t.Context(), key, &cur))
+		return cur.Status
+	}
+
+	// Valid: Accepted, finalizer added.
+	_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Equal(t, aigv1b1.ConditionTypeAccepted, condition().Conditions[0].Type)
+
+	// Invalid: NotAccepted.
+	setCEL(&invalid)
+	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.ErrorContains(t, err, "invalid CEL expression")
+	require.Equal(t, aigv1b1.ConditionTypeNotAccepted, condition().Conditions[0].Type)
+
+	// Corrected: Accepted again.
+	setCEL(&valid)
+	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	require.Equal(t, aigv1b1.ConditionTypeAccepted, condition().Conditions[0].Type)
+
+	// Invalid, then deleted: finalization must not be blocked by the invalid expression.
+	setCEL(&invalid)
+	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.Error(t, err)
+	var cur aigv1b1.AIGatewayRoute
+	require.NoError(t, fakeClient.Get(t.Context(), key, &cur))
+	require.NoError(t, fakeClient.Delete(t.Context(), &cur))
+	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+	err = fakeClient.Get(t.Context(), key, &cur)
+	require.True(t, apierrors.IsNotFound(err), "route should be gone after finalization, got %v", err)
+}

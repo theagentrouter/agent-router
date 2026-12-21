@@ -418,3 +418,33 @@ func TestGatewayConfigController_Reconcile_InvalidGlobalCostCEL(t *testing.T) {
 	require.Len(t, updated.Status.Conditions, 1)
 	require.Equal(t, aigv1b1.ConditionTypeNotAccepted, updated.Status.Conditions[0].Type)
 }
+
+func TestGatewayConfigController_Reconcile_InvalidGlobalCostCEL_Recover(t *testing.T) {
+	fakeClient := requireNewFakeClientForGatewayConfig(t)
+	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewGatewayConfigController(fakeClient, ctrl.Log, eventCh.Ch)
+	key := client.ObjectKey{Name: "cost", Namespace: "default"}
+	invalid, valid := "input_tokens +", "input_tokens + output_tokens"
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "default", Annotations: map[string]string{GatewayConfigAnnotationKey: "cost"}},
+		Spec:       gwapiv1.GatewaySpec{GatewayClassName: "test-class", Listeners: []gwapiv1.Listener{{Name: "http", Port: 8080, Protocol: gwapiv1.HTTPProtocolType}}},
+	}))
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.GatewayConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace},
+		Spec:       aigv1b1.GatewayConfigSpec{GlobalLLMRequestCosts: []aigv1b1.LLMRequestCost{{MetadataKey: "cost", Type: aigv1b1.LLMRequestCostTypeCEL, CEL: &invalid}}},
+	}))
+	_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.Error(t, err)
+
+	var cur aigv1b1.GatewayConfig
+	require.NoError(t, fakeClient.Get(t.Context(), key, &cur))
+	cur.Spec.GlobalLLMRequestCosts[0].CEL = &valid
+	require.NoError(t, fakeClient.Update(t.Context(), &cur))
+	_, err = c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+	require.NoError(t, err)
+
+	require.NoError(t, fakeClient.Get(t.Context(), key, &cur))
+	require.Len(t, cur.Status.Conditions, 1)
+	require.Equal(t, aigv1b1.ConditionTypeAccepted, cur.Status.Conditions[0].Type)
+	require.Len(t, eventCh.RequireItemsEventually(t, 1), 1, "the referencing Gateway is notified again once the expression is fixed")
+}
