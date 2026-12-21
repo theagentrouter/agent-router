@@ -14,6 +14,7 @@ import (
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"slices"
 	"strconv"
 	"testing"
 	"unsafe"
@@ -1583,6 +1584,66 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_SpoofedUps
 	require.Contains(t, headerMutation.RemoveHeaders, internalapi.UpstreamHostHeader)
 	for _, h := range headerMutation.SetHeaders {
 		require.NotEqual(t, internalapi.UpstreamHostHeader, h.Header.Key, "spoofed upstream-host header must not be re-set")
+	}
+}
+
+func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_TranslatorRemoveVsOperatorSet(t *testing.T) {
+	body := openai.ChatCompletionRequest{Model: "test-model"}
+	for _, tc := range []struct {
+		name          string
+		operatorSet   []filterapi.HTTPHeader
+		wantSet       map[string]string
+		wantRemoved   bool
+		wantLocalBeta string
+	}{
+		{
+			name:          "translator removal alone stays a removal",
+			wantSet:       map[string]string{},
+			wantRemoved:   true,
+			wantLocalBeta: "client-beta",
+		},
+		{
+			name:          "operator set wins over translator removal",
+			operatorSet:   []filterapi.HTTPHeader{{Name: "anthropic-beta", Value: "operator-beta"}},
+			wantSet:       map[string]string{"anthropic-beta": "operator-beta"},
+			wantLocalBeta: "operator-beta",
+		},
+		{
+			name:          "header names match case-insensitively",
+			operatorSet:   []filterapi.HTTPHeader{{Name: "Anthropic-Beta", Value: "operator-beta"}},
+			wantSet:       map[string]string{"Anthropic-Beta": "operator-beta"},
+			wantLocalBeta: "client-beta",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := &chatCompletionProcessorUpstreamFilter{
+				requestHeaders: map[string]string{"anthropic-beta": "client-beta"},
+				headerMutator:  headermutator.NewHeaderMutator(&filterapi.HTTPHeaderMutation{Set: tc.operatorSet}, nil),
+				metrics:        &mockMetrics{},
+				translator: &mockTranslator{
+					t: t, expRequestBody: &body,
+					retHeaderMutation: []internalapi.Header{{"anthropic-beta", ""}},
+				},
+				parent: &chatCompletionProcessorRouterFilter{
+					upstreamFilterCount: 1,
+					originalRequestBody: &body,
+					logger:              slog.New(slog.NewTextHandler(io.Discard, &slog.HandlerOptions{})),
+					config:              &filterapi.RuntimeConfig{},
+				},
+			}
+
+			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+
+			mutation := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+			gotSet := map[string]string{}
+			for _, h := range mutation.SetHeaders {
+				gotSet[h.Header.Key] = string(h.Header.RawValue)
+			}
+			require.Equal(t, tc.wantSet, gotSet)
+			require.Equal(t, tc.wantRemoved, slices.Contains(mutation.RemoveHeaders, "anthropic-beta"))
+			require.Equal(t, tc.wantLocalBeta, p.requestHeaders["anthropic-beta"])
+		})
 	}
 }
 

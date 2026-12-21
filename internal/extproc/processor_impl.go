@@ -441,6 +441,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		bodyMutation = &extprocv3.BodyMutation{}
 	}
 
+	// Removed headers keep the client's value here, like the header mutator's removes, so metrics
+	// and request header metadata still see what the client sent.
 	for _, h := range headerMutation.SetHeaders {
 		u.requestHeaders[h.Header.Key] = string(h.Header.RawValue)
 	}
@@ -466,6 +468,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 			})
 		}
 	}
+	dropRemovesOverriddenBySets(headerMutation)
 
 	if !wantBodyReplace {
 		// No body change -> no content-length restamp; emit CONTINUE so Envoy
