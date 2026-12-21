@@ -86,10 +86,12 @@ func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration, w 
 	defer ticker.Stop()
 	for {
 		select {
-		case e, ok := <-w.events:
+		case _, ok := <-w.events:
 			if !ok {
 				w.events = nil
-			} else if isBundlePublication(e) {
+			} else {
+				// A kqueue rescan may only report a new generation directory when
+				// ..data is replaced. Let loadConfig decide if the bundle changed.
 				cw.checkPublication()
 			}
 		case err, ok := <-w.errors:

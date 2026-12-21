@@ -7,7 +7,6 @@ package filterapi
 
 import (
 	"log/slog"
-	"path/filepath"
 
 	"github.com/fsnotify/fsnotify"
 )
@@ -35,11 +34,6 @@ func (w bundleDirectoryWatch) close() {
 	if w.watcher != nil {
 		_ = w.watcher.Close()
 	}
-}
-
-func isBundlePublication(e fsnotify.Event) bool {
-	name := filepath.Base(e.Name)
-	return (name == ConfigBundleIndexFileName || name == "..data") && e.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Rename) != 0
 }
 
 func (cw *bundleConfigWatcher) checkPublication() {

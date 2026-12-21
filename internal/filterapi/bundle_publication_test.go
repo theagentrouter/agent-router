@@ -28,20 +28,48 @@ func (receive publicationReceiver) LoadConfig(_ context.Context, cfg *Config) er
 	return nil
 }
 
+func writeTestBundle(t *testing.T, dir, name string) {
+	t.Helper()
+	raw := []byte("version: dev\nbackends:\n- name: " + name + "\n")
+	index, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
+		Checksum: ConfigBundleChecksum(raw),
+		Parts:    []ConfigBundlePart{{Name: "part", Path: "part"}},
+	})
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "part"), raw, 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, ConfigBundleIndexFileName), index, 0o600))
+}
+
+func TestBundleDirectoryEvents(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := t.TempDir()
+		var received []string
+		rcv := publicationReceiver(func(cfg *Config) {
+			received = append(received, cfg.Backends[0].Name)
+		})
+		cw := &bundleConfigWatcher{ctx: t.Context(), tick: time.Hour, path: dir, rcv: rcv, l: slog.Default(), versionStr: "dev"}
+		events := make(chan fsnotify.Event)
+		go cw.watch(t.Context(), cw.tick, bundleDirectoryWatch{events: events})
+
+		writeTestBundle(t, dir, "first")
+		events <- fsnotify.Event{Name: "..data", Op: fsnotify.Remove}
+		synctest.Wait()
+		require.Equal(t, []string{"first"}, received)
+
+		writeTestBundle(t, dir, "second")
+		events <- fsnotify.Event{Name: "..second", Op: fsnotify.Create}
+		synctest.Wait()
+		require.Equal(t, []string{"first", "second"}, received)
+
+		events <- fsnotify.Event{Name: ConfigBundleIndexFileName, Op: fsnotify.Chmod}
+		synctest.Wait()
+		require.Equal(t, []string{"first", "second"}, received, "unchanged bundle must not be delivered twice")
+	})
+}
+
 func TestPublicationDuringRequestReload(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		dir := t.TempDir()
-		publish := func(name string) {
-			t.Helper()
-			raw := []byte("version: dev\nbackends:\n- name: " + name + "\n")
-			index, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
-				Checksum: ConfigBundleChecksum(raw),
-				Parts:    []ConfigBundlePart{{Name: "part", Path: "part"}},
-			})
-			require.NoError(t, err)
-			require.NoError(t, os.WriteFile(filepath.Join(dir, "part"), raw, 0o600))
-			require.NoError(t, os.WriteFile(filepath.Join(dir, ConfigBundleIndexFileName), index, 0o600))
-		}
 		var received []string
 		hold := make(chan struct{})
 		release := sync.OnceFunc(func() { close(hold) })
@@ -54,7 +82,7 @@ func TestPublicationDuringRequestReload(t *testing.T) {
 			}
 		})
 		cw := &bundleConfigWatcher{ctx: t.Context(), tick: time.Hour, path: dir, rcv: rcv, l: slog.Default(), versionStr: "dev"}
-		publish("old")
+		writeTestBundle(t, dir, "old")
 		done := make(chan error, 1)
 		go func() { done <- cw.reload(t.Context()) }()
 		synctest.Wait()
@@ -64,7 +92,7 @@ func TestPublicationDuringRequestReload(t *testing.T) {
 		cancel()
 		require.ErrorIs(t, cw.reload(ctx), context.Canceled)
 
-		publish("new")
+		writeTestBundle(t, dir, "new")
 		events := make(chan fsnotify.Event)
 		go cw.watch(t.Context(), cw.tick, bundleDirectoryWatch{events: events})
 		events <- fsnotify.Event{Name: ConfigBundleIndexFileName, Op: fsnotify.Create}
