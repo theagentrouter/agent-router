@@ -735,7 +735,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 		logger:         slog.Default(),
 	}
 	span := &mockChatCompletionSpan{}
-	r := &chatCompletionProcessorRouterFilter{span: span}
+	r := &chatCompletionProcessorRouterFilter{span: span, config: &filterapi.RuntimeConfig{}}
 	err := p.SetBackend(t.Context(), &filterapi.RuntimeBackend{
 		Backend: &filterapi.Backend{
 			Name:              "some-backend",
@@ -2967,6 +2967,24 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 				}
 			})
 		}
+	})
+
+	t.Run("a retry answered locally zeroes the earlier attempt's request estimate", func(t *testing.T) {
+		first, _ := newStreamCostProcessor(t, streamCostConfig(t), true)
+		first.parent.upstreamFilterCount = 1
+		resp, err := first.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		require.NotZero(t, costValues(t, resp.DynamicMetadata)["in"])
+
+		// Only the router sees the final response, so the 5xx of the first attempt never drops its estimate.
+		retry, _ := newStreamCostProcessor(t, streamCostConfig(t), true)
+		retry.parent = first.parent
+		retry.parent.upstreamFilterCount = 2
+		retry.unsupportedBackendErr = errors.New("unsupported")
+		resp, err = retry.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		require.NotNil(t, resp.GetImmediateResponse())
+		require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, resp.DynamicMetadata))
 	})
 
 	t.Run("a cost keyed content_length does not replace the request body length", func(t *testing.T) {

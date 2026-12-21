@@ -231,6 +231,11 @@ type userFacingErrorDetail struct {
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	// Envoy keeps an earlier attempt's request estimate across retries, and only the router sees the
+	// final response, so the local reply is what zeroes the charge.
+	if hasRequestCosts(u.parent.config) {
+		resp.DynamicMetadata = u.dropCostEstimate()
+	}
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
