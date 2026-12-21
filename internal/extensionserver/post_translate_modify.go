@@ -121,22 +121,23 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		return nil, fmt.Errorf("failed to resolve merged backend clusters: %w", err)
 	}
 
-	// The Gateways owning the snapshot, resolved once: the metadata forwarding namespaces and the forward
-	// proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is no AI cluster to modify.
+	// The Gateways owning the snapshot and their GatewayConfigs, resolved once: the metadata forwarding
+	// namespaces and the forward proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is
+	// no AI cluster to modify.
 	var snapshotGateways []client.ObjectKey
 	if len(mergedClusters) > 0 || slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
 		snapshotGateways = s.gatewaysOfAISnapshot(req.Routes)
 	}
-
-	metadataForwardingNamespaces, err := s.metadataForwardingNamespacesForGateways(ctx, snapshotGateways)
+	gatewayConfigs, err := s.resolveSnapshotGatewayConfigs(ctx, snapshotGateways)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", err)
+		return nil, fmt.Errorf("failed to resolve the GatewayConfigs of the snapshot: %w", err)
 	}
+	metadataForwardingNamespaces := gatewayConfigs.metadataForwardingNamespaces()
 
 	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
 	var mergedClusterForwardProxyAddr string
 	if len(mergedClusters) > 0 {
-		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, snapshotGateways); err != nil {
+		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(snapshotGateways, gatewayConfigs); err != nil {
 			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
 		}
 	}
@@ -147,7 +148,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
 				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
 			}
-		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
+		} else if err = s.maybeModifyCluster(ctx, cluster, gatewayConfigs, metadataForwardingNamespaces); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
 		}
 		extProcUDSExist = extProcUDSExist || cluster.Name == extProcUDSClusterName
@@ -519,7 +520,7 @@ func (s *Server) insertUpstreamAIGatewayFilters(cluster *clusterv3.Cluster, meta
 //
 // The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
 // Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, snapshotGateways []client.ObjectKey, metadataForwardingNamespaces []string) error {
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, gatewayConfigs snapshotGatewayConfigs, metadataForwardingNamespaces []string) error {
 	clusterName, err := parseAIGatewayClusterName(cluster.Name)
 	if err != nil {
 		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
@@ -615,7 +616,7 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
 	// excluded.
 	if len(pools) == 0 {
-		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute, snapshotGateways); err != nil {
+		if err = s.maybeWrapClusterInForwardProxy(cluster, &aigwRoute, gatewayConfigs); err != nil {
 			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
 		}
 	}
@@ -1056,28 +1057,49 @@ func (s *Server) gatewaysOfAISnapshot(routes []*routev3.RouteConfiguration) []cl
 	return gateways
 }
 
-// metadataForwardingNamespacesForGateways returns the untyped dynamic metadata namespaces Envoy
-// forwards to the external processor on the AI traffic of the snapshot owned by gateways. The
-// declaration is the Gateway's, not the routes'; under mergeGateways theirs combine.
-func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, gateways []client.ObjectKey) ([]string, error) {
-	var namespaces []string
+// snapshotGatewayConfigs holds the GatewayConfig of each Gateway owning an xDS snapshot. It is looked
+// up once per translation because every AI cluster of the snapshot needs it, and a GatewayConfig
+// missing from the cache costs an API server read per lookup.
+type snapshotGatewayConfigs map[client.ObjectKey]gatewayConfigLookup
+
+// gatewayConfigLookup is the result of gatewayConfigForGateway for one Gateway.
+type gatewayConfigLookup struct {
+	config *aigv1b1.GatewayConfig
+	// err is the NotFound error of a GatewayConfig the Gateway was stamped with but that is gone. It
+	// fails only the forward proxy of the Gateway's AI clusters.
+	err error
+}
+
+// resolveSnapshotGatewayConfigs looks up the GatewayConfig of each of the gateways. A failed read fails
+// the translation.
+func (s *Server) resolveSnapshotGatewayConfigs(ctx context.Context, gateways []client.ObjectKey) (snapshotGatewayConfigs, error) {
+	configs := make(snapshotGatewayConfigs, len(gateways))
 	for _, key := range gateways {
-		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
-		// This runs for every Gateway of a snapshot, plain HTTPRoute ones included. A missing GatewayConfig
-		// forwards nothing here; only the forward proxy of an AIGatewayRoute fails closed.
-		if apierrors.IsNotFound(err) {
-			continue
-		}
-		if err != nil {
+		config, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
+		if err != nil && !apierrors.IsNotFound(err) {
 			return nil, err
 		}
-		if gatewayConfig == nil || gatewayConfig.Spec.ExtProc == nil {
+		configs[key] = gatewayConfigLookup{config: config, err: err}
+	}
+	return configs, nil
+}
+
+// metadataForwardingNamespaces returns the untyped dynamic metadata namespaces Envoy forwards to the
+// external processor on the AI traffic of the snapshot. The declaration is the Gateway's, not the
+// routes'; under mergeGateways theirs combine.
+//
+// This covers every Gateway of a snapshot, plain HTTPRoute ones included, so a missing GatewayConfig
+// forwards nothing here; only the forward proxy of an AIGatewayRoute fails closed.
+func (c snapshotGatewayConfigs) metadataForwardingNamespaces() []string {
+	var namespaces []string
+	for _, lookup := range c {
+		if lookup.config == nil || lookup.config.Spec.ExtProc == nil {
 			continue
 		}
-		namespaces = append(namespaces, gatewayConfig.Spec.ExtProc.MetadataForwardingNamespaces...)
+		namespaces = append(namespaces, lookup.config.Spec.ExtProc.MetadataForwardingNamespaces...)
 	}
 	slices.Sort(namespaces)
-	return slices.Compact(namespaces), nil
+	return slices.Compact(namespaces)
 }
 
 // gatewaysInSnapshot returns the Gateways owning a snapshot, without duplicates. Envoy Gateway
