@@ -415,13 +415,18 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 }
 
 // TestResolveForwardProxyAddr_apiReaderFallback checks that a Gateway or GatewayConfig the cache is
-// behind on is read from the API server, so its forward proxy is not left out, and that a GatewayConfig
-// missing from the API server too fails the lookup instead of dialing the provider directly.
+// behind on is read from the API server, so its forward proxy is not left out, and that an applied
+// GatewayConfig missing from the API server too fails the lookup instead of dialing the provider directly.
 func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
 	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
 	newClient := func(objs ...client.Object) client.Client {
 		return fake.NewClientBuilder().WithScheme(controller.Scheme).WithObjects(objs...).Build()
+	}
+	stampedGateway := func() *gwapiv1.Gateway {
+		g := gwGateway("eg-gateway", "gwconfig")
+		g.Annotations[gatewayConfigHashAnnotationKey] = "0123456789abcdef"
+		return g
 	}
 	for _, tc := range []struct {
 		name      string
@@ -443,10 +448,16 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 			want:      "proxy.corp:3128",
 		},
 		{
-			name:      "GatewayConfig missing from the API server too",
+			name:      "applied GatewayConfig missing from the API server too",
+			cache:     []client.Object{stampedGateway()},
+			apiServer: []client.Object{stampedGateway()},
+			wantErr:   "failed to get GatewayConfig default/gwconfig",
+		},
+		{
+			name:      "GatewayConfig never applied",
 			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
 			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig")},
-			wantErr:   "failed to get GatewayConfig default/gwconfig",
+			want:      "",
 		},
 		{
 			name:      "Gateway missing from the API server too",

@@ -28,6 +28,9 @@ const (
 	// gatewayConfigAnnotationKey mirrors controller.GatewayConfigAnnotationKey. It is redefined
 	// here to avoid importing the controller package from the extension server. Keep in sync.
 	gatewayConfigAnnotationKey = "aigateway.envoyproxy.io/gateway-config"
+	// gatewayConfigHashAnnotationKey mirrors the controller's annotation of the same name, which the
+	// controller sets only while the GatewayConfig exists. Keep in sync.
+	gatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
 )
 
 // maybeWrapClusterInForwardProxy wraps the upstream transport socket(s) of an AI Gateway cluster
