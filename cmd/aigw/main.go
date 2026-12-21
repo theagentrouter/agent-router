@@ -52,7 +52,7 @@ type (
 		// Stop stops the Agent Router started for the coding agents.
 		Stop cmdStop `cmd:"" help:"Stop the Agent Router started by \"aigw claude\" or \"aigw codex\"."`
 
-		dirs *xdg.Directories `kong:"-"` // Internal field: XDG directories, set by BeforeApply
+		dirs *xdg.Directories `kong:"-"` // Internal field: XDG directories, set by cmd.Validate
 	}
 	// cmdRun corresponds to `aigw run` command.
 	cmdRun struct {
@@ -68,7 +68,7 @@ type (
 		FileIDEncryptionIterations     int `name:"file-id-encryption-iterations" help:"Number of iterations for Files/Batch API id encryption key derivation." default:"100000"`
 
 		mcpConfig *autoconfig.MCPServers `kong:"-"` // Internal field: normalized MCP JSON data
-		dirs      *xdg.Directories       `kong:"-"` // Internal field: XDG directories, set by BeforeApply
+		dirs      *xdg.Directories       `kong:"-"` // Internal field: XDG directories, set by cmd.Validate
 		runOpts   *runOpts               `kong:"-"` // Internal field: run options, set by Validate
 	}
 	// cmdHealthcheck corresponds to `aigw healthcheck` command.
@@ -79,8 +79,9 @@ type (
 	}
 )
 
-// BeforeApply is called by Kong before applying defaults to set XDG directory defaults.
-func (c *cmd) BeforeApply(_ *kong.Context) error {
+// Validate runs after Kong applies flags and before it validates the selected command.
+// Resolve directories here so the command sees flag overrides as well as environment defaults.
+func (c *cmd) Validate() error {
 	// Expand paths unconditionally (handles ~/, env vars, and converts to absolute)
 	// Set defaults only if not set (empty string)
 	if c.ConfigHome == "" {
@@ -103,7 +104,7 @@ func (c *cmd) BeforeApply(_ *kong.Context) error {
 	}
 	c.RuntimeDir = expandPath(c.RuntimeDir)
 
-	// Populate Run.dirs with expanded XDG directories for use in Run.BeforeApply
+	// Share the resolved directories with the subcommands.
 	c.dirs = &xdg.Directories{
 		ConfigHome: c.ConfigHome,
 		DataHome:   c.DataHome,
@@ -117,8 +118,7 @@ func (c *cmd) BeforeApply(_ *kong.Context) error {
 	return nil
 }
 
-// BeforeApply is called by Kong before applying defaults to set computed default values.
-func (c *cmdRun) BeforeApply(_ *kong.Context) error {
+func (c *cmdRun) setDefaults() {
 	// Set RunID default if not provided
 	if c.RunID == "" {
 		c.RunID = generateRunID(time.Now())
@@ -131,14 +131,11 @@ func (c *cmdRun) BeforeApply(_ *kong.Context) error {
 			c.Path = defaultPath
 		}
 	}
-	// Expand Path (handles ~/, env vars, and converts to absolute)
-	c.Path = expandPath(c.Path)
-
-	return nil
 }
 
 // Validate is called by Kong after parsing to validate the cmdRun arguments.
 func (c *cmdRun) Validate() error {
+	c.setDefaults()
 	if c.McpConfig != "" && c.McpJSON != "" {
 		return fmt.Errorf("mcp-config and mcp-json are mutually exclusive")
 	}
