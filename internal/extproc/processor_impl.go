@@ -485,23 +485,19 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 					},
 				},
 			},
+			// Cost keys are user-chosen, so they go first and cannot shadow the gateway's own keys.
 			DynamicMetadata: mergeDynamicMetadata(
-				mergeDynamicMetadata(
-					buildBackendDynamicMetadata(u.backendName),
-					buildRequestHeaderDynamicMetadata(u.requestHeaders),
-				),
-				costMetadata,
+				mergeDynamicMetadata(costMetadata, buildBackendDynamicMetadata(u.backendName)),
+				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
 	}
 
-	var dm *structpb.Struct
-	if bm := bodyMutation.GetBody(); bm != nil {
-		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
-	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName))
+	dm := mergeDynamicMetadata(costMetadata, buildBackendDynamicMetadata(u.backendName))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
-	dm = mergeDynamicMetadata(dm, costMetadata)
+	if bm := bodyMutation.GetBody(); bm != nil {
+		dm = mergeDynamicMetadata(dm, buildContentLengthDynamicMetadataOnRequest(len(bm)))
+	}
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
@@ -676,12 +672,17 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 			}
 			// An error before any output or upstream usage is charged like an error response.
 			// The batch carrying the error may also carry the first output, so observe it first.
+			// No later callback runs, so this batch publishes the final charge.
 			var dm *structpb.Struct
 			u.costs.Override(tokenUsage)
 			if u.estimate != nil {
 				u.estimate.observe(&u.costs, newBody)
-				if _, reported := u.costs.InputTokens(); !reported && u.estimate.outputTokens() == 0 {
-					dm = u.dropCostEstimate()
+			}
+			if _, reported := u.costs.InputTokens(); u.estimate != nil && !reported && u.estimate.outputTokens() == 0 {
+				dm = u.dropCostEstimate()
+			} else if hasRequestCosts(u.parent.config) {
+				if dm, err = u.chargedCostMetadata(responseModel, false); err != nil {
+					u.logger.Warn("skipping cost metadata", slog.String("error", err.Error()))
 				}
 			}
 			return &extprocv3.ProcessingResponse{
@@ -749,22 +750,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// even if the downstream client disconnects right after the terminal chunk, before EndOfStream
 	// is observed by the extproc. The EndOfStream write below remains as the final refresh.
 	if (body.EndOfStream || !tokenUsage.IsZero() || u.estimate.due()) && hasRequestCosts(u.parent.config) {
-		usage, estimated := u.costs, false
-		if !body.EndOfStream && u.estimate != nil {
-			usage, estimated = u.estimate.charge(u.costs)
-		}
-		metadata, err := u.costMetadata(&usage, responseModel)
-		switch {
-		case err != nil && !estimated:
-			return nil, fmt.Errorf("failed to build dynamic metadata: %w", err)
-		case err != nil:
-			u.logger.Warn("skipping estimated cost metadata", slog.String("error", err.Error()))
-		default:
-			if u.parent.stream {
-				// Adding token latency information to metadata.
-				u.mergeWithTokenLatencyMetadata(metadata)
-			}
-			resp.DynamicMetadata = metadata
+		if resp.DynamicMetadata, err = u.chargedCostMetadata(responseModel, body.EndOfStream); err != nil {
+			return nil, err
 		}
 	}
 
@@ -795,6 +782,27 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 	newData := allDecompressed[u.decompressedOffset:]
 	u.decompressedOffset = len(allDecompressed)
 	return contentDecodingResult{reader: bytes.NewReader(newData), isEncoded: true, decoded: newData}, nil
+}
+
+// chargedCostMetadata builds the cost metadata for the usage charged so far: the reported usage,
+// or the stream estimate until the stream ends. A failed estimate is logged and skipped.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) chargedCostMetadata(responseModel string, endOfStream bool) (*structpb.Struct, error) {
+	usage, estimated := u.costs, false
+	if !endOfStream && u.estimate != nil {
+		usage, estimated = u.estimate.charge(u.costs)
+	}
+	metadata, err := u.costMetadata(&usage, responseModel)
+	switch {
+	case err != nil && !estimated:
+		return nil, fmt.Errorf("failed to build dynamic metadata: %w", err)
+	case err != nil:
+		u.logger.Warn("skipping estimated cost metadata", slog.String("error", err.Error()))
+		return nil, nil
+	}
+	if u.parent.stream {
+		u.mergeWithTokenLatencyMetadata(metadata)
+	}
+	return metadata, nil
 }
 
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) costMetadata(usage *metrics.TokenUsage, responseModel string) (*structpb.Struct, error) {

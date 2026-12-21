@@ -420,7 +420,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T
 			p := &chatCompletionProcessorUpstreamFilter{
 				translator:      mt,
 				metrics:         mm,
-				parent:          &chatCompletionProcessorRouterFilter{stream: true},
+				parent:          &chatCompletionProcessorRouterFilter{stream: true, config: &filterapi.RuntimeConfig{}},
 				responseHeaders: map[string]string{":status": "200"},
 			}
 
@@ -445,7 +445,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T
 		p := &chatCompletionProcessorUpstreamFilter{
 			translator:      mt,
 			metrics:         mm,
-			parent:          &chatCompletionProcessorRouterFilter{stream: true},
+			parent:          &chatCompletionProcessorRouterFilter{stream: true, config: &filterapi.RuntimeConfig{}},
 			responseHeaders: map[string]string{":status": "200"},
 		}
 
@@ -2929,17 +2929,21 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 		require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, resp.DynamicMetadata))
 	})
 
-	t.Run("in-stream error before any output zeroes the request estimate", func(t *testing.T) {
+	t.Run("in-stream error publishes the final charge", func(t *testing.T) {
+		manyDeltas := bytes.Repeat(openAIDeltaEvent(text), 2*costEstimateStep/tokensPerDelta)
 		for _, tc := range []struct {
 			name   string
 			before [][]byte
 			batch  []byte
 			zeroed bool
+			// minOut is the streamed text; later bytes of the stream may add to the estimate.
+			minOut float64
 		}{
 			{name: "first event", zeroed: true},
 			{name: "after a textless event", before: [][]byte{[]byte("event: ping\ndata: {\"type\":\"ping\"}\n\n")}, zeroed: true},
-			{name: "after streamed text", before: [][]byte{openAIDeltaEvent(text)}},
-			{name: "text in the same batch", batch: openAIDeltaEvent(text)},
+			{name: "after streamed text", before: [][]byte{openAIDeltaEvent(text)}, minOut: tokensPerDelta},
+			{name: "text in the same batch", batch: openAIDeltaEvent(text), minOut: tokensPerDelta},
+			{name: "more than a step of text in the same batch", batch: manyDeltas, minOut: 2 * costEstimateStep},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
@@ -2957,10 +2961,23 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 				if tc.zeroed {
 					require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, res.DynamicMetadata))
 				} else {
-					require.Nil(t, res.DynamicMetadata)
+					out := costValues(t, res.DynamicMetadata)["out"]
+					require.GreaterOrEqual(t, out, tc.minOut)
+					requireCosts(t, res.DynamicMetadata, requestEstimate, out)
 				}
 			})
 		}
+	})
+
+	t.Run("a cost keyed content_length does not replace the request body length", func(t *testing.T) {
+		config := streamCostConfig(t)
+		config.RequestCosts[1].MetadataKey = "content_length"
+		p, tr := newStreamCostProcessor(t, config, true)
+		tr.retBodyMutation = []byte(`{"model":"gpt-4o"}`)
+		resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().GetFields()
+		require.Equal(t, strconv.Itoa(len(tr.retBodyMutation)), inner["content_length"].GetStringValue())
 	})
 
 	t.Run("multipart request is not estimated", func(t *testing.T) {
