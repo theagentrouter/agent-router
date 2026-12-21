@@ -1828,3 +1828,27 @@ func TestAssessFieldCoverageObjectReasoningContentOpaqueData(t *testing.T) {
 		}
 	}
 }
+
+func TestAssessFieldCoverageChatReviewedRows(t *testing.T) {
+	const system = `{"model":"claude-sonnet-4-5","messages":[{"role":"system","content":[{"type":"text","text":"x"},{"type":"file","file":{"file_data":"data:application/pdf;base64,AA=="}}]},{"role":"user","content":"hi"}]}`
+	const assistantImage = `{"model":"claude-sonnet-4-5","messages":[{"role":"assistant","content":[{"type":"text","text":"x"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]},{"role":"user","content":"hi"}]}`
+	const tool = `{"model":"m","stream":true,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"f","eager_input_streaming":false}}]}`
+	const thoughts = `{"model":"m","messages":[{"role":"user","content":"hi"}],"thinking":{"type":"enabled","budget_tokens":2048,"includeThoughts":true}}`
+	assess := func(schema filterapi.APISchemaName, body string) CoverageResult {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+		require.NoError(t, err)
+		return report
+	}
+	for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+		require.Empty(t, assess(schema, system).Rejected, schema)
+		require.Contains(t, assess(schema, assistantImage).Rejected, "messages[].assistant.content[].image_url", schema)
+		require.Contains(t, assess(schema, thoughts).Ignored, "thinking.enabled.includeThoughts", schema)
+		require.Empty(t, assess(schema, tool).Ignored, schema)
+	}
+	require.Contains(t, assess(filterapi.APISchemaAWSBedrock, tool).Ignored, "tools[].function.eager_input_streaming")
+	require.Contains(t, assess(filterapi.APISchemaGCPVertexAI, tool).Ignored, "tools[].function.eager_input_streaming")
+	require.Contains(t, assess(filterapi.APISchemaAWSBedrock, thoughts).Ignored, "thinking.enabled.includeThoughts")
+	require.Empty(t, assess(filterapi.APISchemaGCPVertexAI, thoughts).Ignored)
+}

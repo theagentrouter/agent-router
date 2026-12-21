@@ -433,7 +433,7 @@ func processAssistantContent(contentBlocks []anthropic.ContentBlockParamUnion, c
 			}
 		}
 	default:
-		return nil, fmt.Errorf("content type not supported: %v", content.Type)
+		return nil, fmt.Errorf("%w: content type not supported: %v", internalapi.ErrInvalidRequestBody, content.Type)
 	}
 	return contentBlocks, nil
 }

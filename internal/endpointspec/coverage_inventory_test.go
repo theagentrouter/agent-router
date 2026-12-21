@@ -94,6 +94,7 @@ var inventoryArms = map[string]map[string]string{
 		"messages[].content[].type=image_url.image_url.url":                          `[{"role":"user","content":[{"type":"image_url","image_url":{"url":"https://example.invalid/a.png"}}]}]`,
 		"messages[].content[].type=input_audio":                                      `[{"role":"user","content":[{"type":"input_audio","input_audio":{"data":"AA==","format":"wav"}}]}]`,
 		"messages[].content[].type=file":                                             `[{"role":"user","content":[{"type":"file","file":{"file_data":"data:application/pdf;base64,JVBERi0xLjQ=","filename":"x"}}]}]`,
+		"messages[].role=assistant.content[].type=image_url":                         `[{"role":"assistant","content":[{"type":"text","text":"x"},{"type":"image_url","image_url":{"url":"data:image/png;base64,AA=="}}]}]`,
 		"messages[].role=assistant.content[].type=redacted_thinking":                 `[{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"YWJj"}]}]`,
 		"messages[].role=assistant.content[].type=redacted_thinking.redactedContent": `[{"role":"assistant","content":[{"type":"redacted_thinking","redactedContent":"opaque!"}]}]`,
 		"messages[].role=assistant.thinking_blocks[].type=redacted_thinking.data":    `[{"role":"assistant","content":"ok","thinking_blocks":[{"type":"redacted_thinking","data":"opaque!"}]}]`,
