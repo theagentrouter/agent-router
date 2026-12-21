@@ -22,14 +22,22 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/types"
 
 	"github.com/envoyproxy/ai-gateway/internal/controller"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/tests/internal/e2elib"
 	"github.com/envoyproxy/ai-gateway/tests/internal/testupstreamlib"
 )
 
-const egSelector = "gateway.envoyproxy.io/owning-gateway-name=upgrade-test"
+const (
+	egSelector = "gateway.envoyproxy.io/owning-gateway-name=upgrade-test"
+	// Keep the expected source image tied to the release installed by the controller test.
+	upgradeFromVersion = "v1.3.0"
+	extProcImagePrefix = "docker.io/envoyproxy/ai-gateway-extproc:"
+)
 
 // testPhase represents the current phase of the upgrade test.
 type testPhase int32
@@ -53,18 +61,20 @@ func (tp testPhase) String() string {
 	}
 }
 
-// TestUpgrade tests that the Envoy Gateway can be upgraded without dropping requests.
+// TestUpgrade checks uninterrupted traffic and service through a replacement Gateway.
 //
 // There are two test cases:
 //  1. Rolling out pods: This test case forces a rolling update of the Envoy pods by adding
 //     a random annotation to the Envoy deployment. This simulates a scenario where the
 //     Envoy pods are being updated while the control plane remains the same.
-//  2. Control-plane upgrade: This test case upgrades the Envoy Gateway control plane
+//  2. Control-plane upgrade: This test case upgrades the Agent Router control plane
 //     to the latest version. This simulates a scenario where both the control plane
 //     and data plane are being updated.
 //
 // In both test cases, we continuously make requests to the Envoy Gateway and ensure
 // that no requests fail during the upgrade process.
+// With TEST_SKIP_SETUP, load and restart the rebuilt testupstream and start the
+// control-plane case on upgradeFromVersion, even when reusing a cluster.
 //
 // Note that this utilizes MetalLB to make the situation more realistic as well as
 // to avoid the complexity in maintaining non-recey port-forward assignment logic, etc.
@@ -72,6 +82,7 @@ func (tp testPhase) String() string {
 // require additional setup, e.g. https://waddles.org/2024/06/04/kind-with-metallb-on-macos/
 // though it depends on the container runtime.
 func TestUpgrade(t *testing.T) {
+	rolloutID := uuid.NewString()
 	for _, tc := range []struct {
 		name string
 		// initFunc sets up the initial state of the cluster and returns the kind cluster name.
@@ -80,6 +91,8 @@ func TestUpgrade(t *testing.T) {
 		runningAfterUpgrade time.Duration
 		// upgradeFunc performs the upgrade where we continue making requests during the upgrade.
 		upgradeFunc func(context.Context)
+		// A forced roll has a unique template marker. The controller upgrade changes images.
+		rolloutID string
 	}{
 		{
 			name: "rolling out pods",
@@ -90,6 +103,7 @@ func TestUpgrade(t *testing.T) {
 				return kindClusterName
 			},
 			runningAfterUpgrade: 30 * time.Second,
+			rolloutID:           rolloutID,
 			upgradeFunc: func(ctx context.Context) {
 				// Adding some random annotations to the Envoy deployments to force a rolling update.
 				labelGetCmd := e2elib.Kubectl(ctx, "get", "deployment", "-n", e2elib.EnvoyGatewayNamespace,
@@ -102,7 +116,7 @@ func TestUpgrade(t *testing.T) {
 				t.Logf("Found deployment name: %s", deploymentName)
 				cmd := e2elib.Kubectl(ctx, "patch", "deployment", "-n", e2elib.EnvoyGatewayNamespace,
 					deploymentName, "--type=json", "-p",
-					`[{"op":"add","path":"/spec/template/metadata/annotations/upgrade-timestamp","value":"`+uuid.NewString()+`"}]`)
+					`[{"op":"add","path":"/spec/template/metadata/annotations/upgrade-timestamp","value":"`+rolloutID+`"}]`)
 				require.NoError(t, cmd.Run(), "failed to patch deployment")
 			},
 		},
@@ -111,10 +125,9 @@ func TestUpgrade(t *testing.T) {
 			initFunc: func(ctx context.Context) string {
 				// The latest Agent Router release. Bump it after each release, so the test upgrades it to
 				// main on the Envoy Gateway version that CI resolves from go.mod.
-				const previousEnvoyAIGatewayVersion = "v1.3.0"
 				const kindClusterName = "envoy-ai-gateway-cp-upgrade"
 				require.NoError(t, e2elib.SetupAll(ctx, kindClusterName, e2elib.AIGatewayHelmOption{
-					ChartVersion: previousEnvoyAIGatewayVersion,
+					ChartVersion: upgradeFromVersion,
 				}, false, false))
 				return kindClusterName
 			},
@@ -149,15 +162,18 @@ func TestUpgrade(t *testing.T) {
 			ipAddress := e2elib.RequireGatewayListenerAddressViaMetalLB(t, "default", "upgrade-test")
 
 			// Ensure that first request works.
-			require.NoError(t, makeRequest(t, ipAddress, phase.String()))
+			require.NoError(t, makeRequest(t, ipAddress, phase.describe(beforeUpgrade)))
 
 			requestLoopCtx, cancelRequests := context.WithCancel(t.Context())
-			defer cancelRequests()
 
 			// Buffered channel prevents blocking when goroutines report errors.
 			failChan := make(chan error, 100)
-			defer close(failChan)
 			var wg sync.WaitGroup
+			stopRequests := func() {
+				cancelRequests()
+				wg.Wait()
+			}
+			defer stopRequests() // Also join workers on early test failures.
 			wg.Add(100)
 			for range 100 {
 				go func() {
@@ -170,8 +186,7 @@ func TestUpgrade(t *testing.T) {
 						}
 
 						phase.requestCounts.Add(1)
-						phaseStr := phase.String()
-						if err := makeRequest(t, ipAddress, phaseStr); err != nil {
+						if err := phase.send(newInferenceRequest(t, ipAddress)); err != nil {
 							// Non-blocking send: if channel is full, we've already captured enough failures.
 							select {
 							case failChan <- err:
@@ -184,7 +199,11 @@ func TestUpgrade(t *testing.T) {
 			}
 
 			t.Logf("Making sure multiple requests work before the upgrade")
-			time.Sleep(30 * time.Second)
+			// Take the snapshot inside the existing traffic window. Report observation
+			// errors only after the original checks, so a request failure takes priority.
+			window := time.NewTimer(30 * time.Second)
+			before, beforeErr := gatewayPods(t.Context())
+			<-window.C
 			if len(failChan) > 0 {
 				t.Fatalf("request loop failed: %v", <-failChan)
 			}
@@ -204,8 +223,7 @@ func TestUpgrade(t *testing.T) {
 			time.Sleep(30 * time.Second)
 
 			// Stop request goroutines and wait for clean shutdown before checking failures.
-			cancelRequests()
-			wg.Wait()
+			stopRequests()
 
 			// Collect and report all failures.
 			var failures []error
@@ -218,8 +236,139 @@ func TestUpgrade(t *testing.T) {
 				}
 				t.Fatalf("request loop had %d failures, first error: %v", len(failures), failures[0])
 			}
+
+			require.NoError(t, beforeErr, "listing Gateway pods before upgrade")
+			after, err := gatewayPods(t.Context())
+			require.NoError(t, err, "listing Gateway pods after traffic")
+			require.NoError(t, checkReplacement(tc.rolloutID, before, after, phase.initial.ips, phase.served.ips))
 		})
 	}
+}
+
+// peerSet records successful responses from concurrent workers. Read ips only after joining them.
+type peerSet struct {
+	mu  sync.Mutex
+	ips map[string]bool
+}
+
+func (s *peerSet) add(ip string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.ips == nil {
+		s.ips = make(map[string]bool)
+	}
+	s.ips[ip] = true
+}
+
+func gatewayPods(ctx context.Context) ([]corev1.Pod, error) {
+	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	cmd := e2elib.Kubectl(ctx, "get", "pods", "-n", e2elib.EnvoyGatewayNamespace, "-l", egSelector, "-o", "json", "--request-timeout=10s")
+	cmd.Stdout = nil
+	raw, err := cmd.Output()
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, err
+	}
+	var pods corev1.PodList
+	if err := json.Unmarshal(raw, &pods); err != nil {
+		return nil, fmt.Errorf("decoding Gateway pod list: %w", err)
+	}
+	return pods.Items, nil
+}
+
+func extProcImage(p *corev1.Pod) string {
+	for i := range p.Spec.Containers {
+		if c := &p.Spec.Containers[i]; c.Name == "ai-gateway-extproc" {
+			return c.Image
+		}
+	}
+	for i := range p.Spec.InitContainers {
+		c := &p.Spec.InitContainers[i]
+		if c.Name == "ai-gateway-extproc" && c.RestartPolicy != nil && *c.RestartPolicy == corev1.ContainerRestartPolicyAlways {
+			return c.Image
+		}
+	}
+	return ""
+}
+
+// Count every pod, including retiring ones that could still own a recorded address.
+func podIPCounts(pods []corev1.Pod) map[string]int {
+	counts := make(map[string]int)
+	for i := range pods {
+		counts[pods[i].Status.PodIP]++
+	}
+	return counts
+}
+
+// In this kind fixture testupstream sees the Gateway pod as its direct TCP peer.
+// A request through a draining original is legitimate, but cannot prove replacement service.
+func checkReplacement(rolloutID string, before, after []corev1.Pod, initial, served map[string]bool) error {
+	if len(before) == 0 {
+		return errors.New("no Gateway pods in the pre-upgrade snapshot")
+	}
+	oldUIDs := make(map[types.UID]bool)
+	oldIPs := podIPCounts(before)
+	sourceServed := false
+	for i := range before {
+		p := &before[i]
+		ip := p.Status.PodIP
+		if p.UID == "" {
+			return errors.New("missing Gateway pod UID in the pre-upgrade snapshot")
+		}
+		oldUIDs[p.UID] = true
+		if rolloutID == "" && (p.DeletionTimestamp == nil || initial[ip]) {
+			if image := extProcImage(p); image != extProcImagePrefix+upgradeFromVersion {
+				return fmt.Errorf("invalid controller upgrade fixture: Gateway pod %s requested extproc %q, expected %s%s before upgrade", p.Name, image, extProcImagePrefix, upgradeFromVersion)
+			}
+		}
+		sourceServed = sourceServed || (ip != "" && oldIPs[ip] == 1 && initial[ip])
+	}
+	if len(initial) == 0 || len(served) == 0 {
+		return fmt.Errorf("missing testupstream peer headers (distinct peers before=%d, during/after=%d): check the running mock image, TESTUPSTREAM_REPORT_PEER_IP=true and header forwarding", len(initial), len(served))
+	}
+	if !sourceServed {
+		return errors.New("no pre-upgrade peer matched a unique starting Gateway pod IP: check source address translation or address reuse")
+	}
+
+	finalIPs := podIPCounts(after)
+	targets, ambiguous := 0, false
+	for i := range after {
+		p := &after[i]
+		ip := p.Status.PodIP
+		if p.UID == "" || oldUIDs[p.UID] || ip == "" {
+			continue
+		}
+		if rolloutID != "" {
+			if p.Annotations["upgrade-timestamp"] != rolloutID {
+				continue
+			}
+		} else if extProcImage(p) != extProcImagePrefix+"latest" {
+			continue
+		}
+		targets++
+		if !served[ip] {
+			continue
+		}
+		if oldIPs[ip] != 0 || initial[ip] || finalIPs[ip] != 1 {
+			ambiguous = true
+			continue
+		}
+		return nil
+	}
+	if targets == 0 {
+		want := extProcImagePrefix + "latest"
+		if rolloutID != "" {
+			want = "upgrade-timestamp=" + rolloutID
+		}
+		return fmt.Errorf("no new Gateway pod with %s and an IP in the final snapshot (%d pods)", want, len(after))
+	}
+	if ambiguous {
+		return errors.New("ambiguous replacement service: a matching peer IP was seen before upgrade or shared by multiple pods")
+	}
+	return fmt.Errorf("no successful inference attributed to %d replacement Gateway pod(s) among %d distinct peers during/after upgrade", targets, len(served))
 }
 
 // phase keeps track of the current test phase and the number of requests made.
@@ -227,20 +376,29 @@ type phase struct {
 	// requestCounts keeps track of the number of requests made.
 	requestCounts atomic.Int32
 	// currentPhase indicates the current phase of the test.
-	currentPhase atomic.Int32
+	currentPhase    atomic.Int32
+	initial, served peerSet
 
 	// currentPods keeps track of the current Envoy pods in the Envoy Gateway namespace.
 	currentPods   string
 	currentPodsMu sync.RWMutex
 }
 
-// String implements fmt.Stringer.
-func (p *phase) String() string {
-	phase := testPhase(p.currentPhase.Load())
+func (p *phase) send(req *http.Request) error {
+	// Classify at dispatch. A pre-upgrade response can finish after the rollout starts.
+	current := testPhase(p.currentPhase.Load())
+	peers := &p.served
+	if current == beforeUpgrade {
+		peers = &p.initial
+	}
+	return sendInferenceRequest(req, p.describe(current), peers)
+}
+
+func (p *phase) describe(current testPhase) string {
 	p.currentPodsMu.RLock()
 	defer p.currentPodsMu.RUnlock()
 	currentPods := p.currentPods
-	return fmt.Sprintf("%s (requests made: %d, current pods: %s)", phase, p.requestCounts.Load(), currentPods)
+	return fmt.Sprintf("%s (requests made: %d, current pods: %s)", current, p.requestCounts.Load(), currentPods)
 }
 
 // makeRequest makes a single request to the given IP address and returns an error if the request fails.
@@ -249,6 +407,11 @@ func (p *phase) String() string {
 // Since the testupstream server takes 200ms interval between each chunk, this ensures that the request
 // lasts long enough to overlap with pod restarts during the upgrade.
 func makeRequest(t *testing.T, ipAddress string, phase string) error {
+	return sendInferenceRequest(newInferenceRequest(t, ipAddress), phase, nil)
+}
+
+func newInferenceRequest(t *testing.T, ipAddress string) *http.Request {
+	t.Helper()
 	req, err := http.NewRequest("POST", fmt.Sprintf("http://%s/v1/chat/completions", ipAddress),
 		strings.NewReader(`{"messages":[{"role":"user","content":"Say this is a test"}],"model":"some-cool-model", "stream":true}`))
 	require.NoError(t, err, "failed to create request")
@@ -289,6 +452,13 @@ func makeRequest(t *testing.T, ipAddress string, phase string) error {
 		`)),
 	)
 
+	return req
+}
+
+func sendInferenceRequest(req *http.Request, phase string, served *peerSet) error {
+	if served != nil {
+		req.Header.Set(testupstreamlib.PeerIPHeader, "true")
+	}
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 	}
@@ -304,6 +474,9 @@ func makeRequest(t *testing.T, ipAddress string, phase string) error {
 	}
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("[%s] unexpected status code %d: body=%s", phase, resp.StatusCode, string(body))
+	}
+	if ip := resp.Header.Get(testupstreamlib.PeerIPHeader); served != nil && ip != "" {
+		served.add(ip)
 	}
 	return nil
 }

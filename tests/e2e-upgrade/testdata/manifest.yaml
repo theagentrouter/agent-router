@@ -125,6 +125,8 @@ spec:
           env:
             - name: TESTUPSTREAM_ID
               value: whatever
+            - name: TESTUPSTREAM_REPORT_PEER_IP
+              value: "true"
           readinessProbe:
             httpGet:
               path: /health

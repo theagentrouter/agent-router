@@ -35,6 +35,8 @@ type Server struct {
 	ID string
 	// Logger is the logger used to log messages.
 	Logger *log.Logger
+	// ReportPeerIP allows upgrade test workers to request the direct TCP peer address.
+	ReportPeerIP bool
 
 	streamingInterval time.Duration
 }
@@ -243,6 +245,15 @@ func (s *Server) handler(w http.ResponseWriter, r *http.Request) {
 		s.Logger.Println("no response headers")
 	}
 	w.Header().Set("testupstream-id", s.ID)
+	if s.ReportPeerIP {
+		// Only the connection can supply this value, even with synthetic response headers.
+		w.Header().Del(PeerIPHeader)
+		if r.Header.Get(PeerIPHeader) == "true" {
+			if ip, _, splitErr := net.SplitHostPort(r.RemoteAddr); splitErr == nil {
+				w.Header().Set(PeerIPHeader, ip)
+			}
+		}
+	}
 	status := http.StatusOK
 	if v := r.Header.Get(ResponseStatusKey); v != "" {
 		status, err = strconv.Atoi(v)
