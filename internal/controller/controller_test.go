@@ -226,32 +226,6 @@ func Test_backendSecurityPolicyIndexFunc(t *testing.T) {
 			expKey: "some-secret8.ns",
 		},
 		{
-			name: "AWS OIDC exchange token",
-			backendSecurityPolicy: &aigv1b1.BackendSecurityPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "some-backend-security-policy-9", Namespace: "foo"},
-				Spec: aigv1b1.BackendSecurityPolicySpec{
-					Type: aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
-					AWSCredentials: &aigv1b1.BackendSecurityPolicyAWSCredentials{
-						OIDCExchangeToken: &aigv1b1.AWSOIDCExchangeToken{},
-					},
-				},
-			},
-			expKey: "some-backend-security-policy-9.foo",
-		},
-		{
-			name: "Azure OIDC exchange token",
-			backendSecurityPolicy: &aigv1b1.BackendSecurityPolicy{
-				ObjectMeta: metav1.ObjectMeta{Name: "some-backend-security-policy-10", Namespace: "foo"},
-				Spec: aigv1b1.BackendSecurityPolicySpec{
-					Type: aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
-					AzureCredentials: &aigv1b1.BackendSecurityPolicyAzureCredentials{
-						OIDCExchangeToken: &aigv1b1.AzureOIDCExchangeToken{},
-					},
-				},
-			},
-			expKey: "some-backend-security-policy-10.foo",
-		},
-		{
 			name: "anthropic api key",
 			backendSecurityPolicy: &aigv1b1.BackendSecurityPolicy{
 				ObjectMeta: metav1.ObjectMeta{Name: "some-backend-security-policy-2", Namespace: "ns"},
@@ -281,6 +255,114 @@ func Test_backendSecurityPolicyIndexFunc(t *testing.T) {
 			require.Len(t, backendSecurityPolicies.Items, 1)
 			require.Equal(t, bsp.backendSecurityPolicy.Name, backendSecurityPolicies.Items[0].Name)
 			require.Equal(t, bsp.backendSecurityPolicy.Namespace, backendSecurityPolicies.Items[0].Namespace)
+		})
+	}
+}
+
+func Test_backendSecurityPolicySecretIndexFuncs(t *testing.T) {
+	const referenced, generated = "referenced.other", "ai-eg-bsp-bsp.ns"
+	secretRef := &gwapiv1.SecretObjectReference{Name: "referenced", Namespace: ptr.To[gwapiv1.Namespace]("other")}
+	for _, tc := range []struct {
+		name          string
+		spec          aigv1b1.BackendSecurityPolicySpec
+		expReferenced []string
+		expGenerated  []string
+	}{
+		{
+			name: "APIKey",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type:   aigv1b1.BackendSecurityPolicyTypeAPIKey,
+				APIKey: &aigv1b1.BackendSecurityPolicyAPIKey{SecretRef: secretRef},
+			},
+			expReferenced: []string{referenced},
+		},
+		{
+			name: "AWS credentials file",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+				AWSCredentials: &aigv1b1.BackendSecurityPolicyAWSCredentials{
+					CredentialsFile: &aigv1b1.AWSCredentialsFile{SecretRef: secretRef},
+				},
+			},
+			expReferenced: []string{referenced},
+		},
+		{
+			name: "AWS default credential chain",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type:           aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+				AWSCredentials: &aigv1b1.BackendSecurityPolicyAWSCredentials{},
+			},
+		},
+		{
+			name: "AWS OIDC",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+				AWSCredentials: &aigv1b1.BackendSecurityPolicyAWSCredentials{
+					OIDCExchangeToken: &aigv1b1.AWSOIDCExchangeToken{},
+				},
+			},
+			expGenerated: []string{generated},
+		},
+		{
+			name: "Azure client secret",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type:             aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
+				AzureCredentials: &aigv1b1.BackendSecurityPolicyAzureCredentials{ClientSecretRef: secretRef},
+			},
+			expReferenced: []string{referenced},
+			expGenerated:  []string{generated},
+		},
+		{
+			name: "Azure OIDC",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
+				AzureCredentials: &aigv1b1.BackendSecurityPolicyAzureCredentials{
+					OIDCExchangeToken: &aigv1b1.AzureOIDCExchangeToken{},
+				},
+			},
+			expGenerated: []string{generated},
+		},
+		{
+			name: "GCP credentials file",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+				GCPCredentials: &aigv1b1.BackendSecurityPolicyGCPCredentials{
+					CredentialsFile: &aigv1b1.GCPCredentialsFile{SecretRef: secretRef},
+				},
+			},
+			expReferenced: []string{referenced},
+			expGenerated:  []string{generated},
+		},
+		{
+			name: "GCP workload identity federation",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+				GCPCredentials: &aigv1b1.BackendSecurityPolicyGCPCredentials{
+					WorkloadIdentityFederationConfig: &aigv1b1.GCPWorkloadIdentityFederationConfig{},
+				},
+			},
+			expGenerated: []string{generated},
+		},
+		{
+			name: "GCP application default credentials",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type:           aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+				GCPCredentials: &aigv1b1.BackendSecurityPolicyGCPCredentials{},
+			},
+		},
+		{
+			name: "OpenAI",
+			spec: aigv1b1.BackendSecurityPolicySpec{
+				Type:              aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
+				OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{},
+			},
+			expGenerated: []string{generated},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bsp := &aigv1b1.BackendSecurityPolicy{ObjectMeta: metav1.ObjectMeta{Name: "bsp", Namespace: "ns"}, Spec: tc.spec}
+			require.Equal(t, tc.expReferenced, backendSecurityPolicyIndexFunc(bsp))
+			require.Equal(t, tc.expGenerated, backendSecurityPolicyGeneratedSecretIndexFunc(bsp))
 		})
 	}
 }

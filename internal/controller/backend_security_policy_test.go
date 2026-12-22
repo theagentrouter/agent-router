@@ -1669,7 +1669,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 					},
 				},
 			},
-			expectedName: "",
+			expectedName: "ai-eg-bsp-gcp-bsp",
 		},
 		{
 			name: "GCP with service account credential file",
@@ -1688,7 +1688,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 					},
 				},
 			},
-			expectedName: "",
+			expectedName: "ai-eg-bsp-gcp-bsp-sa",
 		},
 		{
 			name: "APIKey type",
@@ -1719,9 +1719,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			resultName := getBSPGeneratedSecretName(tt.bsp)
-			if resultName != "" {
-				require.Equal(t, tt.expectedName, resultName)
-			}
+			require.Equal(t, tt.expectedName, resultName)
 		})
 	}
 }
@@ -1913,12 +1911,22 @@ func TestBackendSecurityPolicyController_syncBackendSecurityPolicy(t *testing.T)
 	}
 }
 
-func TestGetBSPGeneratedSecretName_UnsupportedType(t *testing.T) {
-	require.PanicsWithValue(t, "BUG: unsupported backend security policy type: Unknown", func() {
-		getBSPGeneratedSecretName(&aigv1b1.BackendSecurityPolicy{
-			Spec: aigv1b1.BackendSecurityPolicySpec{Type: "Unknown"},
+// TestGetBSPGeneratedSecretName_InvalidPolicy checks that a policy that the CRD validation would reject does not cause a
+// panic, which would crash the controller since this is called by an indexer.
+func TestGetBSPGeneratedSecretName_InvalidPolicy(t *testing.T) {
+	for _, typ := range []aigv1b1.BackendSecurityPolicyType{
+		"Unknown",
+		aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+		aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
+		aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+	} {
+		t.Run(string(typ), func(t *testing.T) {
+			require.Empty(t, getBSPGeneratedSecretName(&aigv1b1.BackendSecurityPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bsp"},
+				Spec:       aigv1b1.BackendSecurityPolicySpec{Type: typ},
+			}))
 		})
-	})
+	}
 }
 
 // TestBackendSecurityPolicyController_RotateCredential_AzureClientSecretUsesPreRotationWindow verifies that

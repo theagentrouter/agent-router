@@ -345,6 +345,9 @@ const (
 	// k8sClientIndexSecretToReferencingBackendSecurityPolicy is the index name that maps
 	// from a Secret to the BackendSecurityPolicy that references it.
 	k8sClientIndexSecretToReferencingBackendSecurityPolicy = "SecretToReferencingBackendSecurityPolicy"
+	// k8sClientIndexGeneratedSecretToBackendSecurityPolicy is the index name that maps from a Secret generated
+	// by credential rotation to the BackendSecurityPolicy it was generated for.
+	k8sClientIndexGeneratedSecretToBackendSecurityPolicy = "GeneratedSecretToBackendSecurityPolicy"
 	// k8sClientIndexSecretToReferencingMCPRoute is the index name that maps
 	// from a Secret to the MCPRoute that references it.
 	k8sClientIndexSecretToReferencingMCPRoute = "SecretToReferencingMCPRoute"
@@ -413,6 +416,11 @@ func ApplyIndexing(ctx context.Context, indexer func(ctx context.Context, obj cl
 		k8sClientIndexSecretToReferencingBackendSecurityPolicy, backendSecurityPolicyIndexFunc)
 	if err != nil {
 		return fmt.Errorf("failed to create index from Secret to BackendSecurityPolicy: %w", err)
+	}
+	err = indexer(ctx, &aigv1b1.BackendSecurityPolicy{},
+		k8sClientIndexGeneratedSecretToBackendSecurityPolicy, backendSecurityPolicyGeneratedSecretIndexFunc)
+	if err != nil {
+		return fmt.Errorf("failed to create index from generated Secret to BackendSecurityPolicy: %w", err)
 	}
 	err = indexer(ctx, &aigv1b1.BackendSecurityPolicy{},
 		k8sClientIndexAIServiceBackendToTargetingBackendSecurityPolicy, backendSecurityPolicyTargetRefsIndexFunc)
@@ -597,29 +605,25 @@ func aiServiceBackendToEnvoyGatewayBackendIndexFunc(o client.Object) []string {
 }
 
 func backendSecurityPolicyIndexFunc(o client.Object) []string {
-	backendSecurityPolicy := o.(*aigv1b1.BackendSecurityPolicy)
-	var key string
-	if name, namespace, ok := backendSecurityPolicySecretRef(backendSecurityPolicy); ok {
-		key = namespacedNameIndexKey(name, namespace)
-	} else {
-		switch backendSecurityPolicy.Spec.Type {
-		case aigv1b1.BackendSecurityPolicyTypeAWSCredentials:
-			if backendSecurityPolicy.Spec.AWSCredentials.OIDCExchangeToken != nil {
-				key = backendSecurityPolicyKey(backendSecurityPolicy.Namespace, backendSecurityPolicy.Name)
-			}
-		case aigv1b1.BackendSecurityPolicyTypeAzureCredentials:
-			if backendSecurityPolicy.Spec.AzureCredentials.OIDCExchangeToken != nil {
-				key = backendSecurityPolicyKey(backendSecurityPolicy.Namespace, backendSecurityPolicy.Name)
-			}
-		}
+	name, namespace, ok := backendSecurityPolicySecretRef(o.(*aigv1b1.BackendSecurityPolicy))
+	if !ok {
+		return nil
 	}
-	return []string{key}
+	return []string{namespacedNameIndexKey(name, namespace)}
+}
+
+func backendSecurityPolicyGeneratedSecretIndexFunc(o client.Object) []string {
+	bsp := o.(*aigv1b1.BackendSecurityPolicy)
+	name := getBSPGeneratedSecretName(bsp)
+	if name == "" {
+		return nil
+	}
+	return []string{namespacedNameIndexKey(name, bsp.Namespace)}
 }
 
 // backendSecurityPolicySecretRef returns the name and namespace of the Secret directly referenced by a
 // BackendSecurityPolicy's static credential fields, and whether one is set. OIDC-based credential types
-// don't have a fixed target Secret here (see backendSecurityPolicyIndexFunc, which keys those by the
-// BackendSecurityPolicy itself instead) and are excluded.
+// don't reference a Secret here and are excluded. See getBSPGeneratedSecretName for the Secret generated for those.
 func backendSecurityPolicySecretRef(bsp *aigv1b1.BackendSecurityPolicy) (name, namespace string, ok bool) {
 	var secretRef *gwapiv1.SecretObjectReference
 	switch bsp.Spec.Type {
