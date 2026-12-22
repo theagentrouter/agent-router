@@ -1287,6 +1287,40 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseError(t *testing
 	}
 }
 
+func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ClassifyError(t *testing.T) {
+	tests := []struct {
+		errorType  string
+		status     int
+		wantStatus int
+		wantType   string
+	}{
+		{errorType: "invalid_request_error", status: 400, wantStatus: 400, wantType: "BadRequest"},
+		{errorType: "authentication_error", status: 401, wantStatus: 401, wantType: "Unauthorized"},
+		{errorType: "permission_error", status: 403, wantStatus: 403, wantType: "Forbidden"},
+		{errorType: "not_found_error", status: 404, wantStatus: 404, wantType: "NotFound"},
+		{errorType: "request_too_large", status: 413, wantStatus: 413, wantType: "PayloadTooLarge"},
+		{errorType: "rate_limit_error", status: 429, wantStatus: 429, wantType: "RateLimited"},
+		{errorType: "api_error", status: 500, wantStatus: 500, wantType: "InternalError"},
+		{errorType: "internal_server_error", status: 500, wantStatus: 500, wantType: "InternalError"},
+		{errorType: "service_unavailable_error", status: 503, wantStatus: 503, wantType: "ServiceUnavailable"},
+		{errorType: "overloaded_error", status: 529, wantStatus: 503, wantType: "ServiceUnavailable"},
+		{errorType: "future_error", status: 502, wantStatus: 502, wantType: "BadGateway"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.errorType, func(t *testing.T) {
+			body := fmt.Sprintf(`{"type":"error","error":{"type":%q,"message":"provider message"}}`, tt.errorType)
+			o := &openAIToGCPAnthropicTranslatorV1ChatCompletion{}
+			got := o.ClassifyError(tt.status, []byte(body))
+			require.Equal(t, ErrorContract{Status: tt.wantStatus, Type: tt.wantType, Message: "provider message"}, got)
+		})
+	}
+
+	t.Run("invalid JSON retains status default", func(t *testing.T) {
+		o := &openAIToGCPAnthropicTranslatorV1ChatCompletion{}
+		require.Equal(t, DefaultErrorContract(529), o.ClassifyError(529, []byte("{")))
+	})
+}
+
 func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_Cache(t *testing.T) {
 	t.Run("full request with mixed caching", func(t *testing.T) {
 		openAIReq := &openai.ChatCompletionRequest{

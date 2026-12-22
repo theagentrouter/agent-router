@@ -205,6 +205,22 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 		require.Equal(t, common.GetBodyMutation().GetBody(), span.errorBody)
 	})
 
+	t.Run("enabled classifies GCP Anthropic overload", func(t *testing.T) {
+		gcpRaw := []byte(`{"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}`)
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:      translator.NewChatCompletionOpenAIToGCPAnthropicTranslator("", ""),
+			metrics:         &mockMetrics{},
+			responseHeaders: map[string]string{":status": "529", "content-type": "application/json"},
+			parent:          &chatCompletionProcessorRouterFilter{normalizeErrorContract: true},
+		}
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: gcpRaw, EndOfStream: true})
+		require.NoError(t, err)
+		common := res.GetResponseBody().GetResponse()
+		headers := canonicalMutationHeaders(common.GetHeaderMutation().GetSetHeaders())
+		require.Equal(t, "503", headers[":status"])
+		require.JSONEq(t, `{"type":"error","error":{"type":"ServiceUnavailable","code":"503","message":"Overloaded"}}`, string(common.GetBodyMutation().GetBody()))
+	})
+
 	t.Run("enabled classifies decompressed gzip error", func(t *testing.T) {
 		var compressed bytes.Buffer
 		writer := gzip.NewWriter(&compressed)
