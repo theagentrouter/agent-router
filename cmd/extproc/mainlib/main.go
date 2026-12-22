@@ -55,7 +55,7 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
-	normalizeErrorContract                 bool          // canonicalize upstream error statuses and envelopes.
+	normalizeErrorContract                 bool          // canonicalize chat completion upstream error statuses and envelopes.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -155,7 +155,7 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
 	fs.BoolVar(&flags.normalizeErrorContract, "normalizeErrorContract", normalizeErrorContractDefault,
-		"Canonicalize upstream error statuses and OpenAI-compatible error envelopes. Default: AI_GATEWAY_NORMALIZE_ERROR_CONTRACT.")
+		"Canonicalize upstream error statuses and OpenAI-compatible error envelopes for chat completions only. Default: AI_GATEWAY_NORMALIZE_ERROR_CONTRACT.")
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
