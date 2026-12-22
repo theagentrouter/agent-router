@@ -61,3 +61,13 @@ config:
           # Default if you followed the installation steps above:
           hostname: ai-gateway-controller.envoy-ai-gateway-system.svc.cluster.local
           port: 1063
+        # Optional: only needed when the AI Gateway controller serves TLS
+        # (controller.extensionServer.tls.secretName in the ai-gateway-helm chart).
+        # tls:
+        #   # The Secret (in the Envoy Gateway namespace) with the CA certificate that signed the
+        #   # controller's server certificate, in a key named "tls.crt".
+        #   certificateRef:
+        #     name: ai-gateway-extension-server-ca
+        #   # For mutual TLS: the Secret (kubernetes.io/tls) with Envoy Gateway's client certificate.
+        #   clientCertificateRef:
+        #     name: ai-gateway-extension-client-tls
