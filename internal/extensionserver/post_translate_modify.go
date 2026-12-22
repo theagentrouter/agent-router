@@ -1129,7 +1129,7 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 
 // gatewayConfigForGateway returns the GatewayConfig named by the Gateway's
 // "aigateway.envoyproxy.io/gateway-config" annotation. It returns nil when the Gateway, the
-// annotation, or a GatewayConfig that was never applied is absent.
+// annotation, or the GatewayConfig is absent.
 //
 // A Gateway or GatewayConfig missing from the cache is read from the API server: Envoy Gateway can
 // translate a Gateway before the cache sees it or its GatewayConfig, and reading that as "no
