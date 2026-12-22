@@ -46,6 +46,52 @@ var anthropicInputSchemaKeysToSkip = map[string]struct{}{
 	"properties": {},
 }
 
+// anthropicStrictUnsupportedKeywords are JSON Schema keywords that Anthropic rejects with HTTP 400
+// when a tool is defined with strict=true, even though OpenAI strict mode accepts them.
+var anthropicStrictUnsupportedKeywords = []string{
+	"minimum", "maximum", "exclusiveMinimum", "exclusiveMaximum", "multipleOf",
+	"minLength", "maxLength", "maxItems",
+}
+
+// schemaHasStrictUnsupportedKeyword reports whether a JSON Schema node, or any subschema of it,
+// uses a keyword Anthropic doesn't support in strict mode. Only schema positions are inspected,
+// so a property that happens to be named "minimum" doesn't match.
+func schemaHasStrictUnsupportedKeyword(node any) bool {
+	m, ok := node.(map[string]any)
+	if !ok {
+		return false
+	}
+	for _, k := range anthropicStrictUnsupportedKeywords {
+		if _, found := m[k]; found {
+			return true
+		}
+	}
+	for _, k := range []string{"properties", "$defs", "definitions"} {
+		if sub, ok := m[k].(map[string]any); ok {
+			for _, v := range sub {
+				if schemaHasStrictUnsupportedKeyword(v) {
+					return true
+				}
+			}
+		}
+	}
+	for _, k := range []string{"items", "additionalProperties", "not"} {
+		if schemaHasStrictUnsupportedKeyword(m[k]) {
+			return true
+		}
+	}
+	for _, k := range []string{"anyOf", "oneOf", "allOf", "prefixItems"} {
+		if arr, ok := m[k].([]any); ok {
+			for _, v := range arr {
+				if schemaHasStrictUnsupportedKeyword(v) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
 // openAIToolParamsToAnthropicInputSchema converts OpenAI function parameters to an Anthropic ToolInputSchemaParam.
 func openAIToolParamsToAnthropicInputSchema(parameters any) (anthropic.ToolInputSchemaParam, error) {
 	var schema anthropic.ToolInputSchemaParam
@@ -207,7 +253,10 @@ func translateOpenAItoAnthropicTools(openAITools []openai.Tool, openAIToolChoice
 				Description: anthropic.String(openAITool.Function.Description),
 			}
 
-			if openAITool.Function.Strict {
+			// Anthropic rejects strict tools whose schema uses constraints such as minimum/maximum,
+			// which OpenAI strict mode accepts. Rather than fail the whole request, fall back to a
+			// non-strict tool; the caller still gets a normal tool call to validate on its side.
+			if openAITool.Function.Strict && !schemaHasStrictUnsupportedKeyword(openAITool.Function.Parameters) {
 				toolParam.Strict = anthropic.Bool(true)
 			}
 
