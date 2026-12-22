@@ -103,7 +103,7 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFields(t *testing
 	assert.JSONEq(t, `{"textFormat":{"type":"json_schema","structure":{"jsonSchema":{"name":"structured_output","schema":"{\"type\":\"object\",\"properties\":{\"answer\":{\"type\":\"string\"}}}"}}}}`,
 		string(mustJSON(t, bedrockReq.OutputConfig)))
 
-	t.Run("model without structured outputs on Bedrock", func(t *testing.T) {
+	t.Run("opus 4.7 gets structured outputs on Converse", func(t *testing.T) {
 		r := *req
 		r.Model = "global.anthropic.claude-opus-4-7"
 		raw, err := json.Marshal(&r)
@@ -114,6 +114,19 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFields(t *testing
 		require.NoError(t, json.Unmarshal(body, &got))
 		assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, got.AdditionalModelRequestFields["output_config"])))
 		assert.JSONEq(t, `{"type":"ephemeral"}`, string(mustJSON(t, got.AdditionalModelRequestFields["cache_control"])))
+		assert.NotNil(t, got.OutputConfig)
+	})
+
+	t.Run("model without structured outputs on Bedrock", func(t *testing.T) {
+		r := *req
+		r.Model = "anthropic.claude-mythos-5"
+		raw, err := json.Marshal(&r)
+		require.NoError(t, err)
+		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &r, false)
+		require.NoError(t, err)
+		var got awsbedrock.ConverseInput
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, got.AdditionalModelRequestFields["output_config"])))
 		assert.Nil(t, got.OutputConfig)
 	})
 }
@@ -999,6 +1012,42 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_Tools(t *testing.T) {
 	require.NotNil(t, bedrockReq.InferenceConfig)
 	require.NotNil(t, bedrockReq.InferenceConfig.Temperature)
 	assert.Equal(t, 0.7, *bedrockReq.InferenceConfig.Temperature)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_ThinkingWithFormatOnlyOutputConfig(t *testing.T) {
+	for _, model := range []string{"global.anthropic.claude-opus-4-7", "us.anthropic.claude-sonnet-5-5-v1:0", "anthropic.claude-fable-5-2"} {
+		t.Run(model, func(t *testing.T) {
+			req := &anthropicschema.MessagesRequest{
+				Model:     model,
+				MaxTokens: 16000,
+				Thinking:  &anthropicschema.Thinking{Enabled: &anthropicschema.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
+				OutputConfig: &anthropicschema.OutputConfig{
+					Format: &anthropicschema.JSONOutputFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)},
+				},
+				Messages: []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
+			}
+			_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
+			require.NoError(t, err)
+			var got awsbedrock.ConverseInput
+			require.NoError(t, json.Unmarshal(body, &got))
+			assert.JSONEq(t, `{"type":"enabled","budget_tokens":4096}`, string(mustJSON(t, got.AdditionalModelRequestFields["thinking"])))
+			assert.NotContains(t, got.AdditionalModelRequestFields, "output_config")
+			require.NotNil(t, got.OutputConfig)
+		})
+	}
+	t.Run("mythos-5 is not on Converse", func(t *testing.T) {
+		req := &anthropicschema.MessagesRequest{
+			Model:        "anthropic.claude-mythos-5",
+			MaxTokens:    16,
+			OutputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)}},
+			Messages:     []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
+		}
+		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
+		require.NoError(t, err)
+		var got awsbedrock.ConverseInput
+		require.NoError(t, json.Unmarshal(body, &got))
+		assert.Nil(t, got.OutputConfig)
+	})
 }
 
 func TestAnthropicToAWSBedrockTranslator_RequestBody_Thinking(t *testing.T) {

@@ -703,14 +703,22 @@ func modelContainsAny(model internalapi.RequestModel, identifiers []string) bool
 // See: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
 
 // awsOutputConfigModels lists model identifiers that support structured outputs
-// on AWS Bedrock via the InvokeModel and Converse APIs: Claude Opus 4.6, Claude Sonnet 4.6,
-// Claude Sonnet 4.5, Claude Opus 4.5, and Claude Haiku 4.5.
+// on AWS Bedrock via the InvokeModel and Converse APIs, per the Bedrock model cards. Claude
+// Mythos 5 is absent because its card lists neither API on bedrock-runtime; Mythos Preview has no card.
 var awsOutputConfigModels = []string{
 	"opus-4-5",   // Claude Opus 4.5
 	"sonnet-4-5", // Claude Sonnet 4.5
 	"haiku-4-5",  // Claude Haiku 4.5
 	"opus-4-6",   // Claude Opus 4.6
 	"sonnet-4-6", // Claude Sonnet 4.6
+	"opus-4-7",   // Claude Opus 4.7
+	"opus-4-8",   // Claude Opus 4.8
+	"opus-5",     // Claude Opus 5, 5.5 and 5.6
+	"sonnet-5",   // Claude Sonnet 5, 5.5 and 5.6
+	"haiku-5-5",  // Claude Haiku 5.5
+	"fable-5",    // Claude Fable 5, 5.1 and 5.2
+	"mythos-5-1", // Claude Mythos 5.1
+	"mythos-5-2", // Claude Mythos 5.2
 }
 
 // awsAutomaticCacheModels lists model identifiers that accept a top-level cache_control on AWS Bedrock.
