@@ -476,9 +476,10 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 						continue
 					}
 					model := filterapi.Model{
-						Name:      h.Value,
-						CreatedAt: ptr.Deref(rule.ModelsCreatedAt, aiGatewayRoute.CreationTimestamp).UTC(),
-						OwnedBy:   ptr.Deref(rule.ModelsOwnedBy, defaultOwnedBy),
+						Name:        h.Value,
+						DisplayName: strings.TrimSpace(m.ModelDisplayName),
+						CreatedAt:   ptr.Deref(rule.ModelsCreatedAt, aiGatewayRoute.CreationTimestamp).UTC(),
+						OwnedBy:     ptr.Deref(rule.ModelsOwnedBy, defaultOwnedBy),
 					}
 					ec.Models = append(ec.Models, model)
 					if len(hostnames) > 0 {

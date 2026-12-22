@@ -379,6 +379,7 @@ func TestMessagesEndpointSpec_GetTranslator(t *testing.T) {
 		{Name: filterapi.APISchemaAnthropic},
 		{Name: filterapi.APISchemaOpenAI},     // This is for OpenAI-schema backends like vLLM that support the /v1/messages endpoint
 		{Name: filterapi.APISchemaAWSBedrock}, // This is for AWS Bedrock translation from the /v1/messages endpoint
+		{Name: filterapi.APISchemaAWSOpenAI},
 	} {
 		translator, err := spec.GetTranslator(schema, "override")
 		require.NoError(t, err)
