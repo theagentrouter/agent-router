@@ -212,7 +212,6 @@ type AIGatewayRouteSpec struct {
 //
 // +kubebuilder:validation:XValidation:rule="!has(self.name) || self.name != 'route-not-found'", message="rule name route-not-found is reserved"
 // +kubebuilder:validation:XValidation:rule="!has(self.backendRefs) || size(self.backendRefs) == 0 || (self.backendRefs.all(ref, !has(ref.group) && !has(ref.kind)) || self.backendRefs.all(ref, has(ref.group) && has(ref.kind)))", message="cannot mix InferencePool and AIServiceBackend references in the same rule"
-// +kubebuilder:validation:XValidation:rule="!has(self.backendRefs) || size(self.backendRefs) == 0 || !self.backendRefs.exists(ref, has(ref.group) && has(ref.kind)) || size(self.backendRefs) == 1", message="only one InferencePool backend is allowed per rule"
 type AIGatewayRouteRule struct {
 	// Name is the name of the route rule. This name must be unique within the route.
 	// When specified, it is copied to the generated HTTPRoute rule name.
@@ -231,7 +230,8 @@ type AIGatewayRouteRule struct {
 	//
 	// BackendRefs can reference either AIServiceBackend resources (default) or InferencePool resources
 	// from the Gateway API Inference Extension. When referencing InferencePool resources:
-	// - Only one InferencePool backend is allowed per rule
+	// - Several InferencePool backends can be listed; their weights split the traffic between
+	//   the pools. This requires Envoy Gateway v1.11 or later.
 	// - Cannot mix InferencePool with AIServiceBackend references in the same rule
 	// - Fallback behavior is handled by the InferencePool's endpoint picker
 	//

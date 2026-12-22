@@ -3,7 +3,7 @@
 # The full text of the Apache license is available in the LICENSE file at
 # the root of the repo.
 
-# This should fail validation: only one InferencePool backend is allowed per rule
+# Several InferencePool backends in one rule, with weights, are valid.
 
 apiVersion: aigateway.envoyproxy.io/v1beta1
 kind: AIGatewayRoute
@@ -25,6 +25,8 @@ spec:
         - name: vllm-llama3-8b-instruct-1
           group: inference.networking.k8s.io
           kind: InferencePool
+          weight: 95
         - name: vllm-llama3-8b-instruct-2
           group: inference.networking.k8s.io
           kind: InferencePool
+          weight: 5

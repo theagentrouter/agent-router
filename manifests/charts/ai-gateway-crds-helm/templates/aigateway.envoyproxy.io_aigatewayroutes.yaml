@@ -474,10 +474,6 @@ spec:
                     rule: '!has(self.backendRefs) || size(self.backendRefs) == 0 ||
                       (self.backendRefs.all(ref, !has(ref.group) && !has(ref.kind))
                       || self.backendRefs.all(ref, has(ref.group) && has(ref.kind)))'
-                  - message: only one InferencePool backend is allowed per rule
-                    rule: '!has(self.backendRefs) || size(self.backendRefs) == 0 ||
-                      !self.backendRefs.exists(ref, has(ref.group) && has(ref.kind))
-                      || size(self.backendRefs) == 1'
                 maxItems: 15
                 type: array
                 x-kubernetes-validations:
@@ -1004,10 +1000,6 @@ spec:
                     rule: '!has(self.backendRefs) || size(self.backendRefs) == 0 ||
                       (self.backendRefs.all(ref, !has(ref.group) && !has(ref.kind))
                       || self.backendRefs.all(ref, has(ref.group) && has(ref.kind)))'
-                  - message: only one InferencePool backend is allowed per rule
-                    rule: '!has(self.backendRefs) || size(self.backendRefs) == 0 ||
-                      !self.backendRefs.exists(ref, has(ref.group) && has(ref.kind))
-                      || size(self.backendRefs) == 1'
                 maxItems: 15
                 type: array
                 x-kubernetes-validations:
