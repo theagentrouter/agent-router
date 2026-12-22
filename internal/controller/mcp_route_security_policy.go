@@ -207,7 +207,13 @@ func (c *MCPRouteController) ensureSecurityPolicy(ctx context.Context, mcpRoute 
 	// Configure External Auth if set up.
 	if extAuth := mcpRoute.Spec.SecurityPolicy.ExtAuth; extAuth != nil {
 		c.logger.Info("Configuring Ext Auth in SecurityPolicy")
-		securityPolicySpec.ExtAuth = extAuth.DeepCopy()
+		securityPolicySpec.ExtAuth = extAuth.ExtAuth.DeepCopy()
+		if extAuth.Matches != nil {
+			securityPolicySpec.ExtAuth, err = internalapi.MarkRouteExtAuth(mcpRoute.Namespace, httpRouteName, extAuth)
+			if err != nil {
+				return err
+			}
+		}
 	}
 
 	// Propagate MergeType so the auto-generated SecurityPolicy can merge with (instead of
