@@ -94,6 +94,10 @@ func newServerWithForwardProxy(t *testing.T, proxyAddr string) *Server {
 	return s
 }
 
+// gatewayConfigHashAnnotationKey is the controller's annotation set while a GatewayConfig exists; the
+// extension server does not read it, so a Gateway stamped with it must behave like any other.
+const gatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
+
 // egGatewaySnapshot is the Gateways of an xDS snapshot of the Gateway newServerWithForwardProxy creates.
 var egGatewaySnapshot = []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
 
@@ -113,7 +117,7 @@ func resolveForwardProxyAddrInSnapshot(t *testing.T, s *Server, route *aigv1b1.A
 	if err != nil {
 		return "", err
 	}
-	return s.resolveForwardProxyAddr(route, configs)
+	return s.resolveForwardProxyAddr(route, configs), nil
 }
 
 // clusterWithTLSMatch builds a 5-part AI Gateway cluster with a single TLS transport-socket match
@@ -333,6 +337,13 @@ func TestResolveForwardProxyAddr(t *testing.T) {
 			want:     "",
 		},
 		{
+			name:     "annotation to missing gatewayconfig",
+			objs:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			route:    routeWithParents(gwParent),
+			gateways: egSnapshot,
+			want:     "",
+		},
+		{
 			name:     "gateway without annotation",
 			objs:     []client.Object{gwGateway("eg-gateway", "")},
 			route:    routeWithParents(gwParent),
@@ -435,8 +446,7 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 }
 
 // TestResolveForwardProxyAddr_apiReaderFallback checks that a Gateway or GatewayConfig the cache is
-// behind on is read from the API server, so its forward proxy is not left out, and that an applied
-// GatewayConfig missing from the API server too fails the lookup instead of dialing the provider directly.
+// behind on is read from the API server, so its forward proxy is not left out.
 func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
 	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
@@ -453,7 +463,6 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 		cache     []client.Object
 		apiServer []client.Object
 		want      string
-		wantErr   string
 	}{
 		{
 			name:      "Gateway not in the cache yet",
@@ -468,10 +477,10 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 			want:      "proxy.corp:3128",
 		},
 		{
-			name:      "applied GatewayConfig missing from the API server too",
+			name:      "stamped GatewayConfig missing from the API server too",
 			cache:     []client.Object{stampedGateway()},
 			apiServer: []client.Object{stampedGateway()},
-			wantErr:   "failed to get GatewayConfig default/gwconfig",
+			want:      "",
 		},
 		{
 			name:      "GatewayConfig never applied",
@@ -489,10 +498,6 @@ func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
 			s := serverWithObjects(t, tc.cache...)
 			s.apiReader = newClient(tc.apiServer...)
 			got, err := resolveForwardProxyAddrInSnapshot(t, s, routeWithParents(gwParent), egSnapshot)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-				return
-			}
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
@@ -643,8 +648,7 @@ func TestForwardProxyAddrForSnapshot(t *testing.T) {
 		{name: "several Gateways use the first proxy, skipping a Gateway without one", gateways: gatewaysOf("gw-b", "gw-a"), want: "proxy-a.corp:3128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := s.forwardProxyAddrForSnapshot(tc.gateways, gatewayConfigsOf(t, s, tc.gateways))
-			require.NoError(t, err)
+			got := s.forwardProxyAddrForSnapshot(tc.gateways, gatewayConfigsOf(t, s, tc.gateways))
 			require.Equal(t, tc.want, got)
 		})
 	}

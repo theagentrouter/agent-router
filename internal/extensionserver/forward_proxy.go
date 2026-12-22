@@ -26,9 +26,6 @@ const (
 	// gatewayConfigAnnotationKey mirrors controller.GatewayConfigAnnotationKey. It is redefined
 	// here to avoid importing the controller package from the extension server. Keep in sync.
 	gatewayConfigAnnotationKey = "aigateway.envoyproxy.io/gateway-config"
-	// gatewayConfigHashAnnotationKey mirrors the controller's annotation of the same name, which the
-	// controller sets only while the GatewayConfig exists. Keep in sync.
-	gatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
 )
 
 // maybeWrapClusterInForwardProxy wraps the upstream transport socket(s) of an AI Gateway cluster
@@ -38,10 +35,7 @@ const (
 //
 // It is a no-op when no forward proxy is configured for the route's Gateway(s) in the snapshot.
 func (s *Server) maybeWrapClusterInForwardProxy(cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute, gatewayConfigs snapshotGatewayConfigs) error {
-	addr, err := s.resolveForwardProxyAddr(route, gatewayConfigs)
-	if err != nil {
-		return err
-	}
+	addr := s.resolveForwardProxyAddr(route, gatewayConfigs)
 	if addr == "" {
 		return nil
 	}
@@ -59,7 +53,7 @@ func (s *Server) maybeWrapClusterInForwardProxy(cluster *clusterv3.Cluster, rout
 //
 // Under mergeGateways a snapshot has several Gateways sharing the route's clusters, so several of
 // them can be the route's parents; see forwardProxyAddrForGateways.
-func (s *Server) resolveForwardProxyAddr(route *aigv1b1.AIGatewayRoute, gatewayConfigs snapshotGatewayConfigs) (string, error) {
+func (s *Server) resolveForwardProxyAddr(route *aigv1b1.AIGatewayRoute, gatewayConfigs snapshotGatewayConfigs) string {
 	var parents []client.ObjectKey
 	for i := range route.Spec.ParentRefs {
 		parentRef := &route.Spec.ParentRefs[i]
@@ -85,7 +79,7 @@ func (s *Server) resolveForwardProxyAddr(route *aigv1b1.AIGatewayRoute, gatewayC
 // MergeBackends cannot be combined with mergeGateways, so the snapshot has a single Gateway, and every
 // AIGatewayRoute on its merged clusters has it as a parent: this is the proxy resolveForwardProxyAddr
 // gives the routes. Several Gateways are not expected and log an error.
-func (s *Server) forwardProxyAddrForSnapshot(snapshotGateways []client.ObjectKey, gatewayConfigs snapshotGatewayConfigs) (string, error) {
+func (s *Server) forwardProxyAddrForSnapshot(snapshotGateways []client.ObjectKey, gatewayConfigs snapshotGatewayConfigs) string {
 	// This relies on an Envoy Gateway restriction, so it is logged rather than assumed silently: if
 	// Envoy Gateway ever allows both, one Gateway's proxy would apply to the others' routes too.
 	if len(snapshotGateways) > 1 {
@@ -100,13 +94,10 @@ func (s *Server) forwardProxyAddrForSnapshot(snapshotGateways []client.ObjectKey
 //
 // If they configure different proxies, there is no right one for the cluster: the first one found, in
 // the order of gateways, is used and the conflict is logged.
-func (s *Server) forwardProxyAddrForGateways(gateways []client.ObjectKey, gatewayConfigs snapshotGatewayConfigs) (string, error) {
+func (s *Server) forwardProxyAddrForGateways(gateways []client.ObjectKey, gatewayConfigs snapshotGatewayConfigs) string {
 	var resolved string
 	for _, gateway := range gateways {
-		addr, err := gatewayConfigs.forwardProxyAddr(gateway)
-		if err != nil {
-			return "", err
-		}
+		addr := gatewayConfigs.forwardProxyAddr(gateway)
 		if addr == "" {
 			continue
 		}
@@ -117,21 +108,18 @@ func (s *Server) forwardProxyAddrForGateways(gateways []client.ObjectKey, gatewa
 				"gateways", gateways, "using", resolved, "ignored", addr)
 		}
 	}
-	return resolved, nil
+	return resolved
 }
 
 // forwardProxyAddr returns the forward proxy address configured by the GatewayConfig of the Gateway.
 // It returns "" when the Gateway, its annotation, the GatewayConfig, or the forwardProxy field are
 // absent.
-func (c snapshotGatewayConfigs) forwardProxyAddr(gateway client.ObjectKey) (string, error) {
-	lookup := c[gateway]
-	if lookup.err != nil {
-		return "", lookup.err
+func (c snapshotGatewayConfigs) forwardProxyAddr(gateway client.ObjectKey) string {
+	config := c[gateway]
+	if config == nil || config.Spec.ForwardProxy == nil {
+		return ""
 	}
-	if lookup.config == nil || lookup.config.Spec.ForwardProxy == nil {
-		return "", nil
-	}
-	return lookup.config.Spec.ForwardProxy.Address, nil
+	return config.Spec.ForwardProxy.Address
 }
 
 // parseForwardProxyAddress parses a "host:port" proxy address into an Envoy Address. Unlike

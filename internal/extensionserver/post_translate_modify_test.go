@@ -591,7 +591,7 @@ func Test_metadataForwardingNamespaces(t *testing.T) {
 	})
 
 	// A Gateway of plain HTTPRoutes can keep the annotations of an AI config that was removed. That must
-	// not hold back the snapshot: only an AIGatewayRoute's forward proxy fails closed on a missing config.
+	// not hold back the snapshot.
 	t.Run("a stamped Gateway whose GatewayConfig is gone declares nothing and does not fail", func(t *testing.T) {
 		s, c := newMetadataForwardingServer(t)
 		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{

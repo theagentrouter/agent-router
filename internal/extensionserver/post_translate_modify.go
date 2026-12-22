@@ -137,9 +137,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
 	var mergedClusterForwardProxyAddr string
 	if len(mergedClusters) > 0 {
-		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(snapshotGateways, gatewayConfigs); err != nil {
-			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
-		}
+		mergedClusterForwardProxyAddr = s.forwardProxyAddrForSnapshot(snapshotGateways, gatewayConfigs)
 	}
 
 	// Process existing clusters - may add metadata or modify configurations.
@@ -1060,15 +1058,9 @@ func (s *Server) gatewaysOfAISnapshot(routes []*routev3.RouteConfiguration) []cl
 // snapshotGatewayConfigs holds the GatewayConfig of each Gateway owning an xDS snapshot. It is looked
 // up once per translation because every AI cluster of the snapshot needs it, and a GatewayConfig
 // missing from the cache costs an API server read per lookup.
-type snapshotGatewayConfigs map[client.ObjectKey]gatewayConfigLookup
-
-// gatewayConfigLookup is the result of gatewayConfigForGateway for one Gateway.
-type gatewayConfigLookup struct {
-	config *aigv1b1.GatewayConfig
-	// err is the NotFound error of a GatewayConfig the Gateway was stamped with but that is gone. It
-	// fails only the forward proxy of the Gateway's AI clusters.
-	err error
-}
+//
+// A Gateway without a GatewayConfig is present with a nil value: it uses the defaults.
+type snapshotGatewayConfigs map[client.ObjectKey]*aigv1b1.GatewayConfig
 
 // resolveSnapshotGatewayConfigs looks up the GatewayConfig of each of the gateways. A failed read fails
 // the translation.
@@ -1076,10 +1068,10 @@ func (s *Server) resolveSnapshotGatewayConfigs(ctx context.Context, gateways []c
 	configs := make(snapshotGatewayConfigs, len(gateways))
 	for _, key := range gateways {
 		config, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
-		if err != nil && !apierrors.IsNotFound(err) {
+		if err != nil {
 			return nil, err
 		}
-		configs[key] = gatewayConfigLookup{config: config, err: err}
+		configs[key] = config
 	}
 	return configs, nil
 }
@@ -1088,15 +1080,15 @@ func (s *Server) resolveSnapshotGatewayConfigs(ctx context.Context, gateways []c
 // external processor on the AI traffic of the snapshot. The declaration is the Gateway's, not the
 // routes'; under mergeGateways theirs combine.
 //
-// This covers every Gateway of a snapshot, plain HTTPRoute ones included, so a missing GatewayConfig
-// forwards nothing here; only the forward proxy of an AIGatewayRoute fails closed.
+// This covers every Gateway of a snapshot, plain HTTPRoute ones included; a missing GatewayConfig
+// forwards nothing.
 func (c snapshotGatewayConfigs) metadataForwardingNamespaces() []string {
 	var namespaces []string
-	for _, lookup := range c {
-		if lookup.config == nil || lookup.config.Spec.ExtProc == nil {
+	for _, config := range c {
+		if config == nil || config.Spec.ExtProc == nil {
 			continue
 		}
-		namespaces = append(namespaces, lookup.config.Spec.ExtProc.MetadataForwardingNamespaces...)
+		namespaces = append(namespaces, config.Spec.ExtProc.MetadataForwardingNamespaces...)
 	}
 	slices.Sort(namespaces)
 	return slices.Compact(namespaces)
@@ -1141,9 +1133,8 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 //
 // A Gateway or GatewayConfig missing from the cache is read from the API server: Envoy Gateway can
 // translate a Gateway before the cache sees it or its GatewayConfig, and reading that as "no
-// GatewayConfig" would leave out its forward proxy, so the provider would be dialed directly. For the
-// same reason a missing GatewayConfig the controller has already stamped on the Gateway fails the
-// translation. Without the stamp it was never applied, and the controller uses the defaults too.
+// GatewayConfig" would leave out its forward proxy, so the provider would be dialed directly. One
+// missing from the API server too is treated as absent: the defaults apply, as in the controller.
 func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatewayNamespace string) (*aigv1b1.GatewayConfig, error) {
 	var gateway gwapiv1.Gateway
 	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway, true); err != nil {
@@ -1159,7 +1150,7 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 	// The GatewayConfig must be in the same namespace as the Gateway.
 	var gatewayConfig aigv1b1.GatewayConfig
 	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig, true); err != nil {
-		if apierrors.IsNotFound(err) && gateway.Annotations[gatewayConfigHashAnnotationKey] == "" {
+		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
 		return nil, fmt.Errorf("failed to get GatewayConfig %s/%s: %w", gatewayNamespace, configName, err)
