@@ -355,12 +355,11 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 		if line[0] == ':' {
 			continue
 		}
-		if eventName, ok := cutSSEFieldPrefix(line, sseEventPrefix); ok {
-			trimmedEvent := bytes.TrimSpace(eventName)
+		if eventName, ok := cutSSEFieldPrefix(line, sseEventPrefix); ok || bytes.Equal(line, []byte("event")) {
 			switch {
-			case len(trimmedEvent) == 0 || bytes.Equal(trimmedEvent, []byte("message")):
+			case len(eventName) == 0 || bytes.Equal(eventName, []byte("message")):
 				o.streamEventType = sseEventTypeDefault
-			case bytes.Equal(trimmedEvent, []byte("error")):
+			case bytes.Equal(eventName, []byte("error")):
 				o.streamEventType = sseEventTypeError
 				o.streamSeenError = true
 			default:
@@ -482,13 +481,15 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 		return
 	}
 	if eventType != sseEventTypeDefault {
-		// Single-line JSON payloads were already recorded during line scanning; for
-		// multiline JSON on named events (e.g. "event: error" with pretty-printed
-		// error+usage), parse the joined payload for metrics without affecting DONE tracking.
-		if nonEmptyLines > 1 && len(dataLines) > 0 {
+		// Named events do not contribute choice completion or DONE markers, but a
+		// valid JSON error payload still prevents synthesizing successful completion.
+		if nonEmptyLines == 1 && len(parsedChunks) == 1 {
+			o.streamSeenError = o.streamSeenError || parsedChunks[0].hasError
+		} else if nonEmptyLines > 1 && len(dataLines) > 0 {
 			joined := bytes.Join(dataLines, []byte{'\n'})
 			event := &openai.ChatCompletionResponseChunk{}
 			if err := json.Unmarshal(joined, event); err == nil {
+				o.streamSeenError = o.streamSeenError || summarizeStreamChunk(event, joined).hasError
 				o.recordStreamChunkMetrics(event, span, tokenUsage)
 			}
 		}
@@ -615,8 +616,15 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) shouldSynthesizeStreamDone(re
 	if o.streamSuppressDone || o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || len(o.streamChoiceFinished) == 0 {
 		return false
 	}
-	if o.streamExpectedChoices > 1 && len(o.streamChoiceFinished) < o.streamExpectedChoices {
-		return false
+	if o.streamExpectedChoices > 1 {
+		if len(o.streamChoiceFinished) < o.streamExpectedChoices {
+			return false
+		}
+		for i := 0; i < o.streamExpectedChoices; i++ {
+			if !o.streamChoiceFinished[int64(i)] {
+				return false
+			}
+		}
 	}
 	if enc := strings.TrimSpace(getHeaderIgnoreCase(respHeaders, "content-encoding")); enc != "" && !strings.EqualFold(enc, "identity") {
 		// Streaming response headers were already flushed with content-encoding and earlier

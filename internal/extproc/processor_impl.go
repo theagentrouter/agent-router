@@ -54,18 +54,21 @@ var LogRequestHeaderAttributes map[string]string
 // * tracer: Request tracer for tracing requests and responses.
 // * parseBody: Function to parse the request body.
 // * selectTranslator: Function to select the appropriate translator based on the output schema.
+// * spec: The endpoint spec used by the router processors; it also binds the type parameters.
 //
 // Returns:
 // * ProcessorFactory: A factory function to create processors based on the configuration.
 func NewFactory[ReqT any, RespT any, RespChunkT any, EndpointSpecT endpointspec.Spec[ReqT, RespT, RespChunkT]](
 	f metrics.Factory,
 	tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT],
-	_ EndpointSpecT, // This is a type marker to bind EndpointSpecT without specifying ReqT, RespT, RespChunkT explicitly.
+	spec EndpointSpecT,
 ) ProcessorFactory {
 	return func(config *filterapi.RuntimeConfig, requestHeaders map[string]string, logger *slog.Logger, isUpstreamFilter bool, enableRedaction bool) (Processor, error) {
 		logger = logger.With("isUpstreamFilter", fmt.Sprintf("%v", isUpstreamFilter))
 		if !isUpstreamFilter {
-			return newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction), nil
+			p := newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction)
+			p.eh = spec
+			return p, nil
 		}
 		return newUpstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](requestHeaders, f.NewMetrics(), logger), nil
 	}
@@ -129,6 +132,7 @@ type (
 		bodyMutator              *bodymutator.BodyMutator
 		backendName              string
 		aiServiceBackendName     string
+		bedrockOpenAI            bool
 		routeName                string
 		handler                  filterapi.BackendAuthHandler
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
@@ -341,6 +345,11 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 	headerMutation := &extprocv3.HeaderMutation{
 		SetHeaders: additionalHeaders,
 	}
+	// Trace the client body (rawBody.Body), not originalRequestBodyRaw. ParseBody may
+	// rewrite originalRequestBodyRaw (e.g. inject stream_options.include_usage when
+	// request costs are enabled); that mutated slice is only for upstream replay.
+	// When there is no mutation the two share the same backing array, so span
+	// attributes can still alias the processor-retained buffer.
 	r.span = r.tracer.StartSpanAndInjectHeaders(
 		ctx,
 		r.requestHeaders,
@@ -450,11 +459,18 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		u.requestHeaders[h.Header.Key] = string(h.Header.RawValue)
 	}
 
+	if u.bedrockOpenAI && wantBodyReplace {
+		if body := normalizeBedrockThinking(bodyMutation.GetBody(), u.requestHeaders[":path"]); body != nil {
+			bodyMutation.Mutation = &extprocv3.BodyMutation_Body{Body: body}
+		}
+	}
+
 	// x-ai-eg-upstream-host is an internal, controller-derived value consumed by backend auth handlers
 	// (e.g. the AWS handler, via the upstream-host metadata attribute). Strip any copy — including one a
 	// downstream client spoofed — so it never egresses to the upstream provider.
 	headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, internalapi.UpstreamHostHeader)
 
+	var authHeaders []internalapi.Header
 	if h := u.handler; h != nil {
 		var hdrs []internalapi.Header
 		hdrs, err = h.Do(ctx, u.requestHeaders, bodyMutation.GetBody())
@@ -464,11 +480,25 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 			}
 			return nil, fmt.Errorf("failed to do auth request: %w", err)
 		}
+		authHeaders = hdrs
 		for _, h := range hdrs {
 			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
 				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
 				Header:       &corev3.HeaderValue{Key: h.Key(), RawValue: []byte(h.Value())},
 			})
+		}
+	}
+
+	// Client headers listed by the translator are dropped, including copies the header mutator restores
+	// on a retry. Only a value the gateway sets on purpose (backend auth, or the route's own set list)
+	// is kept.
+	if remover, ok := u.translator.(translator.RequestHeadersRemover); ok {
+		for _, name := range remover.RemovedRequestHeaders() {
+			if authSetsHeader(authHeaders, name) || u.headerMutator.SetsHeader(name) {
+				continue
+			}
+			headerMutation.SetHeaders = withoutSetHeader(headerMutation.SetHeaders, name)
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, name)
 		}
 	}
 
@@ -485,7 +515,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 				},
 			},
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName),
+				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
@@ -495,7 +525,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if bm := bodyMutation.GetBody(); bm != nil {
 		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
 	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName))
+	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -784,6 +814,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.aiServiceBackendName = resolveAIServiceBackendName(
 		backend.Backend.AIServiceBackendName, u.backendName,
 	)
+	u.bedrockOpenAI = isBedrockOpenAIBackend(backend.Backend.Schema.Name, u.requestHeaders[internalapi.UpstreamHostHeader])
 	u.routeName = routeName
 	u.handler = backend.Handler
 	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
@@ -858,6 +889,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) mergeWithTok
 // This is needed since the content length header is unconditionally cleared by Envoy as we use REPLACE_AND_CONTINUE
 // processing mode in the request headers phase at upstream filter. This is sort of a workaround, and it is necessary
 // for now.
+//
+// The value must be a string, not a number. Envoy renders non-string metadata through its JSON number
+// serializer (std::to_chars on libc++ builds), which picks the shortest notation: 100000 becomes "1e+05",
+// 200000 "2e+05", 1000000 "1e+06". That is not a valid content-length, so upstreams reset or stall the
+// request whenever the rewritten body length is such a round number. String values are copied verbatim.
 func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Struct {
 	metadata := &structpb.Struct{
 		Fields: map[string]*structpb.Value{
@@ -865,9 +901,7 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"content_length": {
-								Kind: &structpb.Value_NumberValue{NumberValue: float64(contentLength)},
-							},
+							"content_length": structpb.NewStringValue(strconv.Itoa(contentLength)),
 						},
 					},
 				},
@@ -878,10 +912,11 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 }
 
 // buildBackendDynamicMetadata emits the backend resolved for this request by
-// [upstreamProcessor.SetBackend]. Emitting it during decode is what makes it readable on
-// the response path: Envoy applies route-level response header mutations in the router
-// filter, which runs before this filter when encoding.
-func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
+// [upstreamProcessor.SetBackend] and the model sent to it (x-ai-eg-model after any override).
+// Emitting them during decode is what makes them readable on the response path: Envoy applies
+// route-level response header mutations in the router filter, which runs before this filter
+// when encoding.
+func buildBackendDynamicMetadata(backendName, modelNameOverride string) *structpb.Struct {
 	if backendName == "" {
 		return nil
 	}
@@ -891,7 +926,8 @@ func buildBackendDynamicMetadata(backendName string) *structpb.Struct {
 				Kind: &structpb.Value_StructValue{
 					StructValue: &structpb.Struct{
 						Fields: map[string]*structpb.Value{
-							"backend_name": structpb.NewStringValue(backendName),
+							"backend_name":        structpb.NewStringValue(backendName),
+							"model_name_override": structpb.NewStringValue(modelNameOverride),
 						},
 					},
 				},

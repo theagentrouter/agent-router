@@ -1119,6 +1119,42 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		}
 	})
 
+	t.Run("honors named SSE payload errors without treating custom choices as default", func(t *testing.T) {
+		for _, frame := range []string{
+			"event: provider_error\ndata: {\"error\":{\"message\":\"upstream failed\"}}\n\n",
+			"data: {\"error\":{\"message\":\"upstream failed\"}}\nevent: provider_error\n\n",
+			"event: provider_error\ndata: {\"error\":\ndata: {\"message\":\"upstream failed\"}}\n\n",
+		} {
+			tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+			_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+frame), true, nil)
+			require.NoError(t, err)
+			require.Nil(t, nb)
+		}
+	})
+
+	t.Run("bare event resets the name and additional spaces remain part of the name", func(t *testing.T) {
+		tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		input := toolCallStop + "event: metrics\nevent\ndata: [DONE]\n\n"
+		_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(input), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+
+		tr = &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		input = toolCallStop + "event:  message\ndata: [DONE]\n\n"
+		_, nb, _, _, err = tr.ResponseBody(nil, strings.NewReader(input), true, nil)
+		require.NoError(t, err)
+		require.Equal(t, input+"data: [DONE]\n\n", string(nb))
+	})
+
+	t.Run("requested choice indices must finish", func(t *testing.T) {
+		tr := NewChatCompletionOpenAIToOpenAITranslator("v1", "").(*openAIToOpenAITranslatorV1ChatCompletion)
+		_, _, err := tr.RequestBody(nil, &openai.ChatCompletionRequest{Model: "gpt-4o", Stream: true, N: ptr.To(2)}, false)
+		require.NoError(t, err)
+		_, nb, _, _, err := tr.ResponseBody(nil, strings.NewReader(toolCallStop+strings.Replace(toolCallStop, `"index":0`, `"index":2`, 1)), true, nil)
+		require.NoError(t, err)
+		require.Nil(t, nb)
+	})
+
 	t.Run("does not mutate compressed or non-SSE responses (case-insensitive headers)", func(t *testing.T) {
 		for _, hdrs := range []map[string]string{
 			{"content-encoding": "gzip"},
