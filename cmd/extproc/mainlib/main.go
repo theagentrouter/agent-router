@@ -17,6 +17,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"strconv"
 	"strings"
 	"time"
 
@@ -54,6 +55,7 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
+	normalizeErrorContract                 bool          // canonicalize upstream error statuses and envelopes.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -105,6 +107,18 @@ func newFileIDCodec(flags *extProcFlags) (idcodec.Codec, error) {
 	return c, nil
 }
 
+func envBoolDefault(name string) (bool, error) {
+	value, ok := os.LookupEnv(name)
+	if !ok || value == "" {
+		return false, nil
+	}
+	parsed, err := strconv.ParseBool(value)
+	if err != nil {
+		return false, fmt.Errorf("%s must be a boolean: %w", name, err)
+	}
+	return parsed, nil
+}
+
 // parseAndValidateFlags parses and validates the flags passed to the external processor.
 func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	var (
@@ -112,6 +126,11 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		errs  []error
 		fs    = flag.NewFlagSet("AI Gateway External Processor", flag.ContinueOnError)
 	)
+
+	normalizeErrorContractDefault, err := envBoolDefault("AI_GATEWAY_NORMALIZE_ERROR_CONTRACT")
+	if err != nil {
+		errs = append(errs, err)
+	}
 
 	fs.StringVar(&flags.configBundlePath,
 		"configBundlePath",
@@ -135,6 +154,8 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
+	fs.BoolVar(&flags.normalizeErrorContract, "normalizeErrorContract", normalizeErrorContractDefault,
+		"Canonicalize upstream error statuses and OpenAI-compatible error envelopes. Default: AI_GATEWAY_NORMALIZE_ERROR_CONTRACT.")
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
@@ -352,7 +373,8 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		return fmt.Errorf("failed to create external processor server: %w", err)
 	}
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/chat/completions"), extproc.NewFactory(
-		chatCompletionMetricsFactory, tracing.ChatCompletionTracer(), endpointspec.ChatCompletionsEndpointSpec{}))
+		chatCompletionMetricsFactory, tracing.ChatCompletionTracer(), endpointspec.ChatCompletionsEndpointSpec{},
+		extproc.WithErrorContract(flags.normalizeErrorContract)))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/completions"), extproc.NewFactory(
 		completionMetricsFactory, tracing.CompletionTracer(), endpointspec.CompletionsEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/embeddings"), extproc.NewFactory(

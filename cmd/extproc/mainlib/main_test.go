@@ -292,6 +292,38 @@ func Test_parseAndValidateFlags(t *testing.T) {
 	})
 }
 
+func TestNormalizeErrorContractFlag(t *testing.T) {
+	t.Run("default is disabled", func(t *testing.T) {
+		t.Setenv("AI_GATEWAY_NORMALIZE_ERROR_CONTRACT", "")
+		flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
+		require.NoError(t, err)
+		require.False(t, flags.normalizeErrorContract)
+	})
+
+	t.Run("environment provides default", func(t *testing.T) {
+		t.Setenv("AI_GATEWAY_NORMALIZE_ERROR_CONTRACT", "true")
+		flags, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
+		require.NoError(t, err)
+		require.True(t, flags.normalizeErrorContract)
+	})
+
+	t.Run("CLI overrides environment", func(t *testing.T) {
+		t.Setenv("AI_GATEWAY_NORMALIZE_ERROR_CONTRACT", "true")
+		flags, err := parseAndValidateFlags([]string{
+			"-configBundlePath", "/path/to/config-bundle",
+			"-normalizeErrorContract=false",
+		})
+		require.NoError(t, err)
+		require.False(t, flags.normalizeErrorContract)
+	})
+
+	t.Run("invalid environment value is rejected", func(t *testing.T) {
+		t.Setenv("AI_GATEWAY_NORMALIZE_ERROR_CONTRACT", "not-a-boolean")
+		_, err := parseAndValidateFlags([]string{"-configBundlePath", "/path/to/config-bundle"})
+		require.ErrorContains(t, err, "AI_GATEWAY_NORMALIZE_ERROR_CONTRACT must be a boolean")
+	})
+}
+
 func TestListenAddress(t *testing.T) {
 	unixPath := t.TempDir() + "/extproc.sock"
 	// Create a stale file to ensure that removing the file works correctly.

@@ -104,6 +104,50 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseError(respHeaders map
 	return convertErrorOpenAIToOpenAIError(respHeaders, body)
 }
 
+// ClassifyError maps OpenAI-compatible provider errors to the canonical
+// client contract. Unknown providers and payloads retain status-based defaults.
+func (o *openAIToOpenAITranslatorV1ChatCompletion) ClassifyError(status int, body []byte) ErrorContract {
+	contract := DefaultErrorContract(status)
+	var payload openai.Error
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return contract
+	}
+	contract.Message = payload.Error.Message
+
+	switch payload.Error.Type {
+	case "invalid_request_error":
+		contract.Status, contract.Type = 400, "BadRequest"
+	case "authentication_error":
+		contract.Status, contract.Type = 401, "Unauthorized"
+	case "permission_error":
+		contract.Status, contract.Type = 403, "Forbidden"
+	case "not_found_error":
+		contract.Status, contract.Type = 404, "NotFound"
+	case "rate_limit_error":
+		contract.Status, contract.Type = 429, "RateLimited"
+	case "server_error":
+		contract.Status, contract.Type = 500, "InternalError"
+	}
+
+	code := ""
+	if payload.Error.Code != nil {
+		code = *payload.Error.Code
+	}
+	switch code {
+	case "extra_forbidden", "invalid_type", "invalid_value", "invalid_request_body":
+		contract.Status, contract.Type = 422, "UnprocessableEntity"
+	case "invalid_api_key", "incorrect_api_key":
+		contract.Status, contract.Type = 401, "Unauthorized"
+	case "model_not_found", "deployment_not_found":
+		contract.Status, contract.Type = 404, "NotFound"
+	case "insufficient_quota", "rate_limit_exceeded":
+		contract.Status, contract.Type = 429, "RateLimited"
+	case "overloaded", "capacity_exceeded":
+		contract.Status, contract.Type = 503, "ServiceUnavailable"
+	}
+	return contract
+}
+
 // convertErrorOpenAIToOpenAIError implements ResponseError conversion logic for OpenAI to OpenAI translation.
 func convertErrorOpenAIToOpenAIError(respHeaders map[string]string, body io.Reader) (newHeaders []internalapi.Header, newBody []byte, err error) {
 	if !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
