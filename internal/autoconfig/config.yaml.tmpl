@@ -120,13 +120,13 @@ spec:
                 headers:
 {{- range .OTELLog.Headers }}
                   - name: {{ .Name }}
-                    value: "{{ .Value }}"
+                    value: {{ yamlString .Value }}
 {{- end }}
 {{- end }}
 {{- if .OTELLog.Resources }}
                 resources:
 {{- range .OTELLog.Resources }}
-                  {{ .Key }}: "{{ .Value }}"
+                  {{ .Key }}: {{ yamlString .Value }}
 {{- end }}
 {{- end }}
           format:
@@ -147,13 +147,13 @@ spec:
                 headers:
 {{- range .OTELLog.Headers }}
                   - name: {{ .Name }}
-                    value: "{{ .Value }}"
+                    value: {{ yamlString .Value }}
 {{- end }}
 {{- end }}
 {{- if .OTELLog.Resources }}
                 resources:
 {{- range .OTELLog.Resources }}
-                  {{ .Key }}: "{{ .Value }}"
+                  {{ .Key }}: {{ yamlString .Value }}
 {{- end }}
 {{- end }}
           format:
