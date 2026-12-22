@@ -873,7 +873,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEst
 	metadata, err := u.costMetadata(&usage, "")
 	if err != nil {
 		u.logger.Warn("skipping estimated cost metadata", slog.String("error", err.Error()))
-		return nil
+		// Envoy still holds the previous attempt's charge and backend identity, so replace both.
+		metadata, _ = u.costMetadata(nil, "")
 	}
 	return metadata
 }
@@ -932,25 +933,36 @@ func inlineBinaryBytes(body []byte) (n int) {
 	return n
 }
 
-// isBase64 accepts a raw or data URL payload in either alphabet. Of the JSON escapes only \/, line
-// breaks and \u00XX fit base64: text in other scripts may be sent as nothing but \uXXXX.
+// isBase64 accepts a raw or data URL payload in either alphabet, with line breaks and JSON escapes.
 func isBase64(value []byte) bool {
 	if bytes.HasPrefix(value, []byte("data:")) {
 		value = value[bytes.IndexByte(value, ',')+1:]
 	}
 	for i, c := range value {
-		switch {
-		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
-		case c == '+', c == '/', c == '-', c == '_', c == '=':
-		case c == '\\':
-			if next := value[i+1:]; len(next) == 0 || (bytes.IndexByte([]byte("/nr"), next[0]) < 0 && !bytes.HasPrefix(next, []byte("u00"))) {
-				return false
-			}
-		default:
+		if !isBase64Char(rune(c)) && (c != '\\' || !isBase64Escape(value[i+1:])) {
 			return false
 		}
 	}
 	return true
+}
+
+func isBase64Char(c rune) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+}
+
+// isBase64Escape takes what follows the backslash of a JSON escape.
+func isBase64Escape(escape []byte) bool {
+	switch {
+	case len(escape) == 0:
+		return false
+	case escape[0] == '/', escape[0] == 'n', escape[0] == 'r':
+		return true
+	case escape[0] != 'u' || len(escape) < 5:
+		return false
+	}
+	c, err := strconv.ParseUint(string(escape[1:5]), 16, 16)
+	return err == nil && (isBase64Char(rune(c)) || c == '\n' || c == '\r')
 }
 
 type costEstimate struct {

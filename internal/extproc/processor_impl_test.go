@@ -3086,6 +3086,20 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 		require.Equal(t, strconv.Itoa(len(tr.retBodyMutation)), inner["content_length"].GetStringValue())
 	})
 
+	t.Run("a retry whose estimate cannot be evaluated replaces the previous attempt", func(t *testing.T) {
+		config := streamCostConfig(t)
+		prog, err := llmcostcel.NewProgram("backend == 'ns/b' ? total_tokens / output_tokens : total_tokens")
+		require.NoError(t, err)
+		config.RequestCosts[0].Type, config.RequestCosts[0].CELProg = filterapi.LLMRequestCostTypeCEL, prog
+		p, _ := newStreamCostProcessor(t, config, true)
+		p.backendName = "ns/b"
+		resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		requireCosts(t, resp.DynamicMetadata, 0, 0)
+		inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().GetFields()
+		require.Equal(t, "ns/b", inner["ai_service_backend_name"].GetStringValue())
+	})
+
 	t.Run("multipart request is not estimated", func(t *testing.T) {
 		p, _ := newStreamCostProcessor(t, streamCostConfig(t), false)
 		p.parent.requestHeaders["content-type"] = "multipart/form-data; boundary=x"
@@ -3197,6 +3211,8 @@ func Test_newCostEstimate_inlineBinaryIsNotInput(t *testing.T) {
 		{name: "url-safe alphabet", value: strings.Repeat("iV-ORw_K", 1024), want: envelope},
 		{name: "escaped plus sign", value: strings.Repeat(`iVBOR\u002B0K`, 1024), want: envelope},
 		{name: "wrapped lines", value: strings.Repeat(`iVBORw0K\n`, 1024), want: envelope},
+		{name: "wrapped lines, unicode escapes", value: strings.Repeat(`iVBORw0K\u000d\u000a`, 1024), want: envelope},
+		{name: "prose with escaped spaces", value: strings.Repeat(`tell\u0020me\u0020a\u0020story\u0020`, 1024), want: envelope + 36*1024},
 		{name: "escaped non-Latin prose", value: strings.Repeat(`\u4e2d\u6587`, 1024), want: envelope + 12*1024},
 		{name: "prose", value: strings.Repeat("tell me a story ", 1024), want: envelope + 16*1024},
 		{name: "short identifier", value: "call_abc123", want: envelope + 11},
