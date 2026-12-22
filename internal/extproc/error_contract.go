@@ -80,6 +80,12 @@ func canonicalErrorMessage(translatedBody, rawBody []byte, status int) string {
 		if err := json.Unmarshal(body, &generic); err == nil && generic.Message != "" {
 			return generic.Message
 		}
+		// Valid JSON without a message is not plain error text; try the next
+		// body before using the status-based fallback.
+		var document any
+		if err := json.Unmarshal(body, &document); err == nil {
+			continue
+		}
 		if message := strings.TrimSpace(string(body)); message != "" {
 			return message
 		}

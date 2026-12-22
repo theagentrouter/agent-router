@@ -79,6 +79,22 @@ func TestCanonicalizeErrorResponse(t *testing.T) {
 		require.Equal(t, "InternalError", payload.Error.Type)
 	})
 
+	t.Run("message-less JSON uses status fallback message", func(t *testing.T) {
+		_, body, err := canonicalizeErrorResponse(502, []byte(`{"error":{"code":"upstream_code"}}`), nil, nil, nil)
+		require.NoError(t, err)
+		var payload openai.Error
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, "upstream request failed with status 502", payload.Error.Message)
+	})
+
+	t.Run("message-less translated JSON falls through to plain raw text", func(t *testing.T) {
+		_, body, err := canonicalizeErrorResponse(502, []byte("plain upstream failure"), []byte(`{"error":{"code":"upstream_code"}}`), nil, nil)
+		require.NoError(t, err)
+		var payload openai.Error
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, "plain upstream failure", payload.Error.Message)
+	})
+
 	t.Run("empty bodies use status fallback message", func(t *testing.T) {
 		_, body, err := canonicalizeErrorResponse(502, nil, nil, nil, nil)
 		require.NoError(t, err)
