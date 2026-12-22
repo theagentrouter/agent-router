@@ -866,6 +866,7 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 			ptr.To(int64(cacheRead)),
 			ptr.To(int64(cacheWrite)),
 		)
+		s.tokenUsage.SetFinal()
 		return s.emitClosingEvents(out)
 	}
 

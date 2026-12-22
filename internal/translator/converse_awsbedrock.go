@@ -123,6 +123,7 @@ func (c *converseToAWSBedrockTranslator) consumeEvents(span tracingapi.ConverseS
 		}
 		if event.EventType == awsbedrock.ConverseStreamEventTypeMetadata.String() && event.Usage != nil {
 			tokenUsage = converseTokenUsage(event.Usage)
+			tokenUsage.SetFinal()
 		}
 	}
 }

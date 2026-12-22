@@ -155,7 +155,17 @@ type TokenUsage struct {
 	reasoningTokens uint32
 
 	inputTokenSet, outputTokenSet, totalTokenSet, cachedInputTokenSet, cacheCreationInputTokenSet, reasoningTokenSet bool
+
+	// final is set when a streaming translator parsed the usage the upstream sends once, at the end of the
+	// stream, as opposed to a running count such as Anthropic's message_start. See [TokenUsage.SetFinal].
+	final bool
 }
+
+// Final reports whether the usage is the upstream's final count for the stream.
+func (u *TokenUsage) Final() bool { return u.final }
+
+// SetFinal marks the usage as the upstream's final count, so nothing is estimated on top of it.
+func (u *TokenUsage) SetFinal() { u.final = true }
 
 // InputTokens returns the number of input tokens and whether it was set.
 func (u *TokenUsage) InputTokens() (uint32, bool) {
@@ -262,6 +272,7 @@ func (u *TokenUsage) IsZero() bool {
 // Override updates the TokenUsage fields with values from another TokenUsage instance.
 // Only fields that are marked as set in the other instance will override the current values.
 func (u *TokenUsage) Override(other TokenUsage) {
+	u.final = u.final || other.final
 	if other.inputTokenSet {
 		u.inputTokens = other.inputTokens
 		u.inputTokenSet = true

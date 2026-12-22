@@ -926,6 +926,11 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 	if e.outputReported {
 		return
 	}
+	// The translator parsed the upstream's final count, so whatever text came with it is already counted.
+	if reported.Final() {
+		e.outputReported = true
+		return
+	}
 	output, _ := reported.OutputTokens()
 	changed := output != e.reportedOutput
 	e.reportedOutput = output

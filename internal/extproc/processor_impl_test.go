@@ -2943,6 +2943,55 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 		requireCosts(t, res.DynamicMetadata, 1000, 37)
 	})
 
+	t.Run("terminal usage in the same chunk as the last text is the charge", func(t *testing.T) {
+		delta := []byte("event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"delta\":\"" + strings.Repeat(" information", 100) + "\"}\n\n")
+		completed := []byte("event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":100}}}\n\n")
+		for _, tc := range []struct {
+			name   string
+			chunks [][]byte
+		}{
+			{"together", [][]byte{slices.Concat(delta, completed)}},
+			{"flush before the delta", [][]byte{[]byte("event: response.created\n\n"), slices.Concat(delta, completed)}},
+			{"flush before the terminal event", [][]byte{delta, completed}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+				_, err := p.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				respond200(t, p)
+				var last *structpb.Struct
+				for i, chunk := range tc.chunks {
+					if i == len(tc.chunks)-1 {
+						tr.retUsedToken = metrics.ExtractTokenUsageFromExplicitCaching(10, 100, nil, nil)
+						tr.retUsedToken.SetFinal()
+					}
+					res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: chunk})
+					require.NoError(t, err)
+					if res.DynamicMetadata != nil {
+						last = res.DynamicMetadata
+					}
+				}
+				requireCosts(t, last, 10, 100)
+			})
+		}
+	})
+
+	t.Run("a Messages stream that reports one output token twice is charged one", func(t *testing.T) {
+		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+		_, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		respond200(t, p)
+		tr.retUsedToken = metrics.ExtractTokenUsageFromExplicitCaching(10, 1, nil, nil)
+		_, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("event: message_start\n\n")})
+		require.NoError(t, err)
+		_, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: bytes.Repeat(openAIDeltaEvent(text), 8)})
+		require.NoError(t, err)
+		tr.retUsedToken.SetFinal()
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("event: message_delta\n\n")})
+		require.NoError(t, err)
+		requireCosts(t, res.DynamicMetadata, 10, 1)
+	})
+
 	t.Run("upstream error response zeroes the request estimate", func(t *testing.T) {
 		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
 		_, err := p.ProcessRequestHeaders(t.Context(), nil)

@@ -530,6 +530,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 			if usage := event.Usage; usage != nil {
 				tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
+				tokenUsage.SetFinal()
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
 			if a.streamFailed {
