@@ -20,6 +20,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	"github.com/tidwall/gjson"
 	"github.com/tidwall/sjson"
+	"golang.org/x/net/http/httpguts"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/bodymutator"
@@ -167,6 +168,10 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 				slog.String("endpoint", string(rp.batchesRequestMetadata.Endpoint)), slog.String("error", err.Error()))
 			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", err.Error()), nil
 		}
+		if errors.Is(err, translator.ErrUnsupportedBatchInput) {
+			p.logger.Info("rejecting batch create with input unsupported by backend", slog.String("error", err.Error()))
+			return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", err.Error()), nil
+		}
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			p.logger.Info("returning user-facing error for invalid batches request", slog.String("error", err.Error()))
 			return createUserFacingErrorResponse(http.StatusUnprocessableEntity, "UnprocessableEntity", userFacingErr.Error()), nil
@@ -253,6 +258,9 @@ func (p *batchesProcessor) handleListRequestHeaders() (*extprocv3.ProcessingResp
 		p.logger.Error("list batches request is missing the required model query parameter", slog.String("path", path))
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'model' query parameter is required"), nil
 	}
+	if resp := p.rejectInvalidModel(model); resp != nil {
+		return resp, nil
+	}
 	p.routeByModel(headerMutation, model)
 	setOverwriteHeader(headerMutation, ":path", upstreamPath)
 	p.batchesRequestMetadata.Path = upstreamPath
@@ -293,6 +301,28 @@ func (p *batchesProcessor) newRequestHeaderMutation() *extprocv3.HeaderMutation 
 	return headerMutation
 }
 
+// rejectInvalidModel returns a 400 response when a client-supplied model (the list "?model="
+// parameter, which is percent-decoded, or a storage-URI create's JSON "model", which can hold
+// escapes) cannot be used, and nil otherwise. The model must be:
+//   - a valid header value: Envoy rejects a header mutation carrying control characters and
+//     resets the stream. httpguts applies the same rule as Envoy's codec: SP and HTAB are valid,
+//     other controls and DEL are not.
+//   - recordable in a gateway id: the model is encoded into every batch id and list cursor in
+//     the response, and idcodec rejects some characters. Failing only then would return a 502
+//     after the upstream already created the job, losing its batch id.
+//
+// Models decoded from gateway ids were checked when the id was minted, so they are not checked
+// again.
+func (p *batchesProcessor) rejectInvalidModel(model string) *extprocv3.ProcessingResponse {
+	if httpguts.ValidHeaderFieldValue(model) && idcodec.ValidModel(model) {
+		return nil
+	}
+	p.logger.Error("rejecting batches request due to invalid model name characters",
+		slog.String("path", p.requestHeaders[":path"]))
+	return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
+		"malformed request: model name contains invalid characters")
+}
+
 // routeByModel records model as the routing model and sets the model header used for route matching.
 func (p *batchesProcessor) routeByModel(headerMutation *extprocv3.HeaderMutation, model string) {
 	p.routingModel = model
@@ -326,6 +356,9 @@ func (p *batchesProcessor) ProcessRequestBody(_ context.Context, rawBody *extpro
 	inputFileID := gjson.GetBytes(body, "input_file_id").String()
 	if inputFileID == "" {
 		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error", "the 'input_file_id' field is required"), nil
+	}
+	if isStorageURI(inputFileID) {
+		return p.handleStorageURICreate(body)
 	}
 	decoded, err := p.codec.Decode(inputFileID)
 	if err != nil || decoded.Kind != idcodec.KindFile || !isSafeNativeID(decoded.NativeID) {
@@ -361,6 +394,35 @@ func (p *batchesProcessor) ProcessRequestBody(_ context.Context, rawBody *extpro
 	}, nil
 }
 
+// handleStorageURICreate routes a create whose input_file_id is a provider storage URI (e.g. a
+// "gs://" Cloud Storage URI) rather than a gateway file id. There is no id to carry the model, so
+// the request is routed by the "model" extension field, and the URI is forwarded unchanged.
+func (p *batchesProcessor) handleStorageURICreate(body []byte) (*extprocv3.ProcessingResponse, error) {
+	model := gjson.GetBytes(body, "model").String()
+	if model == "" {
+		return createUserFacingErrorResponse(http.StatusBadRequest, "invalid_request_error",
+			"the 'model' field is required when input_file_id is a storage URI"), nil
+	}
+	if resp := p.rejectInvalidModel(model); resp != nil {
+		return resp, nil
+	}
+	p.requestBody = body
+	headerMutation := p.newRequestHeaderMutation()
+	p.routeByModel(headerMutation, model)
+	p.batchesRequestMetadata.Model = model
+	return &extprocv3.ProcessingResponse{
+		Response: &extprocv3.ProcessingResponse_RequestBody{RequestBody: &extprocv3.BodyResponse{
+			Response: &extprocv3.CommonResponse{HeaderMutation: headerMutation, ClearRouteCache: true},
+		}},
+	}, nil
+}
+
+// isStorageURI reports whether a batch file field holds a provider storage URI ("gs://...")
+// instead of a gateway file id. Such values are forwarded and returned unchanged.
+func isStorageURI(v string) bool {
+	return strings.HasPrefix(v, "gs://")
+}
+
 // ProcessResponseHeaders implements [Processor.ProcessResponseHeaders]. Captures the upstream
 // response headers for the status check and translator calls.
 func (p *batchesProcessor) ProcessResponseHeaders(_ context.Context, headers *corev3.HeaderMap) (*extprocv3.ProcessingResponse, error) {
@@ -377,12 +439,21 @@ func (p *batchesProcessor) ProcessResponseHeaders(_ context.Context, headers *co
 // per content-encoding and get their backend-native ids re-encoded into gateway ids; error bodies
 // pass through unchanged.
 func (p *batchesProcessor) ProcessResponseBody(_ context.Context, body *extprocv3.HttpBody) (*extprocv3.ProcessingResponse, error) {
-	if p.isUpstreamFilter || !isSuccessStatus(p.responseHeaders) {
+	if p.isUpstreamFilter {
 		return passThroughResponseBody(), nil
 	}
-	// Upstreams may compress the response. Every rewrite below works on the decoded JSON, so decode
-	// once and drop content-encoding when the body is replaced.
+	// Upstreams may compress the response (e.g. Vertex AI answers with gzip). Every rewrite below
+	// works on the decoded JSON, so decode once and drop content-encoding when the body is replaced.
 	raw, isEncoded, err := decodeResponseBody(body.GetBody(), p.responseHeaders["content-encoding"])
+	if !isSuccessStatus(p.responseHeaders) {
+		if err != nil {
+			// The upstream error must still reach the client: pass it through unchanged rather than
+			// replacing it with a gateway decode error.
+			p.logger.Error("failed to decode batches error response body; passing it through", slog.String("error", err.Error()))
+			return passThroughResponseBody(), nil
+		}
+		return withDecodedBody(p.translateResponseError(raw), isEncoded), nil
+	}
 	if err != nil {
 		p.logger.Error("failed to decode batches response body", slog.String("error", err.Error()))
 		return batchesReEncodeError("failed to decode upstream batches response"), nil
@@ -413,7 +484,9 @@ func (p *batchesProcessor) translatedResponseBody(raw []byte) ([]byte, *extprocv
 		}
 		return nil, batchesReEncodeError("backend unknown for upstream batches response")
 	}
-	if len(raw) == 0 {
+	// Only a translator that builds the batch without reading the body (e.g. the GCP Vertex AI
+	// cancel translator) accepts an empty body; for the others it is an error.
+	if len(raw) == 0 && !acceptsEmptyResponseBody(p.translator) {
 		return nil, batchesReEncodeError("empty body in upstream batches response")
 	}
 	if p.translator == nil || p.responseHeaders == nil {
@@ -428,6 +501,27 @@ func (p *batchesProcessor) translatedResponseBody(raw []byte) ([]byte, *extprocv
 		return mutatedBody, nil
 	}
 	return raw, nil
+}
+
+// acceptsEmptyResponseBody reports whether t builds the response without reading the body.
+func acceptsEmptyResponseBody(t translator.BatchesTranslator) bool {
+	b, ok := t.(translator.BodylessResponseTranslator)
+	return ok && b.AcceptsEmptyResponseBody()
+}
+
+// translateResponseError runs translator.ResponseError on a non-2xx response body so provider
+// error envelopes reach the client in the OpenAI shape. If translation fails, the upstream error
+// is passed through unchanged rather than replaced by a gateway error.
+func (p *batchesProcessor) translateResponseError(raw []byte) *extprocv3.ProcessingResponse {
+	if p.translator == nil {
+		return passThroughResponseBody()
+	}
+	newHeaders, newBody, err := p.translator.ResponseError(p.responseHeaders, bytes.NewReader(raw))
+	if err != nil {
+		p.logger.Error("failed to translate batches error response; passing it through", slog.String("error", err.Error()))
+		return passThroughResponseBody()
+	}
+	return translatedBodyResponse(newHeaders, newBody)
 }
 
 // encodeID encodes a backend-native id of the given kind into a gateway id for the current backend.
@@ -461,7 +555,7 @@ func (p *batchesProcessor) reEncodeBatch(body []byte, prefix string) ([]byte, er
 	}
 	for _, field := range batchFileIDFields {
 		v := gjson.GetBytes(body, prefix+field)
-		if v.Type != gjson.String || v.String() == "" {
+		if v.Type != gjson.String || v.String() == "" || isStorageURI(v.String()) {
 			continue
 		}
 		gw, err := p.encodeID(idcodec.KindFile, v.String())
@@ -530,6 +624,7 @@ func (p *batchesProcessor) SetBackend(_ context.Context, backend *filterapi.Runt
 		return fmt.Errorf("id belongs to backend %s/%s, but the request was routed to %s/%s", d.namespace, d.name, ns, name)
 	}
 	rp.backend = &identity
+	rp.batchesRequestMetadata.ModelNameOverride = backend.Backend.ModelNameOverride
 	p.routeProcessor = rp
 	p.handler = backend.Handler
 	p.backendName = backend.Backend.Name
