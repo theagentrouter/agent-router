@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,11 +56,10 @@ const (
 //
 // Exported for testing purposes.
 type BackendSecurityPolicyController struct {
-	client                    client.Client
-	kube                      kubernetes.Interface
-	logger                    logr.Logger
-	aiServiceBackendEventChan chan event.GenericEvent
-	inferencePoolEventChan    chan event.GenericEvent
+	client         client.Client
+	kube           kubernetes.Interface
+	logger         logr.Logger
+	targetNotifier *backendSecurityPolicyTargetNotifier
 	// referenceGrantValidator authorizes cross-namespace Secret references (static credential,
 	// Azure/GCP and OIDC SecretRefs) via Gateway API ReferenceGrant.
 	referenceGrantValidator *referenceGrantValidator
@@ -69,13 +69,17 @@ type BackendSecurityPolicyController struct {
 
 func NewBackendSecurityPolicyController(client client.Client, kube kubernetes.Interface, logger logr.Logger, aiServiceBackendEventChan chan event.GenericEvent, inferencePoolEventChan chan event.GenericEvent, preRotationWindow time.Duration) *BackendSecurityPolicyController {
 	return &BackendSecurityPolicyController{
-		client:                    client,
-		kube:                      kube,
-		logger:                    logger,
-		aiServiceBackendEventChan: aiServiceBackendEventChan,
-		inferencePoolEventChan:    inferencePoolEventChan,
-		referenceGrantValidator:   newReferenceGrantValidator(client),
-		preRotationWindow:         preRotationWindow,
+		client: client,
+		kube:   kube,
+		logger: logger,
+		targetNotifier: &backendSecurityPolicyTargetNotifier{
+			client:                    client,
+			logger:                    logger,
+			aiServiceBackendEventChan: aiServiceBackendEventChan,
+			inferencePoolEventChan:    inferencePoolEventChan,
+		},
+		referenceGrantValidator: newReferenceGrantValidator(client),
+		preRotationWindow:       preRotationWindow,
 	}
 }
 
@@ -408,48 +412,54 @@ func getBackendSecurityPolicyAuthOIDC(spec *aigv1b1.BackendSecurityPolicySpec) *
 	return nil
 }
 
-// backendSecurityPolicyKey returns the key used for indexing and caching the backendSecurityPolicy.
-func backendSecurityPolicyKey(namespace, name string) string {
-	return namespacedNameIndexKey(name, namespace)
+// syncBackendSecurityPolicy notifies the targets of the BackendSecurityPolicy.
+func (c *BackendSecurityPolicyController) syncBackendSecurityPolicy(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+	return c.targetNotifier.notify(ctx, bsp)
 }
 
-func (c *BackendSecurityPolicyController) syncBackendSecurityPolicy(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+// backendSecurityPolicyTargetNotifier sends events for the targets of a BackendSecurityPolicy, which propagate all the
+// way up to the Gateways using them and rebuild their filter config.
+type backendSecurityPolicyTargetNotifier struct {
+	client                    client.Client
+	logger                    logr.Logger
+	aiServiceBackendEventChan chan event.GenericEvent
+	inferencePoolEventChan    chan event.GenericEvent
+}
+
+// notify sends an event for each of the targets that exist. A failure on one target does not stop the others from being notified.
+func (n *backendSecurityPolicyTargetNotifier) notify(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+	var errs []error
 	for _, targetRef := range bsp.Spec.TargetRefs {
+		// targetRefs are local to the policy's namespace.
+		key := client.ObjectKey{Name: string(targetRef.Name), Namespace: bsp.Namespace}
 		switch {
 		case targetRef.Group == aiServiceBackendGroup && targetRef.Kind == aiServiceBackendKind:
 			var aiBackend aigv1b1.AIServiceBackend
-			err := c.client.Get(ctx, client.ObjectKey{
-				Name:      string(targetRef.Name),
-				Namespace: bsp.Namespace, // targetRefs are local to the policy's namespace.
-			}, &aiBackend)
-			if err != nil {
+			if err := n.client.Get(ctx, key, &aiBackend); err != nil {
 				if client.IgnoreNotFound(err) != nil {
-					return fmt.Errorf("failed to get targeted AIServiceBackend %s: %w", targetRef.Name, err)
+					errs = append(errs, fmt.Errorf("failed to get targeted AIServiceBackend %s: %w", targetRef.Name, err))
+					continue
 				}
-				c.logger.Info("Targeted AIServiceBackend not found", "name", string(targetRef.Name), "namespace", bsp.Namespace)
+				n.logger.Info("Targeted AIServiceBackend not found", "name", key.Name, "namespace", key.Namespace)
 				continue
 			}
-			c.logger.Info("Syncing AIServiceBackend", "namespace", aiBackend.Namespace, "name", aiBackend.Name)
-			c.aiServiceBackendEventChan <- event.GenericEvent{Object: &aiBackend}
+			n.logger.Info("Syncing AIServiceBackend", "namespace", aiBackend.Namespace, "name", aiBackend.Name)
+			n.aiServiceBackendEventChan <- event.GenericEvent{Object: &aiBackend}
 		case targetRef.Group == inferencePoolGroup && targetRef.Kind == inferencePoolKind:
 			var inferencePool gwaiev1.InferencePool
-			err := c.client.Get(ctx, client.ObjectKey{
-				Name:      string(targetRef.Name),
-				Namespace: bsp.Namespace, // targetRefs are local to the policy's namespace.
-			}, &inferencePool)
-			if err != nil {
+			if err := n.client.Get(ctx, key, &inferencePool); err != nil {
 				if client.IgnoreNotFound(err) != nil {
-					return fmt.Errorf("failed to get targeted InferencePool %s: %w", targetRef.Name, err)
+					errs = append(errs, fmt.Errorf("failed to get targeted InferencePool %s: %w", targetRef.Name, err))
+					continue
 				}
-				c.logger.Info("Targeted InferencePool not found", "name", string(targetRef.Name), "namespace", bsp.Namespace)
+				n.logger.Info("Targeted InferencePool not found", "name", key.Name, "namespace", key.Namespace)
 				continue
 			}
-			c.logger.Info("Syncing InferencePool", "namespace", inferencePool.Namespace, "name", inferencePool.Name)
-			c.inferencePoolEventChan <- event.GenericEvent{Object: &inferencePool}
+			n.logger.Info("Syncing InferencePool", "namespace", inferencePool.Namespace, "name", inferencePool.Name)
+			n.inferencePoolEventChan <- event.GenericEvent{Object: &inferencePool}
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // updateBackendSecurityPolicyStatus updates the status of the BackendSecurityPolicy.
