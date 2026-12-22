@@ -69,6 +69,24 @@ func TestCanonicalizeErrorResponse(t *testing.T) {
 		require.Equal(t, "bad request", payload.Error.Message)
 		require.Equal(t, "BadRequest", payload.Error.Type)
 	})
+
+	t.Run("generic message field supplies message", func(t *testing.T) {
+		_, body, err := canonicalizeErrorResponse(500, []byte(`{"message":"quota exhausted"}`), nil, nil, nil)
+		require.NoError(t, err)
+		var payload openai.Error
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, "quota exhausted", payload.Error.Message)
+		require.Equal(t, "InternalError", payload.Error.Type)
+	})
+
+	t.Run("empty bodies use status fallback message", func(t *testing.T) {
+		_, body, err := canonicalizeErrorResponse(502, nil, nil, nil, nil)
+		require.NoError(t, err)
+		var payload openai.Error
+		require.NoError(t, json.Unmarshal(body, &payload))
+		require.Equal(t, "upstream request failed with status 502", payload.Error.Message)
+		require.Equal(t, "BadGateway", payload.Error.Type)
+	})
 }
 
 func TestMarshalCanonicalErrorEscapesMessage(t *testing.T) {
