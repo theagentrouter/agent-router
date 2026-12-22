@@ -144,7 +144,7 @@ spec:
 Each InferencePool keeps its own Endpoint Picker Provider (EPP), so a request assigned to `secondary-inference-pool` is only ever scored and forwarded by that pool's EPP — the pools remain fully independent of one another. Weights can be changed at any time by updating the HTTPRoute; there's no need to touch the InferencePool resources themselves.
 
 :::info
-This weighted, multi-pool split is currently only available through HTTPRoute. [AIGatewayRoute](./aigatewayroute-inferencepool.md) rules still allow only one InferencePool backend each.
+[AIGatewayRoute](./aigatewayroute-inferencepool.md#weighted-routing-across-multiple-inferencepools) rules can split traffic across InferencePools the same way, but cannot mix InferencePools with AIServiceBackends in one rule.
 :::
 
 A rule can also mix InferencePools with other backend kinds, such as a Service, for example to move traffic from a Service to an InferencePool gradually. Requests sent to the Service don't go through any endpoint picker.

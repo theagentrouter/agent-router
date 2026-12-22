@@ -54,10 +54,7 @@ func TestAIGatewayRoutes(t *testing.T) {
 			name:   "inference_pool_mixed_backends.yaml",
 			expErr: "spec.rules[0]: Invalid value: \"object\": cannot mix InferencePool and AIServiceBackend references in the same rule",
 		},
-		{
-			name:   "inference_pool_multiple.yaml",
-			expErr: "spec.rules[0]: Invalid value: \"object\": only one InferencePool backend is allowed per rule",
-		},
+		{name: "inference_pool_multiple.yaml"},
 		{
 			name:   "inference_pool_partial_ref.yaml",
 			expErr: "spec.rules[0].backendRefs[0]: Invalid value: \"object\": group and kind must be specified together",
