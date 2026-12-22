@@ -1317,6 +1317,7 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 		// https://docs.anthropic.com/en/api/messages-streaming
 		if u.JSON.OutputTokens.Valid() {
 			p.tokenUsage.SetOutputTokens(uint32(u.OutputTokens)) //nolint:gosec
+			p.tokenUsage.SetFinal()
 		}
 		if u.JSON.OutputTokensDetails.Valid() && u.OutputTokensDetails.JSON.ThinkingTokens.Valid() {
 			p.tokenUsage.SetReasoningTokens(uint32(u.OutputTokensDetails.ThinkingTokens)) //nolint:gosec

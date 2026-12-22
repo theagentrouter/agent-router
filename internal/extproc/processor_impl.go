@@ -589,6 +589,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
 		if errHeaders, errBody, errErr := u.translator.ResponseError(u.responseHeaders, bytes.NewReader(nil)); errErr == nil && len(errBody) > 0 {
 			headerMutation, bodyMutation := mutationsFromTranslationResult(errHeaders, errBody)
+			headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, u.responseHeaders["content-encoding"] != "")
 			if u.parent.span != nil {
 				u.parent.span.EndSpanOnError(code, errBody)
 			}
@@ -725,7 +726,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 			if u.estimate != nil {
 				u.estimate.observe(&u.costs, newBody)
 			}
-			if _, reported := u.costs.InputTokens(); u.estimate != nil && !reported && u.estimate.outputTokens() == 0 {
+			if u.estimate.unused(&u.costs) {
 				dm = u.dropCostEstimate()
 			} else if hasRequestCosts(u.parent.config) {
 				if dm, err = u.chargedCostMetadata(responseModel, false); err != nil {
@@ -765,14 +766,18 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// Translator reports the latest cumulative token usage which we use to override existing costs.
 	u.costs.Override(tokenUsage)
 	if u.parent.stream && u.estimate != nil {
-		streamed := newBody
-		if streamed == nil {
-			streamed = body.Body
-			if u.responseEncoding != "" {
-				streamed = decodingResult.decoded
+		if counter, ok := any(u.translator).(translator.StreamedTextCounter); ok {
+			u.estimate.observeText(&u.costs, counter.StreamedTextBytes())
+		} else {
+			streamed := newBody
+			if streamed == nil {
+				streamed = body.Body
+				if u.responseEncoding != "" {
+					streamed = decodingResult.decoded
+				}
 			}
+			u.estimate.observe(&u.costs, streamed)
 		}
-		u.estimate.observe(&u.costs, streamed)
 	}
 
 	// Set the response model for metrics
@@ -796,7 +801,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// the usage payload), not only at end-of-stream. This ensures the access log still captures usage
 	// even if the downstream client disconnects right after the terminal chunk, before EndOfStream
 	// is observed by the extproc. The EndOfStream write below remains as the final refresh.
-	if (body.EndOfStream || !tokenUsage.IsZero() || u.estimate.due()) && hasRequestCosts(u.parent.config) {
+	if !body.EndOfStream && u.costs.Final() && u.estimate.unused(&u.costs) {
+		// The stream failed before any output, and the client may leave before EndOfStream.
+		resp.DynamicMetadata = u.dropCostEstimate()
+	} else if (body.EndOfStream || !tokenUsage.IsZero() || u.estimate.due()) && hasRequestCosts(u.parent.config) {
 		if resp.DynamicMetadata, err = u.chargedCostMetadata(responseModel, body.EndOfStream); err != nil {
 			return nil, err
 		}
@@ -890,6 +898,8 @@ const (
 	costEstimateStep       = 64
 	// costEstimateSampleInterval: later chunks are scanned this often, the rest scale by the scanned text share.
 	costEstimateSampleInterval = 16
+	// minInlineBinary: a shorter base64-looking string may be an identifier or a long word.
+	minInlineBinary = 1024
 )
 
 func estimatedTokens(bytes int) uint32 {
@@ -899,7 +909,48 @@ func estimatedTokens(bytes int) uint32 {
 // newCostEstimate leaves output to the upstream count when the stream echoes the prompt as generated text.
 func newCostEstimate(body []byte, req any) *costEstimate {
 	c, ok := req.(*openai.CompletionRequest)
-	return &costEstimate{inputTokens: estimatedTokens(len(body)), outputReported: ok && c.Echo}
+	return &costEstimate{inputTokens: estimatedTokens(len(body) - inlineBinaryBytes(body)), outputReported: ok && c.Echo}
+}
+
+// inlineBinaryBytes returns the size of the base64 strings in a JSON body. Providers do not bill
+// images, audio and documents by their encoded size, so those bytes say nothing about tokens.
+func inlineBinaryBytes(body []byte) (n int) {
+	for len(body) >= minInlineBinary {
+		q := bytes.IndexByte(body, '"')
+		if q < 0 {
+			return n
+		}
+		value, rest, ok := cutJSONString(body[q+1:])
+		if !ok {
+			return n
+		}
+		if len(value) >= minInlineBinary && isBase64(value) {
+			n += len(value)
+		}
+		body = rest
+	}
+	return n
+}
+
+// isBase64 accepts a raw or data URL payload in either alphabet. Of the JSON escapes only \/, line
+// breaks and \u00XX fit base64: text in other scripts may be sent as nothing but \uXXXX.
+func isBase64(value []byte) bool {
+	if bytes.HasPrefix(value, []byte("data:")) {
+		value = value[bytes.IndexByte(value, ',')+1:]
+	}
+	for i, c := range value {
+		switch {
+		case c >= 'a' && c <= 'z', c >= 'A' && c <= 'Z', c >= '0' && c <= '9':
+		case c == '+', c == '/', c == '-', c == '_', c == '=':
+		case c == '\\':
+			if next := value[i+1:]; len(next) == 0 || (bytes.IndexByte([]byte("/nr"), next[0]) < 0 && !bytes.HasPrefix(next, []byte("u00"))) {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 type costEstimate struct {
@@ -924,23 +975,39 @@ func (e *costEstimate) outputTokens() uint32 {
 	return estimatedTokens(int(uint64(e.sampledText) * uint64(e.streamedBytes) / uint64(e.sampledBytes))) // #nosec G115
 }
 
-func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
+// unused reports that the upstream neither reported input nor streamed any text, so nothing is owed.
+func (e *costEstimate) unused(reported *metrics.TokenUsage) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := reported.InputTokens()
+	return !ok && e.outputTokens() == 0
+}
+
+// settle takes the upstream's output count over the estimate once it covers the streamed text.
+func (e *costEstimate) settle(reported *metrics.TokenUsage) (changed bool) {
 	if e.outputReported {
-		return
+		return false
 	}
-	// The translator parsed the upstream's final count, so whatever text came with it is already counted.
-	if reported.Final() {
-		e.outputReported = true
-		return
-	}
-	output, _ := reported.OutputTokens()
-	changed := output != e.reportedOutput
+	output, ok := reported.OutputTokens()
+	changed = output != e.reportedOutput
 	e.reportedOutput = output
-	if changed && e.outputTokens() > 0 {
-		e.outputReported = true
-		return
+	// A final count includes whatever text came with it. A failure can be final without a count.
+	e.outputReported = (reported.Final() && ok) || (changed && e.outputTokens() > 0)
+	return changed
+}
+
+// observeText takes the size of all text streamed so far from a translator that decodes the stream.
+func (e *costEstimate) observeText(reported *metrics.TokenUsage, textBytes int) {
+	if e.settle(reported); !e.outputReported {
+		n := uint32(textBytes) // #nosec G115
+		e.streamedBytes, e.sampledBytes, e.sampledText = n, n, n
 	}
-	if len(streamed) == 0 {
+}
+
+func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
+	changed := e.settle(reported)
+	if e.outputReported || len(streamed) == 0 {
 		return
 	}
 	e.chunks++

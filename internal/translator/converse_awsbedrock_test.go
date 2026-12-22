@@ -169,6 +169,21 @@ func TestConverseToAWSBedrock_ResponseBody_Streaming(t *testing.T) {
 	}
 	want := [5]uint32{17, 20, 37, 5, 2}
 
+	t.Run("generated text is counted once per frame", func(t *testing.T) {
+		tr := newTr(t)
+		all := bytes.Join([][]byte{
+			start, delta,
+			converseFrame(t, "event", "contentBlockDelta", `{"contentBlockIndex":1,"delta":{"reasoningContent":{"text":"hmm"}}}`),
+			converseFrame(t, "event", "contentBlockDelta", `{"contentBlockIndex":1,"delta":{"reasoningContent":{"signature":"EqQBCgIYAhIM"}}}`),
+			converseFrame(t, "event", "contentBlockDelta", `{"contentBlockIndex":2,"delta":{"toolUse":{"input":"{\"a\":1}"}}}`),
+		}, nil)
+		for _, part := range [][]byte{all[:len(start)+len(delta)/2], all[len(start)+len(delta)/2:]} {
+			_, _, _, _, err := tr.ResponseBody(nil, bytes.NewReader(part), false, nil)
+			require.NoError(t, err)
+		}
+		require.Equal(t, len("hi")+len("hmm")+len(`{"a":1}`), tr.(StreamedTextCounter).StreamedTextBytes())
+	})
+
 	t.Run("single chunk", func(t *testing.T) {
 		tr := newTr(t)
 		span := &mockConverseSpan{}

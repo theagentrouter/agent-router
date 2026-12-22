@@ -3183,6 +3183,120 @@ func TestUpstreamProcessor_StreamCostEstimate_CompletedMetadataUnchanged(t *test
 
 func ptr[T any](v T) *T { return &v }
 
+func Test_newCostEstimate_inlineBinaryIsNotInput(t *testing.T) {
+	const prefix, suffix = `{"messages":[{"role":"user","content":[{"type":"text","text":"what is this"},{"x":"`, `"}]}]}`
+	envelope := len(prefix) + len(suffix)
+	payload := strings.Repeat("iVBORw0K", 512*1024)
+	for _, tc := range []struct {
+		name, value string
+		want        int
+	}{
+		{name: "raw base64", value: payload + "==", want: envelope},
+		{name: "data URL", value: "data:image/png;base64," + payload, want: envelope},
+		{name: "escaped slashes", value: `data:image\/png;base64,` + strings.Repeat(`iVBOR\/0K`, 1024), want: envelope},
+		{name: "url-safe alphabet", value: strings.Repeat("iV-ORw_K", 1024), want: envelope},
+		{name: "escaped plus sign", value: strings.Repeat(`iVBOR\u002B0K`, 1024), want: envelope},
+		{name: "wrapped lines", value: strings.Repeat(`iVBORw0K\n`, 1024), want: envelope},
+		{name: "escaped non-Latin prose", value: strings.Repeat(`\u4e2d\u6587`, 1024), want: envelope + 12*1024},
+		{name: "prose", value: strings.Repeat("tell me a story ", 1024), want: envelope + 16*1024},
+		{name: "short identifier", value: "call_abc123", want: envelope + 11},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			e := newCostEstimate([]byte(prefix+tc.value+suffix), &openai.ChatCompletionRequest{})
+			require.Equal(t, estimatedTokens(tc.want), e.inputTokens)
+		})
+	}
+}
+
+// decodingTranslator counts the text itself, as a translator of a binary stream does.
+type decodingTranslator struct {
+	*mockTranslator
+	textBytes int
+}
+
+func (d *decodingTranslator) StreamedTextBytes() int { return d.textBytes }
+
+func TestUpstreamProcessor_StreamCostEstimate_decodedText(t *testing.T) {
+	p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+	_, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	respond200(t, p)
+	dec := &decodingTranslator{mockTranslator: tr}
+	p.translator = dec
+	input := float64(estimatedTokens(len(streamCostRequestBody)))
+	frame := &extprocv3.HttpBody{Body: []byte{0, 0, 0, 1}}
+
+	dec.textBytes = 4096
+	res, err := p.ProcessResponseBody(t.Context(), frame)
+	require.NoError(t, err)
+	requireCosts(t, res.DynamicMetadata, input, 1024)
+
+	dec.textBytes = 8192
+	res, err = p.ProcessResponseBody(t.Context(), frame)
+	require.NoError(t, err)
+	requireCosts(t, res.DynamicMetadata, input, 2048)
+
+	tr.retUsedToken = metrics.ExtractTokenUsageFromExplicitCaching(10, 7, nil, nil)
+	res, err = p.ProcessResponseBody(t.Context(), frame)
+	require.NoError(t, err)
+	requireCosts(t, res.DynamicMetadata, 10, 7)
+}
+
+func TestUpstreamProcessor_StreamCostEstimate_failureWithoutUsage(t *testing.T) {
+	failed := &extprocv3.HttpBody{Body: []byte("event: response.failed\ndata: {\"type\":\"response.failed\"}\n\n")}
+	input := float64(estimatedTokens(len(streamCostRequestBody)))
+
+	t.Run("before any output charges nothing", func(t *testing.T) {
+		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+		_, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		respond200(t, p)
+		tr.retUsedToken.SetFinal()
+		res, err := p.ProcessResponseBody(t.Context(), failed)
+		require.NoError(t, err)
+		requireCosts(t, res.DynamicMetadata, 0, 0)
+	})
+
+	t.Run("after output keeps the streamed estimate", func(t *testing.T) {
+		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+		_, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		respond200(t, p)
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: openAIDeltaEvent(strings.Repeat("abcd", 100))})
+		require.NoError(t, err)
+		requireCosts(t, res.DynamicMetadata, input, 100)
+		tr.retUsedToken.SetFinal()
+		res, err = p.ProcessResponseBody(t.Context(), failed)
+		require.NoError(t, err)
+		require.Nil(t, res.DynamicMetadata, "the estimate already written must stay")
+	})
+}
+
+func TestUpstreamProcessor_StreamCostEstimate_realMessagesTerminalUsage(t *testing.T) {
+	p, _ := newStreamCostProcessor(t, streamCostConfig(t), true)
+	_, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	respond200(t, p)
+	tr := translator.NewAnthropicToAnthropicTranslator("", "")
+	_, _, err = tr.RequestBody(nil, &anthropicschema.MessagesRequest{Model: "claude", Stream: true}, false)
+	require.NoError(t, err)
+
+	var usage metrics.TokenUsage
+	for _, chunk := range []string{
+		"event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"model\":\"claude\",\"usage\":{\"input_tokens\":10,\"output_tokens\":1}}}\n\n",
+		"event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Hello there\"}}\n\n",
+		"event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n",
+	} {
+		_, _, got, _, rerr := tr.ResponseBody(nil, strings.NewReader(chunk), false, nil)
+		require.NoError(t, rerr)
+		usage.Override(got)
+		p.estimate.observe(&usage, []byte(chunk))
+	}
+	charged, _ := p.estimate.charge(usage)
+	out, _ := charged.OutputTokens()
+	require.Equal(t, uint32(1), out)
+}
+
 func Test_streamedTextBytes(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -3337,7 +3451,7 @@ func Test_costEstimate_ignoresOpaqueAnthropicBlobs(t *testing.T) {
 }
 
 func Test_costEstimate_echoedPromptIsNotOutput(t *testing.T) {
-	body := []byte(`{"model":"m","prompt":"` + strings.Repeat("abcd", 1024) + `","stream":true}`)
+	body := []byte(`{"model":"m","prompt":"` + strings.Repeat("abc ", 1024) + `","stream":true}`)
 	for _, tc := range []struct {
 		name       string
 		req        any
@@ -3529,6 +3643,18 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders_headerOnl
 		mm.RequireRequestFailure(t)
 		require.Equal(t, 1, span.endedOnErrorCount)
 		require.Equal(t, 429, span.errorStatusCode)
+	})
+	t.Run("content-length 0 drops the upstream encoding of the replaced body", func(t *testing.T) {
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator: &mockTranslator{t: t, expHeaders: map[string]string{":status": "429", "content-length": "0", "content-encoding": "gzip"}, retBodyMutation: []byte(`{"error":"empty"}`)},
+			metrics:    &mockMetrics{},
+			parent:     &chatCompletionProcessorRouterFilter{},
+		}
+		h := headers("0")
+		h.Headers = append(h.Headers, &corev3.HeaderValue{Key: "content-encoding", Value: "gzip"})
+		res, err := p.ProcessResponseHeaders(t.Context(), h)
+		require.NoError(t, err)
+		require.Contains(t, res.GetResponseHeaders().GetResponse().GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
 	})
 	t.Run("content-length 0 zeroes the request estimate", func(t *testing.T) {
 		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
