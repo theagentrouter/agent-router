@@ -677,7 +677,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		}
 		newHeaders, newBody, err = u.translator.ResponseError(u.responseHeaders, decodingResult.reader)
 		if err != nil {
-			return nil, fmt.Errorf("failed to transform response error: %w", err)
+			if !u.parent.normalizeErrorContract {
+				return nil, fmt.Errorf("failed to transform response error: %w", err)
+			}
+			// Normalized mode can still use the raw body and status when the
+			// translator cannot decode the provider payload.
+			newHeaders, newBody, err = nil, nil, nil
 		}
 		if u.parent.normalizeErrorContract {
 			classifier, _ := u.translator.(translator.ErrorContractClassifier)

@@ -8,6 +8,7 @@ package extproc
 import (
 	"bytes"
 	"compress/gzip"
+	"errors"
 	"strconv"
 	"testing"
 
@@ -139,6 +140,26 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 		require.Equal(t, "foo", common.GetHeaderMutation().GetSetHeaders()[0].GetHeader().GetKey())
 		require.Nil(t, mt.received)
 		require.Equal(t, 500, span.errorStatusCode)
+	})
+
+	t.Run("enabled falls back when error translation fails", func(t *testing.T) {
+		mt := &mockTranslator{
+			t:               t,
+			expResponseBody: &extprocv3.HttpBody{Body: []byte{}},
+			retErr:          errors.New("EOF"),
+		}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:      mt,
+			metrics:         &mockMetrics{},
+			responseHeaders: map[string]string{":status": "503", "content-type": "application/json"},
+			parent:          &chatCompletionProcessorRouterFilter{normalizeErrorContract: true},
+		}
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte{}, EndOfStream: true})
+		require.NoError(t, err)
+		common := res.GetResponseBody().GetResponse()
+		headers := canonicalMutationHeaders(common.GetHeaderMutation().GetSetHeaders())
+		require.Equal(t, "503", headers[":status"])
+		require.JSONEq(t, `{"type":"error","error":{"type":"ServiceUnavailable","code":"503","message":"upstream request failed with status 503"}}`, string(common.GetBodyMutation().GetBody()))
 	})
 
 	t.Run("enabled canonicalizes plain error", func(t *testing.T) {
