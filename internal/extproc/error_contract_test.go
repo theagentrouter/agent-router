@@ -169,6 +169,25 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 		require.Contains(t, common.GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
 		require.JSONEq(t, `{"type":"error","error":{"type":"RateLimited","code":"429","message":"slow down"}}`, string(common.GetBodyMutation().GetBody()))
 	})
+
+	t.Run("enabled removes content-encoding for empty gzip error", func(t *testing.T) {
+		mt := &classifyingMockTranslator{
+			mockTranslator: &mockTranslator{t: t, expResponseBody: &extprocv3.HttpBody{Body: []byte{}}},
+			contract:       translator.ErrorContract{Status: 502, Type: "BadGateway"},
+		}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:       mt,
+			metrics:          &mockMetrics{},
+			responseHeaders:  map[string]string{":status": "502", "content-encoding": "gzip"},
+			responseEncoding: "gzip",
+			parent:           &chatCompletionProcessorRouterFilter{normalizeErrorContract: true},
+		}
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte{}, EndOfStream: true})
+		require.NoError(t, err)
+		common := res.GetResponseBody().GetResponse()
+		require.Contains(t, common.GetHeaderMutation().GetRemoveHeaders(), "content-encoding")
+		require.JSONEq(t, `{"type":"error","error":{"type":"BadGateway","code":"502","message":"upstream request failed with status 502"}}`, string(common.GetBodyMutation().GetBody()))
+	})
 }
 
 type classifyingMockTranslator struct {

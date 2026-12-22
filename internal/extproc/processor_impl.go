@@ -687,8 +687,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 			}
 		}
 		headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
-		// Remove content-encoding header if original body encoded but was mutated in the processor.
-		headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded)
+		// Canonical errors are plain JSON, so drop content-encoding even when an
+		// empty encoded body was passed through without decoding.
+		headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded || u.parent.normalizeErrorContract)
 		if u.parent.span != nil {
 			b := bodyMutation.GetBody()
 			if b == nil {
