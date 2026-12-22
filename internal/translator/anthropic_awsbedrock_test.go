@@ -34,9 +34,6 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 		},
 		OutputConfig: &anthropicschema.OutputConfig{
 			Effort: anthropicschema.OutputConfigEffortHigh,
-			Format: &anthropicschema.JSONOutputFormat{
-				Type: "json_schema", Schema: json.RawMessage(`{"type":"object","properties":{"answer":{"type":"string"}}}`),
-			},
 		},
 		Messages: []anthropicschema.MessageParam{
 			{
@@ -122,12 +119,8 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_ModelGatedFields(t *testing
 		r.Model = "anthropic.claude-mythos-5"
 		raw, err := json.Marshal(&r)
 		require.NoError(t, err)
-		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &r, false)
-		require.NoError(t, err)
-		var got awsbedrock.ConverseInput
-		require.NoError(t, json.Unmarshal(body, &got))
-		assert.JSONEq(t, `{"effort":"high"}`, string(mustJSON(t, got.AdditionalModelRequestFields["output_config"])))
-		assert.Nil(t, got.OutputConfig)
+		_, _, err = NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &r, false)
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 }
 
@@ -205,12 +198,10 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_InvalidFields(t *testing.T)
 			wantErr:      true,
 		},
 		{
-			name:  "gated-out model drops invalid fields",
-			model: ungated,
-			outputConfig: &anthropicschema.OutputConfig{
-				Effort: "extreme",
-				Format: &anthropicschema.JSONOutputFormat{Type: "text", Schema: json.RawMessage(`[1]`)},
-			},
+			name:         "gated-out model refuses structured output",
+			model:        ungated,
+			outputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{Type: "json_schema", Schema: objectSchema}},
+			wantErr:      true,
 		},
 	}
 	for _, tt := range tests {
@@ -1042,11 +1033,8 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody_ThinkingWithFormatOnlyOutpu
 			OutputConfig: &anthropicschema.OutputConfig{Format: &anthropicschema.JSONOutputFormat{Type: "json_schema", Schema: json.RawMessage(`{"type":"object"}`)}},
 			Messages:     []anthropicschema.MessageParam{{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}}},
 		}
-		_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
-		require.NoError(t, err)
-		var got awsbedrock.ConverseInput
-		require.NoError(t, json.Unmarshal(body, &got))
-		assert.Nil(t, got.OutputConfig)
+		_, _, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, req, false)
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 }
 

@@ -111,7 +111,10 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		bedrockReq.System = a.convertSystemPrompt(systemPrompt)
 	}
 
-	if body.OutputConfig != nil && outputConfigAvailable(filterapi.APISchemaAWSBedrock, a.requestModel) {
+	if body.OutputConfig != nil {
+		if body.OutputConfig.Format != nil && !outputConfigAvailable(filterapi.APISchemaAWSBedrock, a.requestModel) {
+			return nil, nil, fmt.Errorf("%w: output_config.format is not supported by model %q on AWS Bedrock", internalapi.ErrInvalidRequestBody, a.requestModel)
+		}
 		var outputErr error
 		bedrockReq.OutputConfig, outputErr = anthropicOutputFormatToBedrock(body.OutputConfig.Format)
 		if outputErr != nil {
