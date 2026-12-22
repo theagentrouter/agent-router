@@ -17,6 +17,9 @@ spec:
       {{- include "ai-gateway-helm.controller.selectorLabels" . | nindent 6 }}
   template:
     metadata:
+      {{- $extTLS := .Values.controller.extensionServer.tls }}
+      {{- $extClientCASecret := $extTLS.clientCASecretName | default $extTLS.secretName }}
+      {{- $probePort := ternary .Values.controller.extensionServer.healthPort 1063 (ne $extTLS.secretName "") }}
       {{- $mcpFallback := include "ai-gateway-helm.controller.mcpFallbackSessionEncryptionEnabled" . }}
       {{- $fileIDFallback := .Values.controller.fileIDEncryption.fallback.seed }}
       {{- if or .Values.controller.podAnnotations $mcpFallback $fileIDFallback }}
@@ -119,6 +122,14 @@ spec:
             {{- if .Values.extProc.extraEnvVars }}
             - --extProcExtraEnvVars={{ include "ai-gateway-helm.extProc.envVarsString" . }}
             {{- end }}
+            {{- if $extTLS.secretName }}
+            - --extensionServerTLSCertFile=/extension-server-tls/{{ $extTLS.certName }}
+            - --extensionServerTLSKeyFile=/extension-server-tls/{{ $extTLS.keyName }}
+            {{- if $extTLS.clientCAName }}
+            - --extensionServerTLSClientCAFile=/extension-server-client-ca/{{ $extTLS.clientCAName }}
+            {{- end }}
+            - --extensionServerHealthPort=:{{ .Values.controller.extensionServer.healthPort }}
+            {{- end }}
             - --tlsCertDir=/certs
             - --tlsCertName={{ .Values.controller.mutatingWebhook.tlsCertName }}
             - --tlsKeyName={{ .Values.controller.mutatingWebhook.tlsKeyName }}
@@ -154,12 +165,12 @@ spec:
           # Allow the default two-minute cache sync timeout plus startup overhead.
           startupProbe:
             grpc:
-              port: 1063
+              port: {{ $probePort }}
             failureThreshold: 75
             periodSeconds: 2
           livenessProbe:
             grpc:
-              port: 1063
+              port: {{ $probePort }}
             initialDelaySeconds: 5
             periodSeconds: 2
           env:
@@ -202,7 +213,7 @@ spec:
           {{- end }}
           readinessProbe:
             grpc:
-              port: 1063
+              port: {{ $probePort }}
             initialDelaySeconds: 5
             periodSeconds: 2
           resources:
@@ -211,6 +222,16 @@ spec:
             - mountPath: /certs
               name: certs
               readOnly: true
+          {{- if $extTLS.secretName }}
+            - mountPath: /extension-server-tls
+              name: extension-server-tls
+              readOnly: true
+          {{- if $extTLS.clientCAName }}
+            - mountPath: /extension-server-client-ca
+              name: extension-server-client-ca
+              readOnly: true
+          {{- end }}
+          {{- end }}
           {{- if .Values.controller.volumes }}
             {{- range $volume := .Values.controller.volumes }}
             - mountPath: {{ $volume.mountPath }}
@@ -224,6 +245,16 @@ spec:
         - name: certs
           secret:
             secretName: {{ .Values.controller.mutatingWebhook.tlsCertSecretName }}
+      {{- if $extTLS.secretName }}
+        - name: extension-server-tls
+          secret:
+            secretName: {{ $extTLS.secretName }}
+      {{- if $extTLS.clientCAName }}
+        - name: extension-server-client-ca
+          secret:
+            secretName: {{ $extClientCASecret }}
+      {{- end }}
+      {{- end }}
       {{- if .Values.controller.volumes }}
         {{- range $volume := .Values.controller.volumes }}
         - name: {{ $volume.name }}
