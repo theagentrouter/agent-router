@@ -46,13 +46,10 @@ type anthropicToAWSBedrockTranslator struct {
 	pendingBlockStartIdx int
 	// streamingUsage tracks the latest usage from metadata events for emission in SSE.
 	streamingUsage *awsbedrock.TokenUsage
-	// streamFailed is set once an in-stream exception has been turned into an error event.
-	// Nothing after it is forwarded, so the client sees one clean end of stream.
+	// streamFailed: an in-stream exception became an error event; nothing after it is forwarded.
 	streamFailed bool
-	// streamError is the typed error ResponseBody returns with the error event once streamFailed is set.
-	streamError error
-	// pendingStop holds the stop reason of a messageStop until the metadata frame that carries its usage
-	// arrives, so that a failure in between is reported as the error alone, never after a message_stop.
+	streamError  error
+	// pendingStop holds the stop reason until the metadata frame, so a failure in between never follows a message_stop.
 	pendingStop *string
 }
 
@@ -540,8 +537,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
 			if a.streamFailed {
-				// Hand the error event to the processor right away so it records the failure and drops
-				// every later chunk, instead of letting the stream end look like a success.
+				// Hand the error to the processor now so it records the failure and drops later chunks.
 				return nil, newBody, tokenUsage, responseModel, a.streamError
 			}
 		}
@@ -662,7 +658,6 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 		if exception := streamException(&msg); exception != nil {
 			event.Exception = exception
 			a.events = append(a.events, event)
-			// Nothing after an exception is forwarded.
 			a.bufferedBody = nil
 			return
 		}
@@ -677,7 +672,6 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 	}
 }
 
-// streamException returns the failure carried by an exception or error frame, or nil for a regular event.
 func streamException(msg *eventstream.Message) *awsbedrock.ConverseStreamException {
 	header := func(name string) string {
 		if v := msg.Headers.Get(name); v != nil {
@@ -696,8 +690,7 @@ func streamException(msg *eventstream.Message) *awsbedrock.ConverseStreamExcepti
 	return nil
 }
 
-// bedrockStreamExceptionToAnthropicErrorType maps a Bedrock in-stream exception to an Anthropic error type
-// (https://platform.claude.com/docs/en/api/errors). Unknown exceptions are api_error.
+// https://platform.claude.com/docs/en/api/errors. Unknown exceptions are api_error.
 func bedrockStreamExceptionToAnthropicErrorType(exceptionType string) string {
 	switch exceptionType {
 	case "throttlingException":
@@ -868,7 +861,6 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 	}
 }
 
-// flushStop emits the message_delta and message_stop of a finished message, once.
 func (a *anthropicToAWSBedrockTranslator) flushStop(out *[]byte) {
 	if a.pendingStop == nil {
 		return

@@ -2868,7 +2868,6 @@ func respond200(t *testing.T, p *chatCompletionProcessorUpstreamFilter) {
 
 func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 	requestEstimate := float64((len(streamCostRequestBody) + 3) / 4)
-	// Each delta carries 16 bytes of text, an estimated 4 tokens.
 	text := strings.Repeat("abcd", 4)
 	const tokensPerDelta = 4
 
@@ -3026,7 +3025,6 @@ func TestUpstreamProcessor_StreamCostEstimate(t *testing.T) {
 			before [][]byte
 			batch  []byte
 			zeroed bool
-			// minOut is the streamed text; later bytes of the stream may add to the estimate.
 			minOut float64
 		}{
 			{name: "first event", zeroed: true},
@@ -3335,7 +3333,6 @@ func Test_costEstimate_ignoresOpaqueAnthropicBlobs(t *testing.T) {
 	blob := strings.Repeat("EqQB", 4096)
 	e.observe(&none, []byte("event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"signature_delta\",\"signature\":\""+blob+"\"}}\n\n"))
 	e.observe(&none, []byte("event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"redacted_thinking\",\"data\":\""+blob+"\"}}\n\n"))
-	// Only the event framing of the two blobs remains.
 	require.InEpsilon(t, before, e.outputTokens(), 0.02)
 }
 

@@ -2134,7 +2134,6 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
 }
 
-// writeEventStreamFrame encodes one AWS EventStream message with arbitrary headers.
 func writeEventStreamFrame(t *testing.T, buf *bytes.Buffer, headers map[string]string, payload []byte) {
 	t.Helper()
 	var hs eventstream.Headers
@@ -2146,8 +2145,7 @@ func writeEventStreamFrame(t *testing.T, buf *bytes.Buffer, headers map[string]s
 	buf.Write(msgBuf.Bytes())
 }
 
-// requireStreamFailure asserts ResponseBody reported the in-stream failure as the typed error the processor
-// turns into a recorded failure: an overload for overloaded_error, a stream error otherwise.
+// An overload maps to overloaded_error, anything else to a stream error.
 func requireStreamFailure(t *testing.T, err error, errType string) {
 	t.Helper()
 	if errType == "overloaded_error" {
@@ -2230,7 +2228,6 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptions(t *tes
 			writeEventStreamMessage(t, &stream, "contentBlockStart", []byte(`{"contentBlockIndex":0}`))
 			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"partial"}}`))
 			writeEventStreamException(t, &stream, tc.exceptionType, []byte(tc.payload))
-			// Frames after an exception must never reach the client.
 			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"after-exception"}}`))
 			writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
 
@@ -2315,7 +2312,6 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcr
 	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
 	writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
 	raw := stream.Bytes()
-	// Split in the middle of the exception frame.
 	cut := len(raw) - 10
 
 	_, first, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[:cut]), false, nil)
@@ -2326,7 +2322,6 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcr
 	requireStreamFailure(t, err, "api_error")
 	assert.Equal(t, []string{"error"}, sseNames(parseSSE(t, second)))
 
-	// The stream is finished: later chunks are dropped.
 	var late bytes.Buffer
 	writeEventStreamMessage(t, &late, "messageStop", []byte(`{"stopReason":"end_turn"}`))
 	_, third, _, _, err := translator.ResponseBody(nil, &late, true, nil)
@@ -2382,7 +2377,6 @@ func sseNames(events []sseEvent) []string {
 	return names
 }
 
-// A real Anthropic client must see the in-stream exception as a stream error, not a healthy stream.
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSurfacesInSDK(t *testing.T) {
 	translator := newStreamingBedrockTranslator(t)
 	var stream bytes.Buffer

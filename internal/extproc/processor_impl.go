@@ -140,8 +140,7 @@ type (
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
 		unsupportedBackendErr error
 		// cost is the cost of the request that is accumulated during the processing of the response.
-		costs metrics.TokenUsage
-		// estimate is nil unless request costs are configured for a JSON request body.
+		costs    metrics.TokenUsage
 		estimate *costEstimate
 		// metrics tracking.
 		metrics metrics.Metrics
@@ -235,8 +234,8 @@ type userFacingErrorDetail struct {
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
-	// Envoy keeps an earlier attempt's request estimate across retries, and only the router sees the
-	// final response, so the local reply is what zeroes the charge.
+	// Envoy keeps an earlier attempt's estimate across retries and only the router sees the final response,
+	// so the local reply zeroes the charge.
 	if hasRequestCosts(u.parent.config) {
 		resp.DynamicMetadata = u.dropCostEstimate()
 	}
@@ -581,8 +580,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if err != nil {
 		return nil, fmt.Errorf("failed to transform response headers: %w", err)
 	}
-	// A header-only error (Content-Length: 0) never reaches ProcessResponseBody, so it is translated here
-	// to give the client the same error body as one that came with a payload.
+	// A header-only error never reaches ProcessResponseBody, so it is translated here.
 	if code, _ := strconv.Atoi(u.responseHeaders[":status"]); !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
 		if errHeaders, errBody, errErr := u.translator.ResponseError(u.responseHeaders, bytes.NewReader(nil)); errErr == nil && len(errBody) > 0 {
 			headerMutation, bodyMutation := mutationsFromTranslationResult(errHeaders, errBody)
@@ -721,7 +719,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 				code, _ := strconv.Atoi(u.responseHeaders[":status"])
 				u.parent.span.EndSpanOnError(code, newBody)
 			}
-			// An error before any output or upstream usage is charged like an error response.
 			// The batch carrying the error may also carry the first output, so observe it first.
 			// No later callback runs, so this batch publishes the final charge.
 			var dm *structpb.Struct
@@ -835,8 +832,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 	return contentDecodingResult{reader: bytes.NewReader(newData), isEncoded: true, decoded: newData}, nil
 }
 
-// chargedCostMetadata builds the cost metadata for the usage charged so far: the reported usage,
-// or the stream estimate until the stream ends. A failed estimate is logged and skipped.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) chargedCostMetadata(responseModel string, endOfStream bool) (*structpb.Struct, error) {
 	usage, estimated := u.costs, false
 	if !endOfStream && u.estimate != nil {
@@ -861,7 +856,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) costMetadata
 	return buildDynamicMetadataWithBackendIdentity(u.parent.config.GlobalRequestCosts, u.parent.config.RequestCosts, usage, u.requestHeaders, u.backendName, identity, u.routeName, responseModel)
 }
 
-// startCostEstimate charges for the request before the upstream reports any usage.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEstimate() *structpb.Struct {
 	// Multipart bodies carry binary uploads, which a bytes-per-token estimate does not fit.
 	if !hasRequestCosts(u.parent.config) || isMultipart(u.parent.requestHeaders["content-type"]) {
@@ -877,7 +871,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEst
 	return metadata
 }
 
-// dropCostEstimate zeroes the estimated costs, as an upstream error response is not charged.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) dropCostEstimate() *structpb.Struct {
 	u.estimate = nil
 	// A nil usage is never evaluated, so the reset cannot fail.
@@ -894,11 +887,9 @@ func isMultipart(contentType string) bool {
 }
 
 const (
-	// estimatedBytesPerToken is the common rule of thumb for English text with BPE tokenizers.
 	estimatedBytesPerToken = 4
-	// costEstimateStep is how many estimated output tokens accumulate before the cost metadata is rewritten.
-	costEstimateStep = 64
-	// costEstimateSampleInterval is how often a streamed chunk is scanned after the first text; the rest scale by the scanned text share.
+	costEstimateStep       = 64
+	// costEstimateSampleInterval: later chunks are scanned this often, the rest scale by the scanned text share.
 	costEstimateSampleInterval = 16
 )
 
@@ -912,20 +903,16 @@ func newCostEstimate(body []byte, req any) *costEstimate {
 	return &costEstimate{inputTokens: estimatedTokens(len(body)), outputReported: ok && c.Echo}
 }
 
-// costEstimate stands in for the token usage the upstream has not reported yet.
 type costEstimate struct {
 	inputTokens                              uint32
 	chunks                                   uint32
 	streamedBytes, sampledBytes, sampledText uint32
 	writtenOutput, reportedOutput            uint32
-	// outputReported is set once the upstream reports a new output count after text was estimated, or from the
-	// start when the streamed text is not all output.
+	// outputReported: upstream reported output after text was estimated, or the streamed text is not all output.
 	outputReported bool
-	// midLine, skipping and skipLine track the SSE framing across chunks: whether the last chunk ended inside a
-	// line, whether the current event is a cumulative snapshot, and whether the current line is dropped.
+	// midLine, skipping and skipLine track SSE framing across chunks.
 	midLine, skipping, skipLine bool
-	// pending is the unfinished last line, completed by the next chunk before it is scanned.
-	pending, scratch []byte
+	pending, scratch            []byte
 }
 
 // maxPendingLine bounds the carried partial line; a longer one is scanned as if it started fresh.
@@ -986,7 +973,6 @@ func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
 	e.streamedBytes += uint32(len(kept)) // #nosec G115
 }
 
-// carryLine keeps the unfinished last line of kept for the next scan.
 func (e *costEstimate) carryLine(kept []byte) {
 	if i := bytes.LastIndexByte(kept, '\n'); i >= 0 {
 		e.pending = append(e.pending[:0], kept[i+1:]...)
@@ -999,7 +985,6 @@ func (e *costEstimate) carryLine(kept []byte) {
 }
 
 var (
-	// opaqueMarkers name the Anthropic blocks whose payload is an opaque blob rather than generated text.
 	opaqueMarkers    = [][]byte{[]byte(`"signature_delta"`), []byte(`"redacted_thinking"`)}
 	uncountedMarkers = append([][]byte{[]byte(".done"), []byte("response.completed"), []byte("response.incomplete"), []byte("response.failed")}, opaqueMarkers...)
 )
@@ -1008,7 +993,6 @@ func containsAny(b []byte, markers [][]byte) bool {
 	return slices.ContainsFunc(markers, func(m []byte) bool { return bytes.Contains(b, m) })
 }
 
-// isSnapshotEvent reports the Responses events that repeat the text already streamed as deltas.
 func isSnapshotEvent(name []byte) bool {
 	switch string(name) {
 	case "response.completed", "response.incomplete", "response.failed":
@@ -1022,8 +1006,7 @@ func isOpaqueLine(line []byte) bool {
 	return containsAny(line[:min(len(line), 256)], opaqueMarkers)
 }
 
-// dropUncounted removes the bytes that are not new generated text: Responses events that repeat the accumulated
-// text, which would count it twice, and opaque Anthropic blobs, which would scale the estimate by their size.
+// dropUncounted drops Responses snapshot events and opaque Anthropic blobs, which would double count or skew the estimate.
 func (e *costEstimate) dropUncounted(streamed []byte) []byte {
 	if !e.skipping && !e.skipLine && !containsAny(streamed, uncountedMarkers) {
 		e.midLine = streamed[len(streamed)-1] != '\n'
@@ -1082,13 +1065,11 @@ func (e *costEstimate) charge(reported metrics.TokenUsage) (metrics.TokenUsage, 
 	return usage, estimated
 }
 
-// streamedTextBytes sums the JSON string values under generated-text keys in SSE data starting at a line.
 func streamedTextBytes(b []byte) int {
 	n, _ := scanStreamedText(b)
 	return n
 }
 
-// scanStreamedText also returns the offset just past the last generated-text value.
 func scanStreamedText(b []byte) (n, end int) {
 	full := len(b)
 	for {
@@ -1147,7 +1128,6 @@ func trimJSONSpace(b []byte) []byte {
 	return b
 }
 
-// isGeneratedTextKey covers the chat completions, completions, messages and responses stream schemas.
 func isGeneratedTextKey(key []byte) bool {
 	switch string(key) {
 	case "content", "text", "delta", "arguments", "partial_json", "thinking", "reasoning_content", "reasoning", "refusal":

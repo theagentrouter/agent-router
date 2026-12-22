@@ -156,12 +156,10 @@ type TokenUsage struct {
 
 	inputTokenSet, outputTokenSet, totalTokenSet, cachedInputTokenSet, cacheCreationInputTokenSet, reasoningTokenSet bool
 
-	// final is set when a streaming translator parsed the usage the upstream sends once, at the end of the
-	// stream, as opposed to a running count such as Anthropic's message_start. See [TokenUsage.SetFinal].
+	// final marks usage the upstream sends once at stream end, not a running count; see [TokenUsage.SetFinal].
 	final bool
 }
 
-// Final reports whether the usage is the upstream's final count for the stream.
 func (u *TokenUsage) Final() bool { return u.final }
 
 // SetFinal marks the usage as the upstream's final count, so nothing is estimated on top of it.
