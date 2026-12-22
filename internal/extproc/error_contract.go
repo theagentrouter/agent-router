@@ -96,3 +96,14 @@ func upsertCanonicalHeader(headers []internalapi.Header, key, value string) []in
 	}
 	return append(updated, internalapi.Header{key, value})
 }
+
+func canonicalStatusCode(headers []internalapi.Header, fallback int) int {
+	for _, header := range headers {
+		if strings.EqualFold(header.Key(), ":status") {
+			if status, err := strconv.Atoi(header.Value()); err == nil {
+				return status
+			}
+		}
+	}
+	return fallback
+}

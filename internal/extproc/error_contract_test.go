@@ -108,11 +108,12 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 			},
 			contract: translator.ErrorContract{Status: 429, Type: "RateLimited", Message: "slow down"},
 		}
+		span := &mockChatCompletionSpan{}
 		p := &chatCompletionProcessorUpstreamFilter{
 			translator:      mt,
 			metrics:         &mockMetrics{},
 			responseHeaders: map[string]string{":status": "500"},
-			parent:          &chatCompletionProcessorRouterFilter{},
+			parent:          &chatCompletionProcessorRouterFilter{span: span},
 		}
 		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: raw, EndOfStream: true})
 		require.NoError(t, err)
@@ -121,6 +122,7 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 		require.Len(t, common.GetHeaderMutation().GetSetHeaders(), 1)
 		require.Equal(t, "foo", common.GetHeaderMutation().GetSetHeaders()[0].GetHeader().GetKey())
 		require.Nil(t, mt.received)
+		require.Equal(t, 500, span.errorStatusCode)
 	})
 
 	t.Run("enabled canonicalizes plain error", func(t *testing.T) {
@@ -142,6 +144,28 @@ func TestProcessResponseBodyErrorContract(t *testing.T) {
 		headers := canonicalMutationHeaders(common.GetHeaderMutation().GetSetHeaders())
 		require.Equal(t, "429", headers[":status"])
 		require.Equal(t, "application/json", headers["content-type"])
+	})
+
+	t.Run("enabled records normalized status on span", func(t *testing.T) {
+		mt := &classifyingMockTranslator{
+			mockTranslator: &mockTranslator{t: t, expResponseBody: &extprocv3.HttpBody{Body: raw}},
+			contract:       translator.ErrorContract{Status: 503, Type: "Overloaded", Message: "slow down"},
+		}
+		span := &mockChatCompletionSpan{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator:      mt,
+			metrics:         &mockMetrics{},
+			responseHeaders: map[string]string{":status": "500"},
+			parent:          &chatCompletionProcessorRouterFilter{normalizeErrorContract: true, span: span},
+		}
+		res, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: raw, EndOfStream: true})
+		require.NoError(t, err)
+		common := res.GetResponseBody().GetResponse()
+		headers := canonicalMutationHeaders(common.GetHeaderMutation().GetSetHeaders())
+		require.Equal(t, "503", headers[":status"])
+		require.Equal(t, 1, span.endedOnErrorCount)
+		require.Equal(t, 503, span.errorStatusCode)
+		require.Equal(t, common.GetBodyMutation().GetBody(), span.errorBody)
 	})
 
 	t.Run("enabled classifies decompressed gzip error", func(t *testing.T) {

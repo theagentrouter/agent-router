@@ -691,11 +691,15 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		// empty encoded body was passed through without decoding.
 		headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded || u.parent.normalizeErrorContract)
 		if u.parent.span != nil {
+			spanCode := code
+			if u.parent.normalizeErrorContract {
+				spanCode = canonicalStatusCode(newHeaders, code)
+			}
 			b := bodyMutation.GetBody()
 			if b == nil {
 				b = body.Body
 			}
-			u.parent.span.EndSpanOnError(code, b)
+			u.parent.span.EndSpanOnError(spanCode, b)
 		}
 		// Mark so the deferred handler records failure.
 		recordRequestCompletionErr = true
