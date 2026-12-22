@@ -150,7 +150,7 @@ func (a *anthropicToAWSAnthropicTranslator) SetHeaderValueFilter(name, mode stri
 func (a *anthropicToAWSAnthropicTranslator) ResponseError(respHeaders map[string]string, body io.Reader) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	if !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
+	if respHeaders["content-length"] != "0" && !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
 		return a.anthropicToAnthropicTranslator.ResponseError(respHeaders, body)
 	}
 	return bedrockJSONErrorToAnthropic(respHeaders[statusHeaderName], body)

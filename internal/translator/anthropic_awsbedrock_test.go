@@ -2334,6 +2334,29 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcr
 	assert.Empty(t, third)
 }
 
+// An exception after messageStop and before metadata is the only terminal event, wherever the chunk boundary falls.
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionAfterMessageStopEverySplit(t *testing.T) {
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+	raw := stream.Bytes()
+
+	for cut := 0; cut <= len(raw); cut++ {
+		translator := newStreamingBedrockTranslator(t)
+		var names []string
+		_, first, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[:cut]), false, nil)
+		names = append(names, sseNames(parseSSE(t, first))...)
+		if err == nil {
+			var second []byte
+			_, second, _, _, err = translator.ResponseBody(nil, bytes.NewReader(raw[cut:]), true, nil)
+			names = append(names, sseNames(parseSSE(t, second))...)
+		}
+		requireStreamFailure(t, err, "api_error")
+		require.Equal(t, []string{"message_start", "error"}, names, "cut %d", cut)
+	}
+}
+
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingErrorFrame(t *testing.T) {
 	translator := newStreamingBedrockTranslator(t)
 	var stream bytes.Buffer
@@ -2393,4 +2416,27 @@ func TestAnthropicToAWSBedrockTranslator_ResponseError_EmptyBodyHasDetail(t *tes
 	require.NoError(t, json.Unmarshal(body, &got))
 	assert.NotEmpty(t, got.Error.Message)
 	assert.Contains(t, got.Error.Message, "empty error response")
+}
+
+// An empty 429 (Content-Length: 0) must still carry a message to the client, on Converse and on InvokeModel.
+func TestAnthropicAWSBedrockTranslators_ResponseError_EmptyBody(t *testing.T) {
+	for name, tr := range map[string]AnthropicMessagesTranslator{
+		"converse": NewAnthropicToAWSBedrockTranslator(""),
+		"invoke":   NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", ""),
+	} {
+		for _, contentType := range []string{"", "application/json"} {
+			t.Run(name+"/"+contentType, func(t *testing.T) {
+				headers := map[string]string{statusHeaderName: "429", "content-length": "0"}
+				if contentType != "" {
+					headers[contentTypeHeaderName] = contentType
+				}
+				_, body, err := tr.ResponseError(headers, strings.NewReader(""))
+				require.NoError(t, err)
+				var got anthropicschema.ErrorResponse
+				require.NoError(t, json.Unmarshal(body, &got))
+				assert.Equal(t, "rate_limit_error", got.Error.Type)
+				assert.NotEmpty(t, got.Error.Message)
+			})
+		}
+	}
 }
