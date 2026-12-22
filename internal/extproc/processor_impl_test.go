@@ -3512,3 +3512,37 @@ func Test_upstreamProcessor_ProcessRequestHeaders_RouteSetTokenIsKept(t *testing
 		require.NotEqual(t, "x-amz-security-token", strings.ToLower(h))
 	}
 }
+
+func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders_headerOnlyError(t *testing.T) {
+	headers := func(length string) *corev3.HeaderMap {
+		return &corev3.HeaderMap{Headers: []*corev3.HeaderValue{{Key: ":status", Value: "429"}, {Key: "content-length", Value: length}}}
+	}
+	t.Run("content-length 0 gets the translated error body", func(t *testing.T) {
+		mm, span := &mockMetrics{}, &mockChatCompletionSpan{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator: &mockTranslator{t: t, expHeaders: map[string]string{":status": "429", "content-length": "0"}, retBodyMutation: []byte(`{"error":"empty"}`)},
+			metrics:    mm,
+			parent:     &chatCompletionProcessorRouterFilter{span: span},
+		}
+		res, err := p.ProcessResponseHeaders(t.Context(), headers("0"))
+		require.NoError(t, err)
+		common := res.GetResponseHeaders().GetResponse()
+		require.Equal(t, `{"error":"empty"}`, string(common.GetBodyMutation().GetBody()))
+		require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, common.GetStatus())
+		mm.RequireRequestFailure(t)
+		require.Equal(t, 1, span.endedOnErrorCount)
+		require.Equal(t, 429, span.errorStatusCode)
+	})
+	t.Run("an error with a payload is left to the body callback", func(t *testing.T) {
+		mm := &mockMetrics{}
+		p := &chatCompletionProcessorUpstreamFilter{
+			translator: &mockTranslator{t: t, expHeaders: map[string]string{":status": "429", "content-length": "12"}, retBodyMutation: []byte("unused")},
+			metrics:    mm,
+			parent:     &chatCompletionProcessorRouterFilter{},
+		}
+		res, err := p.ProcessResponseHeaders(t.Context(), headers("12"))
+		require.NoError(t, err)
+		require.Nil(t, res.GetResponseHeaders().GetResponse().GetBodyMutation())
+		mm.RequireRequestNotCompleted(t)
+	})
+}

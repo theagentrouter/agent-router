@@ -581,6 +581,22 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if err != nil {
 		return nil, fmt.Errorf("failed to transform response headers: %w", err)
 	}
+	// A header-only error (Content-Length: 0) never reaches ProcessResponseBody, so it is translated here
+	// to give the client the same error body as one that came with a payload.
+	if code, _ := strconv.Atoi(u.responseHeaders[":status"]); !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
+		if errHeaders, errBody, errErr := u.translator.ResponseError(u.responseHeaders, bytes.NewReader(nil)); errErr == nil && len(errBody) > 0 {
+			headerMutation, bodyMutation := mutationsFromTranslationResult(errHeaders, errBody)
+			if u.parent.span != nil {
+				u.parent.span.EndSpanOnError(code, errBody)
+			}
+			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{HeaderMutation: headerMutation, BodyMutation: bodyMutation, Status: extprocv3.CommonResponse_CONTINUE_AND_REPLACE},
+				},
+			}}, nil
+		}
+	}
 	var mode *extprocv3http.ProcessingMode
 	if u.parent.stream && u.responseHeaders[":status"] == "200" {
 		// We only stream the response if the status code is 200 and the response is a stream.
