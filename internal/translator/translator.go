@@ -12,6 +12,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -33,9 +34,8 @@ const (
 	awsBedrockBackendError  = "AWSBedrockBackendError"
 
 	// Count-tokens route paths per backend.
-	anthropicCountTokensPath        = "/v1/messages/count_tokens" // #nosec G101 -- Native Anthropic Messages count_tokens path, not a credential.
-	awsBedrockCountTokensPathFormat = "/model/%s/count-tokens"    // #nosec G101 -- AWS Bedrock CountTokens path format (modelId placeholder), not a credential.
-	gcpCountTokensModel             = "count-tokens"              // GCP Vertex AI virtual model for count-tokens.
+	awsBedrockCountTokensPathFormat = "/model/%s/count-tokens" // #nosec G101 -- AWS Bedrock CountTokens path format (modelId placeholder), not a credential.
+	gcpCountTokensModel             = "count-tokens"           // GCP Vertex AI virtual model for count-tokens.
 )
 
 // Translator translates the request and response messages between the client
@@ -82,6 +82,22 @@ type Translator[ReqT any, SpanT any] interface {
 	)
 }
 
+// StreamResponseError carries a translated upstream error event that must be sent before ending the stream.
+type StreamResponseError struct {
+	Err error
+}
+
+func (e *StreamResponseError) Error() string {
+	if e.Err == nil {
+		return "upstream failed mid-stream"
+	}
+	return "upstream failed mid-stream: " + e.Err.Error()
+}
+
+func (e *StreamResponseError) Unwrap() error {
+	return e.Err
+}
+
 // StreamOverloadedError signals that the upstream reported an overload in the
 // middle of a streaming response. When returning it, ResponseBody must also
 // return a non-empty body containing the translated error event. The response
@@ -115,6 +131,12 @@ type ContentTypeSetter interface {
 // request headers to translate provider-specific request fields.
 type RequestHeadersSetter interface {
 	SetRequestHeaders(headers map[string]string)
+}
+
+// RequestHeadersRemover is implemented by translators that need client request headers dropped
+// before the request goes upstream.
+type RequestHeadersRemover interface {
+	RemovedRequestHeaders() []string
 }
 
 // HeaderValueFilterSetter is an optional interface for translators that can filter individual
@@ -180,6 +202,8 @@ type (
 	OpenAIResponsesInputTokensTranslator = Translator[openai.ResponseRequest, tracingapi.ResponsesInputTokensSpan]
 	// AnthropicCountTokensTranslator translates the Anthropic's /v1/messages/count_tokens endpoint.
 	AnthropicCountTokensTranslator = Translator[anthropicschema.CountTokensRequest, tracingapi.CountTokensSpan]
+	// ConverseTranslator translates the AWS Bedrock Converse and ConverseStream endpoints.
+	ConverseTranslator = Translator[awsbedrock.ConverseRequest, tracingapi.ConverseSpan]
 )
 
 var (
