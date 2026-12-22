@@ -46,6 +46,8 @@ type Server struct {
 	// standaloneListenerAddress is the IP address the Gateway listeners bind to in stand-alone mode.
 	// Empty keeps the address Envoy Gateway sets (all interfaces). See SetStandaloneListenerAddress.
 	standaloneListenerAddress string
+	// lookupNetIP resolves a forward proxy hostname.
+	lookupNetIP lookupNetIPFunc
 }
 
 const serverName = "envoy-gateway-extension-server"
@@ -77,6 +79,7 @@ func New(k8sClient client.Client, logger logr.Logger, udsPath string, isStandAlo
 		quotaRateLimitServicePort:     port,
 		quotaRateLimitTimeout:         quotaRateLimitTimeout,
 		quotaRateLimitFailureModeDeny: quotaRateLimitFailureModeDeny,
+		lookupNetIP:                   net.DefaultResolver.LookupNetIP,
 	}, nil
 }
 

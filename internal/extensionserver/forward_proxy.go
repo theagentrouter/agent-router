@@ -36,6 +36,9 @@ const (
 	forwardProxyLookupTimeout = 5 * time.Second
 )
 
+// lookupNetIPFunc looks up the IP addresses of a host, as [net.Resolver.LookupNetIP] does.
+type lookupNetIPFunc func(ctx context.Context, network, host string) ([]netip.Addr, error)
+
 type forwardProxy struct {
 	// addr is the "host:port" of the proxy.
 	addr string
@@ -180,7 +183,7 @@ func (s *Server) forwardProxyAddress(ctx context.Context, proxy *forwardProxy, p
 	if net.ParseIP(host) != nil {
 		return address, nil
 	}
-	ip, err := proxyHosts.resolve(ctx, net.DefaultResolver.LookupNetIP, host)
+	ip, err := proxyHosts.resolve(ctx, s.lookupNetIP, host)
 	if err != nil {
 		return nil, fmt.Errorf("failed to resolve forward proxy host %q: %w", host, err)
 	}
@@ -204,11 +207,12 @@ type forwardProxyHost struct {
 	err error
 }
 
-func (h forwardProxyHosts) resolve(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error), host string) (string, error) {
+func (h forwardProxyHosts) resolve(ctx context.Context, lookup lookupNetIPFunc, host string) (string, error) {
 	if resolved, ok := h[host]; ok {
 		return resolved.ip, resolved.err
 	}
 	ip, err := resolveForwardProxyHost(ctx, lookup, host)
+	// A nil map is valid but caches nothing; a translation must pass a non-nil one.
 	if h != nil {
 		h[host] = forwardProxyHost{ip: ip, err: err}
 	}
@@ -216,7 +220,7 @@ func (h forwardProxyHosts) resolve(ctx context.Context, lookup func(ctx context.
 }
 
 // resolveForwardProxyHost resolves a forward proxy hostname to one IP address.
-func resolveForwardProxyHost(ctx context.Context, lookup func(ctx context.Context, network, host string) ([]netip.Addr, error), host string) (string, error) {
+func resolveForwardProxyHost(ctx context.Context, lookup lookupNetIPFunc, host string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, forwardProxyLookupTimeout)
 	defer cancel()
 	addrs, err := lookup(ctx, "ip", host)
@@ -234,11 +238,12 @@ func resolveForwardProxyHost(ctx context.Context, lookup func(ctx context.Contex
 // http_11_proxy takes a single proxy address, so one is picked. It must be the same one on every
 // translation: a resolver commonly rotates the order of the addresses, and picking the first would
 // change the clusters on each translation, making Envoy update them for no reason.
+//
+// addrs must not be empty.
 func pickForwardProxyAddr(addrs []netip.Addr) netip.Addr {
-	for i := range addrs {
-		addrs[i] = addrs[i].Unmap()
-	}
-	return slices.MinFunc(addrs, netip.Addr.Compare)
+	return slices.MinFunc(addrs, func(a, b netip.Addr) int {
+		return a.Unmap().Compare(b.Unmap())
+	}).Unmap()
 }
 
 // parseForwardProxyAddress parses a "host:port" proxy address into an Envoy Address. Unlike
