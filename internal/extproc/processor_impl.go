@@ -580,8 +580,13 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if err != nil {
 		return nil, fmt.Errorf("failed to transform response headers: %w", err)
 	}
+	code, _ := strconv.Atoi(u.responseHeaders[":status"])
+	var dm *structpb.Struct
+	if u.estimate != nil && !isGoodStatusCode(code) {
+		dm = u.dropCostEstimate()
+	}
 	// A header-only error never reaches ProcessResponseBody, so it is translated here.
-	if code, _ := strconv.Atoi(u.responseHeaders[":status"]); !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
+	if !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
 		if errHeaders, errBody, errErr := u.translator.ResponseError(u.responseHeaders, bytes.NewReader(nil)); errErr == nil && len(errBody) > 0 {
 			headerMutation, bodyMutation := mutationsFromTranslationResult(errHeaders, errBody)
 			if u.parent.span != nil {
@@ -592,7 +597,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 				ResponseHeaders: &extprocv3.HeadersResponse{
 					Response: &extprocv3.CommonResponse{HeaderMutation: headerMutation, BodyMutation: bodyMutation, Status: extprocv3.CommonResponse_CONTINUE_AND_REPLACE},
 				},
-			}}, nil
+			}, DynamicMetadata: dm}, nil
 		}
 	}
 	var mode *extprocv3http.ProcessingMode
@@ -608,12 +613,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// is invalid for a streaming SSE response.
 	if mode != nil {
 		headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, "content-length")
-	}
-	var dm *structpb.Struct
-	if u.estimate != nil {
-		if code, _ := strconv.Atoi(u.responseHeaders[":status"]); !isGoodStatusCode(code) {
-			dm = u.dropCostEstimate()
-		}
 	}
 	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 		ResponseHeaders: &extprocv3.HeadersResponse{

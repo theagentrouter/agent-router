@@ -3530,6 +3530,16 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders_headerOnl
 		require.Equal(t, 1, span.endedOnErrorCount)
 		require.Equal(t, 429, span.errorStatusCode)
 	})
+	t.Run("content-length 0 zeroes the request estimate", func(t *testing.T) {
+		p, tr := newStreamCostProcessor(t, streamCostConfig(t), true)
+		_, err := p.ProcessRequestHeaders(t.Context(), nil)
+		require.NoError(t, err)
+		tr.expHeaders = map[string]string{":status": "429", "content-length": "0"}
+		tr.retBodyMutation = []byte(`{"error":"empty"}`)
+		res, err := p.ProcessResponseHeaders(t.Context(), headers("0"))
+		require.NoError(t, err)
+		require.Equal(t, map[string]float64{"in": 0, "out": 0, "total": 0, "cel": 0}, costValues(t, res.DynamicMetadata))
+	})
 	t.Run("an error with a payload is left to the body callback", func(t *testing.T) {
 		mm := &mockMetrics{}
 		p := &chatCompletionProcessorUpstreamFilter{
