@@ -3527,7 +3527,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders_headerOnl
 		res, err := p.ProcessResponseHeaders(t.Context(), headers("0"))
 		require.NoError(t, err)
 		common := res.GetResponseHeaders().GetResponse()
-		require.Equal(t, `{"error":"empty"}`, string(common.GetBodyMutation().GetBody()))
+		require.JSONEq(t, `{"error":"empty"}`, string(common.GetBodyMutation().GetBody()))
 		require.Equal(t, extprocv3.CommonResponse_CONTINUE_AND_REPLACE, common.GetStatus())
 		mm.RequireRequestFailure(t)
 		require.Equal(t, 1, span.endedOnErrorCount)
