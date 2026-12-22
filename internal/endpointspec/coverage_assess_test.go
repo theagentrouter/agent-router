@@ -2004,6 +2004,72 @@ func TestAssessFieldCoverageChatNonUserMediaParts(t *testing.T) {
 	}
 }
 
+// A system or developer turn keeps its text and loses an image part on every backend; the user path of the same image is carried.
+func TestAssessFieldCoverageChatNonUserImage(t *testing.T) {
+	const image = `{"type":"image_url","image_url":{"url":"data:image/png;base64,SU1BR0VEQVRB"}}`
+	for _, schema := range []filterapi.APISchemaName{
+		filterapi.APISchemaAWSBedrock, filterapi.APISchemaGCPVertexAI, filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic,
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: schema})
+		require.True(t, found)
+		for _, role := range []string{"system", "developer"} {
+			body := `{"model":"claude-sonnet-4-5","messages":[{"role":"` + role + `","content":[{"type":"text","text":"keep me"},` + image + `]},{"role":"user","content":"hi"}]}`
+			sent := chatRequest(t, schema, body)
+			require.Contains(t, sent, "keep me", "%s %s", schema, role)
+			require.NotContains(t, sent, "SU1BR0VEQVRB", "%s %s", schema, role)
+			want := []string{"messages[]." + role + ".content[].image_url"}
+			report, err := AssessFieldCoverage([]byte(body), rows, "", false)
+			require.NoError(t, err)
+			require.Empty(t, report.Rejected, "%s %s", schema, role)
+			require.Equal(t, want, report.Ignored, "%s %s", schema, role)
+			strict, err := AssessFieldCoverage([]byte(body), rows, "", true)
+			require.NoError(t, err)
+			require.Equal(t, want, strict.Rejected, "%s %s", schema, role)
+		}
+		user := `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":[` + image + `]}]}`
+		require.Contains(t, chatRequest(t, schema, user), "SU1BR0VEQVRB", schema)
+		report, err := AssessFieldCoverage([]byte(user), rows, "", true)
+		require.NoError(t, err)
+		require.Empty(t, report.Ignored, schema)
+		require.Empty(t, report.Rejected, schema)
+	}
+}
+
+// cache_control on a tool call is lost on Converse and Vertex, for every call of the message; the Anthropic backends carry it.
+func TestAssessFieldCoverageChatToolCallCacheControl(t *testing.T) {
+	const path = "messages[].assistant.tool_calls[].cache_control"
+	call := func(id, cache string) string {
+		return `{"id":"` + id + `","type":"function","function":{"name":"f","arguments":"{}"}` + cache + `}`
+	}
+	cache := `,"cache_control":{"type":"ephemeral"}`
+	message := func(calls ...string) string {
+		return `{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"},{"role":"assistant","tool_calls":[` + strings.Join(calls, ",") + `]}]}`
+	}
+	for _, tc := range []struct {
+		schema filterapi.APISchemaName
+		body   string
+		want   []string
+	}{
+		{filterapi.APISchemaAWSBedrock, message(call("c1", cache)), []string{path}},
+		{filterapi.APISchemaAWSBedrock, message(call("c1", ""), call("c2", cache)), []string{path}},
+		{filterapi.APISchemaGCPVertexAI, message(call("c1", cache)), []string{path}},
+		{filterapi.APISchemaGCPVertexAI, message(call("c1", ""), call("c2", cache)), []string{path}},
+		{filterapi.APISchemaAWSAnthropic, message(call("c1", ""), call("c2", cache)), nil},
+		{filterapi.APISchemaGCPAnthropic, message(call("c1", ""), call("c2", cache)), nil},
+		{filterapi.APISchemaAWSBedrock, message(call("c1", ""), call("c2", "")), nil},
+		{filterapi.APISchemaGCPVertexAI, message(call("c1", ""), call("c2", "")), nil},
+	} {
+		rows, found := FieldCoverageFor("chat.completions", filterapi.VersionedAPISchema{Name: tc.schema})
+		require.True(t, found)
+		for _, strict := range []bool{false, true} {
+			result, err := AssessFieldCoverage([]byte(tc.body), rows, "", strict)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, result.Ignored, "%s strict=%t %s", tc.schema, strict, tc.body)
+			require.Empty(t, result.Rejected, "%s strict=%t", tc.schema, strict)
+		}
+	}
+}
+
 func TestAssessFieldCoverageChatThinkingDisplay(t *testing.T) {
 	for _, tc := range []struct {
 		schema    filterapi.APISchemaName

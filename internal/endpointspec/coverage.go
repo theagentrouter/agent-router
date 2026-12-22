@@ -170,9 +170,10 @@ func droppedChatFieldCoverage(backend string, vertex bool) map[string]FieldCover
 	rows["messages[].assistant.tool_calls[].custom"] = FieldCoverage{
 		Decision: Unsupported, Class: Content, Reason: backend + " does not support custom tools", TranslatorRefuses: true,
 	}
-	// System and developer turns keep only text parts; user turns have their own rows, and Converse's unrestricted rows cover every role.
-	if backend != "Converse" {
-		for _, role := range []string{"system", "developer"} {
+	// System and developer turns keep only text parts; user turns have their own rows, and Converse's unrestricted rows cover every role but images.
+	for _, role := range []string{"system", "developer"} {
+		add(Content, "drops image content of system and developer messages", "messages[]."+role+".content[].image_url")
+		if backend != "Converse" {
 			add(Content, "drops file and audio content of system and developer messages", "messages[]."+role+".content[].file", "messages[]."+role+".content[].input_audio")
 		}
 	}
@@ -483,11 +484,12 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 			MatchModelValue: func(_, _ string, value any) bool { return !isBase64String(value) },
 			MatchMessage:    func(message map[string]any) bool { return !hasInlineThinking(message["content"]) },
 		},
-		"messages[].assistant.content[].image_url": {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry assistant images"},
-		"messages[].assistant.thinking_blocks[]":   skippedSidecarRow,
-		"messages[].content[].cache_control.ttl":   {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
-		"messages[].tool.cache_control":            {Decision: Unsupported, Class: Hint, Reason: "Converse translation drops tool message cache control"},
-		"tools[].function.cache_control.ttl":       {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"messages[].assistant.content[].image_url":        {Decision: Unsupported, Class: Content, Reason: "Converse translation does not carry assistant images"},
+		"messages[].assistant.thinking_blocks[]":          skippedSidecarRow,
+		"messages[].content[].cache_control.ttl":          {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
+		"messages[].tool.cache_control":                   {Decision: Unsupported, Class: Hint, Reason: "Converse translation drops tool message cache control"},
+		"messages[].assistant.tool_calls[].cache_control": {Decision: Unsupported, Class: Hint, Reason: "Converse translation drops tool call cache control"},
+		"tools[].function.cache_control.ttl":              {Decision: Unsupported, Class: Hint, Reason: "Converse cache points have no TTL"},
 	},
 	{endpoint: "chat.completions", schema: filterapi.APISchemaGCPVertexAI}: {
 		"response_format":                                  {Decision: Mapped},
@@ -517,6 +519,7 @@ var translatorFieldCoverage = map[coverageKey]map[string]FieldCoverage{
 		"messages[].assistant.content[].thinking.signature":             vertexUnreplayedInlineSignatureRow,
 		"messages[].content[].cache_control":                            {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"messages[].tool.cache_control":                                 {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
+		"messages[].assistant.tool_calls[].cache_control":               {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"tools[].function.cache_control":                                {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no cache-control field"},
 		"messages[].assistant.content[].image_url":                      {Decision: Unsupported, Class: Content, Reason: "Vertex AI does not carry assistant images", TranslatorRefuses: true},
 		"tools[].function.eager_input_streaming":                        {Decision: Unsupported, Class: Hint, Reason: "Vertex AI has no eager tool input streaming"},
