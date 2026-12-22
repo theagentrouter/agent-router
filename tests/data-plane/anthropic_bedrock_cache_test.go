@@ -339,12 +339,34 @@ func TestAnthropicBedrockCacheTTL(t *testing.T) {
 		require.JSONEq(t, `{"type":"object","properties":{"answer":{"type":"string"}}}`,
 			gjson.GetBytes(got.body, "outputConfig.textFormat.structure.jsonSchema.schema").String())
 	})
-	t.Run("aws-bedrock converse drops fields the model does not support", func(t *testing.T) {
+	t.Run("aws-bedrock converse drops effort and cache_control the model does not support", func(t *testing.T) {
 		body := strings.Replace(cacheRequest, "anthropic.claude-sonnet-4-6", "anthropic.claude-3-5-haiku-20241022-v1:0", 1)
+		body = strings.Replace(body, `,"format":{"type":"json_schema","schema":{"type":"object","properties":{"answer":{"type":"string"}}}}`, "", 1)
+		require.NotContains(t, body, `"format"`)
 		got := send(t, "aws-bedrock", body)
 		require.False(t, gjson.GetBytes(got.body, "additionalModelRequestFields.output_config").Exists(), "effort")
 		require.False(t, gjson.GetBytes(got.body, "additionalModelRequestFields.cache_control").Exists(), "top-level cache_control")
-		require.False(t, gjson.GetBytes(got.body, "outputConfig").Exists(), "structured output")
+	})
+	t.Run("aws-bedrock converse rejects structured output the model does not support", func(t *testing.T) {
+		body := strings.Replace(cacheRequest, "anthropic.claude-sonnet-4-6", "anthropic.claude-3-5-haiku-20241022-v1:0", 1)
+		recMu.Lock()
+		recLast = recorded{}
+		recMu.Unlock()
+		require.Eventually(t, func() bool {
+			req, _ := http.NewRequestWithContext(t.Context(), http.MethodPost,
+				fmt.Sprintf("http://localhost:%d/anthropic/v1/messages", port), bytes.NewReader([]byte(body)))
+			req.Header.Set("x-test-backend", "aws-bedrock")
+			req.Header.Set("anthropic-beta", "extended-cache-ttl-2025-04-11,prompt-caching-scope-2026-01-05")
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				return false
+			}
+			defer func() { _ = resp.Body.Close() }()
+			return resp.StatusCode == http.StatusUnprocessableEntity
+		}, 30*time.Second, 500*time.Millisecond)
+		recMu.Lock()
+		defer recMu.Unlock()
+		require.Empty(t, recLast.body, "request must not reach upstream")
 	})
 	t.Run("aws-bedrock converse accepts cache_control without ttl", func(t *testing.T) {
 		body := strings.Replace(cacheRequest, `"cache_control":{"type":"ephemeral","ttl":"1h"},`, `"cache_control":{"type":"ephemeral"},`, 1)
