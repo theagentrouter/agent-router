@@ -10,7 +10,6 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
 
-// awsOneHourCacheModels lists model identifiers that accept cachePoint.ttl "1h" on Converse.
 // See: https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
 var awsOneHourCacheModels = []string{
 	"haiku-4-5",  // Claude Haiku 4.5
@@ -27,8 +26,6 @@ var awsOneHourCacheModels = []string{
 	"mythos-5",   // Claude Mythos 5, 5.1 and 5.2
 }
 
-// bedrockCacheTTL forwards only "1h", the one TTL Converse takes explicitly; "5m" and unknown
-// values return nil and fall through to the Bedrock 5-minute default.
 func bedrockCacheTTL(ttl string) *string {
 	if ttl == "1h" {
 		return &ttl
@@ -36,8 +33,7 @@ func bedrockCacheTTL(ttl string) *string {
 	return nil
 }
 
-// dropUnsupportedCacheTTL clears cachePoint.ttl for models outside awsOneHourCacheModels:
-// five-minute-only models such as Amazon Nova can reject the field with a ValidationException.
+// Five-minute-only models such as Amazon Nova can reject ttl with a ValidationException.
 func dropUnsupportedCacheTTL(req *awsbedrock.ConverseInput, model internalapi.RequestModel) {
 	if modelContainsAny(model, awsOneHourCacheModels) {
 		return

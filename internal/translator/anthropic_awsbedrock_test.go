@@ -68,7 +68,6 @@ func TestAnthropicToAWSBedrockTranslator_RequestBody(t *testing.T) {
 	require.NotNil(t, bedrockReq.InferenceConfig)
 	assert.Equal(t, int64(1024), *bedrockReq.InferenceConfig.MaxTokens)
 	assert.Equal(t, float64(4), bedrockReq.AdditionalModelRequestFields["top_k"])
-	// Claude 3 Sonnet supports none of automatic caching, effort or structured outputs.
 	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "cache_control")
 	assert.NotContains(t, bedrockReq.AdditionalModelRequestFields, "output_config")
 	assert.Nil(t, bedrockReq.OutputConfig)

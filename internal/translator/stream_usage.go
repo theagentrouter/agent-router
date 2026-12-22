@@ -10,15 +10,13 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
-// streamUsage merges Converse stream usage across ResponseBody reads and holds the frames that report it.
-// A translator serves a single request, so it is never reset.
+// A translator serves one request, so streamUsage is never reset.
 type streamUsage struct {
 	usage  awsbedrock.TokenUsage
 	seen   bool
 	frames []func(*awsbedrock.TokenUsage) []byte
 }
 
-// Observe merges a usage event; fields that next leaves unset keep their earlier values.
 func (s *streamUsage) Observe(next awsbedrock.TokenUsage) {
 	s.seen = true
 	if next.InputTokens != 0 {
@@ -41,7 +39,6 @@ func (s *streamUsage) Observe(next awsbedrock.TokenUsage) {
 	}
 }
 
-// Usage returns the merged usage, or nil before any usage event.
 func (s *streamUsage) Usage() *awsbedrock.TokenUsage {
 	if !s.seen {
 		return nil
@@ -49,13 +46,10 @@ func (s *streamUsage) Usage() *awsbedrock.TokenUsage {
 	return &s.usage
 }
 
-// Defer queues a frame that Flush renders with the merged usage.
 func (s *streamUsage) Defer(frame func(*awsbedrock.TokenUsage) []byte) {
 	s.frames = append(s.frames, frame)
 }
 
-// Flush renders and drops the queued frames once usage was seen or the stream ends.
-// Frames rendered at end of stream without usage receive nil.
 func (s *streamUsage) Flush(endOfStream bool) [][]byte {
 	if len(s.frames) == 0 || (!s.seen && !endOfStream) {
 		return nil
@@ -68,11 +62,9 @@ func (s *streamUsage) Flush(endOfStream bool) [][]byte {
 	return frames
 }
 
-// usageChange passes cumulative stream usage through only on reads that change it, so the
-// processor rebuilds request-cost metadata once per usage update rather than on every chunk.
+// usageChange returns usage only on reads that change it, so cost metadata is rebuilt once per update.
 type usageChange struct{ last metrics.TokenUsage }
 
-// Next returns current if it differs from the previous call's value, otherwise zero usage.
 func (c *usageChange) Next(current metrics.TokenUsage) metrics.TokenUsage {
 	if current == c.last {
 		return metrics.TokenUsage{}

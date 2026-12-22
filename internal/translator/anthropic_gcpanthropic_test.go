@@ -748,7 +748,6 @@ data: {"type": "message_stop"}
 	assert.True(t, cacheCreationSet, "cache creation tokens should be set")
 	assert.Equal(t, uint32(1), cacheCreationTokens, "No cache creation tokens in this scenario")
 
-	// Reads without a usage change return zero usage; fold them like the processor does.
 	for _, chunk := range []string{contentBlockStartChunk, contentBlockDeltaChunk, contentBlockStopChunk, messageDeltaChunk, messageStopChunk} {
 		_, _, u, _, err := translator.ResponseBody(nil, strings.NewReader(chunk), false, nil)
 		require.NoError(t, err)

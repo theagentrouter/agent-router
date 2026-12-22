@@ -217,7 +217,6 @@ const (
 	APISchemaTypeSafe APISchemaName = "TypeSafe"
 )
 
-// AllAPISchemaNames returns every APISchemaName; a test keeps it equal to the CRD enum.
 func AllAPISchemaNames() []APISchemaName {
 	return []APISchemaName{
 		APISchemaOpenAI, APISchemaCohere, APISchemaAWSBedrock, APISchemaAzureOpenAI, APISchemaGCPVertexAI,

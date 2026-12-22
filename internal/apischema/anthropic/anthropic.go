@@ -91,7 +91,6 @@ type MessagesRequest struct {
 	// TopK is the number of highest probability vocabulary tokens to keep for top-k-filtering.
 	TopK *int `json:"top_k,omitempty"`
 
-	// CacheControl enables automatic caching, which places the breakpoint on the last cacheable block.
 	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching#automatic-caching
 	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
@@ -1674,9 +1673,8 @@ type CacheCreation struct {
 
 type Usage struct {
 	// The number of input tokens used to create the cache entry.
-	CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
-	// CacheCreation breaks cache writes down by lifetime.
-	CacheCreation *CacheCreation `json:"cache_creation,omitempty"`
+	CacheCreationInputTokens float64        `json:"cache_creation_input_tokens"`
+	CacheCreation            *CacheCreation `json:"cache_creation,omitempty"`
 	// The number of input tokens read from the cache.
 	CacheReadInputTokens float64 `json:"cache_read_input_tokens"`
 	// The number of input tokens which were used.

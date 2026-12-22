@@ -458,7 +458,6 @@ type TokenUsage struct {
 	CacheDetails          []CacheDetail `json:"cacheDetails,omitempty"`
 }
 
-// CacheDetail reports cache-write token counts by TTL.
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CacheDetail.html
 type CacheDetail struct {
 	InputTokens int64  `json:"inputTokens"`

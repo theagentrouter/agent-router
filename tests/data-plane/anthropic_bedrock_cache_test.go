@@ -42,8 +42,7 @@ var (
 	bedrockStreamCanceled = make(chan struct{}, 1)
 )
 
-// fakeBedrockUpstream records exactly what the gateway sends and replays a canned
-// provider response: a Converse response on /converse, an Anthropic message otherwise.
+// fakeBedrockUpstream replays a canned response: Converse on /converse, an Anthropic message otherwise.
 func fakeBedrockUpstream(t testing.TB, _ io.Writer, ports map[string]int) {
 	l, err := net.Listen("tcp", ":"+strconv.Itoa(ports["upstream"])) // nolint: gosec
 	require.NoError(t, err)

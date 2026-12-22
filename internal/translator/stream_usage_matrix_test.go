@@ -28,7 +28,6 @@ type spec[ReqT any, SpanT any] interface {
 	GetTranslator(filterapi.VersionedAPISchema, string) (translator.Translator[ReqT, SpanT], error)
 }
 
-// usage is the normalised usage a client or the gateway ends up with.
 // -1 means the field was absent.
 type usage struct {
 	InTotal, Out, CacheRead, CacheWrite, C5m, C1h, Reasoning int
@@ -88,8 +87,7 @@ func getInt(r *gjson.Result, path string) (int, bool) {
 	return int(v.Int()), v.Exists()
 }
 
-// anthropicClientUsage folds message_start then message_delta usage the way
-// the Anthropic SDKs do: later events override earlier fields they carry.
+// Mirrors the Anthropic SDKs: later events override earlier fields they carry.
 func anthropicClientUsage(b []byte) usage {
 	u := absent()
 	in, read, write := -1, -1, -1
@@ -175,8 +173,7 @@ func responsesClientUsage(b []byte) usage {
 	return u
 }
 
-// streamRun feeds pre-cut reads through a fresh translator. internal folds the reads with
-// Override like the processor does; perRead keeps each raw translator return.
+// internal folds reads with Override like the processor; perRead keeps each raw return.
 type streamRun func(reads [][]byte) (client []byte, internal metrics.TokenUsage, perRead []metrics.TokenUsage, err error)
 
 func newStreamRun[ReqT any, SpanT any](s spec[ReqT, SpanT], schema filterapi.VersionedAPISchema, req string, respHeaders map[string]string) streamRun {
@@ -326,8 +323,7 @@ func runStreamCases(t *testing.T, cases []streamCase) {
 					t.Errorf("%s: %v", plan.name, err)
 					continue
 				}
-				// Without the processor's Override: a read returns usage only when it changed,
-				// and the last usage returned is the complete total.
+				// Without the processor's Override: a read returns usage only when it changed.
 				var last metrics.TokenUsage
 				for i, u := range perRead {
 					if u.IsZero() {
@@ -518,7 +514,6 @@ func TestStreamUsageWithOutputOnlyFinalDelta(t *testing.T) {
 	})
 }
 
-// Non-streaming: one read, whole body.
 func TestNonStreamUsage(t *testing.T) {
 	msg := endpointspec.MessagesEndpointSpec{}
 	chat := endpointspec.ChatCompletionsEndpointSpec{}
