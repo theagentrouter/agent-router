@@ -8,6 +8,9 @@ on:
         required: false
         type: string
 
+permissions:
+  contents: read
+
 jobs:
   docker_builds:
     name: ${{ matrix.command_name }}
