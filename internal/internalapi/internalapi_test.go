@@ -407,3 +407,26 @@ func TestMergedBackendNames(t *testing.T) {
 	}
 	require.Empty(t, EncodeMergedBackendNames(nil))
 }
+
+func TestParseEndpointPrefixes_AWSBedrock(t *testing.T) {
+	t.Run("default", func(t *testing.T) {
+		res, err := ParseEndpointPrefixes("")
+		require.NoError(t, err)
+		require.Equal(t, "/aws-bedrock", res.AWSBedrock)
+	})
+	t.Run("override", func(t *testing.T) {
+		res, err := ParseEndpointPrefixes("awsbedrock:/x")
+		require.NoError(t, err)
+		require.Equal(t, "/x", res.AWSBedrock)
+		require.Equal(t, "/anthropic", res.Anthropic)
+	})
+	t.Run("empty value removes the segment", func(t *testing.T) {
+		res, err := ParseEndpointPrefixes("awsbedrock:")
+		require.NoError(t, err)
+		require.Empty(t, res.AWSBedrock)
+	})
+	t.Run("unknown key lists awsbedrock", func(t *testing.T) {
+		_, err := ParseEndpointPrefixes("nope:/x")
+		require.ErrorContains(t, err, "awsbedrock")
+	})
+}
