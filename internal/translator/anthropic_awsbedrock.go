@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -48,6 +49,11 @@ type anthropicToAWSBedrockTranslator struct {
 	// streamFailed is set once an in-stream exception has been turned into an error event.
 	// Nothing after it is forwarded, so the client sees one clean end of stream.
 	streamFailed bool
+	// streamError is the typed error ResponseBody returns with the error event once streamFailed is set.
+	streamError error
+	// pendingStop holds the stop reason of a messageStop until the metadata frame that carries its usage
+	// arrives, so that a failure in between is reported as the error alone, never after a message_stop.
+	pendingStop *string
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -501,7 +507,7 @@ func (a *anthropicToAWSBedrockTranslator) ResponseHeaders(headers map[string]str
 }
 
 // ResponseBody implements [AnthropicMessagesTranslator.ResponseBody].
-func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.MessageSpan) (
+func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, endOfStream bool, span tracingapi.MessageSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	responseModel = a.requestModel
@@ -534,8 +540,13 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
 			if a.streamFailed {
-				break
+				// Hand the error event to the processor right away so it records the failure and drops
+				// every later chunk, instead of letting the stream end look like a success.
+				return nil, newBody, tokenUsage, responseModel, a.streamError
 			}
+		}
+		if endOfStream && !a.streamFailed {
+			a.flushStop(&newBody)
 		}
 		return
 	}
@@ -714,6 +725,13 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		if message == "" {
 			message = event.Exception.Type
 		}
+		cause := errors.New(message)
+		errType := bedrockStreamExceptionToAnthropicErrorType(event.Exception.Type)
+		if errType == "overloaded_error" {
+			a.streamError = &StreamOverloadedError{Err: cause}
+		} else {
+			a.streamError = &StreamResponseError{Err: cause}
+		}
 		errEvent := map[string]any{
 			"type": "error",
 			"error": map[string]any{
@@ -840,32 +858,43 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		if event.StopReason == nil {
 			return
 		}
-		stopReason := a.bedrockStopReasonToAnthropicStopReason(*event.StopReason)
-		outputTokens := 0
-		if a.streamingUsage != nil {
-			outputTokens = int(a.streamingUsage.OutputTokens)
-		}
-		msgDelta := map[string]any{
-			"type": "message_delta",
-			"delta": map[string]any{
-				"stop_reason":   string(stopReason),
-				"stop_sequence": nil,
-			},
-			"usage": map[string]any{
-				"output_tokens": outputTokens,
-			},
-		}
-		a.writeSSEEvent("message_delta", msgDelta, out)
-		msgStop := map[string]any{
-			"type": "message_stop",
-		}
-		a.writeSSEEvent("message_stop", msgStop, out)
+		a.pendingStop = event.StopReason
 
 	case awsbedrock.ConverseStreamEventTypeMetadata.String():
 		if event.Usage != nil {
 			a.streamingUsage = event.Usage
 		}
+		a.flushStop(out)
 	}
+}
+
+// flushStop emits the message_delta and message_stop of a finished message, once.
+func (a *anthropicToAWSBedrockTranslator) flushStop(out *[]byte) {
+	if a.pendingStop == nil {
+		return
+	}
+	stopReason := a.bedrockStopReasonToAnthropicStopReason(*a.pendingStop)
+	outputTokens := 0
+	if a.streamingUsage != nil {
+		outputTokens = int(a.streamingUsage.OutputTokens)
+	}
+	msgDelta := map[string]any{
+		"type": "message_delta",
+		"delta": map[string]any{
+			"stop_reason":   string(stopReason),
+			"stop_sequence": nil,
+		},
+		"usage": map[string]any{
+			"output_tokens": outputTokens,
+		},
+	}
+	a.writeSSEEvent("message_delta", msgDelta, out)
+	msgStop := map[string]any{
+		"type": "message_stop",
+	}
+	a.writeSSEEvent("message_stop", msgStop, out)
+
+	a.pendingStop = nil
 }
 
 // flushPendingBlockStart emits a deferred content_block_start with the resolved block type.

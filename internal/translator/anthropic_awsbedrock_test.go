@@ -2146,6 +2146,19 @@ func writeEventStreamFrame(t *testing.T, buf *bytes.Buffer, headers map[string]s
 	buf.Write(msgBuf.Bytes())
 }
 
+// requireStreamFailure asserts ResponseBody reported the in-stream failure as the typed error the processor
+// turns into a recorded failure: an overload for overloaded_error, a stream error otherwise.
+func requireStreamFailure(t *testing.T, err error, errType string) {
+	t.Helper()
+	if errType == "overloaded_error" {
+		var overloaded *StreamOverloadedError
+		require.ErrorAs(t, err, &overloaded)
+		return
+	}
+	var failed *StreamResponseError
+	require.ErrorAs(t, err, &failed)
+}
+
 func writeEventStreamException(t *testing.T, buf *bytes.Buffer, exceptionType string, payload []byte) {
 	t.Helper()
 	writeEventStreamFrame(t, buf, map[string]string{
@@ -2222,7 +2235,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptions(t *tes
 			writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
 
 			_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
-			require.NoError(t, err)
+			requireStreamFailure(t, err, tc.wantType)
 
 			events := parseSSE(t, body)
 			require.Equal(t, []string{"message_start", "content_block_start", "content_block_delta", "error"}, sseNames(events))
@@ -2241,10 +2254,59 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionFirstFra
 	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
 
 	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
-	require.NoError(t, err)
+	requireStreamFailure(t, err, "rate_limit_error")
 	events := parseSSE(t, body)
 	require.Len(t, events, 1)
 	assert.Equal(t, "error", events[0].eventType)
+}
+
+// The stop frame is held until the metadata frame decides whether the stream finished or failed.
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingStopHeldUntilMetadata(t *testing.T) {
+	stop := func(buf *bytes.Buffer) {
+		writeEventStreamMessage(t, buf, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	}
+	types := func(body []byte) (out []string) {
+		for _, e := range parseSSE(t, body) {
+			out = append(out, e.eventType)
+		}
+		return out
+	}
+
+	t.Run("exception before metadata is the only terminal event", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+		_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+		requireStreamFailure(t, err, "api_error")
+		require.Equal(t, []string{"error"}, types(body))
+	})
+
+	t.Run("metadata releases the stop with the reported usage", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		_, body, usage, _, err := translator.ResponseBody(nil, &stream, false, nil)
+		require.NoError(t, err)
+		require.Empty(t, body)
+		require.False(t, usage.Final())
+		stream.Reset()
+		writeEventStreamMessage(t, &stream, "metadata", []byte(`{"usage":{"inputTokens":3,"outputTokens":7,"totalTokens":10}}`))
+		_, body, usage, _, err = translator.ResponseBody(nil, &stream, true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"message_delta", "message_stop"}, types(body))
+		require.True(t, usage.Final())
+		require.Contains(t, string(body), `"output_tokens":7`)
+	})
+
+	t.Run("a stream that ends without metadata still finishes", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"message_delta", "message_stop"}, types(body))
+	})
 }
 
 func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcrossChunks(t *testing.T) {
@@ -2261,7 +2323,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcr
 	assert.Equal(t, []string{"message_start"}, sseNames(parseSSE(t, first)))
 
 	_, second, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[cut:]), true, nil)
-	require.NoError(t, err)
+	requireStreamFailure(t, err, "api_error")
 	assert.Equal(t, []string{"error"}, sseNames(parseSSE(t, second)))
 
 	// The stream is finished: later chunks are dropped.
@@ -2283,7 +2345,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingErrorFrame(t *tes
 	}, nil)
 
 	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
-	require.NoError(t, err)
+	requireStreamFailure(t, err, "")
 	events := parseSSE(t, body)
 	require.Equal(t, []string{"message_start", "error"}, sseNames(events))
 	assert.Equal(t, map[string]any{"type": "api_error", "message": "something broke"}, sseData(t, events[1])["error"])
@@ -2305,7 +2367,7 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSurfaces
 	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
 
 	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
-	require.NoError(t, err)
+	requireStreamFailure(t, err, "rate_limit_error")
 
 	resp := &http.Response{
 		Header: http.Header{"Content-Type": []string{"text/event-stream"}},
