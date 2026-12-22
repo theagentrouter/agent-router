@@ -7,6 +7,7 @@ package extensionserver
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"net/netip"
 	"testing"
@@ -19,6 +20,7 @@ import (
 	http11proxyv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/http_11_proxy/v3"
 	tlsv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/transport_sockets/tls/v3"
 	"github.com/go-logr/logr"
+	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/utils/ptr"
@@ -378,7 +380,7 @@ func routeWithParents(parents ...gwapiv1.ParentReference) *aigv1b1.AIGatewayRout
 	}
 }
 
-func TestResolveForwardProxyAddr(t *testing.T) {
+func TestResolveForwardProxy(t *testing.T) {
 	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
 	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
 	gatewaysOf := func(names ...string) []client.ObjectKey {
@@ -500,14 +502,19 @@ func TestResolveForwardProxyAddr(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := serverWithObjects(t, tc.objs...)
-			got, err := s.resolveForwardProxyAddr(t.Context(), tc.route, tc.gateways)
+			got, err := s.resolveForwardProxy(t.Context(), tc.route, tc.gateways)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
+			if tc.want == "" {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, got.addr)
 		})
 	}
 }
 
-func TestResolveForwardProxyAddr_getError(t *testing.T) {
+func TestResolveForwardProxy_getError(t *testing.T) {
 	c := fake.NewClientBuilder().WithScheme(controller.Scheme).
 		WithInterceptorFuncs(interceptor.Funcs{
 			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
@@ -517,7 +524,7 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
-	_, err = s.resolveForwardProxyAddr(t.Context(), routeWithParents(gwapiv1.ParentReference{Name: "eg-gateway"}),
+	_, err = s.resolveForwardProxy(t.Context(), routeWithParents(gwapiv1.ParentReference{Name: "eg-gateway"}),
 		[]client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}})
 	require.ErrorContains(t, err, "boom")
 }
@@ -526,6 +533,58 @@ func TestMaybeModifyCluster_forwardProxyInvalidAddress(t *testing.T) {
 	s := newServerWithForwardProxy(t, "missing-port") // not host:port.
 	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), egGatewaySnapshot, nil, nil)
 	require.ErrorContains(t, err, "forward proxy")
+}
+
+// A forward proxy that cannot be used fails the whole snapshot, so the log must name the Gateway and the
+// GatewayConfig it comes from, among the merged Gateways of the snapshot.
+func TestMaybeModifyCluster_forwardProxyErrorLog(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		addr       string
+		proxyHosts forwardProxyHosts
+		wantErr    string
+	}{
+		{
+			name:       "hostname that does not resolve",
+			addr:       "proxy.corp:3128",
+			proxyHosts: forwardProxyHosts{"proxy.corp": {err: errors.New("no such host")}},
+			wantErr:    `failed to resolve forward proxy host "proxy.corp": no such host`,
+		},
+		{
+			name:    "address without a port",
+			addr:    "proxy.corp",
+			wantErr: `invalid forward proxy address "proxy.corp"`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			route := routeWithParents(gwapiv1.ParentReference{Name: "gw-n"}, gwapiv1.ParentReference{Name: "gw-bad"})
+			route.Spec.Rules = []aigv1b1.AIGatewayRouteRule{
+				{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend-a"}}},
+			}
+			s := serverWithObjects(t, route,
+				gwGateway("gw-n", "gc-n"), gwConfig("gc-n", ""),
+				gwGateway("gw-bad", "gc-bad"), gwConfig("gc-bad", tc.addr))
+			var logs []string
+			s.log = funcr.NewJSON(func(obj string) { logs = append(logs, obj) }, funcr.Options{})
+
+			err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"),
+				[]client.ObjectKey{{Namespace: "default", Name: "gw-n"}, {Namespace: "default", Name: "gw-bad"}}, nil, tc.proxyHosts)
+			require.ErrorContains(t, err, tc.wantErr)
+
+			var failures []map[string]any
+			for _, l := range logs {
+				var entry map[string]any
+				require.NoError(t, json.Unmarshal([]byte(l), &entry))
+				if entry["error"] != nil {
+					failures = append(failures, entry)
+				}
+			}
+			require.Len(t, failures, 1)
+			require.Contains(t, failures[0]["error"], tc.wantErr)
+			require.Equal(t, "default/gw-bad", failures[0]["gateway"])
+			require.Equal(t, "default/gc-bad", failures[0]["gatewayConfig"])
+		})
+	}
 }
 
 // mergedForwardProxyCluster returns an Envoy Gateway MergeBackends cluster of the Backend ns/openai,
@@ -553,22 +612,22 @@ func TestMaybeWrapMergedClusterInForwardProxy(t *testing.T) {
 
 	t.Run("a proxy wraps the cluster", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, "10.0.0.9:3128", nil))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, &forwardProxy{addr: "10.0.0.9:3128"}, nil))
 		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("a route AI Gateway does not own does not stop the wrapping", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, "10.0.0.9:3128", nil))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, &forwardProxy{addr: "10.0.0.9:3128"}, nil))
 		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("no proxy leaves the cluster unwrapped", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, "", nil))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, nil, nil))
 		requireNotWrappedInForwardProxy(t, c)
 	})
 	t.Run("invalid address fails", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.ErrorContains(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, "proxy.corp", nil),
+		require.ErrorContains(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, &forwardProxy{addr: "proxy.corp"}, nil),
 			`invalid forward proxy address "proxy.corp"`)
 	})
 }
@@ -632,7 +691,7 @@ func gatewaySnapshotOf(gateway, cluster string, aiGatewayRoutes ...string) []*ro
 	}}}}
 }
 
-func TestForwardProxyAddrForSnapshot(t *testing.T) {
+func TestForwardProxyForSnapshot(t *testing.T) {
 	s := newSnapshotForwardProxyServer(t)
 	gatewaysOf := func(names ...string) []client.ObjectKey {
 		var gateways []client.ObjectKey
@@ -655,9 +714,14 @@ func TestForwardProxyAddrForSnapshot(t *testing.T) {
 		{name: "several Gateways use the first proxy, skipping a Gateway without one", gateways: gatewaysOf("gw-b", "gw-a"), want: "10.0.1.1:3128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := s.forwardProxyAddrForSnapshot(t.Context(), tc.gateways)
+			got, err := s.forwardProxyForSnapshot(t.Context(), tc.gateways)
 			require.NoError(t, err)
-			require.Equal(t, tc.want, got)
+			if tc.want == "" {
+				require.Nil(t, got)
+				return
+			}
+			require.NotNil(t, got)
+			require.Equal(t, tc.want, got.addr)
 		})
 	}
 }

@@ -36,6 +36,15 @@ const (
 	forwardProxyLookupTimeout = 5 * time.Second
 )
 
+type forwardProxy struct {
+	// addr is the "host:port" of the proxy.
+	addr string
+	// gateway is the Gateway the proxy is configured for.
+	gateway client.ObjectKey
+	// gatewayConfig is the GatewayConfig of the gateway, which configures the proxy.
+	gatewayConfig client.ObjectKey
+}
+
 // maybeWrapClusterInForwardProxy wraps the upstream transport socket(s) of an AI Gateway cluster
 // in Envoy's http_11_proxy transport socket when the owning Gateway's GatewayConfig configures a
 // forward proxy. This routes upstream egress through an HTTP CONNECT proxy while preserving the
@@ -43,28 +52,28 @@ const (
 //
 // It is a no-op when no forward proxy is configured for the route's Gateway(s) in the snapshot.
 func (s *Server) maybeWrapClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey, proxyHosts forwardProxyHosts) error {
-	addr, err := s.resolveForwardProxyAddr(ctx, route, snapshotGateways)
+	proxy, err := s.resolveForwardProxy(ctx, route, snapshotGateways)
 	if err != nil {
 		return err
 	}
-	if addr == "" {
+	if proxy == nil {
 		return nil
 	}
-	proxyAddress, err := s.forwardProxyAddress(ctx, addr, proxyHosts)
+	proxyAddress, err := s.forwardProxyAddress(ctx, proxy, proxyHosts)
 	if err != nil {
 		return err
 	}
 	return wrapClusterInForwardProxy(cluster, proxyAddress)
 }
 
-// resolveForwardProxyAddr returns the forward proxy "host:port" of a per-rule cluster of the route: the
-// one configured by the route's parent Gateways that own the xDS snapshot, or "" if none is configured.
+// resolveForwardProxy returns the forward proxy of a per-rule cluster of the route: the
+// one configured by the route's parent Gateways that own the xDS snapshot, or nil if none is configured.
 // The route's other parent Gateways are translated into other snapshots, for other Envoys, so their
 // proxies do not apply here.
 //
 // Under mergeGateways a snapshot has several Gateways sharing the route's clusters, so several of
-// them can be the route's parents; see forwardProxyAddrForGateways.
-func (s *Server) resolveForwardProxyAddr(ctx context.Context, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey) (string, error) {
+// them can be the route's parents; see forwardProxyForGateways.
+func (s *Server) resolveForwardProxy(ctx context.Context, route *aigv1b1.AIGatewayRoute, snapshotGateways []client.ObjectKey) (*forwardProxy, error) {
 	var parents []client.ObjectKey
 	for i := range route.Spec.ParentRefs {
 		parentRef := &route.Spec.ParentRefs[i]
@@ -80,66 +89,70 @@ func (s *Server) resolveForwardProxyAddr(ctx context.Context, route *aigv1b1.AIG
 			parents = append(parents, gateway)
 		}
 	}
-	return s.forwardProxyAddrForGateways(ctx, parents)
+	return s.forwardProxyForGateways(ctx, parents)
 }
 
-// forwardProxyAddrForSnapshot returns the forward proxy "host:port" of the Envoy Gateway MergeBackends
-// clusters of the xDS snapshot owned by snapshotGateways: the one configured by its Gateway, or "" if
+// forwardProxyForSnapshot returns the forward proxy of the Envoy Gateway MergeBackends
+// clusters of the xDS snapshot owned by snapshotGateways: the one configured by its Gateway, or nil if
 // none is configured.
 //
 // MergeBackends cannot be combined with mergeGateways, so the snapshot has a single Gateway, and every
-// AIGatewayRoute on its merged clusters has it as a parent: this is the proxy resolveForwardProxyAddr
+// AIGatewayRoute on its merged clusters has it as a parent: this is the proxy resolveForwardProxy
 // gives the routes. Several Gateways are not expected and log an error.
-func (s *Server) forwardProxyAddrForSnapshot(ctx context.Context, snapshotGateways []client.ObjectKey) (string, error) {
+func (s *Server) forwardProxyForSnapshot(ctx context.Context, snapshotGateways []client.ObjectKey) (*forwardProxy, error) {
 	// This relies on an Envoy Gateway restriction, so it is logged rather than assumed silently: if
 	// Envoy Gateway ever allows both, one Gateway's proxy would apply to the others' routes too.
 	if len(snapshotGateways) > 1 {
 		s.log.Error(nil, "unexpected xDS snapshot of several Gateways with merged backend clusters",
 			"gateways", snapshotGateways)
 	}
-	return s.forwardProxyAddrForGateways(ctx, snapshotGateways)
+	return s.forwardProxyForGateways(ctx, snapshotGateways)
 }
 
-// forwardProxyAddrForGateways returns the forward proxy "host:port" configured by the GatewayConfigs of
-// the Gateways sharing a cluster, or "" if none is configured.
+// forwardProxyForGateways returns the forward proxy configured by the GatewayConfigs of
+// the Gateways sharing a cluster, or nil if none is configured.
 //
 // If they configure different proxies, there is no right one for the cluster: the first one found, in
 // the order of gateways, is used and the conflict is logged.
-func (s *Server) forwardProxyAddrForGateways(ctx context.Context, gateways []client.ObjectKey) (string, error) {
-	var resolved string
+func (s *Server) forwardProxyForGateways(ctx context.Context, gateways []client.ObjectKey) (*forwardProxy, error) {
+	var resolved *forwardProxy
 	for _, gateway := range gateways {
-		addr, err := s.forwardProxyAddrForGateway(ctx, gateway.Name, gateway.Namespace)
+		proxy, err := s.forwardProxyForGateway(ctx, gateway)
 		if err != nil {
-			return "", err
+			return nil, err
 		}
-		if addr == "" {
+		if proxy == nil {
 			continue
 		}
-		if resolved == "" {
-			resolved = addr
-		} else if resolved != addr {
+		if resolved == nil {
+			resolved = proxy
+		} else if resolved.addr != proxy.addr {
 			s.log.Info("Gateways sharing a cluster configure different forward proxies; using the first",
-				"gateways", gateways, "using", resolved, "ignored", addr)
+				"gateways", gateways, "using", resolved.addr, "ignored", proxy.addr)
 		}
 	}
 	return resolved, nil
 }
 
-// forwardProxyAddrForGateway resolves the forward proxy address from the GatewayConfig referenced
-// by the given Gateway's "aigateway.envoyproxy.io/gateway-config" annotation. It returns "" when
-// the Gateway, its annotation, the GatewayConfig, or the forwardProxy field are absent.
-func (s *Server) forwardProxyAddrForGateway(ctx context.Context, gatewayName, gatewayNamespace string) (string, error) {
-	gatewayConfig, err := s.gatewayConfigForGateway(ctx, gatewayName, gatewayNamespace)
+// forwardProxyForGateway returns the forward proxy configured by the GatewayConfig referenced
+// by the given Gateway's "aigateway.envoyproxy.io/gateway-config" annotation. It returns nil when
+// the Gateway, its annotation, the GatewayConfig, or the forwardProxy address are absent.
+func (s *Server) forwardProxyForGateway(ctx context.Context, gateway client.ObjectKey) (*forwardProxy, error) {
+	gatewayConfig, err := s.gatewayConfigForGateway(ctx, gateway.Name, gateway.Namespace)
 	if err != nil {
-		return "", err
+		return nil, err
 	}
-	if gatewayConfig == nil || gatewayConfig.Spec.ForwardProxy == nil {
-		return "", nil
+	if gatewayConfig == nil || gatewayConfig.Spec.ForwardProxy == nil || gatewayConfig.Spec.ForwardProxy.Address == "" {
+		return nil, nil
 	}
-	return gatewayConfig.Spec.ForwardProxy.Address, nil
+	return &forwardProxy{
+		addr:          gatewayConfig.Spec.ForwardProxy.Address,
+		gateway:       gateway,
+		gatewayConfig: client.ObjectKeyFromObject(gatewayConfig),
+	}, nil
 }
 
-// forwardProxyAddress returns the Envoy Address of a forward proxy "host:port", with a hostname
+// forwardProxyAddress returns the Envoy Address of a forward proxy, with a hostname
 // resolved to an IP address.
 //
 // Envoy's http_11_proxy transport socket takes its proxy address as an IP literal: it does not
@@ -151,10 +164,16 @@ func (s *Server) forwardProxyAddrForGateway(ctx context.Context, gatewayName, ga
 // TODO: once Envoy resolves a hostname in the http_11_proxy proxy address
 // (https://github.com/envoyproxy/envoy/issues/49027), stop resolving it here and pass the
 // hostname to Envoy as is.
-func (s *Server) forwardProxyAddress(ctx context.Context, addr string, proxyHosts forwardProxyHosts) (*corev3.Address, error) {
-	address, err := parseForwardProxyAddress(addr)
+func (s *Server) forwardProxyAddress(ctx context.Context, proxy *forwardProxy, proxyHosts forwardProxyHosts) (_ *corev3.Address, err error) {
+	defer func() {
+		if err != nil {
+			s.log.Error(err, "cannot use the configured forward proxy; failing the translation of the xDS snapshot",
+				"gateway", proxy.gateway.String(), "gatewayConfig", proxy.gatewayConfig.String())
+		}
+	}()
+	address, err := parseForwardProxyAddress(proxy.addr)
 	if err != nil {
-		return nil, fmt.Errorf("invalid forward proxy address %q: %w", addr, err)
+		return nil, fmt.Errorf("invalid forward proxy address %q: %w", proxy.addr, err)
 	}
 	socketAddress := address.GetSocketAddress()
 	host := socketAddress.Address
