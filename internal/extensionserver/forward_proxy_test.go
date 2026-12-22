@@ -626,15 +626,16 @@ func requireNotWrappedInForwardProxy(t *testing.T, c *clusterv3.Cluster) {
 
 func TestMaybeWrapMergedClusterInForwardProxy(t *testing.T) {
 	s := newServerWithForwardProxy(t, "")
+	s.lookupNetIP, _ = lookupOf(map[string]string{"proxy.corp": "10.0.0.9"})
 
 	t.Run("a proxy wraps the cluster", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, &forwardProxy{addr: "10.0.0.9:3128"}, nil))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{}, &forwardProxy{addr: "proxy.corp:3128"}, nil))
 		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("a route AI Gateway does not own does not stop the wrapping", func(t *testing.T) {
 		c := mergedForwardProxyCluster(t)
-		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, &forwardProxy{addr: "10.0.0.9:3128"}, nil))
+		require.NoError(t, s.maybeWrapMergedClusterInForwardProxy(t.Context(), c, &mergedClusterUsage{sharedWithForeignRoute: true}, &forwardProxy{addr: "proxy.corp:3128"}, nil))
 		requireWrappedInForwardProxy(t, c, "10.0.0.9", 3128)
 	})
 	t.Run("no proxy leaves the cluster unwrapped", func(t *testing.T) {
