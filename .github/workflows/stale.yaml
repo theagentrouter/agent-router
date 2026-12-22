@@ -1,0 +1,51 @@
+name: Stale
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "0 */4 * * *"
+
+permissions:
+  contents: read
+
+jobs:
+  stale:
+    name: Mark and close stale issues and PRs
+    runs-on: ubuntu-latest
+    # Do not run in forks.
+    if: github.repository == 'theagentrouter/agent-router'
+    permissions:
+      actions: write # to save progress between runs in the Actions cache
+      issues: write # to label, comment on and close issues
+      pull-requests: write # to label, comment on and close PRs
+    steps:
+      - uses: actions/stale@4391f3da665fdf50b6810c1a66712fb9ba21aa93 # v11.0.0
+        with:
+          days-before-issue-stale: 30
+          days-before-issue-close: 30 # after being marked stale
+          days-before-pr-stale: 30
+          days-before-pr-close: 14 # after being marked stale
+          stale-issue-label: stale
+          stale-pr-label: stale
+          exempt-issue-labels: "no stalebot,help wanted"
+          exempt-pr-labels: "no stalebot"
+          stale-issue-message: >
+            This issue has been automatically marked as stale because it has not had activity in the
+            last 30 days. It will be closed in 30 days if there is no further activity. If it is still
+            relevant, please leave a comment to keep it open.
+          stale-pr-message: >
+            This pull request has been automatically marked as stale because it has not had activity in
+            the last 30 days. It will be closed in 14 days if there is no further activity. Any comment or
+            push keeps it open, so please feel free to give a status update, or ping the maintainers if it
+            is waiting for a review. Thank you for your contributions!
+          close-issue-message: >
+            This issue has been automatically closed because it has not had activity since it was marked
+            as stale. If it is still relevant, please leave a comment and ask a maintainer to reopen it.
+          close-pr-message: >
+            This pull request has been automatically closed because it has not had activity since it was
+            marked as stale. If you would like to continue, please leave a comment and ask a maintainer to
+            reopen it before pushing new changes. Thank you for your contributions!
+          # Oldest first, and few enough per run to work through the backlog gradually
+          # instead of posting hundreds of comments at once.
+          ascending: true
+          operations-per-run: 100
