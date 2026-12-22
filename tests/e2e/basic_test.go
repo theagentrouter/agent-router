@@ -84,7 +84,7 @@ func Test_Examples_Basic(t *testing.T) {
 		time.Sleep(5 * time.Second) // At least 5 seconds for the updated secret to be propagated.
 
 		for _, tc := range []examplesBasicChatCompletionsTestCase{
-			{name: "openai", modelName: "gpt-4o-mini", skip: !cc.OpenAIValid},
+			{name: "openai", modelName: internaltesting.OpenAIModelName, skip: !cc.OpenAIValid},
 			{name: "aws", modelName: internaltesting.AWSBedrockModelName, skip: !cc.AWSValid},
 		} {
 			tc.run(t, egSelector)
@@ -193,7 +193,7 @@ func Test_Examples_Basic(t *testing.T) {
 				)
 
 				stream := client.Messages.NewStreaming(ctx, anthropic.MessageNewParams{
-					Model:     anthropic.ModelClaudeSonnet4_5,
+					Model:     anthropic.ModelClaudeSonnet5_5,
 					MaxTokens: 1024,
 					Messages: []anthropic.MessageParam{
 						anthropic.NewUserMessage(anthropic.NewTextBlock("say hi.")),

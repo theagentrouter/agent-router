@@ -763,6 +763,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPHeaderMatch](https://gateway-api.sigs.k8s.io/reference/spec/?h=httproutetimeouts#httpheadermatch) array"
   required="false"
   description="Headers specifies HTTP request header matchers. See HeaderMatch in the Gateway API for the details:<br />https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPHeaderMatch"
+/><ApiField
+  name="modelDisplayName"
+  type="string"
+  required="false"
+  description="ModelDisplayName is the optional label for the model listed by this match.<br />It only applies to exact x-ai-eg-model header matches and does not affect routing.<br />Blank labels are ignored."
 />
 
 
@@ -2700,6 +2705,11 @@ the ai-gateway, but by the vendor via proper versioning.
   type="string"
   required="false"
   description="Prefix is the prefix for the API.<br />When the name is set to `OpenAI`, `chat completions` API endpoint will be `$\{this_field\}/chat/completions`.<br />When the name is set to `Anthropic`, the `messages` API endpoint will be `$\{this_field\}/messages`.<br />It can be with or without a leading slash (`/`).<br />This field is ignored for AWSAnthropic and GCPAnthropic.<br />This is especially useful when routing to a backend that has an OpenAI or Anthropic compatible API but has a different<br />prefix. For example, Gemini OpenAI compatible API (https://ai.google.dev/gemini-api/docs/openai) uses<br />`/v1beta/openai` prefix. Another example is that Cohere AI (https://docs.cohere.com/v2/docs/compatibility-api)<br />uses `/compatibility/v1` prefix. On the other hand, DeepSeek (https://api-docs.deepseek.com/) doesn't<br />use prefix, so you can leave this field unset.<br />See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details."
+/><ApiField
+  name="responsesTranslation"
+  type="string"
+  required="false"
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 
@@ -3376,6 +3386,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPHeaderMatch](https://gateway-api.sigs.k8s.io/reference/spec/?h=httproutetimeouts#httpheadermatch) array"
   required="false"
   description="Headers specifies HTTP request header matchers. See HeaderMatch in the Gateway API for the details:<br />https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.HTTPHeaderMatch"
+/><ApiField
+  name="modelDisplayName"
+  type="string"
+  required="false"
+  description="ModelDisplayName is the optional label for the model listed by this match.<br />It only applies to exact x-ai-eg-model header matches and does not affect routing.<br />Blank labels are ignored."
 />
 
 
@@ -5482,6 +5497,11 @@ the ai-gateway, but by the vendor via proper versioning.
   type="string"
   required="false"
   description="Prefix is the prefix for the API.<br />When the name is set to `OpenAI`, `chat completions` API endpoint will be `$\{this_field\}/chat/completions`.<br />When the name is set to `Anthropic`, the `messages` API endpoint will be `$\{this_field\}/messages`.<br />It can be with or without a leading slash (`/`).<br />This field is ignored for AWSAnthropic and GCPAnthropic.<br />This is especially useful when routing to a backend that has an OpenAI or Anthropic compatible API but has a different<br />prefix. For example, Gemini OpenAI compatible API (https://ai.google.dev/gemini-api/docs/openai) uses<br />`/v1beta/openai` prefix. Another example is that Cohere AI (https://docs.cohere.com/v2/docs/compatibility-api)<br />uses `/compatibility/v1` prefix. On the other hand, DeepSeek (https://api-docs.deepseek.com/) doesn't<br />use prefix, so you can leave this field unset.<br />See https://aigateway.envoyproxy.io/docs/capabilities/llm-integrations/supported-providers for details."
+/><ApiField
+  name="responsesTranslation"
+  type="string"
+  required="false"
+  description="ResponsesTranslation selects the backend API for incoming Responses requests on AIServiceBackend.<br />Only OpenAI, AWSOpenAI and AzureOpenAI support this selection, defaulting to Responses.<br />Set ChatCompletions to use their Chat Completions API instead.<br />Leave unset for AWSAnthropic, GCPVertexAI and GCPAnthropic, which always use the bridge."
 />
 
 

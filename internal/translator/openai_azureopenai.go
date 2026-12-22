@@ -70,8 +70,9 @@ func (o *openAIToAzureOpenAITranslatorV1ChatCompletion) RequestBody(raw []byte, 
 		o.stream = true
 	}
 
-	// On retry, the path might have changed to a different provider. So, this will ensure that the path is always set to OpenAI.
+	// Return the body when the caller must send a mutation, including on retries.
 	if forceBodyMutation {
+		newBody = raw
 		newHeaders = append(newHeaders, internalapi.Header{contentLengthHeaderName, strconv.Itoa(len(raw))})
 	}
 	return

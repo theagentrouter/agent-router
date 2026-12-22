@@ -6,13 +6,18 @@
 package controller
 
 import (
+	"cmp"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	stdjson "encoding/json" //nolint: depguard // byte-stable hashing; sonic does not guarantee stable field order.
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
 
@@ -46,7 +51,11 @@ const (
 )
 
 // syncMCPRouteSecurityPolicy reconciles MCPRouteSecurityPolicy and creates/updates its associated envoy gateway resources.
-func (c *MCPRouteController) syncMCPRouteSecurityPolicy(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, httpRouteName string) error {
+// The returned bool reports whether the SecurityPolicy object reflects the spec when the function returns:
+// true once the policy has been created, updated or deleted, even if the OAuth metadata resources handled
+// after it fail; false when the policy write itself did not happen. The caller republishes the route to the
+// MCP proxy whenever Envoy's authentication for the route has changed, so the two cannot drift apart.
+func (c *MCPRouteController) syncMCPRouteSecurityPolicy(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, httpRouteName string) (bool, error) {
 	securityPolicy := mcpRoute.Spec.SecurityPolicy
 	hasOAuth := securityPolicy != nil && securityPolicy.OAuth != nil
 	hasAPIKeyAuth := securityPolicy != nil && securityPolicy.APIKeyAuth != nil
@@ -56,33 +65,49 @@ func (c *MCPRouteController) syncMCPRouteSecurityPolicy(ctx context.Context, mcp
 	if securityPolicyConfigured {
 		// Create and manage SecurityPolicy to enforce client authentication on the MCP proxy rule.
 		if secErr := c.ensureSecurityPolicy(ctx, mcpRoute, httpRouteName); secErr != nil {
-			return fmt.Errorf("failed to ensure SecurityPolicy: %w", secErr)
+			return false, fmt.Errorf("failed to ensure SecurityPolicy: %w", secErr)
 		}
 
 		// Create OAuth-related resources if OAuth is configured.
 		if hasOAuth {
 			if err := c.ensureOAuthResources(ctx, mcpRoute, httpRouteName); err != nil {
-				return fmt.Errorf("failed to ensure OAuth resources: %w", err)
+				return true, fmt.Errorf("failed to ensure OAuth resources: %w", err)
 			}
 		} else {
 			// Clean up any OAuth-specific resources if OAuth is no longer configured.
 			if err := c.cleanupOAuthResources(ctx, mcpRoute); err != nil {
-				return fmt.Errorf("failed to cleanup OAuth resources: %w", err)
+				return true, fmt.Errorf("failed to cleanup OAuth resources: %w", err)
 			}
 		}
 	} else {
 		// Clean up existing SecurityPolicy resources if no authentication is configured.
 		if err := c.cleanupSecurityPolicyResources(ctx, mcpRoute); err != nil {
-			return fmt.Errorf("failed to cleanup SecurityPolicy resources: %w", err)
+			return false, fmt.Errorf("failed to cleanup SecurityPolicy resources: %w", err)
 		}
 
 		// Clean up any existing OAuth-specific resources if no authentication is configured.
 		if err := c.cleanupOAuthResources(ctx, mcpRoute); err != nil {
-			return fmt.Errorf("failed to cleanup OAuth resources: %w", err)
+			return true, fmt.Errorf("failed to cleanup OAuth resources: %w", err)
 		}
 	}
 
-	return nil
+	return true, nil
+}
+
+// mcpRouteSecurityPolicyHashAnnotationKey is stamped on the generated SecurityPolicy with the hash of the MCPRoute
+// securityPolicy it was generated from.
+const mcpRouteSecurityPolicyHashAnnotationKey = "aigateway.envoyproxy.io/mcp-route-security-policy-hash"
+
+// mcpRouteSecurityPolicyHash hashes the fields of the MCPRoute securityPolicy that the generated SecurityPolicy is
+// built from. Authorization is enforced by the MCP proxy, not by the SecurityPolicy, so it is left out.
+func mcpRouteSecurityPolicyHash(sp *aigv1b1.MCPRouteSecurityPolicy) string {
+	in := sp.DeepCopy()
+	if in != nil {
+		in.Authorization = nil
+	}
+	data, _ := stdjson.Marshal(in) // Marshaling an API struct cannot fail.
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
 }
 
 // ensureSecurityPolicy ensures that the SecurityPolicy resource exists with the configured authentication methods.
@@ -205,6 +230,12 @@ func (c *MCPRouteController) ensureSecurityPolicy(ctx context.Context, mcpRoute 
 	}
 
 	securityPolicy.Spec = securityPolicySpec
+	// Record which spec the policy enforces, so that a later failed rewrite can tell whether the policy left in
+	// place still matches the spec the MCP proxy follows (see securityPolicyEnforces).
+	if securityPolicy.Annotations == nil {
+		securityPolicy.Annotations = map[string]string{}
+	}
+	securityPolicy.Annotations[mcpRouteSecurityPolicyHashAnnotationKey] = mcpRouteSecurityPolicyHash(mcpRoute.Spec.SecurityPolicy)
 
 	if existingPolicy {
 		c.logger.Info("Updating SecurityPolicy", "namespace", securityPolicy.Namespace, "name", securityPolicy.Name)
@@ -871,6 +902,17 @@ func (c *MCPRouteController) tryGetBackendsForJWKS(ctx context.Context, jwksURL 
 			}
 		}
 	}
+	// The cache lists the policies in no particular order and ensureSecurityPolicy rewrites the whole spec on every
+	// reconcile. The controller owns the SecurityPolicy, so a reorder would bump its generation and re-enqueue the
+	// route, which would rewrite it again until the order happened to repeat. Sort the refs so that the generated spec
+	// depends only on the policies that exist.
+	slices.SortFunc(backendRefs, func(a, b egv1a1.BackendRef) int {
+		return cmp.Or(
+			cmp.Compare(string(ptr.Deref(a.Group, "")), string(ptr.Deref(b.Group, ""))),
+			cmp.Compare(string(ptr.Deref(a.Kind, "")), string(ptr.Deref(b.Kind, ""))),
+			cmp.Compare(string(a.Name), string(b.Name)),
+		)
+	})
 
 	return backendRefs, nil
 }
