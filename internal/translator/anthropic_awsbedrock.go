@@ -189,7 +189,7 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 	if len(body.Tools) > 0 {
 		a.convertTools(body, &bedrockReq)
 	}
-	dropUnsupportedCacheTTL(&bedrockReq, a.requestModel)
+	dropUnsupportedCacheTTL(a.requestModel, bedrockReq.System, bedrockReq.Messages, bedrockReq.ToolConfig)
 
 	newBody, err = json.Marshal(bedrockReq)
 	if err != nil {

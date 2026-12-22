@@ -170,7 +170,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 			return nil, nil, err
 		}
 	}
-	dropUnsupportedCacheTTL(&bedrockReq, o.requestModel)
+	dropUnsupportedCacheTTL(o.requestModel, bedrockReq.System, bedrockReq.Messages, bedrockReq.ToolConfig)
 
 	newBody, err = json.Marshal(bedrockReq)
 	if err != nil {

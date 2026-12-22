@@ -34,24 +34,24 @@ func bedrockCacheTTL(ttl string) *string {
 }
 
 // Five-minute-only models such as Amazon Nova can reject ttl with a ValidationException.
-func dropUnsupportedCacheTTL(req *awsbedrock.ConverseInput, model internalapi.RequestModel) {
+func dropUnsupportedCacheTTL(model internalapi.RequestModel, system []*awsbedrock.SystemContentBlock, messages []*awsbedrock.Message, toolConfig *awsbedrock.ToolConfiguration) {
 	if modelContainsAny(model, awsOneHourCacheModels) {
 		return
 	}
-	for _, block := range req.System {
+	for _, block := range system {
 		if block.CachePoint != nil {
 			block.CachePoint.TTL = nil
 		}
 	}
-	for _, msg := range req.Messages {
+	for _, msg := range messages {
 		for _, block := range msg.Content {
 			if block.CachePoint != nil {
 				block.CachePoint.TTL = nil
 			}
 		}
 	}
-	if req.ToolConfig != nil {
-		for _, tool := range req.ToolConfig.Tools {
+	if toolConfig != nil {
+		for _, tool := range toolConfig.Tools {
 			if tool.CachePoint != nil {
 				tool.CachePoint.TTL = nil
 			}

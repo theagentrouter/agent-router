@@ -13,6 +13,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
@@ -43,6 +44,13 @@ func TestConverseCacheTTLFollowsResolvedModel(t *testing.T) {
 			var chat openai.ChatCompletionRequest
 			require.NoError(t, json.Unmarshal([]byte(chatReq), &chat))
 			_, body, err = NewChatCompletionOpenAIToAWSBedrockTranslator(tc.model).RequestBody(nil, &chat, false)
+			require.NoError(t, err)
+			require.Equal(t, 2, strings.Count(string(body), `"cachePoint"`))
+			require.Equal(t, tc.chatTTL, strings.Count(string(body), `"ttl":"1h"`), string(body))
+
+			var count tokenize.ChatRequest
+			require.NoError(t, json.Unmarshal([]byte(chatReq), &count))
+			_, body, err = NewTokenizeToAWSBedrockTranslator(tc.model).RequestBody(nil, &tokenize.RequestUnion{ChatRequest: &count}, false)
 			require.NoError(t, err)
 			require.Equal(t, 2, strings.Count(string(body), `"cachePoint"`))
 			require.Equal(t, tc.chatTTL, strings.Count(string(body), `"ttl":"1h"`), string(body))
