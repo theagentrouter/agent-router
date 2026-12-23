@@ -124,6 +124,24 @@ arif:
   socials:
     github: arifsetiawan
     linkedin: https://www.linkedin.com/in/nurularifsetiawan/
+ashwini:
+  name: Ashwini Vasanth
+  title: Product Manager - Nutanix
+  url: https://github.com/ashwini4code
+  image_url: https://github.com/ashwini4code.png
+  page: true
+  socials:
+    github: ashwini4code
+    linkedin: https://www.linkedin.com/in/ashwini-vasanth/
+ayush:
+  name: Ayush Sawant
+  title: Engineering, Nutanix
+  url: https://github.com/AyushSawant18588
+  image_url: https://github.com/ayushsawant18588.png
+  page: true
+  socials:
+    github: ayushsawant18588
+    linkedin: https://www.linkedin.com/in/ayush-sawant-82a12b1b2/
 maintainers:
   name: Agent Router Maintainers
   title: The Agent Router maintainer team
