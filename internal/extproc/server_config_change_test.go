@@ -19,6 +19,7 @@ import (
 	extprocv3 "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -47,6 +48,9 @@ const (
 	configChangeTestResponseBody = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"hello\"}}]}\n\n" +
 		"data: {\"choices\":[],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":4,\"total_tokens\":7}}\n\n" +
 		"data: [DONE]\n\n"
+	// configChangeTestBedrockResponseBody is an AWS Bedrock Converse response with 7 tokens in total.
+	configChangeTestBedrockResponseBody = `{"output":{"message":{"role":"assistant","content":[{"text":"hello"}]}},` +
+		`"stopReason":"end_turn","usage":{"inputTokens":3,"outputTokens":4,"totalTokens":7}}`
 )
 
 var (
@@ -239,18 +243,30 @@ func requestWithConfigChange(t *testing.T, costsBefore, costsAfter string) (*ext
 	return stream.sent[0].GetRequestHeaders().GetResponse(), resp.GetDynamicMetadata()
 }
 
-// A retry of a request whose first attempt went to an AWS Bedrock backend goes to a backend that neither the loaded
-// config nor the bundle on disk has. The router's response path still uses the first attempt's upstream filter,
-// which must pass the gateway's 503 through instead of translating it as a Bedrock error.
-func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
-	dir := t.TempDir()
+// configChangeTestBedrockConfig is a config that prices the test route and has backend 0, an AWS Bedrock backend.
+var configChangeTestBedrockConfig = "version: dev\n" + configChangeTestCosts +
+	"backends:\n- name: " + configChangeTestBackend0 + "\n  schema:\n    name: AWSBedrock\n"
+
+// configChangeTestAttempt sends the upstream filter's stream for one attempt of the request, which Envoy routed to the
+// given backend, and returns what the server sent on it.
+func configChangeTestAttempt(ctx context.Context, s *Server, backend string) ([]*extprocv3.ProcessingResponse, error) {
+	stream := &configChangeTestStream{ctx: ctx, reqs: []*extprocv3.ProcessingRequest{
+		configChangeTestUpstreamRequest(backend),
+	}}
+	err := s.Process(stream)
+	return stream.sent, err
+}
+
+// newBedrockRetryTest starts a server with configChangeTestBedrockConfig in dir and sends it a request whose first
+// attempt goes to the Bedrock backend. It returns the server and the request's router processor.
+func newBedrockRetryTest(t *testing.T, dir string) (*Server, Processor) {
+	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s, err := NewServer(logger, false)
 	require.NoError(t, err)
 	s.Register(configChangeTestPath, NewFactory(&mockMetricsFactory{}, tracingapi.NoopChatCompletionTracer{},
 		endpointspec.ChatCompletionsEndpointSpec{}))
-	writeConfigChangeTestConfig(t, dir, time.Now(),
-		"version: dev\nbackends:\n- name: "+configChangeTestBackend0+"\n  schema:\n    name: AWSBedrock\n")
+	writeConfigChangeTestConfig(t, dir, time.Now(), configChangeTestBedrockConfig)
 	require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), dir, s, logger, time.Hour))
 
 	router, err := s.processorForPath(map[string]string{":path": configChangeTestPath}, false, logger)
@@ -260,17 +276,20 @@ func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
 	})
 	require.NoError(t, err)
 	s.routerProcessorsPerReqID["req-1"] = router
-	first := &configChangeTestStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{
-		configChangeTestUpstreamRequest(configChangeTestBackend0),
-	}}
-	require.NoError(t, s.Process(first))
+	_, err = configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
+	require.NoError(t, err)
+	return s, router
+}
 
-	retry := &configChangeTestStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{
-		configChangeTestUpstreamRequest(configChangeTestBackend1),
-	}}
-	require.Equal(t, codes.Unavailable, status.Code(s.Process(retry)))
-	require.Len(t, retry.sent, 1)
-	reply := retry.sent[0].GetImmediateResponse().GetBody()
+// A retry of a request whose first attempt went to an AWS Bedrock backend goes to a backend that neither the loaded
+// config nor the bundle on disk has. The router's response path still uses the first attempt's upstream filter,
+// which must pass the gateway's 503 through instead of translating it as a Bedrock error.
+func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
+	s, router := newBedrockRetryTest(t, t.TempDir())
+	sent, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend1)
+	require.Equal(t, codes.Unavailable, status.Code(err))
+	require.Len(t, sent, 1)
+	reply := sent[0].GetImmediateResponse().GetBody()
 	require.NotEmpty(t, reply)
 
 	_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
@@ -280,6 +299,69 @@ func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
 	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: reply, EndOfStream: true})
 	require.NoError(t, err)
 	require.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation(), "the 503 must reach the client as the gateway wrote it")
+}
+
+// The first and the last attempt of a request go to an AWS Bedrock backend, and the one between them to a backend that is
+// not in the loaded config. The response to the last attempt comes from Bedrock, so it is translated and priced, whatever
+// became of the attempt before it.
+func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// newBackends are the backends that the reload for the retry adds to the config, in YAML.
+		newBackends string
+		// canceled is whether Envoy cancels the retry during the reload, for example on a shorter per-try timeout.
+		canceled bool
+	}{
+		{name: "canceled during a reload that does not find the backend", canceled: true},
+		{
+			// Without the cancel, the server would answer 422: a Cohere backend does not support this endpoint.
+			name:        "canceled during a reload that finds the backend",
+			newBackends: "- name: " + configChangeTestBackend1 + "\n  schema:\n    name: Cohere\n",
+			canceled:    true,
+		},
+		// Envoy canceled the retry too late for the server to see it, or it retries the 503.
+		{name: "answered with 503"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			s, router := newBedrockRetryTest(t, dir)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reload := s.reloadConfig
+			s.SetConfigReloader(func(ctx context.Context) error {
+				// The bundle changes only now, so that the retry always has to wait for a reload.
+				writeConfigChangeTestConfig(t, dir, time.Now().Add(time.Minute), configChangeTestBedrockConfig+tc.newBackends)
+				if tc.canceled {
+					defer cancel()
+				}
+				return reload(ctx)
+			})
+			retrySent, retryErr := configChangeTestAttempt(ctx, s, configChangeTestBackend1)
+
+			_, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
+			require.NoError(t, err)
+			_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+				{Key: ":status", Value: "200"}, {Key: "content-type", Value: "application/json"},
+			}})
+			require.NoError(t, err)
+			resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{
+				Body:        []byte(configChangeTestBedrockResponseBody),
+				EndOfStream: true,
+			})
+			require.NoError(t, err)
+			body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
+			require.Equal(t, "hello", gjson.GetBytes(body, "choices.0.message.content").String(), "body mutation: %q", body)
+			require.Equal(t, 7.0, configChangeTestTokens(t, resp.GetDynamicMetadata()))
+
+			if tc.canceled {
+				require.ErrorIs(t, retryErr, context.Canceled)
+				require.Empty(t, retrySent)
+			} else {
+				require.Equal(t, codes.Unavailable, status.Code(retryErr))
+				require.Len(t, retrySent, 1)
+			}
+		})
+	}
 }
 
 // configChangeTestTokens returns the cost the test route's request costs put in metadata.

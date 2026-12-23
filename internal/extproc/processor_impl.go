@@ -817,6 +817,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 		panic(fmt.Sprintf("BUG: expected routeProcessor to be of type *routerProcessor[%T], got %T", rp, routeProcessor))
 	}
 	rp.upstreamFilterCount++
+	// Envoy sent another attempt, so a local reply to an earlier one did not become the response to the request.
+	rp.localReplyEmitted = false
 	u.metrics.SetBackend(backend.Backend)
 	// Some semantic conventions record the provider, which is only known now
 	// that routing has resolved a backend.

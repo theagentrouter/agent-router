@@ -328,6 +328,9 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			_, isEndpoinPicker := headersMap[internalapi.EndpointPickerHeaderKey]
 			if isUpstreamFilter {
 				if err = s.setBackend(ctx, p, internalReqID, isEndpoinPicker, req); err != nil {
+					if ctx.Err() != nil { // Envoy canceled this attempt: nobody is waiting for an answer.
+						return ctx.Err()
+					}
 					if errors.Is(err, errUnknownBackend) {
 						s.logger.Warn("responding 503 to a request for a backend that is not in the loaded config",
 							slog.String("error", err.Error()))
@@ -500,6 +503,11 @@ func (s *Server) setBackend(ctx context.Context, p Processor, internalReqID stri
 	routeName := resolveRouteName(attributes)
 
 	backendConfig, backend, ok := s.lookupBackend(ctx, backendName)
+	// Envoy can cancel this attempt while the lookup waits for the config, and then sends the next one. The attempts of a
+	// request share its router processor, so a canceled one must not set its backend there, nor record a reply.
+	if err = ctx.Err(); err != nil {
+		return err
+	}
 	if !ok {
 		return fmt.Errorf("%w: %s", errUnknownBackend, backendName)
 	}
