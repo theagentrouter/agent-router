@@ -149,10 +149,7 @@ func TestCountTokensToAnthropic_ResponseBody(t *testing.T) {
 	respBody := `{"input_tokens": 42}`
 	_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(respBody), false, nil)
 	require.NoError(t, err)
-
-	inputTokens, ok := tokenUsage.InputTokens()
-	require.True(t, ok)
-	assert.Equal(t, uint32(42), inputTokens)
+	require.True(t, tokenUsage.IsZero(), "counting tokens must not be reported as usage")
 }
 
 func TestCountTokensToAnthropic_ResponseError(t *testing.T) {
