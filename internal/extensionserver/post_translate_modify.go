@@ -602,22 +602,21 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 			}
 		}
 	} else {
-		// A rule-level cluster holds a rule's only InferencePool. With several InferencePools, Envoy
-		// Gateway v1.11+ builds one cluster per backendRef, and the cluster name carries the index of
-		// the backendRef in the HTTPRoute. That index can differ from the one in the AIGatewayRoute when
-		// the controller left out a backendRef that failed validation, so it is mapped back.
-		backendRefIndex := 0
-		if clusterName.backendRefIndex != noBackendRefIndex {
-			var ok bool
-			backendRefIndex, _, ok, err = s.perBackendClusterRefIndex(ctx, &aigwRoute, httpRouteRuleIndex, clusterName.backendRefIndex)
-			if err != nil {
-				return err
-			}
-			if !ok {
-				s.log.Info("cannot tell which InferencePool backendRef the cluster holds; not setting cluster-level metadata",
-					"cluster_name", cluster.Name)
-				return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
-			}
+		// A rule-level cluster holds the only InferencePool of the HTTPRoute rule. With several
+		// InferencePools, Envoy Gateway v1.11+ builds one cluster per backendRef, and the cluster name
+		// carries the index of the backendRef in the HTTPRoute. Either way the index can differ from the
+		// one in the AIGatewayRoute when the controller left out a backendRef that failed validation, so
+		// it is mapped back through the HTTPRoute.
+		var backendRefIndex int
+		var ok bool
+		backendRefIndex, ok, err = s.singleClusterBackendRefIndex(ctx, &aigwRoute, httpRouteRuleIndex, clusterName.backendRefIndex)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			s.log.Info("cannot tell which InferencePool backendRef the cluster holds; not setting cluster-level metadata",
+				"cluster_name", cluster.Name)
+			return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, false)
 		}
 		backendRef := httpRouteRule.BackendRefs[backendRefIndex]
 		setClusterMetadataBackendName(cluster, aigwRoute.Namespace, backendRef.Name, aigwRoute.Name, httpRouteRuleIndex, backendRefIndex)
