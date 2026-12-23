@@ -79,8 +79,8 @@ func newServer(out io.Writer, port int, cassettes map[string]*cassette.Cassette,
 		baseURL = strings.TrimSuffix(baseURL, "/")
 	}
 
-	// Server base URL for matching cassettes (always local server)
-	serverBaseURL := fmt.Sprintf("http://%s", listener.Addr().String())
+	// Keep the wildcard bind for Docker, but give local clients a loopback URL.
+	serverBaseURL := fmt.Sprintf("http://localhost:%d", listener.Addr().(*net.TCPAddr).Port)
 
 	handler := &cassetteHandler{
 		logger:                 logger,
@@ -120,7 +120,7 @@ func newServer(out io.Writer, port int, cassettes map[string]*cassette.Cassette,
 
 // URL returns the base URL of the server.
 func (s *Server) URL() string {
-	return fmt.Sprintf("http://%s", s.listener.Addr().String())
+	return s.handler.serverBase
 }
 
 // Port returns the port the server is listening on.
