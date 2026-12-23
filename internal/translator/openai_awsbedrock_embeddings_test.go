@@ -483,6 +483,39 @@ func TestEmbeddingOpenAIToAWSBedrockTranslator_ResponseError(t *testing.T) {
 			},
 		},
 		{
+			name: "mixed-case JSON media type preserves Bedrock error details",
+			headers: map[string]string{
+				statusHeaderName:       "400",
+				contentTypeHeaderName:  "Application/JSON; charset=utf-8",
+				awsErrorTypeHeaderName: "ValidationException",
+			},
+			body: `{"message":"Malformed input request"}`,
+			wantError: openai.Error{
+				Type: "error",
+				Error: openai.ErrorType{
+					Type:    "ValidationException",
+					Message: "Malformed input request",
+					Code:    &[]string{"400"}[0],
+				},
+			},
+		},
+		{
+			name: "a similar media type is not an OpenAI JSON error",
+			headers: map[string]string{
+				statusHeaderName:      "503",
+				contentTypeHeaderName: "application/json-seq",
+			},
+			body: "Service Unavailable",
+			wantError: openai.Error{
+				Type: "error",
+				Error: openai.ErrorType{
+					Type:    awsBedrockBackendError,
+					Message: "Service Unavailable",
+					Code:    &[]string{"503"}[0],
+				},
+			},
+		},
+		{
 			name: "JSON error with namespaced error type",
 			headers: map[string]string{
 				statusHeaderName:       "400",
