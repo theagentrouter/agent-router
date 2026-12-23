@@ -20,6 +20,7 @@ import (
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/structpb"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -547,32 +548,34 @@ func newMetadataForwardingServer(t *testing.T) (*Server, client.Client) {
 	} {
 		require.NoError(t, c.Create(t.Context(), obj))
 	}
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 	return s, c
 }
 
 // The declaration is the Gateway's, so it comes from the Gateways owning the snapshot.
-func Test_metadataForwardingNamespacesForSnapshot(t *testing.T) {
+func Test_metadataForwardingNamespacesForGateways(t *testing.T) {
 	s, _ := newMetadataForwardingServer(t)
+	// Resolve the namespaces of the snapshot of the routes, as PostTranslateModify does.
+	metadataForwardingNamespacesForSnapshot := func(t *testing.T, routes []*routev3.RouteConfiguration) []string {
+		t.Helper()
+		namespaces, err := s.metadataForwardingNamespacesForGateways(t.Context(), gatewaysInSnapshot(routes))
+		require.NoError(t, err)
+		return namespaces
+	}
 
 	t.Run("the snapshot's Gateway decides", func(t *testing.T) {
-		got, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), snapshotOf("eg-gateway"))
-		require.NoError(t, err)
-		require.Equal(t, []string{"envoy.filters.http.ext_authz"}, got)
+		require.Equal(t, []string{"envoy.filters.http.ext_authz"}, metadataForwardingNamespacesForSnapshot(t, snapshotOf("eg-gateway")))
 	})
 
 	t.Run("a Gateway with no GatewayConfig declares nothing", func(t *testing.T) {
-		got, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), snapshotOf("plain-gateway"))
-		require.NoError(t, err)
-		require.Empty(t, got)
+		require.Empty(t, metadataForwardingNamespacesForSnapshot(t, snapshotOf("plain-gateway")))
 	})
 
 	// mergeGateways puts several Gateways behind one Envoy, so their declarations combine.
 	t.Run("merged Gateways combine, sorted and deduped", func(t *testing.T) {
-		got, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), snapshotOf("eg-gateway", "other-gateway"))
-		require.NoError(t, err)
-		require.Equal(t, []string{"envoy.filters.http.ext_authz", "other.ns"}, got)
+		require.Equal(t, []string{"envoy.filters.http.ext_authz", "other.ns"},
+			metadataForwardingNamespacesForSnapshot(t, snapshotOf("eg-gateway", "other-gateway")))
 	})
 
 	t.Run("non-Gateway resources are ignored", func(t *testing.T) {
@@ -582,22 +585,33 @@ func Test_metadataForwardingNamespacesForSnapshot(t *testing.T) {
 				map[string]string{"kind": "Gateway", "namespace": "ns", "name": "eg-gateway"},
 			),
 		}}}}
-		got, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), routes)
-		require.NoError(t, err)
-		require.Equal(t, []string{"envoy.filters.http.ext_authz"}, got)
+		require.Equal(t, []string{"envoy.filters.http.ext_authz"}, metadataForwardingNamespacesForSnapshot(t, routes))
 	})
 
-	// Nothing identifying the Gateway means nothing is forwarded, logged rather than silent.
-	t.Run("an unidentifiable snapshot forwards nothing and says so", func(t *testing.T) {
-		var buf bytes.Buffer
-		logged, err := New(newFakeClient(), logr.FromSlogHandler(slog.NewTextHandler(&buf, nil)), udsPath,
-			false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
-		require.NoError(t, err)
-
-		got, err := logged.metadataForwardingNamespacesForSnapshot(t.Context(),
-			[]*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{Name: "example_com"}}}})
+	t.Run("no Gateway declares nothing", func(t *testing.T) {
+		got, err := s.metadataForwardingNamespacesForGateways(t.Context(), nil)
 		require.NoError(t, err)
 		require.Empty(t, got)
+	})
+}
+
+// Nothing identifying the Gateway means nothing is forwarded and no forward proxy is applied, logged
+// rather than silent.
+func Test_gatewaysOfAISnapshot(t *testing.T) {
+	var buf bytes.Buffer
+	logged, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, nil)), udsPath,
+		false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	require.NoError(t, err)
+
+	t.Run("an identifiable snapshot says nothing", func(t *testing.T) {
+		buf.Reset()
+		require.Equal(t, []client.ObjectKey{{Namespace: "ns", Name: "eg-gateway"}}, logged.gatewaysOfAISnapshot(snapshotOf("eg-gateway")))
+		require.Empty(t, buf.String())
+	})
+
+	t.Run("an unidentifiable snapshot says so", func(t *testing.T) {
+		buf.Reset()
+		require.Empty(t, logged.gatewaysOfAISnapshot([]*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{Name: "example_com"}}}}))
 		require.Contains(t, buf.String(), "cannot tell which Gateway this xDS snapshot belongs to")
 	})
 }
@@ -607,10 +621,10 @@ func Test_maybeModifyCluster_forwardsDeclaredMetadataNamespaces(t *testing.T) {
 
 	modify := func(t *testing.T, clusterName string, gatewayNames ...string) *extprocv3.ExternalProcessor {
 		t.Helper()
-		namespaces, err := s.metadataForwardingNamespacesForSnapshot(t.Context(), snapshotOf(gatewayNames...))
+		namespaces, err := s.metadataForwardingNamespacesForGateways(t.Context(), gatewaysInSnapshot(snapshotOf(gatewayNames...)))
 		require.NoError(t, err)
 		cluster := &clusterv3.Cluster{Name: clusterName}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, namespaces))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, namespaces))
 		return extProcFilterConfig(t, cluster)
 	}
 
@@ -669,7 +683,7 @@ func Test_maybeModifyCluster_rebuildsOwnFiltersOnExistingChain(t *testing.T) {
 			},
 		},
 	}))
-	s, err := New(c, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
 	// A chain as an earlier pass left it: our two filters, no forwarding namespaces.
@@ -696,7 +710,7 @@ func Test_maybeModifyCluster_rebuildsOwnFiltersOnExistingChain(t *testing.T) {
 		},
 	}
 
-	require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, []string{"envoy.filters.http.ext_authz"}))
+	require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, []string{"envoy.filters.http.ext_authz"}))
 
 	cfg := extProcFilterConfig(t, cluster)
 	require.Equal(t, []string{"envoy.filters.http.ext_authz"},
@@ -711,4 +725,12 @@ func Test_maybeModifyCluster_rebuildsOwnFiltersOnExistingChain(t *testing.T) {
 		names = append(names, f.GetName())
 	}
 	require.Equal(t, []string{aiGatewayExtProcName, aiGatewayHeaderMutationName, "envoy.filters.http.upstream_codec"}, names)
+}
+
+func TestDisabledExtProcPerRoute(t *testing.T) {
+	want, err := toAny(&extprocv3.ExtProcPerRoute{Override: &extprocv3.ExtProcPerRoute_Disabled{Disabled: true}})
+	require.NoError(t, err)
+	got := disabledExtProcPerRoute()
+	require.True(t, proto.Equal(want, got))
+	require.NotSame(t, got, disabledExtProcPerRoute())
 }

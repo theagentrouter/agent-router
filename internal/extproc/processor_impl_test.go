@@ -14,6 +14,8 @@ import (
 	"io"
 	"log/slog"
 	"mime/multipart"
+	"strconv"
+	"strings"
 	"testing"
 	"unsafe"
 
@@ -24,6 +26,7 @@ import (
 	"github.com/google/cel-go/cel"
 	"github.com/stretchr/testify/require"
 	"go.opentelemetry.io/otel/propagation"
+	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
@@ -75,6 +78,22 @@ func TestNewFactory(t *testing.T) {
 	})
 }
 
+func TestNewFactory_routerKeepsSpecValue(t *testing.T) {
+	factory := NewFactory(&mockMetricsFactory{}, tracingapi.NoopConverseTracer{}, endpointspec.ConverseEndpointSpec{ModelID: "model-from-spec"})
+	proc, err := factory(&filterapi.RuntimeConfig{}, map[string]string{":path": "/x"}, slog.Default(), false, false)
+	require.NoError(t, err)
+
+	resp, err := proc.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: []byte(`{}`)})
+	require.NoError(t, err)
+	var model string
+	for _, h := range resp.GetRequestBody().GetResponse().GetHeaderMutation().GetSetHeaders() {
+		if h.GetHeader().GetKey() == internalapi.ModelNameHeaderKeyDefault {
+			model = string(h.GetHeader().GetRawValue())
+		}
+	}
+	require.Equal(t, "model-from-spec", model)
+}
+
 type (
 	chatCompletionProcessorRouterFilter   = routerProcessor[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk, endpointspec.ChatCompletionsEndpointSpec]
 	chatCompletionProcessorUpstreamFilter = upstreamProcessor[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk, endpointspec.ChatCompletionsEndpointSpec]
@@ -88,10 +107,12 @@ type mockTracer struct {
 	tracingapi.NoopChatCompletionTracer
 	startSpanCalled bool
 	returnedSpan    tracingapi.ChatCompletionSpan
+	gotBody         []byte
 }
 
-func (m *mockTracer) StartSpanAndInjectHeaders(_ context.Context, _ map[string]string, carrier propagation.TextMapCarrier, _ *openai.ChatCompletionRequest, _ []byte) tracingapi.ChatCompletionSpan {
+func (m *mockTracer) StartSpanAndInjectHeaders(_ context.Context, _ map[string]string, carrier propagation.TextMapCarrier, _ *openai.ChatCompletionRequest, body []byte) tracingapi.ChatCompletionSpan {
 	m.startSpanCalled = true
+	m.gotBody = body
 	carrier.Set("tracing-header", "1")
 	if m.returnedSpan != nil {
 		return m.returnedSpan
@@ -120,6 +141,30 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		require.Contains(t, body, "malformed request: failed to parse JSON for /v1/chat/completions:")
 	})
 
+	t.Run("model name with invalid characters", func(t *testing.T) {
+		for _, model := range []string{"gpt-4\n", "gpt-4\r", "gpt-4\x00", "gpt\n-4", "\rgpt\n-4", "gpt-4\x0b", "gpt-4\x1f", "gpt-4\x7f"} {
+			p := &chatCompletionProcessorRouterFilter{
+				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				config:         &filterapi.RuntimeConfig{},
+				requestHeaders: map[string]string{":path": "/foo"},
+				logger:         slog.Default(),
+			}
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, model, false, nil)})
+			require.NoError(t, err, "Should not return error when returning immediate response")
+			require.NotNil(t, resp, "Response should not be nil")
+
+			immediateResp, ok := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+			require.True(t, ok, "Response should be an immediate response")
+			require.Equal(t, typev3.StatusCode(400), immediateResp.ImmediateResponse.Status.Code)
+			body := string(immediateResp.ImmediateResponse.Body)
+			require.Contains(t, body, `"type":"error"`)
+			require.Contains(t, body, `"type":"BadRequest"`)
+			require.Contains(t, body, `"code":"400"`)
+			require.Contains(t, string(immediateResp.ImmediateResponse.Body),
+				"malformed request: model name contains invalid characters")
+		}
+	})
+
 	t.Run("ok", func(t *testing.T) {
 		headers := map[string]string{":path": "/foo"}
 		p := &chatCompletionProcessorRouterFilter{
@@ -136,19 +181,17 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		require.NotNil(t, re)
 		require.NotNil(t, re.RequestBody)
 		setHeaders := re.RequestBody.GetResponse().GetHeaderMutation().SetHeaders
-		require.Len(t, setHeaders, 3)
+		require.Len(t, setHeaders, 2)
 		require.Equal(t, internalapi.ModelNameHeaderKeyDefault, setHeaders[0].Header.Key)
 		require.Equal(t, "some-model", string(setHeaders[0].Header.RawValue))
 		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[0].AppendAction)
 		require.Equal(t, internalapi.OriginalPathHeader, setHeaders[1].Header.Key)
 		require.Equal(t, "/foo", string(setHeaders[1].Header.RawValue))
-		require.Equal(t, internalapi.EnvoyOriginalPathHeader, setHeaders[2].Header.Key)
-		require.Equal(t, "/foo", string(setHeaders[2].Header.RawValue))
 	})
 
-	t.Run("original path headers overwrite pre-existing values", func(t *testing.T) {
+	t.Run("original path header overwrites pre-existing value and reserved header is not set", func(t *testing.T) {
 		// A client-supplied or pre-existing original-path header must not shadow the
-		// gateway's own value: extproc is the authoritative writer of these headers.
+		// gateway's own value: extproc is the authoritative writer of this header.
 		headers := map[string]string{
 			":path":                             "/foo",
 			internalapi.OriginalPathHeader:      "/client-supplied",
@@ -165,15 +208,18 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 		re, ok := resp.Response.(*extprocv3.ProcessingResponse_RequestBody)
 		require.True(t, ok)
 		setHeaders := re.RequestBody.GetResponse().GetHeaderMutation().SetHeaders
-		require.Len(t, setHeaders, 3)
+		require.Len(t, setHeaders, 2)
 		require.Equal(t, internalapi.OriginalPathHeader, setHeaders[1].Header.Key)
 		require.Equal(t, "/foo", string(setHeaders[1].Header.RawValue))
 		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[1].AppendAction)
-		require.Equal(t, internalapi.EnvoyOriginalPathHeader, setHeaders[2].Header.Key)
-		require.Equal(t, "/foo", string(setHeaders[2].Header.RawValue))
-		require.Equal(t, corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD, setHeaders[2].AppendAction)
-		// The in-place request header map is updated too, not just the mutation.
-		require.Equal(t, "/foo", headers[internalapi.EnvoyOriginalPathHeader])
+		for _, h := range setHeaders {
+			require.NotEqual(t, internalapi.EnvoyOriginalPathHeader, h.Header.Key,
+				"extproc must not set the reserved x-envoy-original-path header")
+		}
+		// The in-place request header map is updated for the extproc-owned header,
+		// while the reserved header is left exactly as the client sent it.
+		require.Equal(t, "/foo", headers[internalapi.OriginalPathHeader])
+		require.Equal(t, "/client-supplied", headers[internalapi.EnvoyOriginalPathHeader])
 	})
 
 	t.Run("model header overwrites pre-existing value", func(t *testing.T) {
@@ -255,6 +301,8 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 	t.Run("ok_stream_without_include_usage", func(t *testing.T) {
 		for _, opt := range []*openai.StreamOptions{nil, {IncludeUsage: false}} {
 			headers := map[string]string{":path": "/foo"}
+			tracer := &mockTracer{}
+			clientBody := bodyFromModel(t, "some-model", true, opt)
 			p := &chatCompletionProcessorRouterFilter{
 				config: &filterapi.RuntimeConfig{
 					// Ensure that the stream_options.include_usage be forced to true.
@@ -262,9 +310,9 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 				},
 				requestHeaders: headers,
 				logger:         slog.Default(),
-				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				tracer:         tracer,
 			}
-			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, "some-model", true, opt)})
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: clientBody})
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.NotNil(t, p.originalRequestBody.StreamOptions)
@@ -272,12 +320,18 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 			require.True(t, p.originalRequestBody.StreamOptions.IncludeUsage)
 			require.Equal(t, "some-model", p.originalModel)
 			require.Contains(t, string(p.originalRequestBodyRaw), `"stream_options":{"include_usage":true}`)
+			// Tracing must see the client body; include_usage injection is only for upstream replay.
+			require.True(t, tracer.startSpanCalled)
+			require.Equal(t, clientBody, tracer.gotBody)
+			require.NotEqual(t, string(clientBody), string(p.originalRequestBodyRaw))
 		}
 	})
 
 	t.Run("ok_stream_without_include_usage_global_costs_only", func(t *testing.T) {
 		for _, opt := range []*openai.StreamOptions{nil, {IncludeUsage: false}} {
 			headers := map[string]string{":path": "/foo"}
+			tracer := &mockTracer{}
+			clientBody := bodyFromModel(t, "some-model", true, opt)
 			p := &chatCompletionProcessorRouterFilter{
 				config: &filterapi.RuntimeConfig{
 					// Gateway-level defaults alone must still force include_usage for streaming token accounting.
@@ -285,15 +339,19 @@ func Test_chatCompletionProcessorRouterFilter_ProcessRequestBody(t *testing.T) {
 				},
 				requestHeaders: headers,
 				logger:         slog.Default(),
-				tracer:         tracingapi.NoopTracer[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk]{},
+				tracer:         tracer,
 			}
-			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: bodyFromModel(t, "some-model", true, opt)})
+			resp, err := p.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: clientBody})
 			require.NoError(t, err)
 			require.NotNil(t, resp)
 			require.NotNil(t, p.originalRequestBody.StreamOptions)
 			require.True(t, p.forceBodyMutation)
 			require.True(t, p.originalRequestBody.StreamOptions.IncludeUsage)
 			require.Contains(t, string(p.originalRequestBodyRaw), `"stream_options":{"include_usage":true}`)
+			// Tracing must see the client body; include_usage injection is only for upstream replay.
+			require.True(t, tracer.startSpanCalled)
+			require.Equal(t, clientBody, tracer.gotBody)
+			require.NotEqual(t, string(clientBody), string(p.originalRequestBodyRaw))
 		}
 	})
 }
@@ -371,34 +429,42 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseHeaders(t *testin
 func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody(t *testing.T) {
 	const overloadEvent = "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
 
-	t.Run("overload as first response event", func(t *testing.T) {
-		inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
-		mm := &mockMetrics{}
-		mt := &mockTranslator{
-			t:               t,
-			expResponseBody: inBody,
-			retBodyMutation: []byte(overloadEvent),
-			retErr:          &translator.StreamOverloadedError{Err: errors.New("overloaded")},
-		}
-		p := &chatCompletionProcessorUpstreamFilter{
-			translator:      mt,
-			metrics:         mm,
-			parent:          &chatCompletionProcessorRouterFilter{stream: true},
-			responseHeaders: map[string]string{":status": "200"},
-		}
+	for _, tc := range []struct {
+		name, event string
+		err         error
+	}{
+		{"overload", overloadEvent, &translator.StreamOverloadedError{Err: errors.New("overloaded")}},
+		{"api error", "data: {\"error\":{\"type\":\"api_error\",\"message\":\"failed\"}}\n\n", &translator.StreamResponseError{Err: errors.New("failed")}},
+	} {
+		t.Run(tc.name+" as first response event", func(t *testing.T) {
+			inBody := &extprocv3.HttpBody{Body: []byte("overload"), EndOfStream: true}
+			mm := &mockMetrics{}
+			mt := &mockTranslator{
+				t:               t,
+				expResponseBody: inBody,
+				retBodyMutation: []byte(tc.event),
+				retErr:          tc.err,
+			}
+			p := &chatCompletionProcessorUpstreamFilter{
+				translator:      mt,
+				metrics:         mm,
+				parent:          &chatCompletionProcessorRouterFilter{stream: true},
+				responseHeaders: map[string]string{":status": "200"},
+			}
 
-		res, err := p.ProcessResponseBody(t.Context(), inBody)
-		require.NoError(t, err)
-		require.Nil(t, res.GetImmediateResponse())
-		require.Equal(t, overloadEvent, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
-		require.True(t, p.responseStreamTerminated)
-		mm.RequireRequestFailure(t)
+			res, err := p.ProcessResponseBody(t.Context(), inBody)
+			require.NoError(t, err)
+			require.Nil(t, res.GetImmediateResponse())
+			require.Equal(t, tc.event, string(res.GetResponseBody().GetResponse().GetBodyMutation().GetBody()))
+			require.True(t, p.responseStreamTerminated)
+			mm.RequireRequestFailure(t)
 
-		res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
-		require.NoError(t, err)
-		require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
-		mm.RequireRequestFailure(t)
-	})
+			res, err = p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("ignored"), EndOfStream: true})
+			require.NoError(t, err)
+			require.Empty(t, res.GetResponseBody().GetResponse().GetBodyMutation().GetBody())
+			mm.RequireRequestFailure(t)
+		})
+	}
 
 	t.Run("overload after response content", func(t *testing.T) {
 		firstBody := &extprocv3.HttpBody{Body: []byte("first")}
@@ -721,7 +787,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	immediateResp, ok := resp.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
 	require.True(t, ok)
 	require.Equal(t, typev3.StatusCode(422), immediateResp.ImmediateResponse.Status.Code)
-	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0 }"}}`,
+	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
 	mm.RequireRequestFailure(t)
@@ -2139,17 +2205,42 @@ func Test_buildDynamicMetadata(t *testing.T) {
 	})
 }
 
+func Test_buildContentLengthDynamicMetadataOnRequest(t *testing.T) {
+	// Round lengths are the regression: as numeric metadata Envoy rendered them as "1e+05" etc.,
+	// producing an invalid content-length header on the upstream request.
+	for _, n := range []int{0, 1, 99_999, 100_000, 100_001, 150_000, 200_000, 1_000_000, 90_896_542} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			md := buildContentLengthDynamicMetadataOnRequest(n)
+			v := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields["content_length"]
+			require.NotNil(t, v)
+			_, isString := v.GetKind().(*structpb.Value_StringValue)
+			require.True(t, isString, "content_length must be a string so Envoy copies it verbatim, got %T", v.GetKind())
+			require.Equal(t, strconv.Itoa(n), v.GetStringValue())
+		})
+	}
+}
+
 func Test_buildBackendDynamicMetadata(t *testing.T) {
 	t.Run("empty backend name yields no metadata", func(t *testing.T) {
-		require.Nil(t, buildBackendDynamicMetadata(""))
+		require.Nil(t, buildBackendDynamicMetadata("", "gpt-5"))
 	})
 
-	t.Run("emits the full per-route rule ref name", func(t *testing.T) {
+	t.Run("emits the full per-route rule ref name and the model", func(t *testing.T) {
 		name := internalapi.PerRouteRuleRefBackendName("ns", "backend", "route", 0, 1)
-		md := buildBackendDynamicMetadata(name)
+		md := buildBackendDynamicMetadata(name, "gpt-5")
 		require.NotNil(t, md)
-		require.Equal(t, name, md.Fields[internalapi.AIGatewayFilterMetadataNamespace].
-			GetStructValue().Fields["backend_name"].GetStringValue())
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Equal(t, name, inner.Fields["backend_name"].GetStringValue())
+		require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
+	})
+
+	t.Run("sets an empty model_name_override when there is no model", func(t *testing.T) {
+		// An empty value replaces the model of a previous attempt, which omitting the key would keep.
+		md := buildBackendDynamicMetadata("ns/backend", "")
+		require.NotNil(t, md)
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.Contains(t, inner.Fields, "model_name_override")
+		require.Empty(t, inner.Fields["model_name_override"].GetStringValue())
 	})
 }
 
@@ -2176,7 +2267,8 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 					originalRequestBody:    &expBody,
 					originalModel:          "some-model",
 				},
-				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "some-model"},
+				// SetBackend has replaced the client's model with the backend's modelNameOverride.
+				requestHeaders: map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-5"},
 				metrics:        &mockMetrics{},
 				translator:     &mockTranslator{t: t, expRequestBody: &expBody, retBodyMutation: tc.retBodyMutation},
 				backendName:    backendName,
@@ -2185,9 +2277,9 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_backendMet
 			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
 			require.NoError(t, err)
 			require.NotNil(t, resp.DynamicMetadata)
-			require.Equal(t, backendName, resp.DynamicMetadata.
-				Fields[internalapi.AIGatewayFilterMetadataNamespace].
-				GetStructValue().Fields["backend_name"].GetStringValue())
+			inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+			require.Equal(t, backendName, inner.Fields["backend_name"].GetStringValue())
+			require.Equal(t, "gpt-5", inner.Fields["model_name_override"].GetStringValue())
 		})
 	}
 }
@@ -2598,4 +2690,252 @@ func mustCompileCEL(t *testing.T, expr string) cel.Program {
 	prog, err := llmcostcel.NewProgram(expr)
 	require.NoError(t, err)
 	return prog
+}
+
+func Test_formatUserFacingErrorJSON(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		errorType  string
+		statusCode int
+		message    string
+		want       string
+	}{
+		{
+			name:       "plain message keeps the documented shape",
+			errorType:  "BadRequest",
+			statusCode: 400,
+			message:    "ordinary error",
+			want:       `{"type":"error","error":{"type":"BadRequest","code":"400","message":"ordinary error"}}`,
+		},
+		{
+			name:       "quotes in the type and the message",
+			errorType:  `Bad"Request`,
+			statusCode: 400,
+			message:    `message says "hello"`,
+			want:       `{"type":"error","error":{"type":"Bad\"Request","code":"400","message":"message says \"hello\""}}`,
+		},
+		{
+			name:       "backslashes",
+			errorType:  `Bad\Request`,
+			statusCode: 422,
+			message:    `path C:\temp`,
+			want:       `{"type":"error","error":{"type":"Bad\\Request","code":"422","message":"path C:\\temp"}}`,
+		},
+		{
+			name:       "newline, tab and NUL",
+			errorType:  "BadRequest",
+			statusCode: 400,
+			message:    "line one\nline two\ttab\x00nul",
+			want:       `{"type":"error","error":{"type":"BadRequest","code":"400","message":"line one\nline two\ttab\u0000nul"}}`,
+		},
+		{
+			name:       "the malformed temperature message from the transcription path",
+			errorType:  "BadRequest",
+			statusCode: 400,
+			message:    "malformed request: invalid temperature value \"bad\": strconv.ParseFloat: parsing \"bad\": invalid syntax",
+			want:       `{"type":"error","error":{"type":"BadRequest","code":"400","message":"malformed request: invalid temperature value \"bad\": strconv.ParseFloat: parsing \"bad\": invalid syntax"}}`,
+		},
+		{
+			name:       "unicode",
+			errorType:  "BadRequest",
+			statusCode: 422,
+			message:    "temperature 雪 🌡️",
+			want:       `{"type":"error","error":{"type":"BadRequest","code":"422","message":"temperature 雪 🌡️"}}`,
+		},
+		{
+			name:       "empty strings",
+			errorType:  "",
+			statusCode: 400,
+			message:    "",
+			want:       `{"type":"error","error":{"type":"","code":"400","message":""}}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := formatUserFacingErrorJSON(tc.errorType, tc.statusCode, tc.message)
+			// The decoder behind JSONEq is lenient about raw control bytes in
+			// strings, so the exact escaped form is what pins the escaping.
+			require.JSONEq(t, tc.want, string(body))
+			require.NotContains(t, string(body), "\n", "control bytes must be escaped, not written raw")
+			require.NotContains(t, string(body), "\t")
+			require.NotContains(t, string(body), "\x00")
+		})
+	}
+}
+
+func Test_createUserFacingErrorResponse(t *testing.T) {
+	message := `temperature "bad" at 20°C ☃`
+	for _, tc := range []struct {
+		statusCode int
+		want       typev3.StatusCode
+	}{
+		{400, typev3.StatusCode_BadRequest},
+		{422, typev3.StatusCode_UnprocessableEntity},
+	} {
+		statusCode := tc.statusCode
+		t.Run(strconv.Itoa(statusCode), func(t *testing.T) {
+			resp := createUserFacingErrorResponse(statusCode, "BadRequest", message)
+			imm := resp.GetImmediateResponse()
+			require.NotNil(t, imm)
+			require.Equal(t, tc.want, imm.Status.Code)
+			require.Equal(t, uint32(codes.InvalidArgument), imm.GetGrpcStatus().GetStatus())
+
+			headers := map[string]string{}
+			for _, h := range imm.Headers.SetHeaders {
+				headers[h.Header.Key] = string(h.Header.RawValue)
+			}
+			require.Equal(t, map[string]string{
+				"content-type":   "application/json",
+				"content-length": strconv.Itoa(len(imm.Body)),
+			}, headers)
+			require.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"BadRequest","code":"%d","message":"temperature \"bad\" at 20°C ☃"}}`, statusCode), string(imm.Body))
+		})
+	}
+}
+
+func Test_upstreamProcessor_ProcessRequestHeaders_RequestHeadersRemover(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	for _, tc := range []struct {
+		name          string
+		remover       bool
+		authHeaders   []internalapi.Header
+		wantRemoved   []string
+		wantNotRemove []string
+		wantSet       map[string]string
+	}{
+		{
+			name:        "auth sets nothing",
+			remover:     true,
+			wantRemoved: removed,
+		},
+		{
+			name:          "auth sets a listed header",
+			remover:       true,
+			authHeaders:   []internalapi.Header{{"X-Amz-Security-Token", "gw-token"}},
+			wantRemoved:   []string{"x-amz-content-sha256"},
+			wantNotRemove: []string{"x-amz-security-token"},
+			wantSet:       map[string]string{"X-Amz-Security-Token": "gw-token"},
+		},
+		{
+			name:          "translator without the interface",
+			wantNotRemove: removed,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			body := openai.ChatCompletionRequest{Model: "m"}
+			var tr translator.OpenAIChatCompletionTranslator = &mockTranslator{t: t, expRequestBody: &body}
+			if tc.remover {
+				tr = &mockRemovingTranslator{mockTranslator: tr.(*mockTranslator), removed: removed}
+			}
+			p := &chatCompletionProcessorUpstreamFilter{
+				requestHeaders: map[string]string{},
+				metrics:        &mockMetrics{},
+				translator:     tr,
+				handler:        &mockBackendAuthHandlerHeaders{headers: tc.authHeaders},
+				parent: &chatCompletionProcessorRouterFilter{
+					originalRequestBody:    &body,
+					originalRequestBodyRaw: []byte(`{"model":"m"}`),
+					logger:                 slog.New(slog.DiscardHandler),
+					config:                 &filterapi.RuntimeConfig{},
+				},
+			}
+			resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+			require.NoError(t, err)
+			hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+			requireHeaderMutation(t, hm, tc.wantRemoved, tc.wantNotRemove, tc.wantSet)
+			if !tc.remover {
+				require.Equal(t, []string{internalapi.UpstreamHostHeader}, hm.RemoveHeaders)
+			}
+		})
+	}
+}
+
+func requireHeaderMutation(t *testing.T, hm *extprocv3.HeaderMutation, wantRemoved, wantNotRemoved []string, wantSet map[string]string) {
+	t.Helper()
+	lower := make([]string, 0, len(hm.RemoveHeaders))
+	for _, h := range hm.RemoveHeaders {
+		lower = append(lower, strings.ToLower(h))
+	}
+	for _, name := range wantRemoved {
+		require.Contains(t, lower, name)
+	}
+	for _, name := range wantNotRemoved {
+		require.NotContains(t, lower, name)
+	}
+	set := map[string]string{}
+	for _, h := range hm.SetHeaders {
+		set[h.Header.Key] = string(h.Header.RawValue)
+	}
+	for k, v := range wantSet {
+		require.Equal(t, v, set[k])
+	}
+}
+
+// On a retry the client's own AWS session token must not reach the upstream, even though the
+// header mutator restores original client headers into the set list.
+func Test_upstreamProcessor_ProcessRequestHeaders_RetryDoesNotRestoreClientAWSToken(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	body := openai.ChatCompletionRequest{Model: "m"}
+	var tr translator.OpenAIChatCompletionTranslator = &mockRemovingTranslator{
+		mockTranslator: &mockTranslator{t: t, expRequestBody: &body, expForceRequestBodyMutation: true}, removed: removed,
+	}
+	p := &chatCompletionProcessorUpstreamFilter{
+		requestHeaders: map[string]string{},
+		metrics:        &mockMetrics{},
+		translator:     tr,
+		handler:        &mockBackendAuthHandlerHeaders{},
+		headerMutator: headermutator.NewHeaderMutator(nil, map[string]string{
+			"x-amz-security-token": "client-session-token",
+		}),
+		parent: &chatCompletionProcessorRouterFilter{
+			originalRequestBody:    &body,
+			originalRequestBodyRaw: []byte(`{"model":"m"}`),
+			logger:                 slog.New(slog.DiscardHandler),
+			config:                 &filterapi.RuntimeConfig{},
+			upstreamFilterCount:    2,
+		},
+	}
+	resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+	requireHeaderMutation(t, hm, []string{"x-amz-security-token"}, nil, nil)
+	for _, h := range hm.SetHeaders {
+		require.NotEqual(t, "x-amz-security-token", strings.ToLower(h.Header.Key), "client token restored on retry")
+	}
+}
+
+// A value the route sets explicitly is the gateway's own, so it stays even though the client header is dropped.
+func Test_upstreamProcessor_ProcessRequestHeaders_RouteSetTokenIsKept(t *testing.T) {
+	removed := []string{"x-amz-security-token", "x-amz-content-sha256"}
+	body := openai.ChatCompletionRequest{Model: "m"}
+	var tr translator.OpenAIChatCompletionTranslator = &mockRemovingTranslator{
+		mockTranslator: &mockTranslator{t: t, expRequestBody: &body, expForceRequestBodyMutation: true}, removed: removed,
+	}
+	p := &chatCompletionProcessorUpstreamFilter{
+		requestHeaders: map[string]string{},
+		metrics:        &mockMetrics{},
+		translator:     tr,
+		handler:        &mockBackendAuthHandlerHeaders{},
+		headerMutator: headermutator.NewHeaderMutator(
+			&filterapi.HTTPHeaderMutation{Set: []filterapi.HTTPHeader{{Name: "x-amz-security-token", Value: "route-token"}}},
+			map[string]string{"x-amz-security-token": "client-session-token"},
+		),
+		parent: &chatCompletionProcessorRouterFilter{
+			originalRequestBody:    &body,
+			originalRequestBodyRaw: []byte(`{"model":"m"}`),
+			logger:                 slog.New(slog.DiscardHandler),
+			config:                 &filterapi.RuntimeConfig{},
+			upstreamFilterCount:    2,
+		},
+	}
+	resp, err := p.ProcessRequestHeaders(t.Context(), nil)
+	require.NoError(t, err)
+	hm := resp.Response.(*extprocv3.ProcessingResponse_RequestHeaders).RequestHeaders.Response.HeaderMutation
+	set := map[string]string{}
+	for _, h := range hm.SetHeaders {
+		set[strings.ToLower(h.Header.Key)] = string(h.Header.RawValue)
+	}
+	require.Equal(t, "route-token", set["x-amz-security-token"])
+	for _, h := range hm.RemoveHeaders {
+		require.NotEqual(t, "x-amz-security-token", strings.ToLower(h))
+	}
 }

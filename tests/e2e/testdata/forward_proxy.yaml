@@ -1,0 +1,145 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+# The parts of the forward proxy test shared by every case: the proxy, the testupstream it forwards
+# to, and the backend. Each case adds its own GatewayConfig, Gateway and AIGatewayRoute; see
+# forward_proxy_test.go.
+
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: forward-proxy
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: forward-proxy
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: forward-proxy
+  namespace: forward-proxy
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          # Clear the default memory/cpu requirements for local tests.
+          resources: {}
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: forward-proxy-backend
+  namespace: forward-proxy
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: forward-proxy-backend
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
+# The Backend points at 192.0.2.1, reserved for documentation (RFC 5737), so Envoy cannot reach the
+# backend directly. The proxy ignores the destination it is asked for and forwards to the
+# testupstream, so a request succeeds only when it goes through the proxy.
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: forward-proxy-backend
+  namespace: forward-proxy
+spec:
+  endpoints:
+    - ip:
+        address: 192.0.2.1
+        port: 8080
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forward-proxy
+  namespace: forward-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: forward-proxy
+  template:
+    metadata:
+      labels:
+        app: forward-proxy
+    spec:
+      containers:
+        - name: forward-proxy
+          image: docker.io/envoyproxy/ai-gateway-testforwardproxy:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 3128
+          env:
+            - name: FORWARD_PROXY_TARGET
+              value: forward-proxy-testupstream.forward-proxy.svc.cluster.local:80
+          readinessProbe:
+            tcpSocket:
+              port: 3128
+            periodSeconds: 2
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: forward-proxy
+  namespace: forward-proxy
+spec:
+  selector:
+    app: forward-proxy
+  ports:
+    - port: 3128
+      targetPort: 3128
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: forward-proxy-testupstream
+  namespace: forward-proxy
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: forward-proxy-testupstream
+  template:
+    metadata:
+      labels:
+        app: forward-proxy-testupstream
+    spec:
+      containers:
+        - name: testupstream
+          image: docker.io/envoyproxy/ai-gateway-testupstream:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTUPSTREAM_ID
+              value: test
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: forward-proxy-testupstream
+  namespace: forward-proxy
+spec:
+  selector:
+    app: forward-proxy-testupstream
+  ports:
+    - port: 80
+      targetPort: 8080

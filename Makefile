@@ -11,7 +11,7 @@
 GO_TOOL := go tool -modfile=tools/go.mod
 
 # This is the package that contains the version information for the build.
-VERSION_STRING:=$(shell git describe --tags --long)
+VERSION_STRING:=$(shell git describe --tags --long --match 'v*')
 VERSION_PACKAGE := github.com/envoyproxy/ai-gateway/internal/version
 GO_LDFLAGS += -X $(VERSION_PACKAGE).version=$(VERSION_STRING)
 
@@ -99,6 +99,8 @@ editorconfig:
 # This re-generates the CRDs for the API defined in the api directory.
 # Both v1alpha1 and v1beta1 are included for multi-version CRD support.
 # Object (deepcopy) generation runs separately per package to output to correct dirs.
+# CRD field descriptions are cut to 200 characters (maxDescLen=200) to keep the CRD chart's Helm release under
+# the 1 MiB Secret limit; the embedded Envoy Gateway types make the full schemas too large.
 .PHONY: apigen
 apigen: ## Generate CRDs for the API defined in the api directory.
 	@echo "apigen => ./api/v1alpha1/... (object)"
@@ -106,7 +108,7 @@ apigen: ## Generate CRDs for the API defined in the api directory.
 	@echo "apigen => ./api/v1beta1/... (object)"
 	@$(GO_TOOL) controller-gen object paths="./api/v1beta1/..." output:dir=./api/v1beta1
 	@echo "apigen => ./api/... (crd)"
-	@$(GO_TOOL) controller-gen crd paths="./api/v1alpha1/..." paths="./api/v1beta1/..." output:crd:dir=./manifests/charts/ai-gateway-crds-helm/templates
+	@$(GO_TOOL) controller-gen crd:maxDescLen=200 paths="./api/v1alpha1/..." paths="./api/v1beta1/..." output:crd:dir=./manifests/charts/ai-gateway-crds-helm/templates
 
 # This generates the API documentation for the API defined in the api directory.
 # Generates merged docs for all API versions (v1beta1 and v1alpha1).
@@ -235,6 +237,30 @@ test-controller: apigen ## Run the integration tests for the controller with env
 	echo "Run Controller tests on k8s"
 	@go test ./tests/controller/... $(GO_TEST_ARGS) $(GO_TEST_E2E_ARGS);
 
+# Prints the Envoy Gateway version that CI installs for e2e tests: the one in go.mod, following any
+# replace directive. An unreleased EG commit has no published Helm chart, so it uses the newest EG
+# release on that minor or an older one, or fails when EG_REQUIRE_TAG=true (release builds must be
+# on an EG tag). EG_RELEASE_ONLY=true also swaps an EG release candidate for such a release. Capping
+# the minor keeps a pin on a maintenance branch from pulling in a newer EG than it builds against.
+EG_REQUIRE_TAG ?= false
+EG_RELEASE_ONLY ?= false
+.PHONY: envoy-gateway-version
+envoy-gateway-version: ## Print the Envoy Gateway version from go.mod that CI installs for e2e tests.
+	@version=$$(go list -m -f '{{with .Replace}}{{.Version}}{{else}}{{.Version}}{{end}}' github.com/envoyproxy/gateway) && \
+		[ -n "$$version" ] || { echo "failed to read the Envoy Gateway version from go.mod" >&2; exit 1; }; \
+	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$' && [ "$(EG_REQUIRE_TAG)" = true ]; then \
+		echo "go.mod pins Envoy Gateway to commit $$version, but releases must build on an EG tag" >&2; exit 1; \
+	fi; \
+	if echo "$$version" | grep -Eq '[-.][0-9]{14}-[0-9a-f]{12}$$' || \
+		{ [ "$(EG_RELEASE_ONLY)" = true ] && echo "$$version" | grep -q -- -; }; then \
+		minor=$$(echo "$$version" | sed -E 's/^v([0-9]+\.[0-9]+)\..*/\1/'); \
+		version=$$(go list -m -versions github.com/envoyproxy/gateway | tr ' ' '\n' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$$' | \
+			awk -v pin="$$minor" 'BEGIN { split(pin, p, ".") } { split(substr($$0, 2), v, "."); if (v[1] < p[1] || (v[1] == p[1] && v[2] <= p[2])) print }' | \
+			sort -V | tail -n 1); \
+		[ -n "$$version" ] || { echo "no Envoy Gateway release found at or below v$$minor" >&2; exit 1; }; \
+	fi; \
+	echo "$$version"
+
 # This runs the end-to-end tests for the controller and extproc with a local kind cluster.
 .PHONY: test-e2e
 test-e2e: build-e2e ## Run the end-to-end tests with a local kind cluster.
@@ -294,7 +320,7 @@ build.%: ## Build a binary for the given command under the internal/cmd director
 		for goarch in $(GOARCH_LIST); do \
 			echo "-> Building $(COMMAND_NAME) for $$goos/$$goarch"; \
 			CGO_ENABLED=0 GOOS=$$goos GOARCH=$$goarch go build -ldflags "$(GO_LDFLAGS)" \
-				-o $(OUTPUT_DIR)/$(COMMAND_NAME)-$$goos-$$goarch ./$(CMD_PATH_PREFIX)/$(COMMAND_NAME); \
+				-o $(OUTPUT_DIR)/$(COMMAND_NAME)-$$goos-$$goarch ./$(CMD_PATH_PREFIX)/$(COMMAND_NAME) || exit 1; \
 			echo "<- Built $(OUTPUT_DIR)/$(COMMAND_NAME)-$$goos-$$goarch"; \
 		done; \
 	done
@@ -313,6 +339,7 @@ else
 	@$(MAKE) docker-build.testupstream CMD_PATH_PREFIX=tests/internal/testupstreamlib DOCKER_BUILD_ARGS="--load"
 	@$(MAKE) docker-build.testmcpserver CMD_PATH_PREFIX=tests/internal/testmcp DOCKER_BUILD_ARGS="--load"
 	@$(MAKE) docker-build.testextauthserver CMD_PATH_PREFIX=tests/internal/testextauth DOCKER_BUILD_ARGS="--load"
+	@$(MAKE) docker-build.testforwardproxy CMD_PATH_PREFIX=tests/internal/testforwardproxy DOCKER_BUILD_ARGS="--load"
 endif
 
 # This builds a docker image for a given command.
@@ -421,6 +448,9 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret --set controller.mcp.sessionEncryption.fallback.seed=my-old-seed | grep -q -- "bXktb2xkLXNlZWQ="
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "serviceaccounts/token"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.serviceAccountTokens.grantClusterWide=true | grep -q -- "serviceaccounts/token"
+	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--extensionServerTLSCertFile"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "--extensionServerTLSCertFile=/extension-server-tls/tls.crt"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "port: 1065"
 
 # This pushes the helm chart to the OCI registry, requiring the access to the registry endpoint.
 .PHONY: helm-push
