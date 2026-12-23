@@ -1,5 +1,4 @@
 ---
-
 slug: stateless-mcp
 date: 2026-12-20
 title: "Stateless MCP: one gateway endpoint for every era"
@@ -8,9 +7,10 @@ tags: [features, news]
 og_subtitle: Agent Router now speaks the stateless 2026-07-28 MCP spec — alongside the classic flow you already use.
 image: /img/og/blog/mcp-in-envoy-ai-gateway.png
 description: >-
-Agent Router now supports the stateless 2026-07-28 Model Context Protocol
-alongside the classic session-based flow. Use the pairing that matches your
-clients and backends — the gateway handles each one cleanly.
+  Agent Router now supports the stateless 2026-07-28 Model Context Protocol
+  alongside the classic session-based flow. Use the pairing that matches your
+  clients and backends — the gateway handles each one cleanly.
+---
 
 ![Stateless MCP on Agent Router](/img/og/blog/mcp-in-envoy-ai-gateway.png)
 
@@ -21,6 +21,8 @@ Until recently, every MCP connection started with a handshake. The client sent `
 The new version of the spec, **2026-07-28**, takes that away. There is no session to create or keep. Each request carries everything it needs and stands on its own.
 
 **Agent Router now supports this stateless flow as well as the classic one you already use.** You can keep existing agents and backends where they are, and build new ones on the simpler protocol on the same Gateway, with the same policy and observability around both.
+
+<!-- truncate -->
 
 ## Sessions were useful until they got in the way
 
@@ -40,8 +42,8 @@ If you have built a regular HTTP API before, you already know the simpler altern
 Three small changes make the flow simpler:
 
 - **No session.** The gateway does not create one and the client does not send one.
-- `server/discover` **replaces** `initialize`**.** One call asks "what do you support?" instead of a handshake that also set up state.
-- **Identity travels with every request.** The protocol version, client name, and capabilities go in `_meta` and a few `Mcp-`\* headers on each call, instead of being negotiated once and remembered.
+- `server/discover` **replaces** `initialize`. One call asks "what do you support?" instead of a handshake that also set up state.
+- **Identity travels with every request.** The protocol version, client name, and capabilities go in `_meta` and a few `Mcp-*` headers on each call, instead of being negotiated once and remembered.
 
 If a request carries those headers and the `_meta` block, the gateway handles it on the stateless path. If it carries a session ID and the classic `initialize` shape, it follows the familiar session path. Each request is handled for what it is.
 
