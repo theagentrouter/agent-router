@@ -848,6 +848,43 @@ func TestMaybeModifyClusterMultipleInferencePools(t *testing.T) {
 		})
 		require.ErrorContains(t, newServer(t, failing).maybeModifyCluster(t.Context(), poolCluster(1, "pool-b"), nil, nil), "boom")
 	})
+
+	// When the controller leaves out all InferencePools but one, Envoy Gateway builds a rule-level
+	// cluster for the one left, and its name has no backend index. The pool that was left out must
+	// not be stamped on it.
+	t.Run("one pool left in the HTTPRoute", func(t *testing.T) {
+		c := newFakeClient()
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "oneleft", Namespace: "ns"},
+			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+					{Name: "pool-x", Namespace: ptr.To[gwapiv1.Namespace]("other"), Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](50)},
+					{Name: "pool-b", Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](50)},
+				},
+			}}},
+		}))
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "oneleft", Namespace: "ns"},
+			Spec: gwapiv1.HTTPRouteSpec{Rules: []gwapiv1.HTTPRouteRule{{BackendRefs: []gwapiv1.HTTPBackendRef{{BackendRef: gwapiv1.BackendRef{
+				BackendObjectReference: gwapiv1.BackendObjectReference{
+					Name:      "pool-b",
+					Namespace: ptr.To[gwapiv1.Namespace]("ns"),
+					Kind:      ptr.To[gwapiv1.Kind]("InferencePool"),
+					Group:     ptr.To[gwapiv1.Group]("inference.networking.k8s.io"),
+				},
+			}}}}}},
+		}))
+		cluster := &clusterv3.Cluster{Name: "httproute/ns/oneleft/rule/0"}
+		buildEPPMetadataForCluster(cluster, []*gwaiev1.InferencePool{{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-b", Namespace: "ns"},
+			Spec: gwaiev1.InferencePoolSpec{
+				TargetPorts:       []gwaiev1.Port{{Number: 8000}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "pool-b-epp", Port: &gwaiev1.Port{Number: 9002}},
+			},
+		}})
+		require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "pool-b", "oneleft", 0, 1), clusterBackendName(cluster))
+	})
 }
 
 // Helper function to create an InferencePool ExtensionResource.
