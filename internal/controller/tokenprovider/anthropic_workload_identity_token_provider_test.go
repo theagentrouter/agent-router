@@ -251,10 +251,11 @@ func TestAnthropicWorkloadIdentityTokenProvider_GetToken(t *testing.T) {
 			expErr: `token exchange failed with status 400: {"error":"invalid_grant","error_description":"assertion expired"}`,
 		},
 		{
-			name:   "non-json error response",
-			status: http.StatusBadGateway,
-			body:   `bad gateway`,
-			expErr: "token exchange failed with status 502: bad gateway",
+			name:      "non-json error response with request id header",
+			status:    http.StatusBadGateway,
+			requestID: "req_033",
+			body:      `bad gateway`,
+			expErr:    "token exchange failed with status 502: bad gateway (request-id: req_033)",
 		},
 		{
 			name:   "invalid json",

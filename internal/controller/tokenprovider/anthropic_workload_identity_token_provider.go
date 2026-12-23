@@ -171,19 +171,20 @@ func (t *anthropicWorkloadIdentityTokenProvider) GetToken(ctx context.Context) (
 		if json.Unmarshal(body, &errResp) == nil && errResp.Error.Message != "" {
 			err = fmt.Errorf("token exchange failed with status %d: %s: %s",
 				resp.StatusCode, errResp.Error.Type, errResp.Error.Message)
-			requestID := errResp.RequestID
-			if requestID == "" {
-				requestID = resp.Header.Get("request-id")
+		} else {
+			if len(body) > maxErrorBodyLength {
+				body = body[:maxErrorBodyLength]
 			}
-			if requestID != "" {
-				err = fmt.Errorf("%w (request-id: %s)", err, requestID)
-			}
-			return TokenExpiry{}, err
+			err = fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, body)
 		}
-		if len(body) > maxErrorBodyLength {
-			body = body[:maxErrorBodyLength]
+		requestID := errResp.RequestID
+		if requestID == "" {
+			requestID = resp.Header.Get("request-id")
 		}
-		return TokenExpiry{}, fmt.Errorf("token exchange failed with status %d: %s", resp.StatusCode, body)
+		if requestID != "" {
+			err = fmt.Errorf("%w (request-id: %s)", err, requestID)
+		}
+		return TokenExpiry{}, err
 	}
 
 	var tokenResp anthropicTokenExchangeResponse
