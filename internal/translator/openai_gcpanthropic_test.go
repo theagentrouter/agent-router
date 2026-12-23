@@ -285,7 +285,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 
-	t.Run("Missing MaxTokens Passes With Zero", func(t *testing.T) {
+	t.Run("Missing MaxTokens Uses Default", func(t *testing.T) {
 		missingTokensReq := &openai.ChatCompletionRequest{
 			Model:    claudeTestModel,
 			Messages: []openai.ChatCompletionMessageParamUnion{},
@@ -293,7 +293,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
 		_, body, err := translator.RequestBody(nil, missingTokensReq, false)
 		require.NoError(t, err)
-		require.Equal(t, int64(0), gjson.GetBytes(body, "max_tokens").Int())
+		require.Equal(t, defaultAnthropicMaxTokens, gjson.GetBytes(body, "max_tokens").Int())
 	})
 	t.Run("API Version Override", func(t *testing.T) {
 		customAPIVersion := "bedrock-2023-05-31"
@@ -403,6 +403,26 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.True(t, thinkingBlock.IsObject(), "The 'thinking' field should be a JSON object")
 		require.Equal(t, "adaptive", thinkingBlock.Map()["type"].String())
 		require.Equal(t, "summarized", thinkingBlock.Map()["display"].String())
+	})
+	t.Run("Request with Thinking between_tools", func(t *testing.T) {
+		thinkingReq := &openai.ChatCompletionRequest{
+			Model:     claudeTestModel,
+			Messages:  []openai.ChatCompletionMessageParamUnion{},
+			MaxTokens: ptr.To(int64(100)),
+			Thinking: &openai.ThinkingUnion{
+				OfBetweenTools: &openai.ThinkingBetweenTools{
+					Type: "between_tools",
+				},
+			},
+		}
+		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
+		_, body, err := translator.RequestBody(nil, thinkingReq, false)
+		require.NoError(t, err)
+		require.NotNil(t, body)
+
+		thinkingBlock := gjson.GetBytes(body, "thinking")
+		require.True(t, thinkingBlock.Exists(), "The 'thinking' field should exist in the request body")
+		require.JSONEq(t, `{"type":"between_tools"}`, thinkingBlock.Raw)
 	})
 }
 
@@ -569,15 +589,13 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					{
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										ReasoningText: &awsbedrock.ReasoningTextBlock{
-											Text:      "Let me think about this...",
-											Signature: "signature_123",
-										},
-									},
+							Role:             "assistant",
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "Let me think about this..."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type:      "thinking",
+									Thinking:  "Let me think about this...",
+									Signature: "signature_123",
 								},
 							},
 						},
@@ -616,11 +634,10 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
 							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										RedactedContent: []byte("redacted_data_content"),
-									},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type: "redacted_thinking",
+									Data: "redacted_data_content",
 								},
 							},
 						},
@@ -1570,6 +1587,47 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_Cache(t *testing.T) {
 
 		// Check that the developer message, which becomes part of the 'system' prompt, is cached.
 		require.Equal(t, string(constant.ValueOf[constant.Ephemeral]()), result.Get("system.0.cache_control.type").String())
+	})
+	t.Run("developer message per-block caching", func(t *testing.T) {
+		// Two content parts: first cached (static prompt), second not (dynamic context).
+		// Verifies that per-block cache_control is preserved and block boundaries are not collapsed.
+		openAIReq := &openai.ChatCompletionRequest{
+			Model: "gcp.claude-3.5-haiku",
+			Messages: []openai.ChatCompletionMessageParamUnion{
+				{OfDeveloper: &openai.ChatCompletionDeveloperMessageParam{
+					Role: openai.ChatMessageRoleDeveloper,
+					Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+						{
+							Type: "text",
+							Text: "You are an expert assistant.",
+							AnthropicContentFields: &openai.AnthropicContentFields{
+								CacheControl: anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()},
+							},
+						},
+						{Type: "text", Text: "User context goes here."},
+					}},
+				}},
+				{OfUser: &openai.ChatCompletionUserMessageParam{
+					Role:    openai.ChatMessageRoleUser,
+					Content: openai.StringOrUserRoleContentUnion{Value: "Hello"},
+				}},
+			},
+			MaxTokens: ptr.To(int64(100)),
+		}
+
+		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
+		_, body, err := translator.RequestBody(nil, openAIReq, false)
+		require.NoError(t, err)
+
+		result := gjson.ParseBytes(body)
+
+		// First block: static prompt, should be cached.
+		require.Equal(t, "You are an expert assistant.", result.Get("system.0.text").String())
+		require.Equal(t, string(constant.ValueOf[constant.Ephemeral]()), result.Get("system.0.cache_control.type").String())
+
+		// Second block: dynamic context, must not be cached.
+		require.Equal(t, "User context goes here.", result.Get("system.1.text").String())
+		require.False(t, result.Get("system.1.cache_control").Exists(), "dynamic block must not carry cache_control")
 	})
 	t.Run("tool definition caching", func(t *testing.T) {
 		// This test verifies that a cache_control field on a

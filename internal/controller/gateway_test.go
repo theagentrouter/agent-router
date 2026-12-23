@@ -26,9 +26,11 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	fake2 "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -133,8 +135,10 @@ func newTestGatewayController(c client.Client, kube kubernetes.Interface, logger
 		MCPSessionEncryptionIterations:         100,
 		MCPFallbackSessionEncryptionSeed:       "fallback",
 		MCPFallbackSessionEncryptionIterations: 200,
+		FileIDEncryptionSeed:                   "file-seed",
+		FileIDEncryptionIterations:             100,
 	}
-	return NewGatewayController(c, kube, logger, ns, standAlone, uuidFn, opts, extProcAsSideCar)
+	return NewGatewayController(c, kube, logger, ns, standAlone, uuidFn, opts, extProcAsSideCar, nil)
 }
 
 func requireFilterConfigFromBundle(t *testing.T, kube kubernetes.Interface, namespace, gatewayName, gatewayNamespace string) filterapi.Config {
@@ -307,7 +311,7 @@ func TestGatewayController_Reconcile_GatewayConfigImageOverrideNoWorkloadPatch(t
 		globalImage = "docker.io/envoyproxy/ai-gateway-extproc:latest"
 	)
 	opts := newTestExtProcOptions(globalImage, "info")
-	c := NewGatewayController(fakeClient, fakeKube, ctrl.Log, egNamespace, false, func() string { return "uuid" }, opts, true)
+	c := NewGatewayController(fakeClient, fakeKube, ctrl.Log, egNamespace, false, func() string { return "uuid" }, opts, true, nil)
 
 	gatewayConfig := testGatewayConfig.DeepCopy()
 	gatewayConfig.Namespace = namespace
@@ -843,6 +847,97 @@ func TestGatewayController_reconcileFilterConfigSecret_HostnameScopedModels(t *t
 		backendNames = append(backendNames, backend.Name)
 	}
 	require.Contains(t, backendNames, hiddenAliasBackendName)
+}
+
+func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	kube := fake2.NewClientset()
+	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	const (
+		namespace  = "ns"
+		publicID   = "gpt-6.3-astra"
+		opaqueID   = "Provider/Model:V2"
+		backendID  = "deployment-8f29ab"
+		firstHost  = "api.example.com"
+		secondHost = "other.example.com"
+	)
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "openai-backend", Namespace: namespace},
+	}))
+	matchModel := func(id, label string, typ *gwapiv1.HeaderMatchType) aigv1b1.AIGatewayRouteRuleMatch {
+		return aigv1b1.AIGatewayRouteRuleMatch{
+			Headers:          []gwapiv1.HTTPHeaderMatch{{Name: internalapi.ModelNameHeaderKeyDefault, Value: id, Type: typ}},
+			ModelDisplayName: label,
+		}
+	}
+	// A separate match for the same ID must not inherit the first match's label.
+	duplicate := matchModel(publicID, "", nil)
+	duplicate.Headers = append(duplicate.Headers, gwapiv1.HTTPHeaderMatch{Name: "x-tier", Value: "premium"})
+	routes := []aigv1b1.AIGatewayRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "astra", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames: []gwapiv1.Hostname{firstHost},
+				Rules: []aigv1b1.AIGatewayRouteRule{
+					{
+						Matches: []aigv1b1.AIGatewayRouteRuleMatch{
+							matchModel(publicID, "  GPT-6.3 Astra  ", ptr.To(gwapiv1.HeaderMatchExact)),
+							matchModel(opaqueID, "Provider V2", nil),
+							matchModel("empty-label", " \t\n ", nil),
+							matchModel("regex-.*", "Regex", ptr.To(gwapiv1.HeaderMatchRegularExpression)),
+							{
+								Headers:          []gwapiv1.HTTPHeaderMatch{{Name: "x-tier", Value: "standard"}},
+								ModelDisplayName: "No model header",
+							},
+						},
+						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+							{Name: "openai-backend", ModelNameOverride: backendID},
+						},
+					},
+					{ExcludeFromModelsEndpoint: true, Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel("excluded-model", "Excluded", nil)}},
+					{Matches: []aigv1b1.AIGatewayRouteRuleMatch{duplicate}},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames: []gwapiv1.Hostname{secondHost},
+				Rules:     []aigv1b1.AIGatewayRouteRule{{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, "Other App", nil)}}},
+			},
+		},
+	}
+	reconcile := func() filterapi.Config {
+		t.Helper()
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", namespace, namespace, routes, nil, "foouuid", nil, nil)
+		require.NoError(t, err)
+		require.True(t, effective)
+		return requireFilterConfigFromBundle(t, kube, namespace, "gw", namespace)
+	}
+	fc := reconcile()
+	astra := filterapi.Model{Name: publicID, DisplayName: "GPT-6.3 Astra", OwnedBy: defaultOwnedBy}
+	opaque := filterapi.Model{Name: opaqueID, DisplayName: "Provider V2", OwnedBy: defaultOwnedBy}
+	blank := filterapi.Model{Name: "empty-label", OwnedBy: defaultOwnedBy}
+	unlabeled := filterapi.Model{Name: publicID, OwnedBy: defaultOwnedBy}
+	other := filterapi.Model{Name: publicID, DisplayName: "Other App", OwnedBy: defaultOwnedBy}
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled, other}, fc.Models)
+	require.Equal(t, map[string][]filterapi.Model{firstHost: {astra, opaque, blank, unlabeled}, secondHost: {other}}, fc.ModelsByHost)
+	require.Empty(t, fc.UnscopedModels)
+	require.Len(t, fc.Backends, 1)
+	require.Equal(t, backendID, fc.Backends[0].ModelNameOverride)
+	require.Equal(t, "ns/openai-backend", fc.Backends[0].AIServiceBackendName)
+
+	// A label-only edit can update and remove labels in the same filter configuration bundle.
+	routes[0].Spec.Rules[0].Matches[0].ModelDisplayName = ""
+	routes[0].Spec.Rules[0].Matches[1].ModelDisplayName = "Updated Provider V2"
+	updated := reconcile()
+	astra.DisplayName = ""
+	opaque.DisplayName = "Updated Provider V2"
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled}, updated.ModelsByHost[firstHost])
+	require.Equal(t, fc.ModelsByHost[secondHost], updated.ModelsByHost[secondHost])
+	require.Equal(t, fc.Backends, updated.Backends)
 }
 
 // TestGatewayController_reconcileFilterConfigSecret_AllUnscopedRoutesLeaveUnscopedModelsEmpty
@@ -2837,6 +2932,114 @@ func TestGatewayController_checkPodHasSideCar(t *testing.T) {
 	})
 }
 
+func TestGatewayController_checkPodHasBundleSlots(t *testing.T) {
+	const image = "docker.io/envoyproxy/ai-gateway-extproc:latest"
+	for _, tc := range []struct {
+		name               string
+		maxSlots           int
+		podSlots           int // -1 omits the bundle volume.
+		wantHasBundleSlots bool
+	}{
+		{name: "fewer slots than configured", maxSlots: 16, podSlots: 12, wantHasBundleSlots: false},
+		{name: "configured slots", maxSlots: 16, podSlots: 16, wantHasBundleSlots: true},
+		{name: "more slots than configured", maxSlots: 8, podSlots: 12, wantHasBundleSlots: true},
+		{name: "no bundle volume", maxSlots: 16, podSlots: -1, wantHasBundleSlots: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newTestGatewayController(requireNewFakeClientWithIndexes(t), fake2.NewClientset(), ctrl.Log,
+				"envoy-gateway-system", image, "info", false, nil, false)
+			c.bundleMaxSlots = tc.maxSlots
+			pod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Labels: map[string]string{
+				egOwningGatewayNameLabel: "gw", egOwningGatewayNamespaceLabel: "ns",
+			}}}
+			if tc.podSlots >= 0 {
+				pod.Spec.Volumes = []corev1.Volume{testBundleVolume("gw", "ns", tc.podSlots)}
+			}
+			require.Equal(t, tc.wantHasBundleSlots, c.checkPodHasBundleSlots(pod))
+		})
+	}
+}
+
+// testBundleVolume returns the filter config bundle volume the webhook projects with the given slots.
+func testBundleVolume(gwName, gwNamespace string, slots int) corev1.Volume {
+	sources := []corev1.VolumeProjection{{Secret: &corev1.SecretProjection{
+		LocalObjectReference: corev1.LocalObjectReference{Name: FilterConfigBundleIndexSecretName(gwName, gwNamespace)},
+		Items:                []corev1.KeyToPath{{Key: FilterConfigBundleIndexKey, Path: filterapi.ConfigBundleIndexFileName}},
+	}}}
+	for i := range slots {
+		sources = append(sources, corev1.VolumeProjection{Secret: &corev1.SecretProjection{
+			LocalObjectReference: corev1.LocalObjectReference{Name: filterConfigBundlePartSecretName(gwName, gwNamespace, i)},
+			Optional:             ptr.To(true),
+			Items:                []corev1.KeyToPath{{Key: FilterConfigBundlePartKey, Path: filterapi.ConfigBundlePartPath(i)}},
+		}})
+	}
+	return corev1.Volume{
+		Name:         filterConfigBundleVolumeName(gwName, gwNamespace),
+		VolumeSource: corev1.VolumeSource{Projected: &corev1.ProjectedVolumeSource{Sources: sources}},
+	}
+}
+
+// TestGatewayController_annotateGatewayPods_FewerBundleSlots covers raising the slot count back to
+// the value the template hash already records: the hash matches, but pods created while the slot
+// count was lower project too few slots and must still be rolled.
+func TestGatewayController_annotateGatewayPods_FewerBundleSlots(t *testing.T) {
+	egNamespace := "envoy-gateway-system"
+	labels := map[string]string{egOwningGatewayNameLabel: "gw", egOwningGatewayNamespaceLabel: "ns"}
+	const image = "docker.io/envoyproxy/ai-gateway-extproc:latest"
+
+	for _, tc := range []struct {
+		name     string
+		podSlots int
+		wantRoll bool
+	}{
+		{name: "pod with fewer slots is rolled", podSlots: 12, wantRoll: true},
+		{name: "pod with configured slots is not rolled", podSlots: 16, wantRoll: false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake2.NewClientset()
+			c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace, image, "info", false, nil, false)
+			c.bundleMaxSlots = 16
+			desiredHash := c.extProcContainerHash(extProcContainerInput{})
+
+			pod := &corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: "pod", Namespace: egNamespace, Labels: labels},
+				Spec: corev1.PodSpec{
+					Containers: []corev1.Container{{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", "info"}}},
+					Volumes:    []corev1.Volume{testBundleVolume("gw", "ns", tc.podSlots)},
+				},
+			}
+			_, err := kube.CoreV1().Pods(egNamespace).Create(t.Context(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			deployment := &appsv1.Deployment{
+				ObjectMeta: metav1.ObjectMeta{Name: "dep", Namespace: egNamespace, Labels: labels},
+				Spec: appsv1.DeploymentSpec{
+					Replicas: ptr.To(int32(1)),
+					Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{
+						Annotations: map[string]string{extProcConfigHashAnnotationKey: desiredHash},
+					}},
+				},
+				Status: appsv1.DeploymentStatus{ObservedGeneration: 1, UpdatedReplicas: 1, ReadyReplicas: 1, AvailableReplicas: 1, Replicas: 1},
+			}
+			_, err = kube.AppsV1().Deployments(egNamespace).Create(t.Context(), deployment, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*pod}, []appsv1.Deployment{*deployment}, nil, "uuid-1", true, false, c.image, desiredHash)
+			require.NoError(t, err)
+			dep, err := kube.AppsV1().Deployments(egNamespace).Get(t.Context(), "dep", metav1.GetOptions{})
+			require.NoError(t, err)
+			_, rolled := dep.Spec.Template.Annotations[aigatewayUUIDAnnotationKey]
+			require.Equal(t, tc.wantRoll, rolled)
+			// A roll requeues so the replacement pods are checked again: an old controller replica can
+			// admit them with too few slots, and nothing else triggers a reconcile.
+			if tc.wantRoll {
+				require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+			} else {
+				require.Equal(t, ctrl.Result{}, result)
+			}
+		})
+	}
+}
+
 func TestGatewayController_annotateGatewayPods_ConfigHashDrift(t *testing.T) {
 	egNamespace := "envoy-gateway-system"
 	gwName, gwNamespace := "gw", "ns"
@@ -2852,7 +3055,7 @@ func TestGatewayController_annotateGatewayPods_ConfigHashDrift(t *testing.T) {
 	const image = "docker.io/envoyproxy/ai-gateway-extproc:latest"
 	opts := newTestExtProcOptions(image, "info")
 	baseBuilder := newExtProcBuilder(opts, true, ctrl.Log)
-	c := NewGatewayController(fakeClient, kube, ctrl.Log, egNamespace, false, func() string { return "test-uuid" }, opts, true)
+	c := NewGatewayController(fakeClient, kube, ctrl.Log, egNamespace, false, func() string { return "test-uuid" }, opts, true, nil)
 	baseHash := baseBuilder.extProcContainerHash(extProcContainerInput{})
 
 	pod := &corev1.Pod{
@@ -3409,6 +3612,10 @@ func Test_schemaToFilterAPI(t *testing.T) {
 		expected filterapi.VersionedAPISchema
 	}{
 		{
+			in:       aigv1b1.VersionedAPISchema{Name: aigv1b1.APISchemaOpenAI, ResponsesTranslation: "ChatCompletions"},
+			expected: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1", ResponsesTranslation: "ChatCompletions"},
+		},
+		{
 			in:       aigv1b1.VersionedAPISchema{Name: aigv1b1.APISchemaOpenAI},
 			expected: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1"},
 		},
@@ -3692,6 +3899,8 @@ func TestGatewayController_reconcileFilterMCPConfigSecret(t *testing.T) {
 		FallbackSeed:       "fallback",
 		FallbackIterations: 200,
 	}, cfg.MCPConfig.SessionEncryption)
+	// The file id encryption config is delivered through the filter config Secrets as well.
+	require.Equal(t, &filterapi.FileIDEncryption{Seed: "file-seed", Iterations: 100}, cfg.FileIDEncryption)
 }
 
 func TestGatewayController_writeFilterConfigBundleShards(t *testing.T) {
@@ -3735,7 +3944,7 @@ func TestGatewayController_writeFilterConfigBundleShards(t *testing.T) {
 	}
 	require.Equal(t, payload, reassembled.Bytes())
 	_, err = kube.CoreV1().Secrets(namespace).Get(t.Context(),
-		filterConfigBundlePartSecretName(gatewayName, gatewayNamespace, maxFilterConfigBundleSlots-1), metav1.GetOptions{})
+		filterConfigBundlePartSecretName(gatewayName, gatewayNamespace, DefaultFilterConfigBundleMaxSlots-1), metav1.GetOptions{})
 	require.True(t, apierrors.IsNotFound(err))
 }
 
@@ -3746,9 +3955,138 @@ func TestGatewayController_writeFilterConfigBundleShards_Overflow(t *testing.T) 
 	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
 		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
 
-	payload := []byte(strings.Repeat("x", filterConfigBundlePartSizeBytes*(maxFilterConfigBundleSlots+1)))
+	payload := []byte(strings.Repeat("x", filterConfigBundlePartSizeBytes*(DefaultFilterConfigBundleMaxSlots+1)))
 	err := c.writeFilterConfigBundle(t.Context(), "cfg-gw", "cfg-ns", "ns", payload, "uuid-1")
-	require.ErrorContains(t, err, "exceeds max supported slots")
+	require.ErrorContains(t, err, fmt.Sprintf("filter config requires %d shards, exceeds max supported slots %d",
+		DefaultFilterConfigBundleMaxSlots+1, DefaultFilterConfigBundleMaxSlots))
+	require.ErrorContains(t, err, "raise --filterConfigBundleMaxSlots (Helm: controller.filterConfigBundleMaxSlots)")
+}
+
+func TestGatewayController_recordFilterConfigWriteError(t *testing.T) {
+	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: "gw", Namespace: "ns"}}
+	tooLarge := &filterConfigBundleTooLargeError{parts: 12, maxSlots: 8}
+
+	t.Run("bundle too large", func(t *testing.T) {
+		recorder := events.NewFakeRecorder(10)
+		c := &GatewayController{eventRecorder: recorder}
+		c.recordFilterConfigWriteError(gw, fmt.Errorf("failed to write: %w", tooLarge))
+		require.Len(t, recorder.Events, 1)
+		require.Equal(t, "Warning FilterConfigBundleTooLarge "+tooLarge.Error()+
+			"; the extproc keeps its previous config until then", <-recorder.Events)
+	})
+	t.Run("other error", func(t *testing.T) {
+		recorder := events.NewFakeRecorder(10)
+		c := &GatewayController{eventRecorder: recorder}
+		c.recordFilterConfigWriteError(gw, fmt.Errorf("failed to get secret"))
+		require.Empty(t, recorder.Events)
+	})
+	t.Run("no recorder", func(t *testing.T) {
+		c := &GatewayController{}
+		require.NotPanics(t, func() { c.recordFilterConfigWriteError(gw, tooLarge) })
+	})
+}
+
+func TestGatewayController_writeFilterConfigBundleShards_ConfiguredMaxSlots(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	kube := fake2.NewClientset()
+	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+	c.bundleMaxSlots = DefaultFilterConfigBundleMaxSlots + 4
+
+	// One part more than the default allows fits under the raised limit.
+	parts := DefaultFilterConfigBundleMaxSlots + 1
+	payload := []byte(strings.Repeat("x", filterConfigBundlePartSizeBytes*parts))
+	require.NoError(t, c.writeFilterConfigBundle(t.Context(), "cfg-gw", "cfg-ns", "ns", payload, "uuid-1"))
+	_, err := kube.CoreV1().Secrets("ns").Get(t.Context(),
+		filterConfigBundlePartSecretName("cfg-gw", "cfg-ns", parts-1), metav1.GetOptions{})
+	require.NoError(t, err)
+
+	// Past the raised limit it still refuses rather than writing a partial bundle.
+	payload = []byte(strings.Repeat("x", filterConfigBundlePartSizeBytes*(c.bundleMaxSlots+1)))
+	err = c.writeFilterConfigBundle(t.Context(), "cfg-gw", "cfg-ns", "ns", payload, "uuid-2")
+	require.ErrorContains(t, err, fmt.Sprintf("exceeds max supported slots %d", c.bundleMaxSlots))
+}
+
+func TestGatewayController_writeFilterConfigBundleShards_LoweredMaxSlots(t *testing.T) {
+	const gwName, gwNamespace, ns = "cfg-gw", "cfg-ns", "ns"
+	payloadOf := func(parts int) []byte {
+		return []byte(strings.Repeat("x", filterConfigBundlePartSizeBytes*parts))
+	}
+	partExists := func(t *testing.T, kube kubernetes.Interface, i int) bool {
+		_, err := kube.CoreV1().Secrets(ns).Get(t.Context(), filterConfigBundlePartSecretName(gwName, gwNamespace, i), metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return false
+		}
+		require.NoError(t, err)
+		return true
+	}
+	readIndex := func(t *testing.T, kube kubernetes.Interface) *filterapi.ConfigBundleIndex {
+		secret, err := kube.CoreV1().Secrets(ns).Get(t.Context(), FilterConfigBundleIndexSecretName(gwName, gwNamespace), metav1.GetOptions{})
+		require.NoError(t, err)
+		index, err := filterConfigBundleIndexFromSecret(secret)
+		require.NoError(t, err)
+		return index
+	}
+	// newLoweredController writes a 12-part bundle with 16 slots, then lowers the slots to 8.
+	newLoweredController := func(t *testing.T) (*GatewayController, *fake2.Clientset) {
+		kube := fake2.NewClientset()
+		c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, "envoy-gateway-system",
+			"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+		c.bundleMaxSlots = 16
+		require.NoError(t, c.writeFilterConfigBundle(t.Context(), gwName, gwNamespace, ns, payloadOf(12), "uuid-16"))
+		c.bundleMaxSlots = DefaultFilterConfigBundleMaxSlots
+		return c, kube
+	}
+
+	t.Run("refused write keeps the previous bundle", func(t *testing.T) {
+		c, kube := newLoweredController(t)
+		err := c.writeFilterConfigBundle(t.Context(), gwName, gwNamespace, ns, payloadOf(12), "uuid-8")
+		require.ErrorContains(t, err, "exceeds max supported slots 8")
+		index := readIndex(t, kube)
+		require.Equal(t, "uuid-16", index.UUID)
+		require.Len(t, index.Parts, 12)
+		for i := range 12 {
+			require.True(t, partExists(t, kube, i), "part %d must stay while the index lists it", i)
+		}
+	})
+
+	t.Run("smaller write deletes parts past the lowered slots", func(t *testing.T) {
+		c, kube := newLoweredController(t)
+		require.NoError(t, c.writeFilterConfigBundle(t.Context(), gwName, gwNamespace, ns, payloadOf(5), "uuid-8"))
+		require.Len(t, readIndex(t, kube).Parts, 5)
+		for i := range 12 {
+			require.Equal(t, i < 5, partExists(t, kube, i), "part %d", i)
+		}
+	})
+
+	t.Run("failed delete keeps the previous index", func(t *testing.T) {
+		c, kube := newLoweredController(t)
+		kube.PrependReactor("delete", "secrets", func(k8stesting.Action) (bool, runtime.Object, error) {
+			return true, nil, fmt.Errorf("delete failed")
+		})
+		err := c.writeFilterConfigBundle(t.Context(), gwName, gwNamespace, ns, payloadOf(5), "uuid-8")
+		require.ErrorContains(t, err, "delete failed")
+		// The index still lists all 12 parts, so the next write retries their cleanup.
+		index := readIndex(t, kube)
+		require.Equal(t, "uuid-16", index.UUID)
+		require.Len(t, index.Parts, 12)
+	})
+
+	t.Run("unparsable index falls back to the slot count", func(t *testing.T) {
+		c, kube := newLoweredController(t)
+		indexName := FilterConfigBundleIndexSecretName(gwName, gwNamespace)
+		secret, err := kube.CoreV1().Secrets(ns).Get(t.Context(), indexName, metav1.GetOptions{})
+		require.NoError(t, err)
+		secret.StringData = map[string]string{FilterConfigBundleIndexKey: "not an index"}
+		_, err = kube.CoreV1().Secrets(ns).Update(t.Context(), secret, metav1.UpdateOptions{})
+		require.NoError(t, err)
+
+		require.NoError(t, c.writeFilterConfigBundle(t.Context(), gwName, gwNamespace, ns, payloadOf(5), "uuid-8"))
+		require.Len(t, readIndex(t, kube).Parts, 5)
+		for i := 5; i < DefaultFilterConfigBundleMaxSlots; i++ {
+			require.False(t, partExists(t, kube, i), "part %d", i)
+		}
+	})
 }
 
 func Test_mcpConfig_ToolSelectorExclude(t *testing.T) {
@@ -4069,6 +4407,72 @@ func Test_mcpConfig_APIKeyForwardClientIDHeader(t *testing.T) {
 		require.True(t, effective)
 		require.Len(t, mc.Routes, 1)
 		require.Equal(t, []string{"x-mcp-client-id"}, mc.Routes[0].ForwardHeaders)
+	})
+}
+
+func Test_mcpConfig_OAuth(t *testing.T) {
+	newRoute := func(sp *aigv1b1.MCPRouteSecurityPolicy) []aigv1b1.MCPRoute {
+		return []aigv1b1.MCPRoute{{
+			ObjectMeta: metav1.ObjectMeta{Name: "r", Namespace: "ns"},
+			Spec: aigv1b1.MCPRouteSpec{
+				BackendRefs:    []aigv1b1.MCPRouteBackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "b"}}},
+				SecurityPolicy: sp,
+			},
+		}}
+	}
+
+	t.Run("full metadata is propagated to the proxy", func(t *testing.T) {
+		mc, effective := mcpConfig(newRoute(&aigv1b1.MCPRouteSecurityPolicy{
+			OAuth: &aigv1b1.MCPRouteOAuth{
+				Issuer: "https://auth.example.com",
+				ProtectedResourceMetadata: aigv1b1.ProtectedResourceMetadata{
+					ResourceName:                      ptr.To("My MCP Tools"),
+					ScopesSupported:                   []string{"read", "write"},
+					ResourceSigningAlgValuesSupported: []string{"RS256"},
+					ResourceDocumentation:             ptr.To("https://docs.example.com"),
+					ResourcePolicyURI:                 ptr.To("https://policy.example.com"),
+				},
+			},
+		}))
+		require.True(t, effective)
+		require.Equal(t, &filterapi.MCPRouteOAuthProtectedResourceMetadata{
+			Issuer:                            "https://auth.example.com",
+			ResourceName:                      "My MCP Tools",
+			ScopesSupported:                   []string{"read", "write"},
+			ResourceSigningAlgValuesSupported: []string{"RS256"},
+			ResourceDocumentation:             "https://docs.example.com",
+			ResourcePolicyURI:                 "https://policy.example.com",
+		}, mc.Routes[0].ProtectedResourceMetadata)
+		// Resource is left empty so the proxy derives it per request.
+		require.Empty(t, mc.Routes[0].ProtectedResourceMetadata.Resource)
+	})
+
+	t.Run("an explicitly configured resource is carried through as an override", func(t *testing.T) {
+		mc, _ := mcpConfig(newRoute(&aigv1b1.MCPRouteSecurityPolicy{
+			OAuth: &aigv1b1.MCPRouteOAuth{
+				Issuer: "https://auth.example.com",
+				ProtectedResourceMetadata: aigv1b1.ProtectedResourceMetadata{
+					Resource: "https://api.example.com/mcp",
+				},
+			},
+		}))
+		require.Equal(t, "https://api.example.com/mcp", mc.Routes[0].ProtectedResourceMetadata.Resource)
+	})
+
+	t.Run("OAuth without authorization rules still serves metadata", func(t *testing.T) {
+		// The metadata document must be served whenever OAuth is configured, independently of
+		// whether the route also defines authorization rules.
+		mc, _ := mcpConfig(newRoute(&aigv1b1.MCPRouteSecurityPolicy{
+			OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://auth.example.com"},
+		}))
+		require.Nil(t, mc.Routes[0].Authorization)
+		require.NotNil(t, mc.Routes[0].ProtectedResourceMetadata)
+		require.Equal(t, "https://auth.example.com", mc.Routes[0].ProtectedResourceMetadata.Issuer)
+	})
+
+	t.Run("no OAuth configured", func(t *testing.T) {
+		mc, _ := mcpConfig(newRoute(nil))
+		require.Nil(t, mc.Routes[0].ProtectedResourceMetadata)
 	})
 }
 
@@ -4761,4 +5165,133 @@ func TestGatewayController_warnUndeclaredMetadataNamespaces(t *testing.T) {
 	logged = nil
 	c.warnUndeclaredMetadataNamespaces(ec, []string{"declared.ns", "missing.ns", "other-missing.ns"}, "gw", "ns")
 	require.Empty(t, logged)
+}
+
+func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *testing.T) {
+	const (
+		egNamespace = "envoy-gateway-system"
+		oldImage    = "ai-gateway-extproc:v1"
+		newImage    = "ai-gateway-extproc:v2"
+		logLevel    = "info"
+	)
+	labels := map[string]string{
+		egOwningGatewayNameLabel:      "gw",
+		egOwningGatewayNamespaceLabel: "ns",
+	}
+	ready := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+	notReady := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}}
+	// The extproc of a pod the old controller injected exits on the new filter config and restarts.
+	crashLooping := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:                 extProcContainerName,
+			RestartCount:         3,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	// Exited once and not restarted yet.
+	firstExit := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:  extProcContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	newPod := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{InitContainers: []corev1.Container{
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
+	// A replica started before the cluster reached Kubernetes 1.33 injects extproc
+	// as a regular container, while this controller runs in sidecar mode.
+	crashLoopingAsContainer := corev1.PodStatus{
+		Conditions: crashLooping.Conditions,
+		ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "envoy", Ready: true},
+			crashLooping.InitContainerStatuses[0],
+		},
+	}
+	newPodWithContainer := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "envoy"},
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
+	// The Envoy deployment is mid-rollout: three pods, one of them updated.
+	rollingDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "envoy", Namespace: egNamespace, Labels: labels, Generation: 2},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+		Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 1, ReadyReplicas: 2},
+	}
+
+	// deletedPods returns the names of the pods the controller asked the clientset to delete.
+	deletedPods := func(kube *fake2.Clientset) []string {
+		var names []string
+		for _, a := range kube.Actions() {
+			if del, ok := a.(k8stesting.DeleteAction); ok && a.Matches("delete", "pods") {
+				names = append(names, del.GetName())
+			}
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name        string
+		pod         *corev1.Pod
+		wantDeleted bool
+	}{
+		{name: "crash-looping with the old image is deleted", pod: newPod("stale", oldImage, crashLooping), wantDeleted: true},
+		{name: "exited once with the old image is deleted", pod: newPod("exited", oldImage, firstExit), wantDeleted: true},
+		{name: "starting with the old image is kept", pod: newPod("starting-old", oldImage, notReady)},
+		{name: "ready with the old image is left to the rollout", pod: newPod("serving", oldImage, ready)},
+		{name: "crash-looping with the current image is kept", pod: newPod("crashing-new", newImage, crashLooping)},
+		{name: "not ready with the current image is kept", pod: newPod("starting", newImage, notReady)},
+		{name: "crash-looping old image as a regular container is deleted", pod: newPodWithContainer("stale-container", oldImage, crashLoopingAsContainer), wantDeleted: true},
+		{name: "crash-looping current image as a regular container is kept", pod: newPodWithContainer("crashing-new-container", newImage, crashLoopingAsContainer)},
+		{name: "without an extproc container is kept", pod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: egNamespace, Labels: labels, UID: "plain"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy"}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake2.NewClientset()
+			c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+				newImage, logLevel, false, nil, true)
+			_, err := kube.CoreV1().Pods(egNamespace).Create(t.Context(), tc.pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*tc.pod},
+				[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+			require.NoError(t, err)
+			// A deleted pod requeues from the stale-pod branch, a kept pod from the rollout branch.
+			require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+			if tc.wantDeleted {
+				require.Equal(t, []string{tc.pod.Name}, deletedPods(kube))
+			} else {
+				require.Empty(t, deletedPods(kube))
+			}
+		})
+	}
+
+	t.Run("pod already gone is not an error", func(t *testing.T) {
+		kube := fake2.NewClientset()
+		c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+			newImage, logLevel, false, nil, true)
+		result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*newPod("gone", oldImage, crashLooping)},
+			[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+		require.NoError(t, err)
+		require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+		require.Equal(t, []string{"gone"}, deletedPods(kube))
+	})
 }
