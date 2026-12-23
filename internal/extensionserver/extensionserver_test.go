@@ -795,8 +795,23 @@ func TestMaybeModifyClusterMultipleInferencePools(t *testing.T) {
 	}
 	httpRoute.Spec.Rules = []gwapiv1.HTTPRouteRule{rule}
 	require.NoError(t, c.Create(t.Context(), httpRoute))
-	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
-	require.NoError(t, err)
+	newServer := func(t *testing.T, c client.Client) *Server {
+		t.Helper()
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		require.NoError(t, err)
+		return s
+	}
+	poolCluster := func(httpRouteIndex int, pool string) *clusterv3.Cluster {
+		cluster := &clusterv3.Cluster{Name: fmt.Sprintf("httproute/ns/poolroute/rule/0/backend/%d", httpRouteIndex)}
+		buildEPPMetadataForCluster(cluster, []*gwaiev1.InferencePool{{
+			ObjectMeta: metav1.ObjectMeta{Name: pool, Namespace: "ns"},
+			Spec: gwaiev1.InferencePoolSpec{
+				TargetPorts:       []gwaiev1.Port{{Number: 8000}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: gwaiev1.ObjectName(pool + "-epp"), Port: &gwaiev1.Port{Number: 9002}},
+			},
+		}})
+		return cluster
+	}
 
 	for _, tc := range []struct {
 		httpRouteIndex int
@@ -807,18 +822,32 @@ func TestMaybeModifyClusterMultipleInferencePools(t *testing.T) {
 		{1, "pool-b", internalapi.PerRouteRuleRefBackendName("ns", "pool-b", "poolroute", 0, 2)},
 	} {
 		t.Run(tc.pool, func(t *testing.T) {
-			cluster := &clusterv3.Cluster{Name: fmt.Sprintf("httproute/ns/poolroute/rule/0/backend/%d", tc.httpRouteIndex)}
-			buildEPPMetadataForCluster(cluster, []*gwaiev1.InferencePool{{
-				ObjectMeta: metav1.ObjectMeta{Name: tc.pool, Namespace: "ns"},
-				Spec: gwaiev1.InferencePoolSpec{
-					TargetPorts:       []gwaiev1.Port{{Number: 8000}},
-					EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: gwaiev1.ObjectName(tc.pool + "-epp"), Port: &gwaiev1.Port{Number: 9002}},
-				},
-			}})
-			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+			cluster := poolCluster(tc.httpRouteIndex, tc.pool)
+			require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
 			require.Equal(t, tc.expected, clusterBackendName(cluster))
 		})
 	}
+
+	// The AIGatewayRoute rule has three backendRefs but the HTTPRoute only two, so index 2 maps to none:
+	// no backend name is set, and the upstream filters are still inserted.
+	t.Run("unknown HTTPRoute index", func(t *testing.T) {
+		cluster := poolCluster(2, "pool-b")
+		require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.Empty(t, clusterBackendName(cluster))
+		require.Contains(t, cluster.TypedExtensionProtocolOptions, "envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
+	})
+
+	t.Run("HTTPRoute get error", func(t *testing.T) {
+		failing := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*gwapiv1.HTTPRoute); ok {
+					return errors.New("boom")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		require.ErrorContains(t, newServer(t, failing).maybeModifyCluster(t.Context(), poolCluster(1, "pool-b"), nil, nil), "boom")
+	})
 }
 
 // Helper function to create an InferencePool ExtensionResource.
