@@ -21,6 +21,7 @@ import (
 	egextension "github.com/envoyproxy/gateway/proto/extension"
 	"go.uber.org/zap/zapcore"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -50,6 +51,10 @@ type flags struct {
 	enableLeaderElection           bool
 	logLevel                       zapcore.Level
 	extensionServerPort            string
+	extensionServerTLSCertFile     string
+	extensionServerTLSKeyFile      string
+	extensionServerTLSClientCAFile string
+	extensionServerHealthPort      string
 	tlsCertDir                     string
 	tlsCertName                    string
 	tlsKeyName                     string
@@ -66,6 +71,8 @@ type flags struct {
 	webhookPort int
 	// extProcMaxRecvMsgSize is the maximum message size in bytes that the gRPC server can receive.
 	extProcMaxRecvMsgSize int
+	// filterConfigBundleMaxSlots is the number of filter config bundle part slots.
+	filterConfigBundleMaxSlots int
 	// maxRecvMsgSize is the maximum message size in bytes that the gRPC extension server can receive.
 	maxRecvMsgSize                         int
 	mcpSessionEncryptionSeed               string
@@ -203,6 +210,30 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		":1063",
 		"gRPC port for the extension server",
 	)
+	extensionServerTLSCertFile := fs.String(
+		"extensionServerTLSCertFile",
+		"",
+		"Path to the TLS certificate of the extension server. When set together with -extensionServerTLSKeyFile, "+
+			"the extension server serves TLS instead of plaintext. The file is reloaded when it changes.",
+	)
+	extensionServerTLSKeyFile := fs.String(
+		"extensionServerTLSKeyFile",
+		"",
+		"Path to the TLS private key of the extension server. Required when -extensionServerTLSCertFile is set.",
+	)
+	extensionServerTLSClientCAFile := fs.String(
+		"extensionServerTLSClientCAFile",
+		"",
+		"Path to a PEM bundle of CAs used to verify client certificates of the extension server. When set, "+
+			"clients (Envoy Gateway) must present a certificate signed by one of these CAs (mutual TLS). "+
+			"Requires -extensionServerTLSCertFile and -extensionServerTLSKeyFile.",
+	)
+	extensionServerHealthPort := fs.String(
+		"extensionServerHealthPort",
+		":1065",
+		"Plaintext gRPC health check port, only served when the extension server serves TLS, "+
+			"since Kubernetes gRPC probes cannot use TLS.",
+	)
 	webhookPort := fs.Int(
 		"webhookPort",
 		9443,
@@ -251,7 +282,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 	endpointPrefixes := fs.String(
 		"endpointPrefixes",
 		"",
-		"Comma-separated key-value pairs for endpoint prefixes. Format: openai:/,cohere:/cohere,anthropic:/anthropic,typesafe:/typesafe.",
+		"Comma-separated key-value pairs for endpoint prefixes. Format: openai:/,cohere:/cohere,anthropic:/anthropic,typesafe:/typesafe,awsbedrock:/aws-bedrock.",
 	)
 	rootPrefix := fs.String(
 		"rootPrefix",
@@ -272,6 +303,13 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"extProcMaxRecvMsgSize",
 		512*1024*1024,
 		"Maximum message size in bytes that the gRPC server can receive for extProc. Default is 512MB.",
+	)
+	filterConfigBundleMaxSlots := fs.Int(
+		"filterConfigBundleMaxSlots",
+		controller.DefaultFilterConfigBundleMaxSlots,
+		fmt.Sprintf("Maximum number of Secrets (~700KiB each) the extProc filter config is split into; "+
+			"a larger config is not written. Changing it rolls the gateway pods. Must be between 1 and %d.",
+			controller.MaxFilterConfigBundleMaxSlots),
 	)
 	maxRecvMsgSize := fs.Int(
 		"maxRecvMsgSize",
@@ -405,6 +443,21 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		}
 	}
 
+	if (*extensionServerTLSCertFile == "") != (*extensionServerTLSKeyFile == "") {
+		return nil, errors.New("extensionServerTLSCertFile and extensionServerTLSKeyFile must be set together")
+	}
+	if *extensionServerTLSClientCAFile != "" && *extensionServerTLSCertFile == "" {
+		return nil, errors.New("extensionServerTLSClientCAFile requires extensionServerTLSCertFile and extensionServerTLSKeyFile")
+	}
+	if *extensionServerTLSCertFile != "" && *extensionServerHealthPort == "" {
+		return nil, errors.New("extensionServerHealthPort must be set when the extension server serves TLS")
+	}
+
+	if *filterConfigBundleMaxSlots < 1 || *filterConfigBundleMaxSlots > controller.MaxFilterConfigBundleMaxSlots {
+		return nil, fmt.Errorf("filterConfigBundleMaxSlots must be between 1 and %d, got %d",
+			controller.MaxFilterConfigBundleMaxSlots, *filterConfigBundleMaxSlots)
+	}
+
 	// Validate extProc extra env vars if provided.
 	if *extProcExtraEnvVars != "" {
 		_, err := controller.ParseExtraEnvVars(*extProcExtraEnvVars)
@@ -452,6 +505,10 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		enableLeaderElection:                   *enableLeaderElectionPtr,
 		logLevel:                               zapLogLevel,
 		extensionServerPort:                    *extensionServerPortPtr,
+		extensionServerTLSCertFile:             *extensionServerTLSCertFile,
+		extensionServerTLSKeyFile:              *extensionServerTLSKeyFile,
+		extensionServerTLSClientCAFile:         *extensionServerTLSClientCAFile,
+		extensionServerHealthPort:              *extensionServerHealthPort,
 		tlsCertDir:                             *tlsCertDir,
 		tlsCertName:                            *tlsCertName,
 		tlsKeyName:                             *tlsKeyName,
@@ -466,6 +523,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		extProcImagePullSecrets:                *extProcImagePullSecrets,
 		webhookPort:                            *webhookPort,
 		extProcMaxRecvMsgSize:                  *extProcMaxRecvMsgSize,
+		filterConfigBundleMaxSlots:             *filterConfigBundleMaxSlots,
 		maxRecvMsgSize:                         *maxRecvMsgSize,
 		watchNamespaces:                        parseWatchNamespaces(*watchNamespaces),
 		cacheSyncTimeout:                       *cacheSyncTimeout,
@@ -555,8 +613,20 @@ func main() {
 
 	// Start the extension server running alongside the controller.
 	const extProcUDSPath = "/etc/ai-gateway-extproc-uds/run.sock"
-	s := grpc.NewServer(grpc.MaxRecvMsgSize(parsedFlags.maxRecvMsgSize))
-	extSrv, err := extensionserver.New(mgr.GetClient(), ctrl.Log, extProcUDSPath, false, parsedFlags.requestHeaderAttributes, parsedFlags.logRequestHeaderAttributes, parsedFlags.quotaRateLimitServiceAddr, parsedFlags.quotaRateLimitTimeout, parsedFlags.quotaRateLimitFailureModeDeny)
+	serverOpts := []grpc.ServerOption{grpc.MaxRecvMsgSize(parsedFlags.maxRecvMsgSize)}
+	tlsEnabled := parsedFlags.extensionServerTLSCertFile != ""
+	if tlsEnabled {
+		tlsConfig, tlsErr := newExtensionServerTLSConfig(parsedFlags.extensionServerTLSCertFile, parsedFlags.extensionServerTLSKeyFile,
+			parsedFlags.extensionServerTLSClientCAFile, ctrl.Log.WithName("extension-server-tls"))
+		if tlsErr != nil {
+			setupLog.Error(tlsErr, "failed to configure extension server TLS")
+			os.Exit(1)
+		}
+		serverOpts = append(serverOpts, grpc.Creds(credentials.NewTLS(tlsConfig)))
+		setupLog.Info("extension server serves TLS", "mutualTLS", parsedFlags.extensionServerTLSClientCAFile != "")
+	}
+	s := grpc.NewServer(serverOpts...)
+	extSrv, err := extensionserver.New(mgr.GetClient(), mgr.GetAPIReader(), ctrl.Log, extProcUDSPath, false, parsedFlags.requestHeaderAttributes, parsedFlags.logRequestHeaderAttributes, parsedFlags.quotaRateLimitServiceAddr, parsedFlags.quotaRateLimitTimeout, parsedFlags.quotaRateLimitFailureModeDeny)
 	if err != nil {
 		setupLog.Error(err, "failed to create extension server")
 		os.Exit(1)
@@ -566,6 +636,20 @@ func main() {
 	if err = mgr.Add(extensionServerRunnable{server: s, listener: lis}); err != nil {
 		setupLog.Error(err, "failed to register extension server")
 		os.Exit(1)
+	}
+	if tlsEnabled {
+		// Kubernetes gRPC probes cannot use TLS, so serve the health service on a separate plaintext port.
+		healthLis, healthErr := net.Listen("tcp", parsedFlags.extensionServerHealthPort)
+		if healthErr != nil {
+			setupLog.Error(healthErr, "failed to listen", "port", parsedFlags.extensionServerHealthPort)
+			os.Exit(1)
+		}
+		healthSrv := grpc.NewServer()
+		grpc_health_v1.RegisterHealthServer(healthSrv, extSrv)
+		if err = mgr.Add(extensionServerRunnable{server: healthSrv, listener: healthLis}); err != nil {
+			setupLog.Error(err, "failed to register extension server health server")
+			os.Exit(1)
+		}
 	}
 
 	// Start the rate limit xDS config server.
@@ -596,6 +680,7 @@ func main() {
 		ExtProcExtraEnvVars:                    parsedFlags.extProcExtraEnvVars,
 		ExtProcImagePullSecrets:                parsedFlags.extProcImagePullSecrets,
 		ExtProcMaxRecvMsgSize:                  parsedFlags.extProcMaxRecvMsgSize,
+		FilterConfigBundleMaxSlots:             parsedFlags.filterConfigBundleMaxSlots,
 		MCPSessionEncryptionSeed:               parsedFlags.mcpSessionEncryptionSeed,
 		MCPSessionEncryptionIterations:         parsedFlags.mcpSessionEncryptionIterations,
 		MCPFallbackSessionEncryptionSeed:       parsedFlags.mcpFallbackSessionEncryptionSeed,

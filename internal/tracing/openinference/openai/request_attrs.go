@@ -6,6 +6,7 @@
 package openai
 
 import (
+	"bytes"
 	"fmt"
 	"strings"
 
@@ -231,7 +232,7 @@ func buildEmbeddingsRequestAttributes(embRequest *openai.EmbeddingRequest, body 
 		attrs = append(attrs, attribute.String(openinference.InputValue, openinference.RedactedValue))
 	} else {
 		attrs = append(attrs,
-			attribute.String(openinference.InputValue, string(body)),
+			attribute.String(openinference.InputValue, openinference.StringView(body)),
 			attribute.String(openinference.InputMimeType, openinference.MimeTypeJSON),
 		)
 	}
@@ -317,7 +318,7 @@ func buildCompletionRequestAttributes(req *openai.CompletionRequest, body []byte
 		attrs = append(attrs, attribute.String(openinference.InputValue, openinference.RedactedValue))
 	} else {
 		attrs = append(attrs,
-			attribute.String(openinference.InputValue, string(body)),
+			attribute.String(openinference.InputValue, openinference.StringView(body)),
 			attribute.String(openinference.InputMimeType, openinference.MimeTypeJSON),
 		)
 	}
@@ -379,7 +380,7 @@ func buildResponsesRequestAttributes(req *openai.ResponseRequest, body []byte, c
 		// Redact images if hide input images is true OR if base64 image max length is set
 		modifiedBody, err := redactImageFromResponseRequestParameters(body, config.HideInputImages, config.Base64ImageMaxLength, responsesImagePartArrays)
 		if err == nil {
-			attrs = append(attrs, attribute.String(openinference.InputValue, string(modifiedBody)))
+			attrs = append(attrs, attribute.String(openinference.InputValue, openinference.StringView(modifiedBody)))
 		}
 	}
 	attrs = append(attrs, attribute.String(openinference.InputMimeType, openinference.MimeTypeJSON))
@@ -444,6 +445,7 @@ func redactImageFromResponseRequestParameters(requestJSON []byte, hideInputImage
 	modifiedJSON := make([]byte, len(requestJSON))
 	// deep copy to avoid mutating original body
 	copy(modifiedJSON, requestJSON)
+	originalLen := len(modifiedJSON)
 
 	for _, partArray := range partArrays {
 		items := gjson.GetBytes(requestJSON, partArray.itemsPath)
@@ -496,6 +498,14 @@ func redactImageFromResponseRequestParameters(requestJSON []byte, hideInputImage
 			itemIdx++
 			return true
 		})
+	}
+
+	// Redaction shrinks the buffer in place, so modifiedJSON may still hold an
+	// allocation as large as the original body (e.g. after stripping a multi-MB
+	// base64 image). Compact it before callers retain a StringView of it, or the
+	// span attribute would pin the whole scratch buffer until export.
+	if len(modifiedJSON) < originalLen {
+		modifiedJSON = bytes.Clone(modifiedJSON)
 	}
 
 	return modifiedJSON, nil

@@ -106,6 +106,14 @@ func (s *Server) maybeInjectQuotaRateLimiting(
 		s.log.Info("Added quota rate limit cluster", "cluster", quotaRateLimitClusterName)
 	}
 
+	// Stamp host_allowlist routing metadata on quota-governed (backend, model) endpoints and wrap the
+	// load balancing policy of each quota-backed cluster with the host_allowlist policy, so Envoy
+	// excludes quota-exhausted backends at host-selection time using the passedBackends list the rate
+	// limit service advertises in response dynamic metadata.
+	for _, c := range clusters {
+		s.applyHostAllowlistToQuotaCluster(ctx, c, quotaBackendPolicies)
+	}
+
 	// Patch routes and track which route configs had quota backends enabled.
 	quotaEnabledRoutes := make(map[string]bool)
 	for _, routeConfig := range routes {
@@ -351,16 +359,16 @@ func (s *Server) patchRoutesWithQuotaRateLimits(
 			if !s.isRouteGeneratedByAIGateway(route) {
 				continue
 			}
-			routeAction := route.GetRoute()
-			if routeAction == nil {
+			if route.GetRoute() == nil {
 				continue
 			}
-			if !s.routeHasQuotaBackend(ctx, route, quotaBackendPolicies) {
+			rule := s.resolveRouteRule(ctx, route)
+			if rule == nil || !ruleHasQuotaBackend(rule, quotaBackendPolicies) {
 				continue
 			}
 
-			policies := s.policiesForRoute(ctx, route, quotaBackendPolicies)
-			modelInfo := s.resolveRouteModelInfo(ctx, route)
+			policies := policiesForRule(rule, quotaBackendPolicies)
+			modelInfo := routeModelInfoForRule(rule)
 
 			if err := enableQuotaRateLimitOnRoute(s.log, route, policies, modelInfo); err != nil {
 				s.log.Error(err, "failed to enable quota rate limit on route", "route", route.Name)
@@ -372,84 +380,81 @@ func (s *Server) patchRoutesWithQuotaRateLimits(
 	return patched
 }
 
-// routeHasQuotaBackend checks whether any backend referenced by the route has
-// a QuotaPolicy by resolving the cluster name to an AIGatewayRoute and checking
-// its BackendRefs against the quotaBackendPolicies map.
-func (s *Server) routeHasQuotaBackend(
-	ctx context.Context,
-	route *routev3.Route,
-	quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy,
-) bool {
-	routeAction := route.GetRoute()
-	if routeAction == nil {
-		return false
-	}
-
-	// Check single cluster.
-	if clusterName := routeAction.GetCluster(); clusterName != "" {
-		return s.clusterHasQuotaBackend(ctx, clusterName, quotaBackendPolicies)
-	}
-
-	// Check weighted clusters.
-	if wc := routeAction.GetWeightedClusters(); wc != nil {
-		for _, c := range wc.Clusters {
-			if s.clusterHasQuotaBackend(ctx, c.Name, quotaBackendPolicies) {
-				return true
-			}
-		}
-	}
-
-	return false
-}
-
-// clusterRouteInfo contains the resolved route rule information for a cluster.
-type clusterRouteInfo struct {
+type aiGatewayRouteRule struct {
 	namespace string
 	rule      *aigv1b1.AIGatewayRouteRule
 }
 
-// resolveClusterRule parses a cluster name and fetches the corresponding AIGatewayRoute rule.
-// Cluster name format: "httproute/{namespace}/{routeName}/rule/{ruleIndex}"
-func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *clusterRouteInfo {
-	parts := strings.Split(clusterName, "/")
-	if len(parts) != 5 || parts[0] != "httproute" {
+// backendKey returns the "namespace/name" key of the AIServiceBackend that the backendRef references.
+func (r *aiGatewayRouteRule) backendKey(br *aigv1b1.AIGatewayRouteRuleBackendRef) string {
+	return controller.NamespacedNameKey(br.GetNamespace(r.namespace), br.Name)
+}
+
+// aiServiceBackendKeys returns the backendKey of every backendRef of the rule that references an
+// AIServiceBackend. InferencePool references are skipped: QuotaPolicy only targets AIServiceBackends, and
+// an InferencePool can have the same name as one.
+func (r *aiGatewayRouteRule) aiServiceBackendKeys() []string {
+	keys := make([]string, 0, len(r.rule.BackendRefs))
+	for i := range r.rule.BackendRefs {
+		if br := &r.rule.BackendRefs[i]; !br.IsInferencePool() {
+			keys = append(keys, r.backendKey(br))
+		}
+	}
+	return keys
+}
+
+// resolveRouteRule fetches the AIGatewayRoute rule that an Envoy route was generated from.
+func (s *Server) resolveRouteRule(ctx context.Context, route *routev3.Route) *aiGatewayRouteRule {
+	key, ruleIndex, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
+	if !ok {
 		return nil
 	}
-	namespace := parts[1]
-	routeName := parts[2]
+	return s.getAIGatewayRouteRule(ctx, key, ruleIndex)
+}
+
+// resolveClusterRule fetches the AIGatewayRoute rule that a per-rule cluster was generated for, or returns
+// nil when the cluster is not one, such as a cluster merged by Envoy Gateway MergeBackends.
+// Cluster name format: "httproute/{namespace}/{routeName}/rule/{ruleIndex}"
+func (s *Server) resolveClusterRule(ctx context.Context, clusterName string) *aiGatewayRouteRule {
+	parts := strings.Split(clusterName, "/")
+	if len(parts) != 5 || parts[0] != "httproute" || parts[3] != "rule" {
+		return nil
+	}
 	ruleIndex, err := strconv.Atoi(parts[4])
 	if err != nil || ruleIndex < 0 {
 		return nil
 	}
+	return s.getAIGatewayRouteRule(ctx, client.ObjectKey{Namespace: parts[1], Name: parts[2]}, ruleIndex)
+}
 
+// getAIGatewayRouteRule fetches a rule of an AIGatewayRoute without the AIServiceBackend backendRefs that the
+// controller leaves out of the generated HTTPRoute, such as one not allowed by a ReferenceGrant.
+func (s *Server) getAIGatewayRouteRule(ctx context.Context, key client.ObjectKey, ruleIndex int) *aiGatewayRouteRule {
 	var aigwRoute aigv1b1.AIGatewayRoute
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{
-		Namespace: namespace,
-		Name:      routeName,
-	}, &aigwRoute); err != nil {
+	if err := s.k8sClient.Get(ctx, key, &aigwRoute); err != nil {
 		return nil
 	}
-
 	if ruleIndex >= len(aigwRoute.Spec.Rules) {
 		return nil
 	}
-
-	return &clusterRouteInfo{
-		namespace: namespace,
-		rule:      &aigwRoute.Spec.Rules[ruleIndex],
+	rule := &aigwRoute.Spec.Rules[ruleIndex]
+	backendRefs := make([]aigv1b1.AIGatewayRouteRuleBackendRef, 0, len(rule.BackendRefs))
+	for i := range rule.BackendRefs {
+		br := &rule.BackendRefs[i]
+		if !br.IsInferencePool() {
+			if _, err := controller.ValidateAndGetAIServiceBackend(ctx, s.k8sClient, key.Namespace, br); err != nil {
+				continue
+			}
+		}
+		backendRefs = append(backendRefs, *br)
 	}
+	rule.BackendRefs = backendRefs
+	return &aiGatewayRouteRule{namespace: key.Namespace, rule: rule}
 }
 
-// clusterHasQuotaBackend checks whether a cluster references any AIServiceBackend
-// that has a QuotaPolicy attached.
-func (s *Server) clusterHasQuotaBackend(ctx context.Context, clusterName string, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) bool {
-	info := s.resolveClusterRule(ctx, clusterName)
-	if info == nil {
-		return false
-	}
-
-	for _, backendRef := range info.rule.BackendRefs {
-		key := controller.NamespacedNameKey(backendRef.GetNamespace(info.namespace), backendRef.Name)
+// ruleHasQuotaBackend reports whether any AIServiceBackend referenced by the rule has a QuotaPolicy.
+func ruleHasQuotaBackend(r *aiGatewayRouteRule, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) bool {
+	for _, key := range r.aiServiceBackendKeys() {
 		if _, ok := quotaBackendPolicies[key]; ok {
 			return true
 		}
@@ -457,63 +462,127 @@ func (s *Server) clusterHasQuotaBackend(ctx context.Context, clusterName string,
 	return false
 }
 
-// policiesForRoute collects the deduplicated QuotaPolicies applicable to a route
-// by resolving its clusters to backends and looking up the policies map.
-func (s *Server) policiesForRoute(
-	ctx context.Context,
-	route *routev3.Route,
-	quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy,
-) []aigv1a1.QuotaPolicy {
-	seen := make(map[string]struct{})
-	var result []aigv1a1.QuotaPolicy
+// applyHostAllowlistToQuotaCluster stamps host_allowlist routing metadata onto the endpoints of
+// quota-governed (backend, model) pairs in the cluster and, if the cluster has any such backend,
+// wraps its load balancing policy with the host_allowlist policy.
+//
+// Stamping is gated per (backend, model) rather than per cluster: only endpoints whose backend has an
+// enforceable quota for that backend's model get a backend_name. Non-quota backends keep an empty
+// backend_name so Envoy's host_allowlist policy always allows them (its empty-primary escape hatch).
+// The gate mirrors the (target + model) filter used when generating the rate limit descriptors in
+// enableQuotaRateLimitOnRoute, so the host metadata stays in lockstep with the descriptors - and thus
+// with the passedBackends list the rate limit service advertises.
+//
+// Endpoint groups are mapped to BackendRefs positionally, matching maybeModifyCluster: zero-weight
+// BackendRefs are omitted from the LoadAssignment by Envoy Gateway, so they are skipped here too.
+//
+// The cluster is wrapped only when at least one quota endpoint was actually stamped. A quota backend
+// whose endpoint group is not present (nil LoadAssignment for EDS clusters, or a stale revision with
+// fewer groups than BackendRefs) does not, on its own, trigger wrapping: an unstamped host carries an
+// empty backend_name and host_allowlist always allows it (its empty-primary escape hatch), so a wrap
+// with no stamped host is inert and would only add a no-op policy. Once the endpoint groups appear on
+// a later reconcile the endpoints get stamped and the wrap is applied then.
+//
+// Only per-rule clusters are wrapped. The endpoints of a merged cluster are shared across routes, so they
+// cannot carry a route's backend, and with a single backend there is nothing to fail over to: the rate limit
+// filter enforces quota there. The controller keeps rules that can fail over out of merging.
+func (s *Server) applyHostAllowlistToQuotaCluster(ctx context.Context, cluster *clusterv3.Cluster, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) {
+	if cluster.Name == quotaRateLimitClusterName {
+		return
+	}
+	info := s.resolveClusterRule(ctx, cluster.Name)
+	if info == nil {
+		return
+	}
 
-	collectFromCluster := func(clusterName string) {
-		backendKeys := s.backendKeysForCluster(ctx, clusterName)
-		for _, key := range backendKeys {
-			policies, ok := quotaBackendPolicies[key]
-			if !ok {
-				continue
-			}
-			for i := range policies {
-				uid := string(policies[i].UID)
-				if _, dup := seen[uid]; dup {
-					continue
-				}
-				seen[uid] = struct{}{}
-				result = append(result, policies[i])
-			}
+	stamped := false
+	var lbEndpointIndex int
+	for _, backendRef := range info.rule.BackendRefs {
+		if backendRef.Weight != nil && *backendRef.Weight == 0 {
+			continue
+		}
+		var group *endpointv3.LocalityLbEndpoints
+		if la := cluster.GetLoadAssignment(); la != nil && lbEndpointIndex < len(la.Endpoints) {
+			group = la.Endpoints[lbEndpointIndex]
+		}
+		lbEndpointIndex++
+		if group == nil {
+			continue
+		}
+		if !backendRefHasQuotaForModel(&backendRef, info.namespace, quotaBackendPolicies) {
+			continue
+		}
+		namespace := backendRef.GetNamespace(info.namespace)
+		for _, endpoint := range group.GetLbEndpoints() {
+			setEndpointMetadataQuotaRouting(endpoint, namespace, backendRef.Name, backendRef.ModelNameOverride)
+			stamped = true
 		}
 	}
 
-	routeAction := route.GetRoute()
-	if routeAction == nil {
-		return nil
+	if stamped {
+		if err := wrapClusterLBInHostAllowlist(cluster); err != nil {
+			s.log.Error(err, "failed to wrap cluster LB in host_allowlist policy", "cluster", cluster.Name)
+		}
 	}
-	if clusterName := routeAction.GetCluster(); clusterName != "" {
-		collectFromCluster(clusterName)
+}
+
+// backendRefHasQuotaForModel reports whether an authorized QuotaPolicy enforces a quota for the
+// (backend, model) pair this backendRef represents. A quota is considered enforceable only when the
+// matching PerModelQuota has bucket rules or a positive default bucket limit, mirroring the guard in
+// enableQuotaRateLimitOnRoute so host metadata and rate limit descriptors stay consistent.
+func backendRefHasQuotaForModel(backendRef *aigv1b1.AIGatewayRouteRuleBackendRef, routeNamespace string, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) bool {
+	key := controller.NamespacedNameKey(backendRef.GetNamespace(routeNamespace), backendRef.Name)
+	policies, ok := quotaBackendPolicies[key]
+	if !ok {
+		return false
 	}
-	if wc := routeAction.GetWeightedClusters(); wc != nil {
-		for _, c := range wc.Clusters {
-			collectFromCluster(c.Name)
+	for i := range policies {
+		for _, pmq := range policies[i].Spec.PerModelQuotas {
+			if pmq.ModelName == nil || *pmq.ModelName != backendRef.ModelNameOverride {
+				continue
+			}
+			if len(pmq.Quota.BucketRules) > 0 || pmq.Quota.DefaultBucket.Limit > 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// policiesForRule returns the deduplicated QuotaPolicies that target the AIServiceBackends referenced by
+// the rule, each keeping only the targetRefs that the rule references.
+func policiesForRule(r *aiGatewayRouteRule, quotaBackendPolicies map[string][]aigv1a1.QuotaPolicy) []aigv1a1.QuotaPolicy {
+	keys := r.aiServiceBackendKeys()
+	referenced := make(map[string]struct{}, len(keys))
+	for _, key := range keys {
+		referenced[key] = struct{}{}
+	}
+	seen := make(map[string]struct{})
+	var result []aigv1a1.QuotaPolicy
+	for _, key := range keys {
+		policies := quotaBackendPolicies[key]
+		for j := range policies {
+			uid := string(policies[j].UID)
+			if _, dup := seen[uid]; dup {
+				continue
+			}
+			seen[uid] = struct{}{}
+			// Drop the targets the rule does not reference: the rate limit service returns OVER_LIMIT only
+			// when every quota group of the request is exhausted, so one of them with quota left would let a
+			// request through to an exhausted backend of a merged cluster, which has no host_allowlist.
+			policy := policies[j]
+			targets := make([]gwapiv1a2.NamespacedPolicyTargetReference, 0, len(policy.Spec.TargetRefs))
+			for _, target := range policy.Spec.TargetRefs {
+				key := controller.NamespacedNameKey(controller.TargetNamespace(target, policy.Namespace), string(target.Name))
+				if _, ok := referenced[key]; ok {
+					targets = append(targets, target)
+				}
+			}
+			policy.Spec.TargetRefs = targets
+			result = append(result, policy)
 		}
 	}
 	return result
-}
-
-// backendKeysForCluster resolves a cluster name to "namespace/backendName" keys
-// by fetching the AIGatewayRoute and looking up its BackendRefs.
-func (s *Server) backendKeysForCluster(ctx context.Context, clusterName string) []string {
-	info := s.resolveClusterRule(ctx, clusterName)
-	if info == nil {
-		return nil
-	}
-
-	var keys []string
-	for _, backendRef := range info.rule.BackendRefs {
-		keys = append(keys, controller.NamespacedNameKey(
-			backendRef.GetNamespace(info.namespace), backendRef.Name))
-	}
-	return keys
 }
 
 // routeModelInfo holds the resolved model information for an Envoy route.
@@ -525,48 +594,28 @@ type routeModelInfo struct {
 	backendModels map[string][]string
 }
 
-// resolveRouteModelInfo determines the model information for an Envoy route by
-// resolving its clusters back to AIGatewayRoute rules.
-func (s *Server) resolveRouteModelInfo(ctx context.Context, route *routev3.Route) *routeModelInfo {
-	routeAction := route.GetRoute()
-	if routeAction == nil {
-		return nil
-	}
-
+// routeModelInfoForRule returns the model information of the AIGatewayRoute rule an Envoy route was
+// generated from, or nil when none of its AIServiceBackend backendRefs has a ModelNameOverride.
+// InferencePool references are skipped for the same reason as in aiServiceBackendKeys.
+func routeModelInfoForRule(r *aiGatewayRouteRule) *routeModelInfo {
 	info := &routeModelInfo{
 		backendModels: make(map[string][]string),
 	}
 	seen := make(map[string]map[string]bool)
-
-	collectFromCluster := func(clusterName string) {
-		resolved := s.resolveClusterRule(ctx, clusterName)
-		if resolved == nil {
-			return
+	for i := range r.rule.BackendRefs {
+		br := &r.rule.BackendRefs[i]
+		if br.IsInferencePool() || br.ModelNameOverride == "" {
+			continue
 		}
-
-		for _, br := range resolved.rule.BackendRefs {
-			if br.ModelNameOverride != "" {
-				key := controller.NamespacedNameKey(br.GetNamespace(resolved.namespace), br.Name)
-				if seen[key] == nil {
-					seen[key] = make(map[string]bool)
-				}
-				if !seen[key][br.ModelNameOverride] {
-					seen[key][br.ModelNameOverride] = true
-					info.backendModels[key] = append(info.backendModels[key], br.ModelNameOverride)
-				}
-			}
+		key := r.backendKey(br)
+		if seen[key] == nil {
+			seen[key] = make(map[string]bool)
+		}
+		if !seen[key][br.ModelNameOverride] {
+			seen[key][br.ModelNameOverride] = true
+			info.backendModels[key] = append(info.backendModels[key], br.ModelNameOverride)
 		}
 	}
-
-	if clusterName := routeAction.GetCluster(); clusterName != "" {
-		collectFromCluster(clusterName)
-	}
-	if wc := routeAction.GetWeightedClusters(); wc != nil {
-		for _, c := range wc.Clusters {
-			collectFromCluster(c.Name)
-		}
-	}
-
 	if len(info.backendModels) == 0 {
 		return nil
 	}
