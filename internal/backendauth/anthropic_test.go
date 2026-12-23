@@ -24,10 +24,11 @@ func TestAnthropicHandler_Do(t *testing.T) {
 	handler, err := newAnthropicHandler(&filterapi.AnthropicAuth{AccessToken: "sk-ant-oat01-token"})
 	require.NoError(t, err)
 
-	requestHeaders := map[string]string{":method": "POST", ":path": "/v1/messages"}
+	requestHeaders := map[string]string{":method": "POST", ":path": "/v1/messages", "x-api-key": "client-key"}
 	headers, err := handler.Do(t.Context(), requestHeaders, nil)
 	require.NoError(t, err)
 	require.Equal(t, []internalapi.Header{{"Authorization", "Bearer sk-ant-oat01-token"}}, headers)
 	require.Equal(t, "Bearer sk-ant-oat01-token", requestHeaders["Authorization"])
-	require.NotContains(t, requestHeaders, "x-api-key")
+	// The handler leaves a client's x-api-key as is: removing it is up to the backend's headerMutation.
+	require.Equal(t, "client-key", requestHeaders["x-api-key"])
 }

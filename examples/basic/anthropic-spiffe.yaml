@@ -34,6 +34,11 @@ spec:
     name: envoy-ai-gateway-basic-anthropic-spiffe
     kind: Backend
     group: gateway.envoyproxy.io
+  # The access token is sent in the Authorization header, so nothing overwrites an x-api-key header sent by
+  # the client. Drop it so it never reaches Anthropic.
+  headerMutation:
+    remove:
+      - x-api-key
 ---
 apiVersion: aigateway.envoyproxy.io/v1beta1
 kind: BackendSecurityPolicy
@@ -69,7 +74,7 @@ spec:
       workspaceID: ANTHROPIC_WORKSPACE_ID # Optional. Replace with your Anthropic workspace ID (wrkspc_...), or remove.
       subjectToken:
         spiffeJWTSVID:
-          audience: ANTHROPIC_FEDERATION_RULE_AUDIENCE # Replace with the audience the federation rule matches.
+          audience: https://api.anthropic.com # The audience Anthropic expects, also set in the federation rule.
 ---
 apiVersion: gateway.envoyproxy.io/v1alpha1
 kind: Backend

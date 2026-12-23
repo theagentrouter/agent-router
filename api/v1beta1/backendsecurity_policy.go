@@ -439,6 +439,9 @@ type OpenAISubjectToken struct {
 }
 
 // BackendSecurityPolicyAnthropicCredentials contains the supported authentication mechanisms to access Anthropic.
+//
+// The access token is sent in the "Authorization" header, and an "x-api-key" header sent by the client is forwarded
+// to Anthropic with it. To stop that, add "x-api-key" to headerMutation.remove of the AIServiceBackend.
 type BackendSecurityPolicyAnthropicCredentials struct {
 	// WorkloadIdentityFederationConfig is the configuration for Anthropic Workload Identity Federation.
 	//
