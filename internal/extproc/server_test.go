@@ -1356,6 +1356,29 @@ func Test_headersToMap(t *testing.T) {
 	}
 	m := headersToMap(hm)
 	require.Equal(t, map[string]string{"foo": "bar", "dog": "cat"}, m)
+
+	t.Run("repeated header is joined in order", func(t *testing.T) {
+		m := headersToMap(&corev3.HeaderMap{
+			Headers: []*corev3.HeaderValue{
+				{Key: "anthropic-beta", Value: "a"},
+				{Key: "foo", Value: "bar"},
+				{Key: "anthropic-beta", RawValue: []byte("b")},
+				{Key: "anthropic-beta", RawValue: []byte{0xff}}, // Invalid UTF-8 is skipped.
+				{Key: "anthropic-beta", Value: "c"},
+			},
+		})
+		require.Equal(t, map[string]string{"anthropic-beta": "a,b,c", "foo": "bar"}, m)
+	})
+
+	t.Run("repeated cookie is joined with a semicolon", func(t *testing.T) {
+		m := headersToMap(&corev3.HeaderMap{
+			Headers: []*corev3.HeaderValue{
+				{Key: "cookie", Value: "a=1"},
+				{Key: "cookie", RawValue: []byte("b=2")},
+			},
+		})
+		require.Equal(t, map[string]string{"cookie": "a=1; b=2"}, m)
+	})
 }
 
 func TestServer_ProcessorForPath_QueryParameterStripping(t *testing.T) {

@@ -796,14 +796,25 @@ func redactImmediateResponse(resp *extprocv3.ProcessingResponse_ImmediateRespons
 
 // headersToMap converts a [corev3.HeaderMap] to a Go map for easier processing.
 func headersToMap(headers *corev3.HeaderMap) map[string]string {
-	// TODO: handle multiple headers with the same key.
 	hdrs := make(map[string]string)
 	for _, h := range headers.GetHeaders() {
-		if len(h.Value) > 0 {
-			hdrs[h.GetKey()] = h.Value
-		} else if utf8.Valid(h.RawValue) {
-			hdrs[h.GetKey()] = string(h.RawValue)
+		key, value := h.GetKey(), h.Value
+		if len(value) == 0 {
+			if !utf8.Valid(h.RawValue) {
+				continue
+			}
+			value = string(h.RawValue)
 		}
+		// Envoy sends each line of a repeated header as its own entry. Their values are joined with "," in
+		// arrival order (RFC 9110 Section 5.3), except for cookie, which is joined with "; " (RFC 9113 Section 8.2.3).
+		if prev, ok := hdrs[key]; ok {
+			sep := ","
+			if key == "cookie" {
+				sep = "; "
+			}
+			value = prev + sep + value
+		}
+		hdrs[key] = value
 	}
 	return hdrs
 }
