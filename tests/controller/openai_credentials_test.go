@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -25,12 +26,17 @@ import (
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/rest"
 	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
+	"sigs.k8s.io/yaml"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
@@ -214,6 +220,47 @@ func TestBackendSecurityPolicyController_OpenAICredentialsServiceAccountToken(t 
 	require.Equal(t, "system:serviceaccount:"+bspNamespace+":"+saName, claims.Subject)
 	require.Equal(t, jwt.ClaimStrings{"https://api.openai.com/v1"}, claims.Audience)
 	require.NotEmpty(t, claims.ID)
+}
+
+// TestServiceAccountTokenExampleRole checks, against the RBAC of the envtest API server, that the Role in
+// examples/basic/openai-serviceaccount-token.yaml lets the controller request tokens for the ServiceAccount it
+// names and for no other.
+func TestServiceAccountTokenExampleRole(t *testing.T) {
+	c, cfg, _ := testsinternal.NewEnvTest(t)
+
+	example, err := os.ReadFile(filepath.Join("..", "..", "examples", "basic", "openai-serviceaccount-token.yaml"))
+	require.NoError(t, err)
+	var created int
+	for _, doc := range strings.Split(string(example), "\n---\n") {
+		var obj unstructured.Unstructured
+		require.NoError(t, yaml.Unmarshal([]byte(doc), &obj.Object))
+		switch obj.GetKind() {
+		case "ServiceAccount", "Role", "RoleBinding":
+			require.NoError(t, c.Create(t.Context(), &obj))
+			created++
+		}
+	}
+	require.Equal(t, 3, created)
+
+	const namespace, allowed, other = "default", "envoy-ai-gateway-basic-openai-federation", "other"
+	require.NoError(t, c.Create(t.Context(), &corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: other, Namespace: namespace}}))
+
+	controllerCfg := rest.CopyConfig(cfg)
+	controllerCfg.Impersonate = rest.ImpersonationConfig{UserName: "system:serviceaccount:envoy-ai-gateway-system:ai-gateway-controller"}
+	kube := kubernetes.NewForConfigOrDie(controllerCfg)
+
+	provider, err := tokenprovider.NewServiceAccountTokenProvider(kube, namespace, allowed, "https://api.openai.com/v1")
+	require.NoError(t, err)
+	// The API server's authorizer observes the new RoleBinding asynchronously.
+	require.Eventually(t, func() bool {
+		_, err = provider.GetToken(t.Context())
+		return err == nil
+	}, 30*time.Second, 200*time.Millisecond)
+
+	provider, err = tokenprovider.NewServiceAccountTokenProvider(kube, namespace, other, "https://api.openai.com/v1")
+	require.NoError(t, err)
+	_, err = provider.GetToken(t.Context())
+	require.True(t, apierrors.IsForbidden(err), "unexpected error: %v", err)
 }
 
 // fakeWorkloadAPI issues JWT-SVIDs for testControllerSPIFFEID.
