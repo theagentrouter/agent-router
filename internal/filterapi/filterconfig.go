@@ -87,6 +87,8 @@ func (e FileIDEncryption) LogValue() slog.Value {
 type Model struct {
 	// Name will be exported as the field of "ID" in OpenAI-compatible APIs.
 	Name string
+	// DisplayName is the optional label for this model in model listings.
+	DisplayName string `json:"displayName,omitempty"`
 	// ownedBy will be exported as the field of "OwnedBy" in OpenAI-compatible API "/models".
 	OwnedBy string
 	// createdAt will be exported as the field of "Created" in OpenAI-compatible API "/models".

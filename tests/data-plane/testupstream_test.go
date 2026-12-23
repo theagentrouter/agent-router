@@ -6,6 +6,7 @@
 package dataplane
 
 import (
+	"bytes"
 	"cmp"
 	"context"
 	"encoding/base64"
@@ -20,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	openaigo "github.com/openai/openai-go"
 	"github.com/openai/openai-go/option"
 	"github.com/stretchr/testify/assert"
@@ -89,7 +91,7 @@ func TestWithTestUpstream(t *testing.T) {
 			},
 		},
 		Models: []filterapi.Model{
-			{Name: "some-model1", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
+			{Name: "requested-model", DisplayName: "Requested Model", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 			{Name: "some-model2", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 			{Name: "some-model3", OwnedBy: "Envoy AI Gateway", CreatedAt: now},
 		},
@@ -104,7 +106,7 @@ func TestWithTestUpstream(t *testing.T) {
 	expectedModels := openai.ModelList{
 		Object: "list",
 		Data: []openai.Model{
-			{ID: "some-model1", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
+			{ID: "requested-model", Name: "Requested Model", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 			{ID: "some-model2", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 			{ID: "some-model3", Object: "model", OwnedBy: "Envoy AI Gateway", Created: openai.JSONUNIXTime(now)},
 		},
@@ -148,6 +150,9 @@ func TestWithTestUpstream(t *testing.T) {
 		// nonExpectedRequestHeaders are header names that must NOT be present on the request the test
 		// upstream receives (the test upstream returns 400 if any are present).
 		nonExpectedRequestHeaders []string
+		// nonExpectedHeaderValues maps a request header name to a substring its value must not contain
+		// on the request the test upstream receives.
+		nonExpectedHeaderValues map[string]string
 		// expRequestBody is the expected body to be sent to the test upstream.
 		// This can be used to test the request body translation.
 		expRequestBody string
@@ -344,6 +349,119 @@ func TestWithTestUpstream(t *testing.T) {
 			responseHeaders:           "x-amzn-requestid:2bc5b090-a26c-4007-9467-ce5adc4ffa1d",
 			expResponseBody:           `{"choices":[{"finish_reason":"stop","index":0,"message":{"content":"response","role":"assistant"}}],"id":"2bc5b090-a26c-4007-9467-ce5adc4ffa1d","created":123,"model":"something","object":"chat.completion","usage":{"completion_tokens":20,"prompt_tokens":10,"total_tokens":30}}`,
 			nonExpectedRequestHeaders: []string{"X-Amz-Security-Token"},
+		},
+		{
+			name:            "aws-bedrock - /aws-bedrock converse passthrough",
+			backend:         "aws-bedrock",
+			path:            "/aws-bedrock/model/something/converse",
+			method:          http.MethodPost,
+			requestBody:     `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expRequestBody:  `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expPath:         "/model/something/converse",
+			responseBody:    `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+		},
+		{
+			name:            "aws-anthropic - /aws-bedrock converse passthrough",
+			backend:         "aws-anthropic",
+			path:            "/aws-bedrock/model/something/converse",
+			method:          http.MethodPost,
+			requestBody:     `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expRequestBody:  `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expPath:         "/model/something/converse",
+			responseBody:    `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+		},
+		{
+			name:           "aws-bedrock - /aws-bedrock converse-stream passthrough keeps the event stream",
+			backend:        "aws-bedrock",
+			path:           "/aws-bedrock/model/something/converse-stream",
+			responseType:   "aws-event-stream",
+			method:         http.MethodPost,
+			requestBody:    `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expRequestBody: `{"messages":[{"role":"user","content":[{"text":"hi"}]}],"unknownFutureField":{"a":1}}`,
+			expPath:        "/model/something/converse-stream",
+			responseBody: `{"role":"assistant"}
+{"contentBlockIndex": 0, "delta":{"text":"hello"}}
+{"contentBlockIndex": 0}
+{"stopReason":"end_turn"}
+{"usage":{"inputTokens":41, "outputTokens":36, "totalTokens":77}}
+`,
+			expStatus: http.StatusOK,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Equal(t, []string{
+					"messageStart:" + `{"role":"assistant"}`,
+					"contentBlockDelta:" + `{"contentBlockIndex": 0, "delta":{"text":"hello"}}`,
+					"contentBlockStop:" + `{"contentBlockIndex": 0}`,
+					"messageStop:" + `{"stopReason":"end_turn"}`,
+					"metadata:" + `{"usage":{"inputTokens":41, "outputTokens":36, "totalTokens":77}}`,
+					"end:this-is-end",
+				}, decodeEventStream(t, body))
+			},
+		},
+		{
+			name:           "aws-bedrock - /aws-bedrock converse escaped model ID",
+			backend:        "aws-bedrock",
+			path:           "/aws-bedrock/model/anthropic.claude-3-sonnet-20240229-v1%3A0/converse",
+			method:         http.MethodPost,
+			requestBody:    `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
+			expRequestBody: `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
+			expPath:        "/model/anthropic.claude-3-sonnet-20240229-v1:0/converse",
+			responseBody:   `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+			expStatus:      http.StatusOK,
+		},
+		{
+			// Only Envoy proves the headers are gone from the wire and that the Authorization the
+			// upstream sees is the gateway's, not the client's.
+			name:        "aws-bedrock - /aws-bedrock converse client SigV4 is replaced",
+			backend:     "aws-bedrock",
+			path:        "/aws-bedrock/model/something/converse",
+			method:      http.MethodPost,
+			requestBody: `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
+			expPath:     "/model/something/converse",
+			requestHeaders: map[string]string{
+				"Authorization":        "AWS4-HMAC-SHA256 Credential=CLIENTKEY/20260101/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef",
+				"X-Amz-Date":           "20260101T000000Z",
+				"X-Amz-Security-Token": "client-token",
+				"X-Amz-Content-Sha256": "deadbeef",
+			},
+			nonExpectedRequestHeaders: []string{"X-Amz-Security-Token", "X-Amz-Content-Sha256"},
+			nonExpectedHeaderValues:   map[string]string{"Authorization": "CLIENTKEY"},
+			responseBody:              `{"output":{"message":{"content":[{"text":"hello"}],"role":"assistant"}},"stopReason":"end_turn","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30},"metrics":{"latencyMs":1}}`,
+			expStatus:                 http.StatusOK,
+		},
+		{
+			name:            "aws-bedrock - /aws-bedrock unknown action is not found",
+			backend:         "aws-bedrock",
+			path:            "/aws-bedrock/model/something/invoke",
+			method:          http.MethodPost,
+			requestBody:     `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
+			expStatus:       http.StatusNotFound,
+			expResponseBody: `unsupported path: /aws-bedrock/model/something/invoke`,
+		},
+		{
+			name:        "openai - /aws-bedrock converse on a non-Bedrock backend",
+			backend:     "openai",
+			path:        "/aws-bedrock/model/something/converse",
+			method:      http.MethodPost,
+			requestBody: `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
+			expStatus:   http.StatusUnprocessableEntity,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Contains(t, string(body), "only supports the AWSBedrock, AWSAnthropic and AWSOpenAI backend schemas")
+			},
+		},
+		{
+			name:        "aws-bedrock - /aws-bedrock converse invalid JSON body",
+			backend:     "aws-bedrock",
+			path:        "/aws-bedrock/model/something/converse",
+			method:      http.MethodPost,
+			requestBody: `{`,
+			expStatus:   http.StatusBadRequest,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Contains(t, string(body), "failed to parse JSON for Bedrock Converse")
+			},
 		},
 		{
 			name:            "openai - /v1/chat/completions",
@@ -1387,35 +1505,35 @@ data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCoun
 			backend:         "openai",
 			path:            "/v1/decisions",
 			method:          http.MethodPost,
-			requestBody:     `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			requestBody:     `{"model":"something","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
 			expPath:         "/v1/decisions",
-			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"something","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
 			expStatus:       http.StatusOK,
-			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"something","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
 		},
 		{
 			name:            "openai - /v1/decisions - instructions with images",
 			backend:         "openai",
 			path:            "/v1/decisions",
 			method:          http.MethodPost,
-			requestBody:     `{"model":"gpt-6-luna","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
+			requestBody:     `{"model":"something","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
 			expPath:         "/v1/decisions",
-			expRequestBody:  `{"model":"gpt-6-luna","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
-			responseBody:    `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"gpt-6-luna","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
+			expRequestBody:  `{"model":"something","input":"Candidate photo.","questions":[{"type":"predicate","name":"match","instructions":[{"type":"input_text","text":"Is this the same item as the reference?"},{"type":"input_image","image_url":"https://example.com/ref.jpg"}]}]}`,
+			responseBody:    `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"something","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
 			expStatus:       http.StatusOK,
-			expResponseBody: `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"gpt-6-luna","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
+			expResponseBody: `{"answers":[{"type":"predicate","name":"match","probability":0.9}],"model":"something","usage":{"input_tokens":30,"output_tokens":0,"total_tokens":30}}`,
 		},
 		{
 			name:            "azure-openai - /v1/decisions",
 			backend:         "azure-openai",
 			path:            "/v1/decisions",
 			method:          http.MethodPost,
-			requestBody:     `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			requestBody:     `{"model":"something","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
 			expPath:         "/openai/v1/decisions",
-			expRequestBody:  `{"model":"gpt-6-luna","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
-			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			expRequestBody:  `{"model":"something","input":"I was charged twice.","questions":[{"type":"choice","name":"department","instructions":"Route this request.","choices":[{"value":"billing","description":"Billing requests."},{"value":"other","description":"Other requests."}]}]}`,
+			responseBody:    `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"something","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
 			expStatus:       http.StatusOK,
-			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"gpt-6-luna","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
+			expResponseBody: `{"answers":[{"type":"choice","name":"department","choice":"billing","probabilities":[{"value":"billing","probability":0.95},{"value":"other","probability":0.05}],"confidence":0.95}],"model":"something","usage":{"input_tokens":24,"input_tokens_details":{"cache_write_tokens":0,"cached_tokens":0},"output_tokens":0,"output_tokens_details":{"reasoning_tokens":0},"total_tokens":24}}`,
 		},
 		{
 			name:            "azure-openai - /v1/responses",
@@ -1663,6 +1781,16 @@ data: {"type":"message_stop"}`,
 			}
 			for k, v := range tc.requestHeaders {
 				req.Header.Set(k, v)
+			}
+			if len(tc.nonExpectedHeaderValues) > 0 {
+				var pairs []string
+				for k, v := range tc.nonExpectedHeaderValues {
+					pairs = append(pairs, k+":"+v)
+				}
+				req.Header.Set(
+					testupstreamlib.NonExpectedHeaderValuesKey,
+					base64.StdEncoding.EncodeToString([]byte(strings.Join(pairs, ","))),
+				)
 			}
 			if len(tc.nonExpectedRequestHeaders) > 0 {
 				req.Header.Set(
@@ -2310,4 +2438,23 @@ func tryPostToTestUpstream(ctx context.Context, listenerAddress, backend, path, 
 	defer func() { _ = resp.Body.Close() }()
 	body, err := io.ReadAll(resp.Body)
 	return resp.StatusCode, string(body), err
+}
+
+// decodeEventStream returns "<event-type>:<payload>" for every message of an AWS event stream.
+func decodeEventStream(t require.TestingT, body []byte) []string {
+	var out []string
+	decoder := eventstream.NewDecoder()
+	r := bytes.NewReader(body)
+	for r.Len() > 0 {
+		msg, err := decoder.Decode(r, nil)
+		require.NoError(t, err, "response is not a valid AWS event stream")
+		eventType := ""
+		for _, h := range msg.Headers {
+			if h.Name == ":event-type" || h.Name == "event-type" {
+				eventType = h.Value.String()
+			}
+		}
+		out = append(out, eventType+":"+string(msg.Payload))
+	}
+	return out
 }
