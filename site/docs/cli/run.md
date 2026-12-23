@@ -369,6 +369,10 @@ focused on retrieval and semantic analysis.
     gateway-specific `mcp.*` attributes, `gen_ai` opts into the OpenTelemetry MCP
     conventions.
 
+- **Usage Counters**: `AI_GATEWAY_METRICS_SEMCONV=gen_ai` adds the token usage
+  counters of the OpenTelemetry GenAI conventions to the metrics. See
+  [Metrics][metrics]. An unrecognized value fails startup.
+
 - **[OpenInference][openinference-config]**: Control sensitive data redaction,
   such as below. These apply only when `AI_GATEWAY_TRACING_SEMCONV` is
   `openinference`. There is [similar config][openinference-embeddings] for embeddings:
@@ -506,3 +510,4 @@ Custom run IDs:
 [docker-compose-otel.yaml]: https://github.com/theagentrouter/agent-router/blob/main/cmd/aigw/docker-compose-otel.yaml
 [session-tracking]: ../capabilities/observability/tracing.md#session-tracking
 [tracing]: ../capabilities/observability/tracing.md#semantic-conventions
+[metrics]: ../capabilities/observability/metrics.md#token-usage-counters
