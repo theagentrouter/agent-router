@@ -4,11 +4,11 @@ title: Supported API Endpoints
 sidebar_position: 9
 ---
 
-The Envoy AI Gateway provides OpenAI-compatible API endpoints as well as the Anthropic-compatible API for routing and managing LLM/AI traffic. This page documents which OpenAI API endpoints and Anthropic-compatible API endpoints are currently supported and their capabilities.
+The Agent Router provides OpenAI-compatible API endpoints as well as the Anthropic-compatible API for routing and managing LLM/AI traffic. This page documents which OpenAI API endpoints and Anthropic-compatible API endpoints are currently supported and their capabilities.
 
 ## Overview
 
-The Envoy AI Gateway acts as a proxy that accepts OpenAI-compatible and Anthropic-compatible requests and routes them to various AI providers. While it maintains compatibility with the OpenAI API specification, it currently supports a subset of the full OpenAI API.
+The Agent Router acts as a proxy that accepts OpenAI-compatible and Anthropic-compatible requests and routes them to various AI providers. While it maintains compatibility with the OpenAI API specification, it currently supports a subset of the full OpenAI API.
 
 ## Supported Endpoints
 
@@ -83,6 +83,9 @@ curl -H "Content-Type: application/json" \
 - GCP Anthropic
 - AWS Anthropic
 - AWS Bedrock
+- AWS Bedrock OpenAI-compatible Chat Completions (`AWSOpenAI`, with automatic translation)
+
+For Bedrock OpenAI-compatible Chat Completions, Agent Router maps adaptive thinking to `enabled` without setting a token budget. This also applies to direct Chat Completions requests when Agent Router replaces the request body. Use `AWSOpenAI` if an `OpenAI` passthrough route needs this behavior.
 
 **Example:**
 
@@ -99,6 +102,51 @@ curl -H "Content-Type: application/json" \
     "max_tokens": 100
   }' \
   $GATEWAY_URL/anthropic/v1/messages
+```
+
+### Anthropic Count Tokens
+
+**Endpoint:** `POST /anthropic/v1/messages/count_tokens`
+
+**Status:** ✅ Fully Supported
+
+**Description:** Count the number of input tokens for a Messages API request without actually creating a message. Useful for estimating costs and validating request sizes before sending.
+
+**Features:**
+
+- ✅ Token counting for messages, system prompts, and tools
+- ✅ Model selection via request body or `x-ai-eg-model` header
+- ✅ Provider fallback and load balancing
+
+**Supported Providers:**
+
+- Anthropic
+- GCP Anthropic
+- AWS Anthropic
+
+**Example:**
+
+```bash
+curl -H "Content-Type: application/json" \
+  -H "anthropic-version: 2023-06-01" \
+  -d '{
+    "model": "claude-sonnet-4",
+    "messages": [
+      {
+        "role": "user",
+        "content": "Hello, how are you?"
+      }
+    ]
+  }' \
+  $GATEWAY_URL/anthropic/v1/messages/count_tokens
+```
+
+**Response:**
+
+```json
+{
+  "input_tokens": 14
+}
 ```
 
 ### Completions
@@ -284,6 +332,10 @@ curl -F "model=whisper-1" \
 - Azure OpenAI with an API version that supports Responses, such as `2025-04-01-preview`
 - Any OpenAI-compatible provider (Groq, Together AI, Mistral, Tetrate Agent Router Service, etc.)
 
+Responses requests can also use AWS-hosted Claude (`AWSAnthropic`), Vertex AI Gemini (`GCPVertexAI`), and Vertex AI Claude (`GCPAnthropic`) through their Chat Completions translators.
+
+For `OpenAI`, `AWSOpenAI`, and `AzureOpenAI` backends without a native Responses API, opt in with `schema.responsesTranslation: ChatCompletions`. See [Responses Through Chat Completions](./connect-providers.md#responses-through-chat-completions) for configuration and limitations. Bridged backends do not support all native Responses features listed above.
+
 **Example:**
 
 ```bash
@@ -304,6 +356,52 @@ curl -H "Content-Type: application/json" \
     ]
   }' \
   $GATEWAY_URL/v1/responses
+```
+
+### Decisions
+
+**Endpoint:** `POST /v1/decisions`
+
+**Status:** ✅ Supported for OpenAI and Azure OpenAI backends
+
+**Description:** Evaluate shared text or image evidence against typed questions and return probabilities, fixed choices, or rubric scores. The request and response use the native OpenAI Decisions API format.
+
+**Features:**
+
+- ✅ `predicate`, `choice`, and `score` questions, including multiple independent questions in one request
+- ✅ `refusal` answers when the model declines an individual question
+- ✅ Question `instructions` as a string or as an array of `input_text` and `input_image` parts, to give each question its own images
+- ✅ Text input and user messages containing text, JSON, and images as inline base64 data URLs or public HTTP or HTTPS URLs
+- ✅ Model selection via request body or `x-ai-eg-model` header
+- ✅ Model name virtualization, provider fallback, and load balancing
+- ✅ Token usage and model metadata from the upstream response
+- ❌ Streaming (not documented by the OpenAI Decisions API)
+- ❌ `file_id` inputs (not supported by the OpenAI Decisions API)
+
+**Supported Providers:**
+
+- OpenAI
+- Azure OpenAI, through the v1 API at `/openai/v1/decisions` without an `api-version` query parameter. Set `model` (or `modelNameOverride`) to the name of your `gpt-6-luna` deployment. For region availability, see the [Azure OpenAI Decisions API guide](https://learn.microsoft.com/en-us/azure/foundry/openai/how-to/decisions).
+
+**Example:**
+
+```bash
+curl -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-6-luna",
+    "input": "I was charged twice for my order.",
+    "questions": [{
+      "type": "choice",
+      "name": "department",
+      "instructions": "Which department should handle this complaint?",
+      "choices": [
+        {"value": "billing", "description": "Payments, invoices, and refunds."},
+        {"value": "technical", "description": "Problems using the product."},
+        {"value": "other", "description": "Requests outside these categories."}
+      ]
+    }]
+  }' \
+  $GATEWAY_URL/v1/decisions
 ```
 
 ### Responses Input Tokens
@@ -379,6 +477,45 @@ curl -H "Content-Type: application/json" \
     ]
   }' \
   $GATEWAY_URL/cohere/v2/rerank
+```
+
+### System One (TypeSafe Jev)
+
+**Endpoint:** `POST /typesafe/v1/systemone`
+
+**Status:** ✅ Fully Supported
+
+**Description:** Evaluate application state against typed questions and return structured decisions with probabilities and confidence. Native [TypeSafe AI](https://docs.typesafe.ai/api.md) API, passed through unchanged, so the official TypeSafe SDKs work by changing only the base URL.
+
+**Features:**
+
+- ✅ `noul` (yes/no probability), `choice` (single selection) and `score` (rubric) questions, batched in one call
+- ✅ Model selection via request body or `x-ai-eg-model` header, including the `jev-latest` and `jev-preview` aliases
+- ✅ Token usage tracking and cost calculation (TypeSafe bills input tokens only)
+- ✅ Provider fallback and load balancing
+- ❌ Streaming (not offered by the TypeSafe API)
+
+**Supported Providers:**
+
+- TypeSafe AI
+
+**Example:**
+
+```bash
+curl -H "Content-Type: application/json" \
+  -d '{
+    "model": "jev-latest",
+    "state": {"ticket": "I was charged twice for order #4471."},
+    "questions": {
+      "is_billing": {"type": "noul", "instructions": "Is this ticket about billing?"},
+      "team": {
+        "type": "choice",
+        "instructions": "Which team should handle this?",
+        "criteria": {"billing": null, "shipping": null, "other": null}
+      }
+    }
+  }' \
+  $GATEWAY_URL/typesafe/v1/systemone
 ```
 
 ### Tokenize
@@ -478,7 +615,35 @@ For OpenAI-compatible backends that natively support tokenization (e.g., vLLM), 
 
 - ✅ Returns models declared in AIGatewayRoute configurations
 - ✅ OpenAI-compatible response format
-- ✅ Model metadata (ID, owned_by, created timestamp)
+- ✅ Model metadata (ID, optional display name, owned_by, created timestamp)
+
+Set `modelDisplayName` alongside `headers` in an `AIGatewayRoute` match to give
+each model in a rule its own label. Only exact `x-ai-eg-model` matches contribute
+to the model list. The match type defaults to `Exact`.
+
+```yaml
+spec:
+  rules:
+    - matches:
+        - headers:
+            - name: x-ai-eg-model
+              value: gpt-4o-mini
+          modelDisplayName: "GPT-4o mini"
+        - headers:
+            - name: x-ai-eg-model
+              value: gpt-4o
+          modelDisplayName: "GPT-4o"
+      backendRefs:
+        - name: openai-backend
+```
+
+If several matches publish the same ID, use the same label on each or set
+`excludeFromModelsEndpoint: true` on rules that should stay out of the list.
+
+Clients still send `gpt-4o-mini` in requests. Agent Router trims surrounding
+whitespace and returns the label as `name` on `/v1/models` and `display_name`
+on `/anthropic/v1/models`. If the label is missing or blank, the OpenAI response
+omits `name` and the Anthropic response uses the ID as `display_name`.
 
 **Example:**
 
@@ -494,6 +659,14 @@ curl $GATEWAY_URL/v1/models
   "data": [
     {
       "id": "gpt-4o-mini",
+      "name": "GPT-4o mini",
+      "object": "model",
+      "created": 1677610602,
+      "owned_by": "openai"
+    },
+    {
+      "id": "gpt-4o",
+      "name": "GPT-4o",
       "object": "model",
       "created": 1677610602,
       "owned_by": "openai"
@@ -502,34 +675,223 @@ curl $GATEWAY_URL/v1/models
 }
 ```
 
+### Files
+
+**Endpoints:**
+
+- `POST /v1/files` (upload)
+- `GET /v1/files` (list)
+- `GET /v1/files/{file_id}` (retrieve)
+- `GET /v1/files/{file_id}/content` (download content)
+- `DELETE /v1/files/{file_id}` (delete)
+
+**Status:** ✅ Supported (OpenAI schema only)
+
+**Description:** Upload, list, retrieve, download, and delete files. Files are backend-scoped
+objects; the gateway routes every id-bearing request back to the backend that created the file.
+
+**Features:**
+
+- ✅ Multipart/form-data upload (OpenAI-compatible)
+- ✅ Backend-sticky routing via gateway-issued, encrypted file ids
+- ✅ List pagination (`after` cursors are gateway-issued ids)
+- ✅ Model selection via the `model` form field (upload) or `?model=` query parameter (list) — **required**
+- ⚠️ Exactly **one backend per route rule** — rules with multiple `backendRefs` are rejected, so
+  provider fallback and load balancing are not supported for Files
+
+**Supported Providers:**
+
+- OpenAI
+- Any OpenAI-compatible provider that supports the Files API
+
+Non-OpenAI backend schemas are not supported and the request fails with an error.
+
+:::danger Set a secret file id encryption seed
+
+If the file id encryption seed is left at the well-known default, anyone can decrypt and forge file
+and batch ids. Set `--fileIDEncryptionSeed` (or the Helm value `controller.fileIDEncryption.seed`) to
+a secret, randomly generated value. See
+[Encryption of file ids](./files-api.md#encryption-of-file-ids).
+
+:::
+
+**Example:**
+
+```bash
+# Upload (model selects the backend and is stripped before forwarding upstream)
+curl -F "purpose=batch" \
+  -F "model=gpt-4o-mini" \
+  -F "file=@batchinput.jsonl" \
+  $GATEWAY_URL/v1/files
+
+# List (model is required)
+curl "$GATEWAY_URL/v1/files?model=gpt-4o-mini&limit=20"
+```
+
+See the [Files API](./files-api.md) guide for full usage, configuration, and caveats.
+
+### Batches
+
+**Endpoints:**
+
+- `POST /v1/batches` (create)
+- `GET /v1/batches` (list)
+- `GET /v1/batches/{batch_id}` (retrieve)
+- `POST /v1/batches/{batch_id}/cancel` (cancel)
+
+**Status:** ✅ Supported (OpenAI schema only)
+
+**Description:** Create and manage asynchronous batch jobs. A batch is routed to the backend that
+holds its input file; batch output and error files are downloadable via the Files API.
+
+**Features:**
+
+- ✅ Backend-sticky routing via gateway-issued, encrypted batch ids
+- ✅ No `model` needed on create: the backend is taken from the gateway `input_file_id`
+- ✅ List pagination (`?model=` on the first page; `after` cursors are gateway-issued ids)
+- ✅ Output and error file ids are gateway file ids, downloadable via `/v1/files/{id}/content`
+- ⚠️ Exactly **one backend per route rule** — rules with multiple `backendRefs` are rejected, so
+  provider fallback and load balancing are not supported for Batches
+- ❌ Token usage of batch work is not metered
+
+**Supported Providers:**
+
+- OpenAI
+- Any OpenAI-compatible provider that supports the Batch API
+
+Non-OpenAI backend schemas are not supported and the request fails with an error.
+
+Batch ids use the same encryption seed as file ids; see the warning in [Files](#files).
+
+**Example:**
+
+```bash
+curl $GATEWAY_URL/v1/batches -H "Content-Type: application/json" \
+  -d '{"input_file_id":"file-<gateway-id>","endpoint":"/v1/chat/completions","completion_window":"24h"}'
+```
+
+See the [Batch API](./batch-api.md) guide for full usage and caveats.
+
+### AWS Bedrock Converse (native)
+
+**Endpoints:**
+
+- `POST /aws-bedrock/model/{modelId}/converse`
+- `POST /aws-bedrock/model/{modelId}/converse-stream`
+
+**Status:** ✅ Supported (passthrough only, AWS Bedrock backends only)
+
+**Description:** Native AWS Bedrock Converse API for AWS SDK clients. The request body is forwarded to the backend as is, and the native AWS response or error is returned untouched. There is no translation: if the selected backend uses any schema other than `AWSBedrock`, `AWSAnthropic` or `AWSOpenAI`, the request fails with HTTP 422 `invalid request body`.
+
+**Features:**
+
+- ✅ Routing on the model in the URL: the gateway sets the `x-ai-eg-model` header from `{modelId}`, so `AIGatewayRoute` header matches and model name override work as for the other endpoints
+- ✅ The client's SigV4 signature is replaced with the credentials of the `BackendSecurityPolicy`; the client's `x-amz-security-token` and `x-amz-content-sha256` headers are dropped
+- ✅ Streaming and non-streaming responses
+- ✅ Token usage tracking and cost calculation, including cache read and cache write tokens
+- ✅ Metrics with the operation label `converse`
+- ✅ Tracing records the model and token usage. With OpenInference (the default convention) the raw request is recorded as `input.value` (replaced by a redacted placeholder when `OPENINFERENCE_HIDE_INPUTS=true`), and responses are not recorded. The `gen_ai` convention records no message content
+- ✅ Provider fallback and load balancing across AWS Bedrock backends
+
+**Unsupported:**
+
+- `InvokeModel` and `InvokeModelWithResponseStream` are not supported
+- `CountTokens`, `ApplyGuardrail` and any other Bedrock operation are not supported and return 404
+- An unknown action under `/model/{modelId}/` returns 404, and so does any method other than `POST`
+
+**Supported Providers:**
+
+- AWS Bedrock (`AWSBedrock`, `AWSAnthropic` and `AWSOpenAI` schemas)
+
+The schema only selects how the other endpoints translate requests, so a native Converse request is forwarded the same way for all three. The backend must be the Bedrock runtime endpoint (`bedrock-runtime.<region>.amazonaws.com`).
+
+**Example:**
+
+Point the AWS SDK at the gateway by overriding the endpoint, including the `/aws-bedrock` prefix. With boto3:
+
+```python
+import boto3
+
+client = boto3.client(
+    "bedrock-runtime",
+    region_name="us-east-1",
+    endpoint_url="https://<gateway>/aws-bedrock",
+    aws_access_key_id="placeholder",
+    aws_secret_access_key="placeholder",
+)
+client.converse(
+    modelId="<model>",
+    messages=[{"role": "user", "content": [{"text": "Hello"}]}],
+)
+```
+
+This sends `POST /aws-bedrock/model/<model>/converse`. Other AWS SDKs and the AWS CLI have an equivalent endpoint override setting.
+
+**Errors:** errors produced by the gateway itself (HTTP 400 invalid JSON, 404 unsupported path or method, 422 unsupported backend schema) are not shaped like AWS errors, so SDKs report them as unknown errors. Errors returned by Bedrock are passed through untouched.
+
+An exception that Bedrock sends inside a streaming response that already started with HTTP 200, such as `ModelStreamErrorException`, also reaches the client unchanged, and the SDK reports it as an error. The gateway does not treat it as a failure: the request is not marked as failed in the metrics or on the trace span. HTTP error statuses, such as 429, are recorded as errors.
+
+**Backend credentials:** every backend needs a `BackendSecurityPolicy`, with AWS credentials (the request is signed with SigV4) or with a Bedrock API key (type `APIKey`, sent as a bearer token). It replaces the client's `Authorization` header, and the client's `x-amz-security-token` and `x-amz-content-sha256` headers are dropped. Without a policy, the client's `Authorization` header is forwarded to AWS as is: a client signature then fails, because it covers the original path, and a client bearer token is used as the Bedrock API key.
+
+**Client credentials:** the gateway does not validate the AWS credentials of the client, because it replaces them with the backend credentials. AWS SDKs that support Bedrock API keys can send a bearer token instead of signing, for example boto3 with the `AWS_BEARER_TOKEN_BEDROCK` environment variable: use the token your gateway authenticates clients with, or a placeholder. Older SDKs can use placeholder AWS credentials. Protect the gateway with an Envoy Gateway `SecurityPolicy` or another authentication mechanism.
+
+**Prefix:** the `/aws-bedrock` prefix is configurable with the Helm value `endpointConfig.awsbedrock` or the extproc flag `--endpointPrefixes=awsbedrock:/x`. An empty value of the flag (`awsbedrock:`) drops the segment and routes at `/model/{modelId}/converse`; the Helm chart does not pass an empty `endpointConfig.awsbedrock` at all, so the default applies. See [Custom endpoint prefixes](#custom-endpoint-prefixes).
+
+:::note Model IDs containing a slash
+
+AWS SDKs send a slash inside a model ID as `%2F`. This covers inference profile ARNs and any alias that contains a slash, such as `bedrock/claude-haiku-4.5`. Envoy Gateway handles escaped slashes according to the `path.escapedSlashesAction` field of the `ClientTrafficPolicy`. Its default, `UnescapeAndRedirect`, unescapes `%2F` and answers with a 307 redirect to the new path. SDKs do not follow redirects on `POST`, so the call fails.
+
+Set `escapedSlashesAction: UnescapeAndForward` on the `ClientTrafficPolicy` targeting the Gateway to forward the request without a redirect. The gateway then sees the plain path and takes the action from its last segment, so the model ID can contain slashes. Filters that read the path see the slash as a separator.
+
+```yaml
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: ClientTrafficPolicy
+metadata:
+  name: forward-unescaped-slashes
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: <gateway>
+  path:
+    escapedSlashesAction: UnescapeAndForward
+```
+
+`KeepUnchanged` also avoids the redirect. It passes the escaped path through and the gateway decodes `%2F` once, but every other filter in the chain that reads the path, such as authorization or usage, must then decode it itself. The remaining value is `RejectRequest`.
+
+:::
+
 ## Provider-Endpoint Compatibility Table
 
 The following table summarizes which providers support which endpoints:
 
-| Provider                                                                                              | Chat Completions | Completions | Embeddings | Image Generation | Anthropic Messages | Rerank | Tokenize | Notes                                                                                                                |
-| ----------------------------------------------------------------------------------------------------- | :--------------: | :---------: | :--------: | :--------------: | :----------------: | :----: | :------: | -------------------------------------------------------------------------------------------------------------------- |
-| [OpenAI](https://platform.openai.com/docs/api-reference)                                              |        ✅        |     ✅      |     ✅     |        ❌        |         ✅         |   ❌   |    ❌    | OpenAI does not offer a tokenize REST API                                                                            |
-| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |   ❌   |    ✅    | Via API translation (embeddings: Titan models only)                                                                  |
-| [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference)                  |        ✅        |     🚧      |     ✅     |        ❌        |         ⚠️         |   ❌   |    ❌    | Via API translation or via [OpenAI-compatible API](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/latest) |
-| [Google Gemini](https://ai.google.dev/gemini-api/docs/openai)                                         |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Groq](https://console.groq.com/docs/openai)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Grok](https://docs.x.ai/docs/api-reference)                                                          |        ✅        |     ⚠️      |     ❌     |        ⚠️        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Together AI](https://docs.together.ai/docs/openai-api-compatibility)                                 |        ⚠️        |     ⚠️      |     ⚠️     |        ⚠️        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Cohere](https://docs.cohere.com/v2/docs/compatibility-api)                                           |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |   ✅   |    ❌    | Via OpenAI-compatible API and Cohere V2 API for rerank                                                               |
-| [Mistral](https://docs.mistral.ai/api/)                                                               |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [DeepInfra](https://deepinfra.com/docs/inference)                                                     |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [DeepSeek](https://api-docs.deepseek.com/)                                                            |        ⚠️        |     ⚠️      |     ❌     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Hunyuan](https://cloud.tencent.com/document/product/1729/111007)                                     |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Tencent LLM Knowledge Engine](https://www.tencentcloud.com/document/product/1255/70381)              |        ⚠️        |     ❌      |     ❌     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Tetrate Agent Router Service (TARS)](https://router.tetrate.ai/)                                     |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Google Vertex AI](https://cloud.google.com/vertex-ai/docs/reference/rest)                            |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |   ❌   |    ✅    | Via API translation                                                                                                  |
-| [Anthropic on Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude) |        ✅        |     ❌      |     🚧     |        ❌        |         ✅         |   ❌   |    ✅    | Via API translation                                                                                                  |
-| [Anthropic on AWS Bedrock](https://aws.amazon.com/bedrock/anthropic/)                                 |        🚧        |     ❌      |     ❌     |        ❌        |         ✅         |   ❌   |    ✅    | Native Anthropic API                                                                                                 |
-| [SambaNova](https://docs.sambanova.ai/sambastudio/latest/open-ai-api.html)                            |        ✅        |     ⚠️      |     ✅     |        ❌        |         ❌         |   ❌   |    ❌    | Via OpenAI-compatible API                                                                                            |
-| [Anthropic](https://docs.claude.com/en/home)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ✅         |   ❌   |    ❌    | Via OpenAI-compatible API and Native Anthropic API                                                                   |
-| [vLLM](https://docs.vllm.ai/en/latest/)                                                               |        ✅        |     ✅      |     ✅     |        ❌        |         ❌         |   ❌   |    ✅    | Via OpenAI-compatible API; native `/tokenize` support                                                                |
+| Provider                                                                                              | Chat Completions | Completions | Embeddings | Image Generation | Anthropic Messages | Count Tokens | Rerank | System One | Tokenize | Files | Notes                                                                                                                |
+| ----------------------------------------------------------------------------------------------------- | :--------------: | :---------: | :--------: | :--------------: | :----------------: | :----------: | :----: | :--------: | :------: | :---: | -------------------------------------------------------------------------------------------------------------------- |
+| [OpenAI](https://platform.openai.com/docs/api-reference)                                              |        ✅        |     ✅      |     ✅     |        ❌        |         ✅         |      ❌      |   ❌   |     ❌     |    ❌    |  ✅   | OpenAI does not offer a tokenize REST API                                                                            |
+| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via API translation (embeddings: Titan models only); also native Converse passthrough (see AWS Bedrock Converse)     |
+| [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference)                  |        ✅        |     🚧      |     ✅     |        ❌        |         ⚠️         |      ❌      |   ❌   |     ❌     |    ❌    |  ⚠️   | Via API translation or via [OpenAI-compatible API](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/latest) |
+| [Google Gemini](https://ai.google.dev/gemini-api/docs/openai)                                         |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Groq](https://console.groq.com/docs/openai)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Grok](https://docs.x.ai/docs/api-reference)                                                          |        ✅        |     ⚠️      |     ❌     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Together AI](https://docs.together.ai/docs/openai-api-compatibility)                                 |        ⚠️        |     ⚠️      |     ⚠️     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Cohere](https://docs.cohere.com/v2/docs/compatibility-api)                                           |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ✅   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API and Cohere V2 API for rerank                                                               |
+| [Mistral](https://docs.mistral.ai/api/)                                                               |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [DeepInfra](https://deepinfra.com/docs/inference)                                                     |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [DeepSeek](https://api-docs.deepseek.com/)                                                            |        ⚠️        |     ⚠️      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [FlexAI](https://docs.flex.ai/inference-api/overview)                                                 |        ⚠️        |     ⚠️      |     ⚠️     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ⚠️   | Via OpenAI-compatible API; also serves `/v1/audio/transcriptions` and `/v1/audio/speech`                             |
+| [Heabsy](https://api.heabsy.com/docs)                                                                 |        ⚠️        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Hunyuan](https://cloud.tencent.com/document/product/1729/111007)                                     |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Tencent LLM Knowledge Engine](https://www.tencentcloud.com/document/product/1255/70381)              |        ⚠️        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Tetrate Agent Router Service (TARS)](https://router.tetrate.ai/)                                     |        ⚠️        |     ⚠️      |     ⚠️     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Google Vertex AI](https://cloud.google.com/vertex-ai/docs/reference/rest)                            |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ✅    |  ❌   | Via API translation                                                                                                  |
+| [Anthropic on Vertex AI](https://cloud.google.com/vertex-ai/generative-ai/docs/partner-models/claude) |        ✅        |     ❌      |     🚧     |        ❌        |         ✅         |      ✅      |   ❌   |     ❌     |    ✅    |  ❌   | Via API translation                                                                                                  |
+| [Anthropic on AWS Bedrock](https://aws.amazon.com/bedrock/anthropic/)                                 |        🚧        |     ❌      |     ❌     |        ❌        |         ✅         |      ✅      |   ❌   |     ❌     |    ✅    |  ❌   | Native Anthropic API                                                                                                 |
+| [SambaNova](https://docs.sambanova.ai/sambastudio/latest/open-ai-api.html)                            |        ✅        |     ⚠️      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
+| [Anthropic](https://docs.claude.com/en/home)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ✅         |      ✅      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API and Native Anthropic API                                                                   |
+| [vLLM](https://docs.vllm.ai/en/latest/)                                                               |        ✅        |     ✅      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ✅    |  ⚠️   | Via OpenAI-compatible API; native `/tokenize` support                                                                |
+| [TypeSafe AI](https://docs.typesafe.ai/api.md)                                                        |        ❌        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ✅     |    ❌    |  ❌   | Native System One API for the Jev decision model                                                                     |
 
-- ✅ - Supported and Tested on Envoy AI Gateway CI
+- ✅ - Supported and Tested on Agent Router CI
 - ⚠️️ - Expected to work based on provider documentation, but not tested on the CI.
 - ❌ - Not supported according to provider documentation.
 - 🚧 - Unimplemented, or under active development but planned for future releases
@@ -541,6 +903,8 @@ By default, the gateway registers provider endpoints under these prefixes:
 - OpenAI: `/`
 - Cohere: `/cohere`
 - Anthropic: `/anthropic`
+- TypeSafe: `/typesafe`
+- AWS Bedrock Converse: `/aws-bedrock`
 
 You can override them via Helm using values under `endpointConfig`:
 
@@ -551,6 +915,8 @@ endpointConfig:
   openai: ""
   cohere: "/cohere"
   anthropic: "/anthropic"
+  typesafe: "/typesafe"
+  awsbedrock: "/aws-bedrock"
   # rootPrefix applies to all routes; final paths are <rootPrefix><providerPrefix>/...
   # endpointConfig:
   #   rootPrefix: "/"
@@ -563,22 +929,24 @@ helm upgrade --install ai-gateway envoyproxy/ai-gateway-helm \
   -n envoy-ai-gateway-system --create-namespace \
   --set 'endpointConfig.openai=/' \
   --set 'endpointConfig.cohere=/cohere' \
-  --set 'endpointConfig.anthropic=/anthropic'
+  --set 'endpointConfig.anthropic=/anthropic' \
+  --set 'endpointConfig.typesafe=/typesafe' \
+  --set 'endpointConfig.awsbedrock=/aws-bedrock'
 ```
 
 Notes:
 
 - `endpointConfig.rootPrefix` (default `/`) is prepended to all provider prefixes.
-- Only these keys are accepted: `openaiPrefix`, `coherePrefix`, `anthropicPrefix`.
-- If any key is omitted or empty, defaults are applied as listed above.
+- Only these keys are accepted: `openai`, `cohere`, `anthropic`, `typesafe`, `awsbedrock`.
+- Omitted keys use the defaults listed above. An empty value removes that provider's path segment, except for `awsbedrock`, which the chart then leaves unset (useful when pinning an extproc image that predates it).
 
 ## What's Next
 
-To learn more about configuring and using the Envoy AI Gateway with these endpoints:
+To learn more about configuring and using the Agent Router with these endpoints:
 
 - **[Supported Providers](./supported-providers.md)** - Complete list of supported AI providers and their configurations
 - **[Usage-Based Rate Limiting](../traffic/usage-based-ratelimiting.md)** - Configure token-based rate limiting and cost controls
 - **[Provider Fallback](../traffic/provider-fallback.md)** - Set up automatic failover between providers for high availability
 - **[Metrics and Monitoring](../observability/metrics.md)** - Monitor usage, costs, and performance metrics
 
-[issue#609]: https://github.com/envoyproxy/ai-gateway/issues/609
+[issue#609]: https://github.com/theagentrouter/agent-router/issues/609

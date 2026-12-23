@@ -17,7 +17,9 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
@@ -41,6 +43,29 @@ func TestHelperFunctions(t *testing.T) {
 		require.Error(t, err)
 		require.Contains(t, err.Error(), "invalid anthropic role")
 	})
+}
+
+func TestBuildAnthropicParams_MaxTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		completion, legacy *int64
+		want               int64
+	}{
+		{"default", nil, nil, defaultAnthropicMaxTokens},
+		{"completion", ptr.To(int64(123)), nil, 123},
+		{"legacy", nil, ptr.To(int64(456)), 456},
+		{"precedence", ptr.To(int64(123)), ptr.To(int64(456)), 123},
+		{"explicit zero", ptr.To(int64(0)), nil, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.ChatCompletionRequest{MaxCompletionTokens: tc.completion, MaxTokens: tc.legacy}
+			params, err := buildAnthropicParams(req, filterapi.APISchemaAWSAnthropic, "")
+			require.NoError(t, err)
+			require.Equal(t, tc.want, params.MaxTokens)
+			require.Equal(t, tc.completion, req.MaxCompletionTokens)
+			require.Equal(t, tc.legacy, req.MaxTokens)
+		})
+	}
 }
 
 func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
@@ -125,6 +150,61 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 					},
 				},
 			},
+		},
+		{
+			name: "eager_input_streaming true is forwarded",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{
+					{
+						Type: "function",
+						Function: &openai.FunctionDefinition{
+							Name:                "get_weather",
+							EagerInputStreaming: ptr.To(true),
+						},
+					},
+				},
+			},
+			expectedTools: []anthropic.ToolUnionParam{
+				{
+					OfTool: &anthropic.ToolParam{
+						Name:                "get_weather",
+						Description:         anthropic.String(""),
+						EagerInputStreaming: anthropic.Bool(true),
+					},
+				},
+			},
+		},
+		{
+			// An explicit false must survive as false rather than collapse into unset, since
+			// Anthropic reads it as "keep buffering" even when the legacy beta header is on.
+			name: "eager_input_streaming false is forwarded, not dropped",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{
+					{
+						Type: "function",
+						Function: &openai.FunctionDefinition{
+							Name:                "get_weather",
+							EagerInputStreaming: ptr.To(false),
+						},
+					},
+				},
+			},
+			expectedTools: []anthropic.ToolUnionParam{
+				{
+					OfTool: &anthropic.ToolParam{
+						Name:                "get_weather",
+						Description:         anthropic.String(""),
+						EagerInputStreaming: anthropic.Bool(false),
+					},
+				},
+			},
+		},
+		{
+			name: "eager_input_streaming omitted stays unset",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: openaiTestTool,
+			},
+			expectedTools: anthropicTestTool,
 		},
 		{
 			name: "tool_definition_with_required_field",
@@ -254,42 +334,42 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 			expectErr: true,
 		},
 		{
-			name: "skips function tool with nil function definition",
+			name: "rejects function tool with nil function definition",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools: []openai.Tool{
 					{
 						Type:     "function",
-						Function: nil, // This tool has the correct type but a nil definition and should be skipped.
-					},
-					{
-						Type:     "function",
-						Function: &openai.FunctionDefinition{Name: "get_weather"}, // This is a valid tool.
+						Function: nil,
 					},
 				},
 			},
-			// We expect only the valid function tool to be translated.
-			expectedTools: []anthropic.ToolUnionParam{
-				{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
-			},
-			expectErr: false,
+			expectErr: true,
 		},
 		{
-			name: "skips non-function tools",
+			name: "rejects non-function tools",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools: []openai.Tool{
 					{
 						Type: "retrieval",
 					},
-					{
-						Type:     "function",
-						Function: &openai.FunctionDefinition{Name: "get_weather"},
-					},
 				},
 			},
-			expectedTools: []anthropic.ToolUnionParam{
-				{OfTool: &anthropic.ToolParam{Name: "get_weather", Description: anthropic.String("")}},
+			expectErr: true,
+		},
+		{
+			name: "maps Anthropic web search tool",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools: []openai.Tool{{
+					Type: openai.ToolTypeAnthropicWebSearch,
+					Name: "web_search",
+				}},
 			},
-			expectErr: false,
+			expectedTools: []anthropic.ToolUnionParam{{
+				OfWebSearchTool20260209: &anthropic.WebSearchTool20260209Param{
+					Name: constant.WebSearch("web_search"),
+					Type: constant.WebSearch20260209("web_search_20260209"),
+				},
+			}},
 		},
 		{
 			name: "tool definition without type field",
@@ -463,11 +543,11 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 					require.Equal(t, tt.expectedTools[0].GetName(), tools[0].GetName())
 					require.Equal(t, tt.expectedTools[0].GetType(), tools[0].GetType())
 					require.Equal(t, tt.expectedTools[0].GetDescription(), tools[0].GetDescription())
-					if tt.expectedTools[0].GetInputSchema().Properties != nil {
-						require.Equal(t, tt.expectedTools[0].GetInputSchema().Properties, tools[0].GetInputSchema().Properties)
+					if inputSchema := tt.expectedTools[0].GetInputSchema(); inputSchema != nil && inputSchema.Properties != nil {
+						require.Equal(t, inputSchema.Properties, tools[0].GetInputSchema().Properties)
 					}
-					if tt.expectedTools[0].GetInputSchema().ExtraFields != nil {
-						require.Equal(t, tt.expectedTools[0].GetInputSchema().ExtraFields, tools[0].GetInputSchema().ExtraFields)
+					if inputSchema := tt.expectedTools[0].GetInputSchema(); inputSchema != nil && inputSchema.ExtraFields != nil {
+						require.Equal(t, inputSchema.ExtraFields, tools[0].GetInputSchema().ExtraFields)
 					}
 				}
 			}
@@ -489,9 +569,29 @@ func TestFinishReasonTranslation(t *testing.T) {
 			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonLength,
 		},
 		{
+			name:                 "pause turn stop reason",
+			input:                anthropic.StopReasonPauseTurn,
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonPauseTurn,
+		},
+		{
+			name:                 "context window stop reason",
+			input:                anthropic.StopReasonModelContextWindowExceeded,
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
+		},
+		{
 			name:                 "refusal stop reason",
 			input:                anthropic.StopReasonRefusal,
 			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContentFilter,
+		},
+		{
+			name:                 "model context window exceeded stop reason",
+			input:                "model_context_window_exceeded",
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
+		},
+		{
+			name:      "unknown stop reason",
+			input:     "unknown_reason",
+			expectErr: true,
 		},
 	}
 
@@ -658,98 +758,257 @@ func TestContentTranslationCoverage(t *testing.T) {
 
 // TestSystemPromptExtractionCoverage adds specific coverage for the extractSystemPromptFromDeveloperMsg helper.
 func TestSystemPromptExtractionCoverage(t *testing.T) {
+	ephemeral := anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()}
 	tests := []struct {
 		name           string
 		inputMsg       openai.ChatCompletionDeveloperMessageParam
-		expectedPrompt string
+		expectedBlocks []anthropic.TextBlockParam
 	}{
 		{
-			name: "developer message with content parts",
+			name: "developer message with multiple content parts produces separate blocks",
 			inputMsg: openai.ChatCompletionDeveloperMessageParam{
 				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
 					{Type: "text", Text: "part 1"},
-					{Type: "text", Text: " part 2"},
+					{Type: "text", Text: "part 2"},
 				}},
 			},
-			expectedPrompt: "part 1 part 2",
+			expectedBlocks: []anthropic.TextBlockParam{
+				{Text: "part 1"},
+				{Text: "part 2"},
+			},
 		},
 		{
-			name:           "developer message with nil content",
+			name:           "developer message with nil content returns nil",
 			inputMsg:       openai.ChatCompletionDeveloperMessageParam{Content: openai.ContentUnion{Value: nil}},
-			expectedPrompt: "",
+			expectedBlocks: nil,
 		},
 		{
-			name: "developer message with string content",
+			name: "developer message with empty string returns nil",
+			inputMsg: openai.ChatCompletionDeveloperMessageParam{
+				Content: openai.ContentUnion{Value: ""},
+			},
+			expectedBlocks: nil,
+		},
+		{
+			name: "developer message with string content returns single block",
 			inputMsg: openai.ChatCompletionDeveloperMessageParam{
 				Content: openai.ContentUnion{Value: "simple string"},
 			},
-			expectedPrompt: "simple string",
+			expectedBlocks: []anthropic.TextBlockParam{{Text: "simple string"}},
 		},
 		{
-			name: "developer message with text parts array",
+			name: "developer message with single text part returns single block",
 			inputMsg: openai.ChatCompletionDeveloperMessageParam{
 				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
 					{Type: "text", Text: "text part"},
 				}},
 			},
-			expectedPrompt: "text part",
+			expectedBlocks: []anthropic.TextBlockParam{{Text: "text part"}},
+		},
+		{
+			name: "per-block cache_control preserved: first block cached, second not",
+			inputMsg: openai.ChatCompletionDeveloperMessageParam{
+				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+					{
+						Type: "text",
+						Text: "static prompt",
+						AnthropicContentFields: &openai.AnthropicContentFields{
+							CacheControl: ephemeral,
+						},
+					},
+					{Type: "text", Text: "dynamic context"},
+				}},
+			},
+			expectedBlocks: []anthropic.TextBlockParam{
+				{Text: "static prompt", CacheControl: ephemeral},
+				{Text: "dynamic context"},
+			},
+		},
+		{
+			name: "array with single empty text part returns nil",
+			inputMsg: openai.ChatCompletionDeveloperMessageParam{
+				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+					{Type: "text", Text: ""},
+				}},
+			},
+			expectedBlocks: nil,
+		},
+		{
+			name: "array with mixed empty and non-empty parts filters empties",
+			inputMsg: openai.ChatCompletionDeveloperMessageParam{
+				Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+					{Type: "text", Text: ""},
+					{Type: "text", Text: "non-empty"},
+					{Type: "text", Text: ""},
+				}},
+			},
+			expectedBlocks: []anthropic.TextBlockParam{{Text: "non-empty"}},
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			prompt, _ := extractSystemPromptFromDeveloperMsg(tt.inputMsg)
-			require.Equal(t, tt.expectedPrompt, prompt)
+			blocks := extractSystemPromptFromDeveloperMsg(tt.inputMsg)
+			require.Equal(t, tt.expectedBlocks, blocks)
 		})
 	}
 }
 
 func TestOutputConfigAvailable(t *testing.T) {
 	tests := []struct {
-		name     string
-		model    string
-		expected bool
+		name      string
+		apiSchema filterapi.APISchemaName
+		model     string
+		expected  bool
 	}{
+		// Models supported on both AWS Bedrock (InvokeModel) and GCP Vertex AI.
 		{
-			name:     "claude-sonnet-4-5-20250514 supported",
-			model:    "claude-sonnet-4-5-20250514",
-			expected: true,
+			name:      "claude-sonnet-4-5 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-sonnet-4-5-20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-opus-4-6-20250514 supported",
-			model:    "claude-opus-4-6-20250514",
-			expected: true,
+			name:      "claude-sonnet-4-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-sonnet-4-5@20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-sonnet-4-6-20250514 supported",
-			model:    "claude-sonnet-4-6-20250514",
-			expected: true,
+			name:      "claude-opus-4-6 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-6-20250514",
+			expected:  true,
 		},
 		{
-			name:     "claude-3-sonnet not supported",
-			model:    "claude-3-sonnet",
-			expected: false,
+			name:      "claude-sonnet-4-6 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-sonnet-4-6",
+			expected:  true,
+		},
+		// Newer models: supported on GCP Vertex AI, not on AWS Bedrock (InvokeModel).
+		{
+			name:      "claude-opus-4-7 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-4-7",
+			expected:  true,
 		},
 		{
-			name:     "claude-3.5-sonnet not supported",
-			model:    "claude-3.5-sonnet",
-			expected: false,
+			name:      "claude-opus-4-7 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-7",
+			expected:  false,
 		},
 		{
-			name:     "gpt-4 not supported",
-			model:    "gpt-4",
-			expected: false,
+			name:      "claude-opus-4-8 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-4-8",
+			expected:  true,
 		},
 		{
-			name:     "empty model not supported",
-			model:    "",
-			expected: false,
+			name:      "claude-opus-4-8 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-4-8",
+			expected:  false,
+		},
+		{
+			name:      "claude-fable-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-fable-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-fable-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-fable-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-opus-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-opus-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-opus-5-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-opus-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-opus-5-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-opus-5-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-sonnet-5-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-sonnet-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-sonnet-5-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-sonnet-5-5",
+			expected:  false,
+		},
+		{
+			name:      "claude-haiku-5-5 supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-haiku-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-haiku-5-5 not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-haiku-5-5",
+			expected:  false,
+		},
+		// Unsupported models on either backend.
+		{
+			name:      "claude-3-sonnet not supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-3-sonnet",
+			expected:  false,
+		},
+		{
+			name:      "claude-3.5-sonnet not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-3.5-sonnet",
+			expected:  false,
+		},
+		{
+			name:      "gpt-4 not supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "gpt-4",
+			expected:  false,
+		},
+		{
+			name:      "empty model not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "",
+			expected:  false,
+		},
+		// Schemas not wired up to buildAnthropicParams fail closed rather than
+		// falling back to AWS's model list.
+		{
+			name:      "unrecognized schema fails closed",
+			apiSchema: filterapi.APISchemaAnthropic,
+			model:     "claude-sonnet-4-5-20250514",
+			expected:  false,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			result := outputConfigAvailable(tt.model)
+			result := outputConfigAvailable(tt.apiSchema, tt.model)
 			require.Equal(t, tt.expected, result)
 		})
 	}
@@ -1124,6 +1383,26 @@ func TestEffortAvailable(t *testing.T) {
 			expected: true,
 		},
 		{
+			name:     "claude-opus-5 supported",
+			model:    "claude-opus-5",
+			expected: true,
+		},
+		{
+			name:     "claude-opus-5-5 supported",
+			model:    "claude-opus-5-5",
+			expected: true,
+		},
+		{
+			name:     "claude-sonnet-5-5 supported",
+			model:    "claude-sonnet-5-5",
+			expected: true,
+		},
+		{
+			name:     "claude-haiku-5-5 supported",
+			model:    "claude-haiku-5-5",
+			expected: true,
+		},
+		{
 			name:     "claude-sonnet-4-5-20250514 not supported",
 			model:    "claude-sonnet-4-5-20250514",
 			expected: false,
@@ -1156,13 +1435,15 @@ func TestEffortAvailable(t *testing.T) {
 func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 	tests := []struct {
 		name           string
+		apiSchema      filterapi.APISchemaName
 		request        *openai.ChatCompletionRequest
 		expectSchema   bool
 		expectedSchema map[string]any
 		expectErr      bool
 	}{
 		{
-			name: "structured output with json_schema on supported model",
+			name:      "structured output with json_schema on supported model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -1193,7 +1474,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			name: "structured output skipped on unsupported model",
+			name:      "structured output rejected on unsupported model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-3-sonnet",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -1213,10 +1495,11 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectSchema: false,
+			expectErr: true,
 		},
 		{
-			name: "no response format",
+			name:      "no response format",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -1230,7 +1513,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			expectSchema: false,
 		},
 		{
-			name: "invalid json schema returns error",
+			name:      "invalid json schema returns error",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-sonnet-4-5-20250514",
 				MaxCompletionTokens: ptr.To(int64(1024)),
@@ -1252,11 +1536,98 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 			expectErr: true,
 		},
+		{
+			name:      "structured output enabled on GCP for supported model",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-sonnet-4-6",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object","properties":{"name":{"type":"string"}}}`),
+						},
+					},
+				},
+			},
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"name": map[string]any{
+						"type": "string",
+					},
+				},
+			},
+		},
+		{
+			// claude-opus-4-8 is supported on GCP Vertex AI but not on AWS Bedrock
+			// (InvokeModel), so structured output must be enabled here.
+			name:      "structured output enabled on GCP for GCP-only model",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-opus-4-8",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object"}`),
+						},
+					},
+				},
+			},
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+			},
+		},
+		{
+			// Mirror of the case above: the same GCP-only model must NOT enable
+			// structured output on the AWS Bedrock (InvokeModel) path.
+			name:      "structured output rejected on AWS for GCP-only model",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "claude-opus-4-8",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object"}`),
+						},
+					},
+				},
+			},
+			expectErr: true,
+		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params, err := buildAnthropicParams(tt.request, "AWSAnthropic", "")
+			params, err := buildAnthropicParams(tt.request, tt.apiSchema, "")
 
 			if tt.expectErr {
 				require.Error(t, err)
@@ -1278,7 +1649,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 
 	t.Run("structured output enabled via modelNameOverride when request model is custom", func(t *testing.T) {
 		request := &openai.ChatCompletionRequest{
-			Model:               "my-custom-model", // User-defined name that doesn't match outputConfigModels.
+			Model:               "my-custom-model", // User-defined name that doesn't match any supported model identifier.
 			MaxCompletionTokens: ptr.To(int64(1024)),
 			Messages: []openai.ChatCompletionMessageParamUnion{
 				{OfUser: &openai.ChatCompletionUserMessageParam{
@@ -1297,12 +1668,42 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		}
 		// The modelNameOverride contains a recognized model identifier.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-sonnet-4-5-20250514-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-sonnet-4-5-20250514-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.NotNil(t, params.OutputConfig.Format.Schema)
 		require.Equal(t, constant.JSONSchema("json_schema"), params.OutputConfig.Format.Type)
 	})
+}
+
+func TestBuildAnthropicParamsPreservesStructuredOutputPropertyOrder(t *testing.T) {
+	rawSchema := json.RawMessage(`{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"},"middle":{"type":"boolean"}},"required":["zeta","alpha","middle"]}`)
+	request := &openai.ChatCompletionRequest{
+		Model:               "claude-sonnet-4-6",
+		MaxCompletionTokens: ptr.To(int64(1024)),
+		Messages: []openai.ChatCompletionMessageParamUnion{
+			{OfUser: &openai.ChatCompletionUserMessageParam{
+				Role:    "user",
+				Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+			}},
+		},
+		ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+			OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+				Type: "json_schema",
+				JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+					Name:   "ordered_schema",
+					Schema: rawSchema,
+				},
+			},
+		},
+	}
+
+	params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "")
+	require.NoError(t, err)
+
+	body, err := json.Marshal(params)
+	require.NoError(t, err)
+	require.Contains(t, string(body), `"schema":`+string(rawSchema))
 }
 
 func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
@@ -1434,7 +1835,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			params, err := buildAnthropicParams(tt.request, "AWSAnthropic", "")
+			params, err := buildAnthropicParams(tt.request, filterapi.APISchemaAWSAnthropic, "")
 			require.NoError(t, err)
 			require.NotNil(t, params)
 			require.Equal(t, tt.expectedEffort, params.OutputConfig.Effort)
@@ -1453,7 +1854,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 				}},
 			},
 		}
-		_, err := buildAnthropicParams(request, "AWSAnthropic", "")
+		_, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "")
 		require.Error(t, err)
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 		require.Contains(t, err.Error(), "unsupported reasoning effort level")
@@ -1472,7 +1873,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 			},
 		}
 		// The modelNameOverride contains a recognized model identifier.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-opus-4-5-20250514-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-opus-4-5-20250514-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.Equal(t, anthropic.OutputConfigEffortHigh, params.OutputConfig.Effort)
@@ -1491,7 +1892,7 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 			},
 		}
 		// The modelNameOverride points to an unsupported model.
-		params, err := buildAnthropicParams(request, "AWSAnthropic", "us.anthropic.claude-3-sonnet-20240229-v1:0")
+		params, err := buildAnthropicParams(request, filterapi.APISchemaAWSAnthropic, "us.anthropic.claude-3-sonnet-20240229-v1:0")
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.Equal(t, anthropic.OutputConfigEffort(""), params.OutputConfig.Effort)
@@ -1769,4 +2170,569 @@ data:{"type":"message_stop"}
 	output, ok := tokenUsage.OutputTokens()
 	require.True(t, ok, "output tokens were not extracted")
 	require.Equal(t, uint32(16), output)
+}
+
+// TestAnthropicStreamParser_Thinking asserts that extended thinking is kept out of
+// the answer: thinking_delta text reaches delta.reasoning_content, the signature from
+// signature_delta and the data of a redacted_thinking block reach delta.thinking_blocks,
+// and only text_delta reaches delta.content. The first chunk carries the assistant role
+// even though it is a reasoning chunk. See issue #3135.
+func TestAnthropicStreamParser_Thinking(t *testing.T) {
+	const (
+		messageStart = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+`
+		answer = `event: content_block_start
+data: {"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"4"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":1}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":16}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	)
+	tests := []struct {
+		name               string
+		thinking           string
+		wantReasoning      []string
+		wantThinkingBlocks []openai.ThinkingBlock
+	}{
+		{
+			name: "thinking with signature",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me work through it. "}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Two plus two is four."}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"signature_delta","signature":"c2ln"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantReasoning:      []string{"Let me work through it. ", "Two plus two is four."},
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "c2ln"}},
+		},
+		{
+			name: "redacted thinking",
+			thinking: `event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"redacted_thinking","data":"ZW5jcnlwdGVk"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+`,
+			wantThinkingBlocks: []openai.ThinkingBlock{{Type: "redacted_thinking", Data: "ZW5jcnlwdGVk"}},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newAnthropicStreamParser("claude-sonnet-4-5")
+			_, body, _, _, err := p.Process(strings.NewReader(messageStart+tc.thinking+answer), true, nil)
+			require.NoError(t, err)
+
+			require.Equal(t, []string{"4"}, streamedContent(t, body), "thinking must not leak into content")
+			require.Equal(t, tc.wantReasoning, streamedReasoning(t, body))
+			require.Equal(t, tc.wantThinkingBlocks, streamedThinkingBlocks(t, body))
+
+			deltas := streamedDeltas(t, body)
+			require.NotEmpty(t, deltas)
+			require.Equal(t, openai.ChatMessageRoleAssistant, deltas[0].Role, "first chunk carries the role")
+			for _, d := range deltas[1:] {
+				require.Empty(t, d.Role, "only the first chunk carries the role")
+			}
+		})
+	}
+}
+
+// TestAnthropicStreamParser_Refusal asserts that an Anthropic refusal maps to finish_reason content_filter and that the stop_details explanation and category reach the final OpenAI chunk only when present, so callers can tell refusal types apart without parsing the free-text explanation.
+func TestAnthropicStreamParser_Refusal(t *testing.T) {
+	tests := []struct {
+		name             string
+		stopDetails      string
+		expectedRefusal  *string
+		expectedCategory *string
+	}{
+		{
+			name:             "with category and explanation",
+			stopDetails:      `{"type":"refusal","category":"cyber","explanation":"This request was declined."}`,
+			expectedRefusal:  ptr.To("This request was declined."),
+			expectedCategory: ptr.To("cyber"),
+		},
+		{
+			name:        "null category and explanation",
+			stopDetails: `{"type":"refusal","category":null,"explanation":null}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newAnthropicStreamParser("claude-sonnet-4-5")
+
+			stream := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"refusal","stop_details":` + tt.stopDetails + `},"usage":{"output_tokens":3}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+
+			_, body, _, _, err := p.Process(strings.NewReader(stream), true, nil)
+			require.NoError(t, err)
+
+			var final *openai.ChatCompletionResponseChunkChoice
+			for line := range strings.SplitSeq(string(body), "\n") {
+				payload, ok := strings.CutPrefix(line, "data: ")
+				if !ok || payload == "[DONE]" {
+					continue
+				}
+				var chunk openai.ChatCompletionResponseChunk
+				require.NoError(t, json.Unmarshal([]byte(payload), &chunk), "payload: %s", payload)
+				for i := range chunk.Choices {
+					if chunk.Choices[i].FinishReason != "" {
+						final = &chunk.Choices[i]
+					}
+				}
+			}
+			require.NotNil(t, final, "no chunk carried a finish_reason")
+			require.Equal(t, openai.ChatCompletionChoicesFinishReasonContentFilter, final.FinishReason)
+			require.NotNil(t, final.Delta)
+			require.Equal(t, tt.expectedRefusal, final.Delta.Refusal)
+			require.Equal(t, tt.expectedCategory, final.Delta.RefusalCategory)
+		})
+	}
+}
+
+func TestMessageToChatCompletion_RefusalKeepsStopDetails(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"text","text":"Partial answer"}],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, ptr.To("This request was declined."), resp.Choices[0].Message.Refusal)
+	require.Equal(t, ptr.To("cyber"), resp.Choices[0].Message.RefusalCategory)
+	require.Equal(t, ptr.To("Partial answer"), resp.Choices[0].Message.Content)
+}
+
+func TestMessageToChatCompletion_Refusal(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":"cyber","explanation":"This request was declined."},"usage":{"input_tokens":9,"output_tokens":3}}`), &msg))
+
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, openai.ChatCompletionChoicesFinishReasonContentFilter, resp.Choices[0].FinishReason)
+	require.Equal(t, ptr.To("This request was declined."), resp.Choices[0].Message.Refusal)
+	require.Equal(t, ptr.To("cyber"), resp.Choices[0].Message.RefusalCategory)
+}
+
+// TestMessageToChatCompletion_RefusalWithoutCategory covers a refusal that does not map to a named category, where Anthropic returns null category and explanation: neither refusal nor refusal_category is emitted, and content_filter still signals it.
+func TestMessageToChatCompletion_RefusalWithoutCategory(t *testing.T) {
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"stop_reason":"refusal","stop_details":{"type":"refusal","category":null,"explanation":null},"usage":{"input_tokens":9,"output_tokens":0}}`), &msg))
+
+	resp, _, err := messageToChatCompletion(&msg, "claude-sonnet-4-5")
+	require.NoError(t, err)
+	require.Len(t, resp.Choices, 1)
+	require.Equal(t, openai.ChatCompletionChoicesFinishReasonContentFilter, resp.Choices[0].FinishReason)
+	require.Nil(t, resp.Choices[0].Message.Refusal)
+	require.Nil(t, resp.Choices[0].Message.RefusalCategory)
+}
+
+// streamedDeltas returns the deltas of every choice in an OpenAI SSE stream that
+// carry assistant output, in order. Keep-alive chunks with empty deltas are skipped.
+func streamedDeltas(t *testing.T, body []byte) []*openai.ChatCompletionResponseChunkChoiceDelta {
+	t.Helper()
+	var out []*openai.ChatCompletionResponseChunkChoiceDelta
+	for line := range strings.SplitSeq(string(body), "\n") {
+		payload, ok := strings.CutPrefix(line, "data: ")
+		if !ok || payload == "[DONE]" {
+			continue
+		}
+		var chunk openai.ChatCompletionResponseChunk
+		require.NoError(t, json.Unmarshal([]byte(payload), &chunk), "payload: %s", payload)
+		for _, c := range chunk.Choices {
+			if c.Delta != nil && hasMessagePayload(c.Delta) {
+				out = append(out, c.Delta)
+			}
+		}
+	}
+	return out
+}
+
+// streamedContent collects the non-empty delta.content values from an
+// OpenAI SSE stream, in order.
+func streamedContent(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.Content != nil && *d.Content != "" {
+			out = append(out, *d.Content)
+		}
+	}
+	return out
+}
+
+// streamedReasoning collects the non-empty delta.reasoning_content values from an
+// OpenAI SSE stream, in order.
+func streamedReasoning(t *testing.T, body []byte) []string {
+	t.Helper()
+	var out []string
+	for _, d := range streamedDeltas(t, body) {
+		if d.ReasoningContent != nil && d.ReasoningContent.Text != "" {
+			out = append(out, d.ReasoningContent.Text)
+		}
+	}
+	return out
+}
+
+// streamedThinkingBlocks collects the delta.thinking_blocks from an OpenAI SSE
+// stream, in order.
+func streamedThinkingBlocks(t *testing.T, body []byte) []openai.ThinkingBlock {
+	t.Helper()
+	var out []openai.ThinkingBlock
+	for _, d := range streamedDeltas(t, body) {
+		out = append(out, d.ThinkingBlocks...)
+	}
+	return out
+}
+
+func TestAnthropicStreamParser_ErrorEvent(t *testing.T) {
+	const wantErrorEvent = "data: {\"error\":{\"type\":\"overloaded_error\",\"message\":\"Overloaded\"}}\n\n"
+	tests := []struct {
+		name   string
+		stream string
+	}{
+		{
+			name: "error only",
+			stream: `event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+`,
+		},
+		{
+			name: "message start followed by error",
+			stream: `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			p := newAnthropicStreamParser("claude-sonnet-4-5")
+			_, body, _, _, err := p.Process(strings.NewReader(tt.stream), false, nil)
+
+			var streamErr *StreamOverloadedError
+			require.ErrorAs(t, err, &streamErr)
+			var anthropicErr *anthropicStreamError
+			require.ErrorAs(t, err, &anthropicErr)
+			require.Equal(t, "overloaded_error", anthropicErr.Type)
+			require.Equal(t, "Overloaded", anthropicErr.Message)
+			require.Equal(t, wantErrorEvent, string(body))
+		})
+	}
+
+	t.Run("after translated content", func(t *testing.T) {
+		p := newAnthropicStreamParser("claude-sonnet-4-5")
+		const content = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
+
+`
+		_, body, _, _, err := p.Process(strings.NewReader(content), false, nil)
+		require.NoError(t, err)
+		require.Contains(t, string(body), `"content":"partial"`)
+
+		const overload = `event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+`
+		_, body, _, _, err = p.Process(strings.NewReader(overload), false, nil)
+		var streamErr *StreamOverloadedError
+		require.ErrorAs(t, err, &streamErr)
+		require.Equal(t, wantErrorEvent, string(body))
+	})
+
+	t.Run("after translated content in the same callback", func(t *testing.T) {
+		p := newAnthropicStreamParser("claude-sonnet-4-5")
+		const stream = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_01","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[],"usage":{"input_tokens":9,"output_tokens":0}}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}
+
+event: error
+data: {"type":"error","error":{"type":"overloaded_error","message":"Overloaded"}}
+
+`
+		_, body, _, _, err := p.Process(strings.NewReader(stream), false, nil)
+		var streamErr *StreamOverloadedError
+		require.ErrorAs(t, err, &streamErr)
+		require.Contains(t, string(body), `"content":"partial"`)
+		require.True(t, strings.HasSuffix(string(body), wantErrorEvent))
+		require.NotContains(t, string(body), "[DONE]")
+	})
+
+	t.Run("non-overload error is serialized", func(t *testing.T) {
+		p := newAnthropicStreamParser("claude-sonnet-4-5")
+		const stream = `event: error
+data: {"type":"error","error":{"type":"api_error","message":"Upstream error"}}
+
+`
+		_, body, _, _, err := p.Process(strings.NewReader(stream), false, nil)
+		var streamErr *StreamOverloadedError
+		require.NotErrorAs(t, err, &streamErr)
+		var responseErr *StreamResponseError
+		require.ErrorAs(t, err, &responseErr)
+		var anthropicErr *anthropicStreamError
+		require.ErrorAs(t, err, &anthropicErr)
+		require.Equal(t, "api_error", anthropicErr.Type)
+		require.Equal(t, "data: {\"error\":{\"type\":\"api_error\",\"message\":\"Upstream error\"}}\n\n", string(body))
+	})
+}
+
+func TestAnthropicStreamParser_SSELineEndings(t *testing.T) {
+	events := []string{
+		"event: message_start\n" +
+			`data: {"type":"message_start","message":{"id":"msg_crlf","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":0}}}`,
+		"event: content_block_start\n" +
+			`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		"event: content_block_delta\n" +
+			`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello"}}`,
+		"event: content_block_stop\n" +
+			`data: {"type":"content_block_stop","index":0}`,
+		"event: message_delta\n" +
+			`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":16}}`,
+		"event: message_stop\n" +
+			`data: {"type":"message_stop"}`,
+	}
+	lf := func(e string) string { return e + "\n\n" }
+	crlf := func(e string) string { return strings.ReplaceAll(e, "\n", "\r\n") + "\r\n\r\n" }
+
+	var lfStream, crlfStream, mixedStream strings.Builder
+	for i, e := range events {
+		lfStream.WriteString(lf(e))
+		crlfStream.WriteString(crlf(e))
+		if i%2 == 0 {
+			mixedStream.WriteString(lf(e))
+		} else {
+			mixedStream.WriteString(crlf(e))
+		}
+	}
+
+	for _, tc := range []struct {
+		name   string
+		stream string
+	}{
+		{name: "LF", stream: lfStream.String()},
+		{name: "CRLF", stream: crlfStream.String()},
+		{name: "mixed LF and CRLF", stream: mixedStream.String()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Deliver the whole stream before end of stream: every event must be
+			// translated as it arrives, not deferred to the final call.
+			t.Run("single chunk", func(t *testing.T) {
+				parser := newAnthropicStreamParser("test-model")
+				_, body, _, _, err := parser.Process(strings.NewReader(tc.stream), false, nil)
+				require.NoError(t, err)
+				require.Contains(t, string(body), `"content":"Hello"`)
+
+				_, _, tokenUsage, _, err := parser.Process(strings.NewReader(""), true, nil)
+				require.NoError(t, err)
+				assertLineEndingTestTokens(t, tokenUsage)
+			})
+
+			// Deliver one byte at a time so event separators are split across reads.
+			t.Run("byte by byte", func(t *testing.T) {
+				parser := newAnthropicStreamParser("test-model")
+				var body []byte
+				for i := 0; i < len(tc.stream); i++ {
+					_, out, _, _, err := parser.Process(strings.NewReader(tc.stream[i:i+1]), false, nil)
+					require.NoError(t, err)
+					body = append(body, out...)
+				}
+				require.Contains(t, string(body), `"content":"Hello"`)
+
+				_, _, tokenUsage, _, err := parser.Process(strings.NewReader(""), true, nil)
+				require.NoError(t, err)
+				assertLineEndingTestTokens(t, tokenUsage)
+			})
+		})
+	}
+}
+
+func assertLineEndingTestTokens(t *testing.T, tokenUsage metrics.TokenUsage) {
+	t.Helper()
+	inputTokens, inputSet := tokenUsage.InputTokens()
+	require.True(t, inputSet)
+	require.Equal(t, uint32(10), inputTokens)
+	outputTokens, outputSet := tokenUsage.OutputTokens()
+	require.True(t, outputSet)
+	require.Equal(t, uint32(16), outputTokens)
+}
+
+func TestMessageToChatCompletion_Thinking(t *testing.T) {
+	type wireMessage struct {
+		Content          *string                `json:"content"`
+		ReasoningContent json.RawMessage        `json:"reasoning_content"`
+		ThinkingBlocks   []openai.ThinkingBlock `json:"thinking_blocks"`
+	}
+
+	tests := []struct {
+		name          string
+		content       string
+		wantReasoning string
+		wantBlocks    []openai.ThinkingBlock
+	}{
+		{
+			name:          "display summarized",
+			content:       `{"type":"thinking","thinking":"THINK","signature":"SIG"},{"type":"tool_use","id":"t1","name":"f","input":{}}`,
+			wantReasoning: `"THINK"`,
+			wantBlocks:    []openai.ThinkingBlock{{Type: "thinking", Thinking: "THINK", Signature: "SIG"}},
+		},
+		{
+			name:       "display omitted",
+			content:    `{"type":"thinking","thinking":"","signature":"SIG"},{"type":"tool_use","id":"t1","name":"f","input":{}}`,
+			wantBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "SIG"}},
+		},
+		{
+			name:          "thinking and redacted_thinking",
+			content:       `{"type":"thinking","thinking":"THINK","signature":"SIG"},{"type":"redacted_thinking","data":"DATA"},{"type":"text","text":"ANSWER"}`,
+			wantReasoning: `"THINK"`,
+			wantBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "THINK", Signature: "SIG"},
+				{Type: "redacted_thinking", Data: "DATA"},
+			},
+		},
+		{
+			name:          "multiple thinking blocks concatenate reasoning_content",
+			content:       `{"type":"thinking","thinking":"PART1 ","signature":"SIG1"},{"type":"thinking","thinking":"PART2","signature":"SIG2"},{"type":"text","text":"ANSWER"}`,
+			wantReasoning: `"PART1 PART2"`,
+			wantBlocks: []openai.ThinkingBlock{
+				{Type: "thinking", Thinking: "PART1 ", Signature: "SIG1"},
+				{Type: "thinking", Thinking: "PART2", Signature: "SIG2"},
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg anthropic.Message
+			require.NoError(t, json.Unmarshal([]byte(`{"id":"m","type":"message","role":"assistant","model":"x","content":[`+tc.content+`],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":5}}`), &msg))
+
+			resp, _, err := messageToChatCompletion(&msg, "x")
+			require.NoError(t, err)
+			out, err := json.Marshal(resp.Choices[0].Message)
+			require.NoError(t, err)
+
+			var got wireMessage
+			require.NoError(t, json.Unmarshal(out, &got))
+			require.Equal(t, tc.wantReasoning, string(got.ReasoningContent))
+			require.Equal(t, tc.wantBlocks, got.ThinkingBlocks)
+		})
+	}
+}
+
+func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.T) {
+	tests := []struct {
+		name       string
+		reqJSON    string
+		wantBlocks []string
+	}{
+		{
+			name: "thinking_blocks forwarded ahead of tool_use",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"","reasoning_content":"THINK",
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]},
+				{"role":"tool","tool_call_id":"t1","content":"ok"}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "tool_use"},
+		},
+		{
+			name: "streamed signature-only thinking_block pairs with reasoning_content",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"ANSWER","reasoning_content":"STREAMED",
+				 "thinking_blocks":[{"type":"thinking","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:STREAMED:SIG", "text:ANSWER"},
+		},
+		{
+			name: "display omitted empty thinking with signature preserved",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":null,
+				 "thinking_blocks":[{"type":"thinking","thinking":"","signature":"SIG"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+			wantBlocks: []string{"thinking::SIG", "tool_use"},
+		},
+		{
+			name: "thinking and redacted_thinking both forwarded in order",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"","reasoning_content":"STREAMED",
+				 "thinking_blocks":[{"type":"thinking","signature":"SIG"},{"type":"redacted_thinking","data":"OPAQUE"}],
+				 "tool_calls":[{"id":"t1","type":"function","function":{"name":"f","arguments":"{}"}}]}]}`,
+			wantBlocks: []string{"thinking:STREAMED:SIG", "redacted_thinking:OPAQUE", "tool_use"},
+		},
+		{
+			name: "unsigned thinking block is skipped",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":"ANSWER",
+				 "thinking_blocks":[{"type":"thinking","thinking":"NO_SIG"}]}]}`,
+			wantBlocks: []string{"text:ANSWER"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.reqJSON), &req))
+
+			params, err := buildAnthropicParams(&req, filterapi.APISchemaGCPAnthropic, "")
+			require.NoError(t, err)
+			require.Len(t, params.Messages, len(req.Messages))
+
+			var got []string
+			for _, b := range params.Messages[1].Content {
+				switch {
+				case b.OfThinking != nil:
+					got = append(got, "thinking:"+b.OfThinking.Thinking+":"+b.OfThinking.Signature)
+				case b.OfRedactedThinking != nil:
+					got = append(got, "redacted_thinking:"+b.OfRedactedThinking.Data)
+				case b.OfText != nil:
+					got = append(got, "text:"+b.OfText.Text)
+				case b.OfToolUse != nil:
+					got = append(got, "tool_use")
+				default:
+					got = append(got, "other")
+				}
+			}
+			require.Equal(t, tc.wantBlocks, got)
+		})
+	}
 }

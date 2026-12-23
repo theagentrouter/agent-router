@@ -17,9 +17,27 @@ spec:
       {{- include "ai-gateway-helm.controller.selectorLabels" . | nindent 6 }}
   template:
     metadata:
-      {{- with .Values.controller.podAnnotations }}
+      {{- $extTLS := .Values.controller.extensionServer.tls }}
+      {{- $extClientCASecret := $extTLS.clientCASecretName | default $extTLS.secretName }}
+      {{- $probePort := ternary .Values.controller.extensionServer.healthPort 1063 (ne $extTLS.secretName "") }}
+      {{- $mcpFallback := include "ai-gateway-helm.controller.mcpFallbackSessionEncryptionEnabled" . }}
+      {{- $fileIDFallback := .Values.controller.fileIDEncryption.fallback.seed }}
+      {{- if or .Values.controller.podAnnotations $mcpFallback $fileIDFallback }}
       annotations:
+        {{- with .Values.controller.podAnnotations }}
         {{- toYaml . | nindent 8 }}
+        {{- end }}
+        {{- if $mcpFallback }}
+        # The MCP session encryption seeds are read from Secrets at startup, so changing them does not change
+        # the pod template. While a fallback seed is set (i.e. during a seed rotation), restart the controller
+        # on every upgrade so that seed changes take effect. The release revision is used instead of a checksum
+        # of the seeds so that nothing derived from the seeds is exposed in the Deployment.
+        aigateway.envoyproxy.io/mcp-session-encryption-revision: {{ .Release.Revision | quote }}
+        {{- end }}
+        {{- if $fileIDFallback }}
+        # Same as above, for the Files/Batch API id encryption seeds.
+        aigateway.envoyproxy.io/file-id-encryption-revision: {{ .Release.Revision | quote }}
+        {{- end }}
       {{- end }}
       labels:
         {{- include "ai-gateway-helm.controller.selectorLabels" . | nindent 8 }}
@@ -36,6 +54,9 @@ spec:
       {{- if .Values.controller.hostNetwork }}
       dnsPolicy: ClusterFirstWithHostNet
       {{- end }}
+      {{- with .Values.controller.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
       securityContext:
         {{- toYaml .Values.controller.podSecurityContext | nindent 8 }}
       containers:
@@ -50,9 +71,11 @@ spec:
             {{- end }}
           args:
             - -logLevel={{ .Values.controller.logLevel }}
+            - -logFormat={{ .Values.controller.logFormat }}
             - --extProcImage={{ .Values.extProc.image.repository }}:{{ .Values.extProc.image.tag | default .Chart.AppVersion }}
             - --extProcImagePullPolicy={{ .Values.extProc.imagePullPolicy }}
             - --extProcLogLevel={{ .Values.extProc.logLevel }}
+            - --extProcLogFormat={{ .Values.extProc.logFormat }}
             - --envoyGatewayNamespace={{ .Values.envoyGateway.namespace }}
             {{- if .Values.extProc.enableRedaction }}
             - --extProcEnableRedaction=true
@@ -85,11 +108,27 @@ spec:
               {{- $anthropic := .Values.endpointConfig.anthropic -}}
               {{- $endpointPrefixes = append $endpointPrefixes (printf "anthropic:%s" $anthropic) -}}
             {{- end -}}
+            {{- if hasKey .Values.endpointConfig "typesafe" -}}
+              {{- $typesafe := .Values.endpointConfig.typesafe -}}
+              {{- $endpointPrefixes = append $endpointPrefixes (printf "typesafe:%s" $typesafe) -}}
+            {{- end -}}
+            {{- if .Values.endpointConfig.awsbedrock -}}
+              {{- $awsbedrock := .Values.endpointConfig.awsbedrock -}}
+              {{- $endpointPrefixes = append $endpointPrefixes (printf "awsbedrock:%s" $awsbedrock) -}}
+            {{- end -}}
             {{- if $endpointPrefixes }}
             - "--endpointPrefixes={{ join "," $endpointPrefixes }}"
             {{- end }}
             {{- if .Values.extProc.extraEnvVars }}
             - --extProcExtraEnvVars={{ include "ai-gateway-helm.extProc.envVarsString" . }}
+            {{- end }}
+            {{- if $extTLS.secretName }}
+            - --extensionServerTLSCertFile=/extension-server-tls/{{ $extTLS.certName }}
+            - --extensionServerTLSKeyFile=/extension-server-tls/{{ $extTLS.keyName }}
+            {{- if $extTLS.clientCAName }}
+            - --extensionServerTLSClientCAFile=/extension-server-client-ca/{{ $extTLS.clientCAName }}
+            {{- end }}
+            - --extensionServerHealthPort=:{{ .Values.controller.extensionServer.healthPort }}
             {{- end }}
             - --tlsCertDir=/certs
             - --tlsCertName={{ .Values.controller.mutatingWebhook.tlsCertName }}
@@ -102,20 +141,36 @@ spec:
             {{- if ne .Values.controller.maxRecvMsgSize nil }}
             - --maxRecvMsgSize={{ .Values.controller.maxRecvMsgSize }}
             {{- end }}
+            {{- if ne .Values.controller.filterConfigBundleMaxSlots nil }}
+            - --filterConfigBundleMaxSlots={{ .Values.controller.filterConfigBundleMaxSlots }}
+            {{- end }}
             - --cacheSyncTimeout={{ .Values.controller.watch.cacheSyncTimeout }}
+            - --credentialPreRotationWindow={{ .Values.controller.credentialPreRotationWindow }}
             - --watchNamespaces={{ join "," .Values.controller.watch.namespaces }}
             - --quotaRateLimitServiceAddr={{ .Values.controller.quotaRateLimitServiceAddr }}
             - --quotaRateLimitTimeout={{ .Values.controller.quotaRateLimitTimeout }}
             - --quotaRateLimitFailureModeDeny={{ .Values.controller.quotaRateLimitFailureModeDeny }}
-            - --mcpSessionEncryptionSeed={{ .Values.controller.mcp.sessionEncryption.seed }}
+            # The MCP session encryption seeds are read from the MCP_SESSION_ENCRYPTION_SEED and
+            # MCP_FALLBACK_SESSION_ENCRYPTION_SEED environment variables, so they are not exposed in the command line.
             - --mcpSessionEncryptionIterations={{ .Values.controller.mcp.sessionEncryption.iterations }}
-            {{- if .Values.controller.mcp.sessionEncryption.fallback.seed }}
-            - --mcpFallbackSessionEncryptionSeed={{ .Values.controller.mcp.sessionEncryption.fallback.seed }}
+            {{- if $mcpFallback }}
             - --mcpFallbackSessionEncryptionIterations={{ .Values.controller.mcp.sessionEncryption.fallback.iterations }}
             {{- end }}
+            # The Files/Batch API id encryption seeds are read from the FILE_ID_ENCRYPTION_SEED and
+            # FILE_ID_FALLBACK_ENCRYPTION_SEED environment variables, so they are not exposed in the command line.
+            - --fileIDEncryptionIterations={{ .Values.controller.fileIDEncryption.iterations }}
+            {{- if .Values.controller.fileIDEncryption.fallback.seed }}
+            - --fileIDFallbackEncryptionIterations={{ .Values.controller.fileIDEncryption.fallback.iterations }}
+            {{- end }}
+          # Allow the default two-minute cache sync timeout plus startup overhead.
+          startupProbe:
+            grpc:
+              port: {{ $probePort }}
+            failureThreshold: 75
+            periodSeconds: 2
           livenessProbe:
             grpc:
-              port: 1063
+              port: {{ $probePort }}
             initialDelaySeconds: 5
             periodSeconds: 2
           env:
@@ -123,6 +178,30 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            - name: MCP_SESSION_ENCRYPTION_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ai-gateway-helm.controller.mcpSessionEncryptionSecretName" . }}
+                  key: seed
+            - name: FILE_ID_ENCRYPTION_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ai-gateway-helm.controller.fileIDEncryptionSecretName" . }}
+                  key: seed
+            {{- if $mcpFallback }}
+            - name: MCP_FALLBACK_SESSION_ENCRYPTION_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ai-gateway-helm.controller.mcpFallbackSessionEncryptionSecretName" . }}
+                  key: seed
+            {{- end }}
+            {{- if .Values.controller.fileIDEncryption.fallback.seed }}
+            - name: FILE_ID_FALLBACK_ENCRYPTION_SEED
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "ai-gateway-helm.controller.fileIDFallbackEncryptionSecretName" . }}
+                  key: seed
+            {{- end }}
           {{- if .Values.controller.podEnv }}
           {{- range $key, $val := .Values.controller.podEnv }}
             - name: {{ $key }}
@@ -134,7 +213,7 @@ spec:
           {{- end }}
           readinessProbe:
             grpc:
-              port: 1063
+              port: {{ $probePort }}
             initialDelaySeconds: 5
             periodSeconds: 2
           resources:
@@ -143,6 +222,16 @@ spec:
             - mountPath: /certs
               name: certs
               readOnly: true
+          {{- if $extTLS.secretName }}
+            - mountPath: /extension-server-tls
+              name: extension-server-tls
+              readOnly: true
+          {{- if $extTLS.clientCAName }}
+            - mountPath: /extension-server-client-ca
+              name: extension-server-client-ca
+              readOnly: true
+          {{- end }}
+          {{- end }}
           {{- if .Values.controller.volumes }}
             {{- range $volume := .Values.controller.volumes }}
             - mountPath: {{ $volume.mountPath }}
@@ -156,6 +245,16 @@ spec:
         - name: certs
           secret:
             secretName: {{ .Values.controller.mutatingWebhook.tlsCertSecretName }}
+      {{- if $extTLS.secretName }}
+        - name: extension-server-tls
+          secret:
+            secretName: {{ $extTLS.secretName }}
+      {{- if $extTLS.clientCAName }}
+        - name: extension-server-client-ca
+          secret:
+            secretName: {{ $extClientCASecret }}
+      {{- end }}
+      {{- end }}
       {{- if .Values.controller.volumes }}
         {{- range $volume := .Values.controller.volumes }}
         - name: {{ $volume.name }}

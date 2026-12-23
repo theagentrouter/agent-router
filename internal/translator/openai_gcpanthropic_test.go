@@ -28,6 +28,7 @@ import (
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
@@ -233,7 +234,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 				OfStringArray: []string{"stop1", "stop2"},
 			},
 		}
-		messageParam, err := buildAnthropicParams(openaiRequest, "GCPAnthropic", "")
+		messageParam, err := buildAnthropicParams(openaiRequest, filterapi.APISchemaGCPAnthropic, "")
 		require.NoError(t, err)
 		require.Equal(t, int64(100), messageParam.MaxTokens)
 		require.Equal(t, "0.1", messageParam.TopP.String())
@@ -252,7 +253,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 				OfString: openaigo.Opt[string]("stop1"),
 			},
 		}
-		messageParam, err := buildAnthropicParams(openaiRequest, "GCPAnthropic", "")
+		messageParam, err := buildAnthropicParams(openaiRequest, filterapi.APISchemaGCPAnthropic, "")
 		require.NoError(t, err)
 		require.Equal(t, int64(100), messageParam.MaxTokens)
 		require.Equal(t, "0.1", messageParam.TopP.String())
@@ -284,7 +285,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 
-	t.Run("Missing MaxTokens Passes With Zero", func(t *testing.T) {
+	t.Run("Missing MaxTokens Uses Default", func(t *testing.T) {
 		missingTokensReq := &openai.ChatCompletionRequest{
 			Model:    claudeTestModel,
 			Messages: []openai.ChatCompletionMessageParamUnion{},
@@ -292,7 +293,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
 		_, body, err := translator.RequestBody(nil, missingTokensReq, false)
 		require.NoError(t, err)
-		require.Equal(t, int64(0), gjson.GetBytes(body, "max_tokens").Int())
+		require.Equal(t, defaultAnthropicMaxTokens, gjson.GetBytes(body, "max_tokens").Int())
 	})
 	t.Run("API Version Override", func(t *testing.T) {
 		customAPIVersion := "bedrock-2023-05-31"
@@ -403,6 +404,26 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_RequestBody(t *testing.T
 		require.Equal(t, "adaptive", thinkingBlock.Map()["type"].String())
 		require.Equal(t, "summarized", thinkingBlock.Map()["display"].String())
 	})
+	t.Run("Request with Thinking between_tools", func(t *testing.T) {
+		thinkingReq := &openai.ChatCompletionRequest{
+			Model:     claudeTestModel,
+			Messages:  []openai.ChatCompletionMessageParamUnion{},
+			MaxTokens: ptr.To(int64(100)),
+			Thinking: &openai.ThinkingUnion{
+				OfBetweenTools: &openai.ThinkingBetweenTools{
+					Type: "between_tools",
+				},
+			},
+		}
+		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
+		_, body, err := translator.RequestBody(nil, thinkingReq, false)
+		require.NoError(t, err)
+		require.NotNil(t, body)
+
+		thinkingBlock := gjson.GetBytes(body, "thinking")
+		require.True(t, thinkingBlock.Exists(), "The 'thinking' field should exist in the request body")
+		require.JSONEq(t, `{"type":"between_tools"}`, thinkingBlock.Raw)
+	})
 }
 
 func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.T) {
@@ -441,6 +462,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					TotalTokens:      38,
 					PromptTokensDetails: &openai.PromptTokensDetails{
 						CachedTokens:        5,
+						CacheWriteTokens:    3,
 						CacheCreationTokens: 3,
 					},
 					CompletionTokensDetails: &openai.CompletionTokensDetails{},
@@ -477,6 +499,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					PromptTokens: 42, CompletionTokens: 15, TotalTokens: 57,
 					PromptTokensDetails: &openai.PromptTokensDetails{
 						CachedTokens:        10,
+						CacheWriteTokens:    7,
 						CacheCreationTokens: 7,
 					},
 					CompletionTokensDetails: &openai.CompletionTokensDetails{},
@@ -566,15 +589,13 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 					{
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										ReasoningText: &awsbedrock.ReasoningTextBlock{
-											Text:      "Let me think about this...",
-											Signature: "signature_123",
-										},
-									},
+							Role:             "assistant",
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "Let me think about this..."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type:      "thinking",
+									Thinking:  "Let me think about this...",
+									Signature: "signature_123",
 								},
 							},
 						},
@@ -613,11 +634,10 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
 							Role: "assistant",
-							ReasoningContent: &openai.ReasoningContentUnion{
-								Value: &openai.ReasoningContent{
-									ReasoningContent: &awsbedrock.ReasoningContentBlock{
-										RedactedContent: []byte("redacted_data_content"),
-									},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{
+									Type: "redacted_thinking",
+									Data: "redacted_data_content",
 								},
 							},
 						},
@@ -653,7 +673,7 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_ResponseBody(t *testing.
 			expectedTokenUsage := tokenUsageFrom(
 				int32(tt.expectedOpenAIResponse.Usage.PromptTokens),                            // nolint:gosec
 				int32(tt.expectedOpenAIResponse.Usage.PromptTokensDetails.CachedTokens),        // nolint:gosec
-				int32(tt.expectedOpenAIResponse.Usage.PromptTokensDetails.CacheCreationTokens), // nolint:gosec
+				int32(tt.expectedOpenAIResponse.Usage.PromptTokensDetails.CacheWriteTokens),    // nolint:gosec
 				int32(tt.expectedOpenAIResponse.Usage.CompletionTokens),                        // nolint:gosec
 				int32(tt.expectedOpenAIResponse.Usage.TotalTokens),                             // nolint:gosec
 				int32(tt.expectedOpenAIResponse.Usage.CompletionTokensDetails.ReasoningTokens), // nolint:gosec
@@ -1568,6 +1588,47 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_Cache(t *testing.T) {
 		// Check that the developer message, which becomes part of the 'system' prompt, is cached.
 		require.Equal(t, string(constant.ValueOf[constant.Ephemeral]()), result.Get("system.0.cache_control.type").String())
 	})
+	t.Run("developer message per-block caching", func(t *testing.T) {
+		// Two content parts: first cached (static prompt), second not (dynamic context).
+		// Verifies that per-block cache_control is preserved and block boundaries are not collapsed.
+		openAIReq := &openai.ChatCompletionRequest{
+			Model: "gcp.claude-3.5-haiku",
+			Messages: []openai.ChatCompletionMessageParamUnion{
+				{OfDeveloper: &openai.ChatCompletionDeveloperMessageParam{
+					Role: openai.ChatMessageRoleDeveloper,
+					Content: openai.ContentUnion{Value: []openai.ChatCompletionContentPartTextParam{
+						{
+							Type: "text",
+							Text: "You are an expert assistant.",
+							AnthropicContentFields: &openai.AnthropicContentFields{
+								CacheControl: anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()},
+							},
+						},
+						{Type: "text", Text: "User context goes here."},
+					}},
+				}},
+				{OfUser: &openai.ChatCompletionUserMessageParam{
+					Role:    openai.ChatMessageRoleUser,
+					Content: openai.StringOrUserRoleContentUnion{Value: "Hello"},
+				}},
+			},
+			MaxTokens: ptr.To(int64(100)),
+		}
+
+		translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
+		_, body, err := translator.RequestBody(nil, openAIReq, false)
+		require.NoError(t, err)
+
+		result := gjson.ParseBytes(body)
+
+		// First block: static prompt, should be cached.
+		require.Equal(t, "You are an expert assistant.", result.Get("system.0.text").String())
+		require.Equal(t, string(constant.ValueOf[constant.Ephemeral]()), result.Get("system.0.cache_control.type").String())
+
+		// Second block: dynamic context, must not be cached.
+		require.Equal(t, "User context goes here.", result.Get("system.1.text").String())
+		require.False(t, result.Get("system.1.cache_control").Exists(), "dynamic block must not carry cache_control")
+	})
 	t.Run("tool definition caching", func(t *testing.T) {
 		// This test verifies that a cache_control field on a
 		// FunctionDefinition (in the 'tools' array) is correctly translated.
@@ -1608,6 +1669,49 @@ func TestOpenAIToGCPAnthropicTranslatorV1ChatCompletion_Cache(t *testing.T) {
 		// Check that the tool definition in the 'tools' array is cached.
 		require.Equal(t, string(constant.ValueOf[constant.Ephemeral]()), result.Get("tools.0.cache_control.type").String(), "tool definition should be cached")
 		require.Equal(t, "get_weather", result.Get("tools.0.name").String())
+	})
+	t.Run("tool definition eager_input_streaming", func(t *testing.T) {
+		// The OpenAI path builds the Anthropic request from typed structs, so a field absent
+		// from FunctionDefinition cannot reach the backend at all. Assert on the serialized
+		// body rather than the struct, including the explicit false, which Anthropic reads as
+		// "keep buffering" rather than "unset".
+		for _, tc := range []struct {
+			name     string
+			eager    *bool
+			expected string
+		}{
+			{name: "true is forwarded", eager: ptr.To(true), expected: "true"},
+			{name: "false is forwarded, not dropped", eager: ptr.To(false), expected: "false"},
+			{name: "omitted stays absent", eager: nil, expected: ""},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				openAIReq := &openai.ChatCompletionRequest{
+					Model: "gcp.claude-3.5-haiku",
+					Tools: []openai.Tool{
+						{
+							Type: openai.ToolTypeFunction,
+							Function: &openai.FunctionDefinition{
+								Name:                "get_weather",
+								EagerInputStreaming: tc.eager,
+							},
+						},
+					},
+					Messages: []openai.ChatCompletionMessageParamUnion{
+						{OfUser: &openai.ChatCompletionUserMessageParam{
+							Role:    openai.ChatMessageRoleUser,
+							Content: openai.StringOrUserRoleContentUnion{Value: "What's the weather in New York?"},
+						}},
+					},
+					MaxTokens: ptr.To(int64(100)),
+				}
+
+				translator := NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")
+				_, body, err := translator.RequestBody(nil, openAIReq, false)
+				require.NoError(t, err)
+
+				require.Equal(t, tc.expected, gjson.ParseBytes(body).Get("tools.0.eager_input_streaming").Raw)
+			})
+		}
 	})
 	t.Run("aggregated tool messages with mixed caching", func(t *testing.T) {
 		// This test ensures that caching is applied on a per-tool-message basis,

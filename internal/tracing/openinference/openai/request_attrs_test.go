@@ -5448,7 +5448,7 @@ func TestRedactImageFromResponseRequestParameters(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			inputBytes := mustJSON(tc.input)
-			result, err := redactImageFromResponseRequestParameters(inputBytes, tc.hideInputImages, tc.base64ImageMaxLength)
+			result, err := redactImageFromResponseRequestParameters(inputBytes, tc.hideInputImages, tc.base64ImageMaxLength, responsesImagePartArrays)
 
 			if tc.shouldHaveError {
 				require.Error(t, err)
@@ -5472,6 +5472,22 @@ func TestRedactImageFromResponseRequestParameters(t *testing.T) {
 			require.NoError(t, json.Unmarshal(result, &map[string]any{}))
 		})
 	}
+}
+
+// TestRedactImageFromResponseRequestParameters_CompactsRedactedBuffer ensures
+// the redacted result doesn't retain the original image-sized allocation.
+// sjson replaces in place and returns a shortened sub-slice, so without
+// compaction a StringView of the result would pin the whole scratch buffer.
+func TestRedactImageFromResponseRequestParameters_CompactsRedactedBuffer(t *testing.T) {
+	body := []byte(`{"model":"gpt-4o","input":[{"content":[{"type":"input_image","image_url":"data:image/png;base64,` +
+		strings.Repeat("A", 1<<20) + `"}]}]}`)
+
+	result, err := redactImageFromResponseRequestParameters(body, true, 0, responsesImagePartArrays)
+	require.NoError(t, err)
+	require.Less(t, len(result), 1024)
+	require.Equal(t, openinference.RedactedValue, gjson.GetBytes(result, "input.0.content.0.image_url").String())
+	// The result must own a compact allocation, not alias the 1MB scratch buffer.
+	require.Less(t, cap(result), len(body))
 }
 
 func TestBuildResponsesRequestAttributes(t *testing.T) {

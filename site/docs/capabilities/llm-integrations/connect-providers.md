@@ -6,7 +6,7 @@ sidebar_position: 10
 
 # Connecting to AI Providers
 
-Envoy AI Gateway provides a unified interface for connecting to multiple AI providers through a standardized configuration approach. This page explains the fundamental concepts, resources, and relationships required to establish connectivity with any supported AI provider.
+Agent Router provides a unified interface for connecting to multiple AI providers through a standardized configuration approach. This page explains the fundamental concepts, resources, and relationships required to establish connectivity with any supported AI provider.
 
 ## Overview
 
@@ -66,6 +66,52 @@ Different providers require different schema configurations:
 Many providers offer OpenAI-compatible APIs, which allows them to use the OpenAI schema configuration with provider-specific version paths.
 :::
 
+`AIServiceBackend` can also filter individual values out of multi-valued request headers with `headerValueFilters`. See [Filtering Anthropic Beta Headers](./anthropic-beta-filtering.md) for when and how to use it with Claude on AWS Bedrock and GCP Vertex AI.
+
+#### Responses Through Chat Completions
+
+For `OpenAI`, `AWSOpenAI`, or `AzureOpenAI` backends that only support Chat Completions, set `schema.responsesTranslation` to `ChatCompletions`:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: chat-only-backend
+spec:
+  schema:
+    name: OpenAI
+    prefix: v1
+    responsesTranslation: ChatCompletions
+  backendRef:
+    name: chat-only-backend
+    kind: Backend
+    group: gateway.envoyproxy.io
+```
+
+Clients continue calling `POST /v1/responses`. Agent Router converts requests to the backend's Chat Completions API and converts responses back, including streaming events and function calls. Model overrides, custom OpenAI prefixes, and Azure API versions still use their existing configuration.
+
+Leaving this field unset, or setting it to `Responses`, keeps the native Responses API for these schemas. There is no automatic detection or retry to another API. This setting does not change other incoming endpoints, such as `/v1/chat/completions`.
+
+Leave `responsesTranslation` unset for `AWSAnthropic`, `GCPVertexAI`, and `GCPAnthropic`. These schemas always use the bridge and reject explicit values, including `Responses`, because they have no native Responses API.
+
+The bridge supports only the features available through the selected Chat Completions backend. Hosted tools, `previous_response_id`, `conversation`, background execution, reusable `prompt` references, `store: true`, file inputs, and file-ID images are rejected. Send prior messages and tool results explicitly in `input` for multi-turn conversations. Image URL inputs are supported only in user messages.
+
+Readable reasoning history is preserved as assistant text. Other unsupported input item kinds are skipped, which can remove conversation context. Encrypted reasoning, compaction, and item references are rejected rather than silently dropped.
+
+Reasoning text is returned separately from the visible answer, as reasoning output items and streaming events. Model refusals are preserved as refusal content parts. `include` and `top_logprobs` requests are not supported by the bridge and are rejected.
+
+Automatic truncation, `context_management`, reasoning-summary controls (`reasoning.summary` and `reasoning.generate_summary`), and `stream_options.include_obfuscation: true` are also rejected. Bridged streams do not include obfuscation padding. Provider in-stream errors are translated before the response stream is closed.
+
+Presence and frequency penalties, `text.verbosity`, and `service_tier` are forwarded to the Chat Completions backend. Support for these controls depends on the selected provider and model. Returned Responses objects include the requested penalties and the service tier reported by the backend, which can differ from the requested tier.
+
+The bridge forwards `user` and includes it with the requested tool configuration in returned Responses objects. `safety_identifier`, `prompt_cache_key`, and `prompt_cache_retention` are not supported and are rejected.
+
+For Gemini Flash models that support thinking levels, `reasoning.effort: minimal` selects minimal thinking.
+
+For `AWSAnthropic` and `GCPAnthropic`, `text.format.type: json_object` is rejected. JSON schema output is accepted only for models supported by the selected backend, using the configured model override when present. See [Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
+
+`AWSAnthropic`, `GCPAnthropic`, and `GCPVertexAI` already use the bridge for Responses requests and do not need this setting.
+
 ### BackendSecurityPolicy
 
 The `BackendSecurityPolicy` resource configures authentication credentials needed to access upstream AI services securely.
@@ -92,7 +138,6 @@ spec:
   apiKey:
     secretRef:
       name: openai-secret
-      namespace: default
 ```
 
 :::note
@@ -137,7 +182,6 @@ spec:
     credentialsFile:
       secretRef:
         name: aws-secret
-        namespace: default
       profile: default # Optional, defaults to "default"
 ```
 
@@ -161,7 +205,6 @@ spec:
     tenantID: "your-azure-tenant-id"
     clientSecretRef:
       name: azure-secret
-      namespace: default
 ```
 
 :::note
@@ -193,7 +236,7 @@ ADC automatically supports GKE Workload Identity, the `GOOGLE_APPLICATION_CREDEN
 2. Service Account Key Files:
    A service account key file is a JSON file containing a private key that authenticates as a service account.
    You create a service account in GCP, generate a key file, download it, and then store it in the k8s secret referenced by BackendSecurityPolicy.
-   Envoy AI Gateway uses this key file to generate an access token and authenticate with GCP Vertex AI.
+   Agent Router uses this key file to generate an access token and authenticate with GCP Vertex AI.
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -240,6 +283,31 @@ spec:
             name: "gcp-client-secret"
             namespace: default
 ```
+
+##### Secrets in another namespace
+
+A `secretRef` or `clientSecretRef` without `namespace` refers to a Secret in the BackendSecurityPolicy's own namespace. A Secret in another namespace also needs a [ReferenceGrant](https://gateway-api.sigs.k8s.io/api-types/referencegrant/) in the Secret's namespace that allows the reference. Without it, the BackendSecurityPolicy is marked `NotAccepted`.
+
+```yaml
+apiVersion: gateway.networking.k8s.io/v1beta1
+kind: ReferenceGrant
+metadata:
+  name: allow-backend-security-policy-secrets
+  namespace: credentials # the Secret's namespace
+spec:
+  from:
+    - group: aigateway.envoyproxy.io
+      kind: BackendSecurityPolicy
+      namespace: ai-backends # the BackendSecurityPolicy's namespace
+  to:
+    - group: ""
+      kind: Secret
+      name: openai-secret # the Secret's name
+```
+
+The `name` field limits the grant to that one Secret. Without it, the grant covers every Secret in the namespace. To allow several Secrets, add a `to` entry for each.
+
+With `aigw run`, put the ReferenceGrant in the configuration file.
 
 #### Security Best Practices
 
@@ -361,7 +429,6 @@ spec:
   apiKey:
     secretRef:
       name: openai-secret
-      namespace: default
 
 ---
 # Routing configuration

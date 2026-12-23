@@ -24,6 +24,15 @@ const (
 	// StopReasonContentFiltered is a StopReason enum value.
 	StopReasonContentFiltered = "content_filtered"
 
+	// StopReasonMalformedModelOutput is a StopReason enum value.
+	StopReasonMalformedModelOutput = "malformed_model_output"
+
+	// StopReasonMalformedToolUse is a StopReason enum value.
+	StopReasonMalformedToolUse = "malformed_tool_use"
+
+	// StopReasonModelContextWindowExceeded is a StopReason enum value.
+	StopReasonModelContextWindowExceeded = "model_context_window_exceeded"
+
 	// ConversationRoleUser is a ConversationRole enum value.
 	ConversationRoleUser = "user"
 
@@ -566,8 +575,9 @@ type ToolConfiguration struct {
 // information, see Tool use (function calling) (https://docs.aws.amazon.com/bedrock/latest/userguide/tool-use.html)
 // in the Amazon Bedrock User Guide.
 type Tool struct {
-	// The specification for the tool.
-	ToolSpec *ToolSpecification `json:"toolSpec"`
+	// The specification for the tool. Omitted when this element only carries a cache point,
+	// as Bedrock rejects an element that sets more than one of the union's members.
+	ToolSpec *ToolSpecification `json:"toolSpec,omitempty"`
 
 	// Cache point for prompt caching. Enables caching of preceding content.
 	// See https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html for more information.

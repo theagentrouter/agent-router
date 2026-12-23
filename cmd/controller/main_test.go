@@ -6,37 +6,94 @@
 package main
 
 import (
+	"bytes"
+	"context"
+	"errors"
+	"net"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
 	"github.com/stretchr/testify/require"
+	"go.uber.org/zap/zapcore"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/credentials/insecure"
+	"google.golang.org/grpc/health"
+	"google.golang.org/grpc/health/grpc_health_v1"
+	"google.golang.org/grpc/test/bufconn"
 	admissionregistrationv1 "k8s.io/api/admissionregistration/v1"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/controller-runtime/pkg/cache"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
+	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+
+	"github.com/envoyproxy/ai-gateway/internal/controller"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 )
+
+func TestExtensionServerRunnable(t *testing.T) {
+	listener := bufconn.Listen(1024 * 1024)
+	grpcServer := grpc.NewServer()
+	healthServer := health.NewServer()
+	healthServer.SetServingStatus("", grpc_health_v1.HealthCheckResponse_SERVING)
+	grpc_health_v1.RegisterHealthServer(grpcServer, healthServer)
+	runnable := extensionServerRunnable{server: grpcServer, listener: listener}
+	require.False(t, runnable.NeedLeaderElection())
+
+	ctx, cancel := context.WithCancel(t.Context())
+	done := make(chan error, 1)
+	go func() {
+		done <- runnable.Start(ctx)
+	}()
+	conn, err := grpc.NewClient("passthrough:///bufnet",
+		grpc.WithContextDialer(func(context.Context, string) (net.Conn, error) { return listener.Dial() }),
+		grpc.WithTransportCredentials(insecure.NewCredentials()),
+	)
+	require.NoError(t, err)
+	checkCtx, checkCancel := context.WithTimeout(t.Context(), time.Second)
+	check, err := grpc_health_v1.NewHealthClient(conn).Check(checkCtx, &grpc_health_v1.HealthCheckRequest{}, grpc.WaitForReady(true))
+	checkCancel()
+	require.NoError(t, err)
+	require.Equal(t, grpc_health_v1.HealthCheckResponse_SERVING, check.Status)
+	require.NoError(t, conn.Close())
+
+	cancel()
+	require.NoError(t, <-done)
+}
 
 func Test_parseAndValidateFlags(t *testing.T) {
 	t.Run("no flags", func(t *testing.T) {
 		f, err := parseAndValidateFlags([]string{})
 		require.Equal(t, "envoy-gateway-system", f.envoyGatewayNamespace)
 		require.Equal(t, "info", f.extProcLogLevel)
+		require.Equal(t, "text", f.extProcLogFormat)
+		require.Equal(t, "text", f.logFormat)
 		require.False(t, f.extProcEnableRedaction)
 		require.Equal(t, "docker.io/envoyproxy/ai-gateway-extproc:latest", f.extProcImage)
 		require.Equal(t, corev1.PullIfNotPresent, f.extProcImagePullPolicy)
 		require.True(t, f.enableLeaderElection)
 		require.Equal(t, "info", f.logLevel.String())
 		require.Equal(t, ":1063", f.extensionServerPort)
+		require.Empty(t, f.extensionServerTLSCertFile)
+		require.Empty(t, f.extensionServerTLSKeyFile)
+		require.Empty(t, f.extensionServerTLSClientCAFile)
+		require.Equal(t, ":1065", f.extensionServerHealthPort)
 		require.Equal(t, "/certs", f.tlsCertDir)
 		require.Equal(t, "tls.crt", f.tlsCertName)
 		require.Equal(t, "tls.key", f.tlsKeyName)
 		require.Equal(t, 9443, f.webhookPort)
 		require.Equal(t, 4*1024*1024, f.maxRecvMsgSize)
+		require.Equal(t, controller.DefaultFilterConfigBundleMaxSlots, f.filterConfigBundleMaxSlots)
 		require.Nil(t, f.spanRequestHeaderAttributes)
 		require.Nil(t, f.logRequestHeaderAttributes)
+		require.Equal(t, 5*time.Minute, f.credentialPreRotationWindow)
 		require.NoError(t, err)
 	})
 	t.Run("all flags", func(t *testing.T) {
@@ -51,12 +108,18 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				args := []string{
 					tc.dash + "envoyGatewayNamespace=eg-system",
 					tc.dash + "extProcLogLevel=debug",
+					tc.dash + "extProcLogFormat=json",
+					tc.dash + "logFormat=json",
 					tc.dash + "extProcEnableRedaction=true",
 					tc.dash + "extProcImage=example.com/extproc:latest",
 					tc.dash + "extProcImagePullPolicy=Always",
 					tc.dash + "enableLeaderElection=false",
 					tc.dash + "logLevel=debug",
 					tc.dash + "port=:8080",
+					tc.dash + "extensionServerTLSCertFile=/tls/tls.crt",
+					tc.dash + "extensionServerTLSKeyFile=/tls/tls.key",
+					tc.dash + "extensionServerTLSClientCAFile=/tls/ca.crt",
+					tc.dash + "extensionServerHealthPort=:9090",
 					tc.dash + "webhookPort=19443",
 					tc.dash + "extProcExtraEnvVars=OTEL_SERVICE_NAME=test;OTEL_TRACES_EXPORTER=console",
 					tc.dash + "requestHeaderAttributes=x-tenant-id:tenant.id",
@@ -64,8 +127,10 @@ func Test_parseAndValidateFlags(t *testing.T) {
 					tc.dash + "logRequestHeaderAttributes=x-forwarded-proto:url.scheme",
 					tc.dash + "endpointPrefixes=openai:/v1,cohere:/cohere/v2,anthropic:/anthropic/v1",
 					tc.dash + "maxRecvMsgSize=33554432",
+					tc.dash + "filterConfigBundleMaxSlots=16",
 					tc.dash + "watchNamespaces=default,envoy-ai-gateway-system",
 					tc.dash + "cacheSyncTimeout=5m",
+					tc.dash + "credentialPreRotationWindow=15m",
 					tc.dash + "mcpSessionEncryptionSeed=my-seed",
 					tc.dash + "mcpSessionEncryptionIterations=100",
 					tc.dash + "mcpFallbackSessionEncryptionSeed=my-fallback-seed",
@@ -74,12 +139,18 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				f, err := parseAndValidateFlags(args)
 				require.Equal(t, "eg-system", f.envoyGatewayNamespace)
 				require.Equal(t, "debug", f.extProcLogLevel)
+				require.Equal(t, "json", f.extProcLogFormat)
+				require.Equal(t, "json", f.logFormat)
 				require.True(t, f.extProcEnableRedaction)
 				require.Equal(t, "example.com/extproc:latest", f.extProcImage)
 				require.Equal(t, corev1.PullAlways, f.extProcImagePullPolicy)
 				require.False(t, f.enableLeaderElection)
 				require.Equal(t, "debug", f.logLevel.String())
 				require.Equal(t, ":8080", f.extensionServerPort)
+				require.Equal(t, "/tls/tls.crt", f.extensionServerTLSCertFile)
+				require.Equal(t, "/tls/tls.key", f.extensionServerTLSKeyFile)
+				require.Equal(t, "/tls/ca.crt", f.extensionServerTLSClientCAFile)
+				require.Equal(t, ":9090", f.extensionServerHealthPort)
 				require.Equal(t, 19443, f.webhookPort)
 				require.Equal(t, "OTEL_SERVICE_NAME=test;OTEL_TRACES_EXPORTER=console", f.extProcExtraEnvVars)
 				require.NotNil(t, f.requestHeaderAttributes)
@@ -90,8 +161,10 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.Equal(t, "x-forwarded-proto:url.scheme", *f.logRequestHeaderAttributes)
 				require.Equal(t, "openai:/v1,cohere:/cohere/v2,anthropic:/anthropic/v1", f.endpointPrefixes)
 				require.Equal(t, 32*1024*1024, f.maxRecvMsgSize)
+				require.Equal(t, 16, f.filterConfigBundleMaxSlots)
 				require.Equal(t, []string{"default", "envoy-ai-gateway-system"}, f.watchNamespaces)
 				require.Equal(t, 5*time.Minute, f.cacheSyncTimeout)
+				require.Equal(t, 15*time.Minute, f.credentialPreRotationWindow)
 				require.Equal(t, "my-seed", f.mcpSessionEncryptionSeed)
 				require.Equal(t, 100, f.mcpSessionEncryptionIterations)
 				require.Equal(t, "my-fallback-seed", f.mcpFallbackSessionEncryptionSeed)
@@ -163,6 +236,16 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				expErr: "invalid endpoint prefixes",
 			},
 			{
+				name:   "invalid log format",
+				flags:  []string{"--logFormat=yaml"},
+				expErr: `invalid log format: "yaml", must be "text" or "json"`,
+			},
+			{
+				name:   "invalid extproc log format",
+				flags:  []string{"--extProcLogFormat=yaml"},
+				expErr: `external processor: invalid log format: "yaml", must be "text" or "json"`,
+			},
+			{
 				name:   "invalid mcp session encryption iterations",
 				flags:  []string{"--mcpSessionEncryptionIterations=invalid"},
 				expErr: `invalid value "invalid" for flag -mcpSessionEncryptionIterations: parse error`,
@@ -182,11 +265,97 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				flags:  []string{"--mcpFallbackSessionEncryptionSeed=fallback", "--mcpFallbackSessionEncryptionIterations=-1"},
 				expErr: "mcp fallback session encryption iterations must be positive: -1",
 			},
+			{
+				name:   "invalid credential pre-rotation window",
+				flags:  []string{"--credentialPreRotationWindow=invalid"},
+				expErr: `invalid value "invalid" for flag -credentialPreRotationWindow: parse error`,
+			},
+			{
+				name:   "zero credential pre-rotation window",
+				flags:  []string{"--credentialPreRotationWindow=0s"},
+				expErr: "credential pre-rotation window must be positive: 0s",
+			},
+			{
+				name:   "negative credential pre-rotation window",
+				flags:  []string{"--credentialPreRotationWindow=-1m"},
+				expErr: "credential pre-rotation window must be positive: -1m0s",
+			},
+			{
+				name:   "extension server TLS cert without key",
+				flags:  []string{"--extensionServerTLSCertFile=/tls/tls.crt"},
+				expErr: "extensionServerTLSCertFile and extensionServerTLSKeyFile must be set together",
+			},
+			{
+				name:   "extension server TLS key without cert",
+				flags:  []string{"--extensionServerTLSKeyFile=/tls/tls.key"},
+				expErr: "extensionServerTLSCertFile and extensionServerTLSKeyFile must be set together",
+			},
+			{
+				name:   "extension server TLS client CA without cert",
+				flags:  []string{"--extensionServerTLSClientCAFile=/tls/ca.crt"},
+				expErr: "extensionServerTLSClientCAFile requires extensionServerTLSCertFile and extensionServerTLSKeyFile",
+			},
+			{
+				name: "extension server TLS without health port",
+				flags: []string{
+					"--extensionServerTLSCertFile=/tls/tls.crt", "--extensionServerTLSKeyFile=/tls/tls.key", "--extensionServerHealthPort=",
+				},
+				expErr: "extensionServerHealthPort must be set when the extension server serves TLS",
+			},
+			{
+				name:   "zero filterConfigBundleMaxSlots",
+				flags:  []string{"--filterConfigBundleMaxSlots=0"},
+				expErr: "filterConfigBundleMaxSlots must be between 1 and 128, got 0",
+			},
+			{
+				name:   "too large filterConfigBundleMaxSlots",
+				flags:  []string{"--filterConfigBundleMaxSlots=129"},
+				expErr: "filterConfigBundleMaxSlots must be between 1 and 128, got 129",
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				_, err := parseAndValidateFlags(tc.flags)
 				require.ErrorContains(t, err, tc.expErr)
 			})
+		}
+	})
+}
+
+func Test_newZapOpts(t *testing.T) {
+	logTo := func(t *testing.T, logFormat string) string {
+		t.Helper()
+		var buf bytes.Buffer
+		opts := append(newZapOpts(logFormat, zapcore.InfoLevel), zap.WriteTo(&buf))
+		zap.New(opts...).Info("starting controller", "address", ":1063")
+		return buf.String()
+	}
+
+	t.Run("json emits parseable records", func(t *testing.T) {
+		var record map[string]any
+		require.NoError(t, json.Unmarshal([]byte(logTo(t, internalapi.LogFormatJSON)), &record))
+		require.Equal(t, "starting controller", record["msg"])
+		require.Equal(t, ":1063", record["address"])
+		require.Equal(t, "info", record["level"])
+	})
+
+	t.Run("json timestamps stay RFC3339", func(t *testing.T) {
+		// zap.JSONEncoder builds the encoder eagerly, which drops controller-runtime's default time
+		// encoder unless it is passed explicitly. Without that the ts field is an epoch float, which
+		// disagrees with what the console format prints.
+		var record map[string]any
+		require.NoError(t, json.Unmarshal([]byte(logTo(t, internalapi.LogFormatJSON)), &record))
+		ts, ok := record["ts"].(string)
+		require.True(t, ok, "ts must be a string, got %T", record["ts"])
+		_, err := time.Parse(time.RFC3339, ts)
+		require.NoError(t, err)
+	})
+
+	t.Run("text stays console and is the fallback", func(t *testing.T) {
+		for _, format := range []string{internalapi.LogFormatText, ""} {
+			out := logTo(t, format)
+			require.Contains(t, out, "starting controller")
+			var record map[string]any
+			require.Error(t, json.Unmarshal([]byte(strings.TrimSpace(out)), &record), "console output must not be JSON")
 		}
 	})
 }
@@ -230,6 +399,117 @@ func Test_maybePatchAdmissionWebhook(t *testing.T) {
 	err = c.Get(t.Context(), client.ObjectKey{Name: w.Name}, updated)
 	require.NoError(t, err)
 	require.Equal(t, updated.Webhooks[0].ClientConfig.CABundle, []byte("somebundle"))
+}
+
+func Test_parseAndValidateFlags_mcpSessionEncryptionSeedEnvVars(t *testing.T) {
+	t.Run("from env vars", func(t *testing.T) {
+		t.Setenv(mcpSessionEncryptionSeedEnvVar, "env-seed")
+		t.Setenv(mcpFallbackSessionEncryptionSeedEnvVar, "env-fallback-seed")
+		f, err := parseAndValidateFlags([]string{"--mcpFallbackSessionEncryptionIterations=200"})
+		require.NoError(t, err)
+		require.Equal(t, "env-seed", f.mcpSessionEncryptionSeed)
+		require.Equal(t, "env-fallback-seed", f.mcpFallbackSessionEncryptionSeed)
+		require.Equal(t, 200, f.mcpFallbackSessionEncryptionIterations)
+	})
+	t.Run("flags take precedence", func(t *testing.T) {
+		t.Setenv(mcpSessionEncryptionSeedEnvVar, "env-seed")
+		t.Setenv(mcpFallbackSessionEncryptionSeedEnvVar, "env-fallback-seed")
+		f, err := parseAndValidateFlags([]string{
+			"--mcpSessionEncryptionSeed=flag-seed",
+			"--mcpFallbackSessionEncryptionSeed=flag-fallback-seed",
+		})
+		require.NoError(t, err)
+		require.Equal(t, "flag-seed", f.mcpSessionEncryptionSeed)
+		require.Equal(t, "flag-fallback-seed", f.mcpFallbackSessionEncryptionSeed)
+	})
+	t.Run("empty env vars are ignored", func(t *testing.T) {
+		t.Setenv(mcpSessionEncryptionSeedEnvVar, "")
+		t.Setenv(mcpFallbackSessionEncryptionSeedEnvVar, "")
+		f, err := parseAndValidateFlags(nil)
+		require.NoError(t, err)
+		require.Equal(t, "default-insecure-seed", f.mcpSessionEncryptionSeed)
+		require.Empty(t, f.mcpFallbackSessionEncryptionSeed)
+	})
+	t.Run("fallback iterations are validated for the env var seed", func(t *testing.T) {
+		t.Setenv(mcpFallbackSessionEncryptionSeedEnvVar, "env-fallback-seed")
+		_, err := parseAndValidateFlags([]string{"--mcpFallbackSessionEncryptionIterations=0"})
+		require.ErrorContains(t, err, "mcp fallback session encryption iterations must be positive")
+	})
+}
+
+func Test_parseAndValidateFlags_fileIDEncryptionSeedEnvVars(t *testing.T) {
+	t.Run("from env vars", func(t *testing.T) {
+		t.Setenv(fileIDEncryptionSeedEnvVar, "env-seed")
+		t.Setenv(fileIDFallbackEncryptionSeedEnvVar, "env-fallback-seed")
+		f, err := parseAndValidateFlags([]string{"--fileIDFallbackEncryptionIterations=200"})
+		require.NoError(t, err)
+		require.Equal(t, "env-seed", f.fileIDEncryptionSeed)
+		require.Equal(t, "env-fallback-seed", f.fileIDFallbackEncryptionSeed)
+		require.Equal(t, 200, f.fileIDFallbackEncryptionIterations)
+	})
+	t.Run("flags take precedence", func(t *testing.T) {
+		t.Setenv(fileIDEncryptionSeedEnvVar, "env-seed")
+		t.Setenv(fileIDFallbackEncryptionSeedEnvVar, "env-fallback-seed")
+		f, err := parseAndValidateFlags([]string{
+			"--fileIDEncryptionSeed=flag-seed",
+			"--fileIDFallbackEncryptionSeed=flag-fallback-seed",
+		})
+		require.NoError(t, err)
+		require.Equal(t, "flag-seed", f.fileIDEncryptionSeed)
+		require.Equal(t, "flag-fallback-seed", f.fileIDFallbackEncryptionSeed)
+	})
+	t.Run("empty env vars are ignored", func(t *testing.T) {
+		t.Setenv(fileIDEncryptionSeedEnvVar, "")
+		t.Setenv(fileIDFallbackEncryptionSeedEnvVar, "")
+		f, err := parseAndValidateFlags(nil)
+		require.NoError(t, err)
+		require.Equal(t, "default-insecure-seed", f.fileIDEncryptionSeed)
+		require.Empty(t, f.fileIDFallbackEncryptionSeed)
+	})
+	t.Run("fallback iterations are validated for the env var seed", func(t *testing.T) {
+		t.Setenv(fileIDFallbackEncryptionSeedEnvVar, "env-fallback-seed")
+		_, err := parseAndValidateFlags([]string{"--fileIDFallbackEncryptionIterations=0"})
+		require.ErrorContains(t, err, "file id fallback encryption iterations must be positive")
+	})
+}
+
+// Test_maybePatchAdmissionWebhook_conflict reproduces two controller replicas racing to set the CA bundle:
+// the other replica writes the bundle between our Get and Update, so our Update gets a Conflict.
+func Test_maybePatchAdmissionWebhook_conflict(t *testing.T) {
+	const ns = "envoy-ai-gateway-system"
+	t.Setenv("POD_NAMESPACE", ns)
+	p := t.TempDir() + "/bundle"
+	require.NoError(t, os.WriteFile(p, []byte("somebundle"), 0o600))
+
+	w := &admissionregistrationv1.MutatingWebhookConfiguration{
+		ObjectMeta: metav1.ObjectMeta{Name: mutatingWebhookConfigurationName + "." + ns},
+		Webhooks:   []admissionregistrationv1.MutatingWebhook{{}},
+	}
+	var updates int
+	c := fake.NewClientBuilder().WithObjects(w).WithInterceptorFuncs(interceptor.Funcs{
+		Update: func(ctx context.Context, cli client.WithWatch, obj client.Object, opts ...client.UpdateOption) error {
+			updates++
+			if updates == 1 {
+				// The other replica wins the race.
+				winner := &admissionregistrationv1.MutatingWebhookConfiguration{}
+				require.NoError(t, cli.Get(ctx, client.ObjectKeyFromObject(obj), winner))
+				winner.Webhooks[0].ClientConfig.CABundle = []byte("somebundle")
+				require.NoError(t, cli.Update(ctx, winner))
+				return apierrors.NewConflict(schema.GroupResource{
+					Group:    "admissionregistration.k8s.io",
+					Resource: "mutatingwebhookconfigurations",
+				}, obj.GetName(), errors.New("the object has been modified"))
+			}
+			return cli.Update(ctx, obj, opts...)
+		},
+	}).Build()
+
+	require.NoError(t, maybePatchAdmissionWebhook(t.Context(), c, p))
+	require.Equal(t, 1, updates, "the retry must not write once the bundle already matches")
+
+	updated := &admissionregistrationv1.MutatingWebhookConfiguration{}
+	require.NoError(t, c.Get(t.Context(), client.ObjectKey{Name: w.Name}, updated))
+	require.Equal(t, []byte("somebundle"), updated.Webhooks[0].ClientConfig.CABundle)
 }
 
 func Test_parseAndValidateFlags_extProcImagePullSecrets(t *testing.T) {

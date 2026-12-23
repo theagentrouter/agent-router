@@ -15,6 +15,7 @@ import (
 	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/stretchr/testify/require"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
@@ -58,6 +59,109 @@ func TestModels_ProcessRequestHeaders(t *testing.T) {
 		require.Equal(t, m.Name, models.Data[i].ID)
 		require.Equal(t, now.Unix(), time.Time(models.Data[i].Created).Unix())
 		require.Equal(t, m.OwnedBy, models.Data[i].OwnedBy)
+	}
+}
+
+func TestAnthropicModels_ProcessRequestHeaders(t *testing.T) {
+	now := time.Now()
+	cfg := &filterapi.RuntimeConfig{DeclaredModels: []filterapi.Model{
+		{
+			Name:      "claude-opus-4-8",
+			OwnedBy:   "anthropic",
+			CreatedAt: now,
+		},
+		{
+			Name:      "aws-bedrock",
+			OwnedBy:   "aws",
+			CreatedAt: now,
+		},
+	}}
+	p, err := NewAnthropicModelsProcessor(cfg, nil, slog.Default(), false, false)
+	require.NoError(t, err)
+	res, err := p.ProcessRequestHeaders(t.Context(), &corev3.HeaderMap{
+		Headers: []*corev3.HeaderValue{{Key: "foo", Value: "bar"}},
+	})
+	require.NoError(t, err)
+
+	ir, ok := res.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+	require.True(t, ok)
+	require.Equal(t, typev3.StatusCode(200), ir.ImmediateResponse.Status.Code)
+	require.Equal(t, uint32(0), ir.ImmediateResponse.GrpcStatus.Status)
+
+	respHeaders := headers(ir.ImmediateResponse.Headers.SetHeaders)
+	require.Equal(t, "application/json", respHeaders["content-type"])
+
+	var models anthropic.ModelList
+	require.NoError(t, json.Unmarshal(ir.ImmediateResponse.Body, &models))
+	require.False(t, models.HasMore)
+	require.Equal(t, "claude-opus-4-8", models.FirstID)
+	require.Equal(t, "aws-bedrock", models.LastID)
+	require.Len(t, models.Data, len(cfg.DeclaredModels))
+	for i, m := range cfg.DeclaredModels {
+		require.Equal(t, "model", models.Data[i].Type)
+		require.Equal(t, m.Name, models.Data[i].ID)
+		require.Equal(t, m.Name, models.Data[i].DisplayName)
+		require.Equal(t, now.UTC().Format(time.RFC3339), models.Data[i].CreatedAt)
+	}
+}
+
+func TestModelDisplayNames_Reload(t *testing.T) {
+	logger := slog.Default()
+	s, err := NewServer(logger, false)
+	require.NoError(t, err)
+	s.Register("/v1/models", NewModelsProcessor)
+	s.Register("/anthropic/v1/models", NewAnthropicModelsProcessor)
+
+	const id = "Provider/Model:V2"
+	check := func(t *testing.T, host, label string) {
+		t.Helper()
+		for _, endpoint := range []struct{ path, field, fallback string }{
+			{"/v1/models", "name", ""},
+			{"/anthropic/v1/models", "display_name", id},
+		} {
+			req := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":path", Value: endpoint.path},
+					{Key: ":authority", Value: host},
+				}}},
+			}}
+			stream := &scriptedProcessingStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{req}}
+			require.NoError(t, s.Process(stream))
+			require.Len(t, stream.sent, 1)
+			response := stream.sent[0].GetImmediateResponse()
+			require.Equal(t, typev3.StatusCode_OK, response.GetStatus().GetCode())
+			var wire struct {
+				Data []map[string]any `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(response.GetBody(), &wire))
+			if host == "unmatched.example.com" {
+				require.Empty(t, wire.Data, endpoint.path)
+				continue
+			}
+			require.Len(t, wire.Data, 1, endpoint.path)
+			require.Equal(t, id, wire.Data[0]["id"], endpoint.path)
+			want := label
+			if want == "" {
+				want = endpoint.fallback
+			}
+			if want == "" {
+				require.NotContains(t, wire.Data[0], endpoint.field, endpoint.path)
+			} else {
+				require.Equal(t, want, wire.Data[0][endpoint.field], endpoint.path)
+			}
+		}
+	}
+	const firstHost, secondHost = "api.example.com", "other.example.com"
+	for _, label := range []string{"", "Provider V2", `Updated "Provider" V2`, ""} {
+		require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{
+			ModelsByHost: map[string][]filterapi.Model{
+				firstHost:  {{Name: id, DisplayName: label}},
+				secondHost: {{Name: id, DisplayName: "Other App"}},
+			},
+		}))
+		check(t, firstHost, label)
+		check(t, secondHost, "Other App")
+		check(t, "unmatched.example.com", "")
 	}
 }
 
