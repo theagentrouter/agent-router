@@ -34,14 +34,14 @@ Both policies use Envoy's rate limit protocol and Redis-backed counters, but `Qu
 by a dedicated AI Gateway rate limit service. Usage-based rate limiting uses Envoy Gateway's global
 rate limit service. Choose between them based on the budget's intent and scope:
 
-|                  | `QuotaPolicy`                                                                                                                               | Usage-based rate limiting                                                                                             |
-| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------- |
-| Configuration    | One AI Gateway policy containing the token cost and quota buckets                                                                           | `llmRequestCosts` on an `AIGatewayRoute`, plus an Envoy Gateway `BackendTrafficPolicy`                                |
-| Scope            | Backend- and model-scoped - the budget follows an `AIServiceBackend` across every route that sends traffic to it                            | Route/Gateway-scoped - budgets are keyed by client descriptors on a route                                             |
-| Token accounting | One default or custom CEL cost per model                                                                                                    | Multiple metadata keys can track and limit input, output, total, or custom token costs separately                     |
-| Client budgets   | Default and header-selected buckets, with optional shadow mode                                                                              | Envoy Gateway client selectors and rate limit rules                                                                   |
-| Enforcement      | In `Shared` mode, a request is denied only when all applicable quota buckets are exhausted; the quota is evaluated for the selected backend | A request is denied when any matched rate limit is exceeded; limits are evaluated from the route's client descriptors |
-| Time windows     | Exactly one second, minute, hour, or day                                                                                                    | One second, minute, hour, day, month, or year                                                                         |
+|                  | `QuotaPolicy`                                                                                                                                                                                                                                                                                          | Usage-based rate limiting                                                                                             |
+| ---------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------- |
+| Configuration    | One AI Gateway policy containing the token cost and quota buckets                                                                                                                                                                                                                                      | `llmRequestCosts` on an `AIGatewayRoute`, plus an Envoy Gateway `BackendTrafficPolicy`                                |
+| Scope            | Backend- and model-scoped - the budget follows an `AIServiceBackend` across every route that sends traffic to it                                                                                                                                                                                       | Route/Gateway-scoped - budgets are keyed by client descriptors on a route                                             |
+| Token accounting | One default or custom CEL cost per model                                                                                                                                                                                                                                                               | Multiple metadata keys can track and limit input, output, total, or custom token costs separately                     |
+| Client budgets   | Default and header-selected buckets, with optional shadow mode                                                                                                                                                                                                                                         | Envoy Gateway client selectors and rate limit rules                                                                   |
+| Enforcement      | Within each `(backend, model)` quota group in `Shared` mode, all matching buckets (`bucketRules` and `defaultBucket`) must have available quota; a request fails over to another candidate backend if available, and is denied with `429` only when every candidate backend's quota group is exhausted | A request is denied when any matched rate limit is exceeded; limits are evaluated from the route's client descriptors |
+| Time windows     | Exactly one second, minute, hour, or day                                                                                                                                                                                                                                                               | One second, minute, hour, day, month, or year                                                                         |
 
 Use `QuotaPolicy` when the platform needs to protect its provider budget for a backend and model.
 For example, a platform team can give every tenant a separate daily budget for an expensive model,
@@ -57,9 +57,8 @@ metadata, separate limits for input and output tokens, or a monthly or yearly wi
 1. A `QuotaPolicy` is attached to one or more `AIServiceBackend` resources via `targetRefs`.
 2. For each completed request, the token cost is computed using the configured cost expression
    (defaults to `total_tokens`).
-3. The cost is charged against the matching quota bucket (the per-model default bucket, or a matching
-   bucket rule).
-4. When all related quota buckets for that model are exceeded, subsequent matching requests receive `429 Too Many Requests`.
+3. In `Shared` mode, the cost is charged against **all** matching quota buckets for that `(backend, model)` (every matching bucket rule **and** the per-model `defaultBucket`).
+4. A `(backend, model)` quota group is over its limit as soon as **any** matching bucket in that group is exhausted. Subsequent matching requests fail over to another candidate backend if one still has available quota, or receive `429 Too Many Requests` when every candidate backend's quota group is exhausted.
 
 ### Cross-Namespace Backends
 
@@ -247,8 +246,24 @@ interact when a request matches one or more rules.
 
 Currently only **`Shared`** mode is supported (it is also the default, so the field can be omitted):
 
-- The request is charged to **all** matching `bucketRules` **and** the `defaultBucket`.
-- The request is allowed only if quota is available in **at least one** matching bucket.
+- The request is charged to **all** matching `bucketRules` **and** the `defaultBucket` for that `(backend, model)`.
+- Within a `(backend, model)` quota group, the request is allowed only if quota is available in **all** matching buckets — if **any** matching bucket (either a matching rule in `bucketRules` or `defaultBucket`) is exhausted, that `(backend, model)` group is over its limit.
+- Across multiple candidate backends on a route, requests can still fail over to another candidate backend whose quota group has remaining capacity; `429 Too Many Requests` is returned only when **every** candidate backend's quota group is exhausted.
+
+#### How `defaultBucket` and `bucketRules` interact in `Shared` mode
+
+Suppose a single backend defines a `gpt-4` quota in `Shared` mode with:
+
+- `defaultBucket`: `10000` tokens per hour (shared ceiling across all clients on this backend/model)
+- `bucketRules`: `x-tenant-id: tenant-a` with `5000` tokens per hour
+
+When `tenant-a` sends requests:
+
+1. Each request burns tokens from **both** `tenant-a`'s bucket and `defaultBucket`.
+2. Once `tenant-a` consumes `5000` tokens, `tenant-a`'s bucket is exhausted (even though `defaultBucket` still has ~`5000` tokens left). Because every matching bucket in the `(backend, model)` group must have available quota, subsequent requests from `tenant-a` are rejected with `429` on this backend (or fail over if another candidate backend still has quota).
+3. Meanwhile, requests from other tenants (that do not match `tenant-a`'s rule) are still allowed until `defaultBucket` reaches `10000` tokens, at which point all traffic to this backend/model is over its limit even if another tenant's rule bucket still has remaining quota.
+
+Because both `defaultBucket` and matching `bucketRules` are enforced together, set `defaultBucket` to the overall backend/model ceiling (at least as large as any individual tenant's `bucketRules` limit).
 
 ```yaml
 perModelQuotas:
@@ -277,10 +292,10 @@ perModelQuotas:
   - modelName: gpt-4
     quota:
       defaultBucket:
-        limit: 10000 # Shared budget across all tenants.
+        limit: 100000 # Shared backend/model ceiling across all tenants.
         duration: "1h"
       bucketRules:
-        # Premium tenant gets a dedicated, higher per-tenant budget.
+        # Premium tenant gets a dedicated per-tenant sub-budget within the shared ceiling.
         - clientSelectors:
             - headers:
                 - name: x-tenant-id
@@ -448,10 +463,10 @@ spec:
         costExpression: "input_tokens + cached_input_tokens / 10u + output_tokens * 6u"
         mode: Shared
         defaultBucket:
-          limit: 10000
+          limit: 100000
           duration: "1h"
         bucketRules:
-          # Premium tenant gets a dedicated, higher quota.
+          # Premium tenant gets a dedicated per-tenant sub-budget within the shared ceiling.
           - clientSelectors:
               - headers:
                   - name: x-tenant-id
