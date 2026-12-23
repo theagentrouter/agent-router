@@ -464,6 +464,9 @@ type BackendSecurityPolicyServiceAccountToken struct {
 	// it, so it must match the audience that endpoint expects, e.g. the audience configured for the
 	// OpenAI Workload Identity Provider.
 	//
+	// The token is only sent to the token exchange endpoint, but it is valid wherever its audience is
+	// trusted, so the ServiceAccount should hold no RBAC permissions and be trusted by nothing else.
+	//
 	// +kubebuilder:validation:Required
 	// +kubebuilder:validation:MinLength=1
 	Audience string `json:"audience"`

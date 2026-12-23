@@ -4004,7 +4004,7 @@ TokenRequest API.
   name="audience"
   type="string"
   required="true"
-  description="Audience is the audience (`aud` claim) of the requested token. The token exchange endpoint validates<br />it, so it must match the audience that endpoint expects, e.g. the audience configured for the<br />OpenAI Workload Identity Provider."
+  description="Audience is the audience (`aud` claim) of the requested token. The token exchange endpoint validates<br />it, so it must match the audience that endpoint expects, e.g. the audience configured for the<br />OpenAI Workload Identity Provider.<br />The token is only sent to the token exchange endpoint, but it is valid wherever its audience is<br />trusted, so the ServiceAccount should hold no RBAC permissions and be trusted by nothing else."
 />
 
 
