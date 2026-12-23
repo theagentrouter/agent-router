@@ -284,13 +284,17 @@ func newBedrockRetryTest(t *testing.T, dir string) (*Server, Processor) {
 // A retry of a request whose first attempt went to an AWS Bedrock backend goes to a backend that neither the loaded
 // config nor the bundle on disk has. The router's response path still uses the first attempt's upstream filter,
 // which must pass the gateway's 503 through instead of translating it as a Bedrock error.
+// The span ends with the 503 once the reply reaches the response path.
 func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
 	s, router := newBedrockRetryTest(t, t.TempDir())
+	span := &mockChatCompletionSpan{}
+	router.(*chatCompletionProcessorRouterFilter).span = span
 	sent, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend1)
 	require.Equal(t, codes.Unavailable, status.Code(err))
 	require.Len(t, sent, 1)
 	reply := sent[0].GetImmediateResponse().GetBody()
 	require.NotEmpty(t, reply)
+	require.Zero(t, span.endedOnErrorCount, "Envoy can still send another attempt")
 
 	_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
 		{Key: ":status", Value: "503"}, {Key: "content-type", Value: "application/json"},
@@ -299,11 +303,12 @@ func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
 	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: reply, EndOfStream: true})
 	require.NoError(t, err)
 	require.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation(), "the 503 must reach the client as the gateway wrote it")
+	require.Equal(t, mockChatCompletionSpan{endedOnErrorCount: 1, errorStatusCode: 503, errorBody: reply}, *span)
 }
 
 // The first and the last attempt of a request go to an AWS Bedrock backend, and the one between them to a backend that is
-// not in the loaded config. The response to the last attempt comes from Bedrock, so it is translated and priced, whatever
-// became of the attempt before it.
+// not in the loaded config. The response to the last attempt comes from Bedrock, so it is translated and priced and ends
+// the span, whatever became of the attempt before it.
 func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -325,6 +330,8 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
 			s, router := newBedrockRetryTest(t, dir)
+			span := &mockChatCompletionSpan{}
+			router.(*chatCompletionProcessorRouterFilter).span = span
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reload := s.reloadConfig
@@ -352,6 +359,7 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 			body := resp.GetResponseBody().GetResponse().GetBodyMutation().GetBody()
 			require.Equal(t, "hello", gjson.GetBytes(body, "choices.0.message.content").String(), "body mutation: %q", body)
 			require.Equal(t, 7.0, configChangeTestTokens(t, resp.GetDynamicMetadata()))
+			require.Equal(t, mockChatCompletionSpan{endedCount: 1}, *span)
 
 			if tc.canceled {
 				require.ErrorIs(t, retryErr, context.Canceled)

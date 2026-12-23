@@ -109,9 +109,12 @@ type (
 		// ImmediateResponse. Envoy sends that local reply back through the response path,
 		// where it would otherwise be handled as if it came from the upstream.
 		localReplyEmitted bool
-		stream            bool
-		debugLogEnabled   bool
-		enableRedaction   bool
+		// endSpanOnLocalReply ends the span for a local reply that Envoy can still replace with another attempt. It
+		// runs once the reply comes back through the response path, and is nil for any other reply.
+		endSpanOnLocalReply func()
+		stream              bool
+		debugLogEnabled     bool
+		enableRedaction     bool
 	}
 	// upstreamProcessor implements [Processor] for the upstream filter for the standard LLM endpoints.
 	//
@@ -275,25 +278,30 @@ type userFacingErrorDetail struct {
 // skip it, and ends the span here because the response path no longer will.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
-	u.recordLocalReply(ctx, statusCode, resp)
-	return resp
-}
-
-// recordLocalReply records that the gateway answers the request with resp itself: it records the completion, marks
-// the reply as local on the parent and ends the span.
-func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) recordLocalReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse) {
-	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
-	u.parent.localReplyEmitted = true
+	u.recordLocalReply(ctx)
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
 	}
+	return resp
+}
+
+// recordLocalReply records that the gateway answers the request itself: it records the completion and marks the
+// reply as local on the parent.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) recordLocalReply(ctx context.Context) {
+	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+	u.parent.localReplyEmitted = true
 }
 
 // localReply implements [localReplier]. When an earlier attempt of the request set a backend, the response path
 // still goes through that attempt's upstream filter, so the reply is recorded there and passed through unchanged.
+// The span ends there too, since Envoy can still send another attempt.
 func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) localReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse) {
-	if r.upstreamFilter != nil {
-		r.upstreamFilter.recordLocalReply(ctx, statusCode, resp)
+	if r.upstreamFilter == nil {
+		return
+	}
+	r.upstreamFilter.recordLocalReply(ctx)
+	if r.span != nil {
+		r.endSpanOnLocalReply = func() { r.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody()) }
 	}
 }
 
@@ -567,6 +575,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// See the same check in ProcessResponseBody: the headers of a local reply are ours as well,
 	// so they are passed through untouched.
 	if u.parent.localReplyEmitted {
+		if end := u.parent.endSpanOnLocalReply; end != nil {
+			u.parent.endSpanOnLocalReply = nil
+			end()
+		}
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 				ResponseHeaders: &extprocv3.HeadersResponse{},
@@ -819,6 +831,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	rp.upstreamFilterCount++
 	// Envoy sent another attempt, so a local reply to an earlier one did not become the response to the request.
 	rp.localReplyEmitted = false
+	rp.endSpanOnLocalReply = nil
 	u.metrics.SetBackend(backend.Backend)
 	// Some semantic conventions record the provider, which is only known now
 	// that routing has resolved a backend.
