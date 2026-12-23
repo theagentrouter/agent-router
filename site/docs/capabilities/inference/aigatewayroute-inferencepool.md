@@ -151,21 +151,21 @@ AIGatewayRoute automatically extracts the model name from the request body and r
 A rule can list several InferencePool backendRefs. Their `weight`s split the traffic between the pools, for example to canary a new model server fleet:
 
 ```yaml
-  rules:
-    - matches:
-        - headers:
-            - type: Exact
-              name: x-ai-eg-model
-              value: meta-llama/Llama-3.1-8B-Instruct
-      backendRefs:
-        - group: inference.networking.k8s.io
-          kind: InferencePool
-          name: vllm-llama3-8b-instruct
-          weight: 95
-        - group: inference.networking.k8s.io
-          kind: InferencePool
-          name: vllm-llama3-8b-instruct-canary
-          weight: 5
+rules:
+  - matches:
+      - headers:
+          - type: Exact
+            name: x-ai-eg-model
+            value: meta-llama/Llama-3.1-8B-Instruct
+    backendRefs:
+      - group: inference.networking.k8s.io
+        kind: InferencePool
+        name: vllm-llama3-8b-instruct
+        weight: 95
+      - group: inference.networking.k8s.io
+        kind: InferencePool
+        name: vllm-llama3-8b-instruct-canary
+        weight: 5
 ```
 
 Each pool keeps its own endpoint picker. The same rules and Envoy Gateway requirement as [HTTPRoute](./httproute-inferencepool.md#weighted-routing-across-multiple-inferencepools) apply: this needs Envoy Gateway v1.11.0 or later, and on an older Envoy Gateway every request the rule matches returns `500`. A rule cannot mix InferencePool and AIServiceBackend references.
