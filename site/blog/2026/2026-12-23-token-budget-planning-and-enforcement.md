@@ -1,8 +1,8 @@
 ---
 slug: token-budget-planning-and-enforcement
 title: Token Budget Planning and Enforcement
-authors: [ayush-sawant, gavrish-prabhu, ashwini-vasanth]
-tags: [features]
+authors: [ayush, gavrissh, and ashwini]
+tags: [token budget]
 image: /img/blog/token-budget-planning-and-enforcement.png
 description: Learn how Agent Router enables hierarchical token budget planning, dynamic per-tenant quota enforcement, and automatic failover across LLM providers.
 ---
