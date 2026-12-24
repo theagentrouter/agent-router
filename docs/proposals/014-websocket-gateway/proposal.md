@@ -610,9 +610,11 @@ mixes unsupported and supported configuration may need to be split.
   connection duration limits don't end an upgraded session (tested).
 - **Buffering filters stall the upgrade.** Another ExtProc attached to the Gateway that buffers request bodies must
   skip body processing on WebSocket handshakes.
-- **Model checks must deny a missing model.** A Responses WebSocket handshake carries no model. Authorization that
-  checks the model, such as an ext_authz service, must deny a `/v1/responses` upgrade without one, or WebSocket must
-  stay off that route. The gateway can't see model authorization inside an external service.
+- **Model checks must deny a missing model, unless models are authorized per response.** A Responses WebSocket
+  handshake carries no model. Authorization that checks the model, such as an ext_authz service, must deny a
+  `/v1/responses` upgrade without one, or WebSocket must stay off that route. The exception is a route where each
+  response's model is authorized when it is chosen, such as through the external session hook: there, the handshake
+  only authenticates and authorizes the caller. The gateway can't see model authorization inside an external service.
 
 The #2810 example deployment uses llm-d (`InferencePool`) behind an upstream that implements Responses WebSocket.
 Through the gateway, that upstream can be an ordinary backend; picking endpoints per connection with an
