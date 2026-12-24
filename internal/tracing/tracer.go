@@ -14,6 +14,7 @@ import (
 	"go.opentelemetry.io/otel/trace/noop"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	awsbedrockschema "github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -47,6 +48,7 @@ var (
 	_ tracingapi.SystemOneTracer            = (*systemOneTracer)(nil)
 	_ tracingapi.ResponsesInputTokensTracer = (*responsesInputTokensTracer)(nil)
 	_ tracingapi.CountTokensTracer          = (*countTokensTracer)(nil)
+	_ tracingapi.ConverseTracer             = (*converseTracer)(nil)
 	_ tracingapi.TokenizeTracer             = (*tokenizeTracer)(nil)
 )
 
@@ -64,6 +66,7 @@ type (
 	systemOneTracer            = requestTracerImpl[typesafeschema.SystemOneRequest, typesafeschema.SystemOneResponse, struct{}]
 	responsesInputTokensTracer = requestTracerImpl[openai.ResponseRequest, openai.ResponsesInputTokensResponse, struct{}]
 	countTokensTracer          = requestTracerImpl[anthropicschema.CountTokensRequest, anthropicschema.CountTokensResponse, struct{}]
+	converseTracer             = requestTracerImpl[awsbedrockschema.ConverseRequest, awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
 	tokenizeTracer             = requestTracerImpl[tokenize.RequestUnion, tokenize.Response, struct{}]
 )
 
@@ -297,6 +300,18 @@ func newCountTokensTracer(tracer trace.Tracer, propagator propagation.TextMapPro
 		headerAttributes,
 		func(span trace.Span, recorder tracingapi.CountTokensRecorder) tracingapi.CountTokensSpan {
 			return &countTokensSpan{span: span, recorder: recorder}
+		},
+	)
+}
+
+func newConverseTracer(tracer trace.Tracer, propagator propagation.TextMapPropagator, recorder tracingapi.ConverseRecorder, headerAttributes map[string]string) tracingapi.ConverseTracer {
+	return newRequestTracer(
+		tracer,
+		propagator,
+		recorder,
+		headerAttributes,
+		func(span trace.Span, recorder tracingapi.ConverseRecorder) tracingapi.ConverseSpan {
+			return &converseSpan{span: span, recorder: recorder}
 		},
 	)
 }
