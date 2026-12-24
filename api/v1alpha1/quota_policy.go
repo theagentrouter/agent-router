@@ -112,8 +112,10 @@ type QuotaDefinition struct {
 	// In the "Shared" mode, quota is charged to all matching "BucketRules" AND the "DefaultBucket"
 	// within a (backend, model) quota group, and that group is allowed only if quota is available
 	// in all matching buckets (if any matching bucket is exhausted, that backend/model group is over
-	// its limit). When a route has multiple candidate backends, requests can fail over to a backend
-	// whose quota group still has capacity and receive 429 only when every candidate group is exhausted.
+	// its limit). When a route has multiple candidate backends, the rate limit service returns 429
+	// only when every candidate group is exhausted; skipping exhausted backends requires an Envoy
+	// build with the host_allowlist load-balancing policy and RLS configured with
+	// RESPONSE_DYNAMIC_METADATA=true (otherwise the data plane falls back to normal load balancing).
 	// Defaults to "Shared".
 	//
 	// +optional
