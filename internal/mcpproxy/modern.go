@@ -405,7 +405,7 @@ func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi
 	}
 
 	resultRaw, err := m.sendModernRequest(ctx, req, route, backend)
-	if isLegacyDiscoverRejection(err) {
+	if classifyDiscoveryFailure(err) == discoveryLegacyRejection {
 		return nil, fmt.Errorf("%w: server/discover rejected: %w", errBackendNotModern, err)
 	}
 	if err != nil {
@@ -420,34 +420,6 @@ func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi
 	return &result, nil
 }
 
-// isLegacyDiscoverRejection reports whether err shows the backend does not speak
-// 2026-07-28. Only a DiscoverResult or a modern-only error code proves it does;
-// pre-2026-07-28 servers answer a session-less request with 400/404/405, or
-// reject server/discover as an unknown method.
-//
-// This heuristic is only valid for the server/discover probe. A target call
-// (tools/call, prompts/get, and the rest) can legitimately return an ordinary
-// JSON-RPC 4xx such as -32601 or -32602, and that error must be forwarded.
-func isLegacyDiscoverRejection(err error) bool {
-	var bjErr *backendJSONRPCError
-	if errors.As(err, &bjErr) {
-		return !isModernProtocolErrorCode(jsonRPCErrorCode(bjErr.raw))
-	}
-	var statusErr *backendStatusError
-	if !errors.As(err, &statusErr) {
-		return false
-	}
-	switch statusErr.status {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
-		var body struct {
-			Error json.RawMessage `json:"error"`
-		}
-		_ = json.Unmarshal(statusErr.body, &body)
-		return !isModernProtocolErrorCode(jsonRPCErrorCode(body.Error))
-	}
-	return false
-}
-
 // jsonRPCErrorCode returns the code of a raw JSON-RPC error object, or 0.
 func jsonRPCErrorCode(raw json.RawMessage) int64 {
 	var obj struct {
@@ -455,16 +427,6 @@ func jsonRPCErrorCode(raw json.RawMessage) int64 {
 	}
 	_ = json.Unmarshal(raw, &obj)
 	return obj.Code
-}
-
-// isModernProtocolErrorCode reports whether code is one of the errors only a
-// 2026-07-28 server emits.
-func isModernProtocolErrorCode(code int64) bool {
-	switch code {
-	case errCodeHeaderMismatch, errCodeMissingRequiredCapability, errCodeUnsupportedProtocolVersion:
-		return true
-	}
-	return false
 }
 
 // writeBackendNotModernError rejects server/discover when no backend on the
@@ -2035,7 +1997,7 @@ func (m *mcpRequestContext) writeModernCallError(w http.ResponseWriter, req *jso
 	// Forward the backend's structured JSON-RPC error, including ordinary
 	// 4xx codes such as -32601 (method not found) and -32602 (invalid
 	// params). Whether a 4xx means the backend is legacy is decided only
-	// on the server/discover probe (isLegacyDiscoverRejection); rewriting
+	// on the server/discover probe (classifyDiscoveryFailure); rewriting
 	// a target-call error into -32022 hides the failure the backend reported.
 	var bjErr *backendJSONRPCError
 	if errors.As(err, &bjErr) {
