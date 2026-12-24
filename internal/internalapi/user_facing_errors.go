@@ -7,6 +7,7 @@ package internalapi
 
 import (
 	"errors"
+	"fmt"
 )
 
 // User-facing errors that are safe to return in HTTP responses.
@@ -24,6 +25,13 @@ var (
 	// unsupported features, or doesn't match the expected schema for the target API.
 	// Should return HTTP 422 Unprocessable Entity.
 	ErrInvalidRequestBody = errors.New("invalid request body")
+
+	// ErrMessageThreadUnsupported indicates an Anthropic Messages request with a message thread that the
+	// selected backend cannot hold.
+	// Should return HTTP 400 Bad Request with the error code "thread_unsupported_request": Anthropic's SDKs
+	// then send the whole conversation instead of a thread.
+	ErrMessageThreadUnsupported = fmt.Errorf(
+		"%w: the backend does not support message threads, send the whole conversation without thread", ErrInvalidRequestBody)
 )
 
 // GetUserFacingError checks if an error is a known user-facing error that's safe to expose.

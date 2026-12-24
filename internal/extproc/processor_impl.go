@@ -198,17 +198,19 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespons
 
 // formatUserFacingErrorJSON formats a user-facing error as a JSON response body.
 // Returns JSON in format: {"type":"error","error":{"type":"<errorType>","code":"<statusCode>","message":"<message>"}}
+// A non-empty errorCode is added as "details":{"error_code":"<errorCode>"}, where Anthropic's SDKs look for it.
 // The values are JSON-encoded, so messages that quote user input (e.g. a malformed parameter) stay valid JSON.
-func formatUserFacingErrorJSON(errorType string, statusCode int, message string) []byte {
+func formatUserFacingErrorJSON(errorType string, statusCode int, message, errorCode string) []byte {
+	detail := userFacingErrorDetail{
+		Type:    errorType,
+		Code:    strconv.Itoa(statusCode),
+		Message: message,
+	}
+	if errorCode != "" {
+		detail.Details = &userFacingErrorCode{ErrorCode: errorCode}
+	}
 	// Marshalling a struct of plain strings cannot fail.
-	body, _ := json.Marshal(userFacingError{
-		Type: "error",
-		Error: userFacingErrorDetail{
-			Type:    errorType,
-			Code:    strconv.Itoa(statusCode),
-			Message: message,
-		},
-	})
+	body, _ := json.Marshal(userFacingError{Type: "error", Error: detail})
 	return body
 }
 
@@ -218,9 +220,14 @@ type userFacingError struct {
 }
 
 type userFacingErrorDetail struct {
-	Type    string `json:"type"`
-	Code    string `json:"code"`
-	Message string `json:"message"`
+	Type    string               `json:"type"`
+	Code    string               `json:"code"`
+	Message string               `json:"message"`
+	Details *userFacingErrorCode `json:"details,omitempty"`
+}
+
+type userFacingErrorCode struct {
+	ErrorCode string `json:"error_code"`
 }
 
 // respondLocally answers the request from the gateway itself instead of dispatching it upstream.
@@ -228,9 +235,9 @@ type userFacingErrorDetail struct {
 // The immediate response is delivered as an Envoy local reply, which travels back through the
 // response path. It records that on the parent so [upstreamProcessor.ProcessResponseBody] can
 // skip it, and ends the span here because the response path no longer will.
-func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message, errorCode string) *extprocv3.ProcessingResponse {
 	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
-	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	resp := createErrorResponse(statusCode, formatUserFacingErrorJSON(errorType, statusCode, message, errorCode))
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
@@ -240,7 +247,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocal
 
 // createUserFacingErrorResponse creates an ImmediateResponse for user-facing errors with JSON body.
 func createUserFacingErrorResponse(statusCode int, errorType string, message string) *extprocv3.ProcessingResponse {
-	body := formatUserFacingErrorJSON(errorType, statusCode, message)
+	return createErrorResponse(statusCode, formatUserFacingErrorJSON(errorType, statusCode, message, ""))
+}
+
+// createErrorResponse creates an ImmediateResponse with the given JSON error body.
+func createErrorResponse(statusCode int, body []byte) *extprocv3.ProcessingResponse {
 	headerMutation := &extprocv3.HeaderMutation{}
 	setHeader(headerMutation, "content-type", "application/json")
 	setHeader(headerMutation, "content-length", strconv.Itoa(len(body)))
@@ -396,7 +407,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	u.metrics.SetRequestModel(reqModel)
 
 	if u.unsupportedBackendErr != nil {
-		return u.respondLocally(ctx, 422, "UnprocessableEntity", u.unsupportedBackendErr.Error()), nil
+		return u.respondLocally(ctx, 422, "UnprocessableEntity", u.unsupportedBackendErr.Error(), ""), nil
 	}
 
 	// We force the body mutation in the following cases:
@@ -406,10 +417,13 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	forceBodyMutation := u.onRetry() || u.parent.forceBodyMutation
 	newHeaders, newBody, err := u.translator.RequestBody(u.parent.originalRequestBodyRaw, u.parent.originalRequestBody, forceBodyMutation)
 	if err != nil {
+		if errors.Is(err, internalapi.ErrMessageThreadUnsupported) {
+			return u.respondLocally(ctx, 400, "invalid_request_error", err.Error(), "thread_unsupported_request"), nil
+		}
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			// return to user as 422 -  e.g., "invalid request body: tool_choice type not supported"
 			u.logger.Info("returning user-facing error for invalid request", slog.String("error", err.Error()))
-			return u.respondLocally(ctx, 422, "UnprocessableEntity", userFacingErr.Error()), nil
+			return u.respondLocally(ctx, 422, "UnprocessableEntity", userFacingErr.Error(), ""), nil
 		}
 		return nil, fmt.Errorf("failed to transform request: %w", err)
 	}
@@ -471,7 +485,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		hdrs, err = h.Do(ctx, u.requestHeaders, bodyMutation.GetBody())
 		if err != nil {
 			if errors.Is(err, backendauth.ErrCredentialMissing) {
-				return u.respondLocally(ctx, 401, "Unauthorized", "missing upstream credential"), nil
+				return u.respondLocally(ctx, 401, "Unauthorized", "missing upstream credential", ""), nil
 			}
 			return nil, fmt.Errorf("failed to do auth request: %w", err)
 		}
