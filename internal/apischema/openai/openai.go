@@ -1459,6 +1459,7 @@ const (
 	ChatCompletionChoicesFinishReasonNoImage               ChatCompletionChoicesFinishReason = "no_image"
 	ChatCompletionChoicesFinishReasonError                 ChatCompletionChoicesFinishReason = "error"
 	ChatCompletionChoicesFinishReasonContextWindowExceeded ChatCompletionChoicesFinishReason = "context_window_exceeded"
+	ChatCompletionChoicesFinishReasonModelLength           ChatCompletionChoicesFinishReason = "model_length"
 	ChatCompletionChoicesFinishReasonPauseTurn             ChatCompletionChoicesFinishReason = "pause_turn"
 )
 
