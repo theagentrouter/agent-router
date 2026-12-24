@@ -2526,7 +2526,12 @@ func validateModernJSONRPCResponse(req *jsonrpc.Request, rpcResp map[string]json
 		return fmt.Errorf("backend response missing id")
 	}
 	if string(gotID) != string(wantID) {
-		return fmt.Errorf("response id mismatch: got %s, want %s", gotID, wantID)
+		// Different JSON escapes can represent the same string ID.
+		want, isString := req.ID.Raw().(string)
+		var got string
+		if !isString || json.Unmarshal(gotID, &got) != nil || got != want {
+			return fmt.Errorf("response id mismatch: got %s, want %s", gotID, wantID)
+		}
 	}
 
 	result, hasResult := rpcResp["result"]
