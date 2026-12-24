@@ -249,11 +249,14 @@ checked on its own.
 - **Realtime.** Responses can run in parallel, so correlation uses an identifier carried in the response's
   `metadata`. The proxy reserves one metadata key for it and removes it from events sent to the client. A
   `response.create` that cannot carry the key (it is already in use, or metadata is at the protocol's limit) is
-  refused with an `error` event. There is no out-of-band alternative: the protocol offers no other correlation
-  channel.
+  refused with an `error` event. A request that the upstream rejects before creating a response is reported against
+  the request's `event_id`, not against a response, so the proxy tracks that identifier too (assigning one when the
+  client omitted it) and releases the admission on the rejection. An admission therefore never outlives its request: it
+  is released by its response, by a rejection, or when the session ends.
 - **Responses WebSocket.** Initially only the default lane is supported, which upstream runs one response at a time,
   in order. Named lanes (`stream_id`) and `response.steer` are rejected with a clear error and left for later. So
-  Responses should have no server-started responses; any unmatched response is still checked as one.
+  Responses should have no server-started responses; any unmatched response is still checked as one. A request the
+  upstream rejects before creating a response releases its admission as well.
 
 ## Session policy hook
 
