@@ -17,6 +17,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
@@ -2128,4 +2129,208 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_Documents(t *testing.T) {
+	const (
+		pdf     = `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"JVBERi0xLjQ="}}`
+		textDoc = `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"}}`
+		image   = `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw=="}}`
+		cached  = `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"},` +
+			`"cache_control":{"type":"ephemeral"},"citations":{"enabled":false}}`
+	)
+	// "aGVsbG8=" is "hello", "JVBERi0xLjQ=" is "%PDF-1.4" and "iVBORw==" is the PNG magic.
+	wireDoc := func(format, n, data string) string {
+		return `{"document":{"format":"` + format + `","name":"document-` + n + `","source":{"bytes":"` + data + `"}}}`
+	}
+	wireText := func(n string) string { return wireDoc("txt", n, "aGVsbG8=") }
+	wirePDF := func(n string) string { return wireDoc("pdf", n, "JVBERi0xLjQ=") }
+	const (
+		wireImage  = `{"image":{"format":"png","source":{"bytes":"iVBORw=="}}}`
+		wireFiller = `{"text":"See the attached document."}`
+		ask        = `{"type":"text","text":"see"}`
+		wireAsk    = `{"text":"see"}`
+		cachePoint = `{"cachePoint":{"type":"default"}}`
+		titled     = `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"},` +
+			`"title":"Q3 report.pdf","context":"from finance","cache_control":{"type":"ephemeral"}}`
+		titleOnly   = `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"},"title":"notes"}`
+		contextOnly = `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"},"context":"draft"}`
+		wireHeading = `{"text":"Document title: Q3 report.pdf\nDocument context: from finance"}`
+		wireTitle   = `{"text":"Document title: notes"}`
+		wireContext = `{"text":"Document context: draft"}`
+	)
+
+	user := func(blocks ...string) string { return `{"role":"user","content":[` + strings.Join(blocks, ",") + `]}` }
+	toolResult := func(items ...string) string {
+		return `{"type":"tool_result","tool_use_id":"tu_1","content":[` + strings.Join(items, ",") + `]}`
+	}
+	wireToolResult := func(items ...string) string {
+		return `{"toolResult":{"content":[` + strings.Join(items, ",") + `],"status":null,"toolUseId":"tu_1"}}`
+	}
+
+	tests := []struct {
+		name     string
+		messages []string
+		want     []string
+	}{
+		{
+			name:     "text document",
+			messages: []string{user(textDoc, ask)},
+			want:     []string{user(wireText("1"), wireAsk)},
+		},
+		{
+			name:     "PDF document",
+			messages: []string{user(pdf, ask)},
+			want:     []string{user(wirePDF("1"), wireAsk)},
+		},
+		{
+			name:     "title and context before the document and its cache point",
+			messages: []string{user(titled, titleOnly, contextOnly)},
+			want: []string{user(
+				wireHeading, wireText("1"), cachePoint,
+				wireTitle, wireText("2"),
+				wireContext, wireText("3"),
+			)},
+		},
+		{
+			name:     "title and context in a tool result",
+			messages: []string{user(toolResult(titled, titleOnly, contextOnly))},
+			want: []string{user(wireToolResult(
+				wireHeading, wireText("1"),
+				wireTitle, wireText("2"),
+				wireContext, wireText("3"),
+			))},
+		},
+		{
+			name:     "document only gets a text block",
+			messages: []string{user(textDoc, pdf)},
+			want:     []string{user(wireText("1"), wirePDF("2"), wireFiller)},
+		},
+		{
+			name:     "image and document get a text block",
+			messages: []string{user(image, textDoc)},
+			want:     []string{user(wireImage, wireText("1"), wireFiller)},
+		},
+		{
+			name:     "tool result and document get a trailing text block",
+			messages: []string{user(toolResult(ask), textDoc)},
+			want:     []string{user(wireToolResult(wireAsk), wireText("1"), wireFiller)},
+		},
+		{
+			name:     "image and documents in a tool result only message",
+			messages: []string{user(toolResult(image, textDoc, pdf))},
+			want:     []string{user(wireToolResult(wireImage, wireText("1"), wirePDF("2")))},
+		},
+		{
+			name:     "image and document in a tool result next to text",
+			messages: []string{user(toolResult(image, pdf), ask)},
+			want:     []string{user(wireToolResult(wireImage, wirePDF("1")), wireAsk)},
+		},
+		{
+			name:     "coalesced tool results",
+			messages: []string{user(toolResult(textDoc)), user(toolResult(pdf))},
+			want:     []string{user(wireToolResult(wireText("1")), wireToolResult(wirePDF("2")))},
+		},
+		{
+			name: "names are unique across messages",
+			messages: []string{
+				user(textDoc, pdf, ask),
+				`{"role":"assistant","content":"ok"}`,
+				user(toolResult(textDoc)),
+				`{"role":"assistant","content":"ok"}`,
+				user(pdf, ask),
+			},
+			want: []string{
+				user(wireText("1"), wirePDF("2"), wireAsk),
+				`{"role":"assistant","content":[{"text":"ok"}]}`,
+				user(wireToolResult(wireText("3"))),
+				`{"role":"assistant","content":[{"text":"ok"}]}`,
+				user(wirePDF("4"), wireAsk),
+			},
+		},
+		{
+			name:     "cache point after a document",
+			messages: []string{user(cached, ask)},
+			want:     []string{user(wireText("1"), cachePoint, wireAsk)},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req anthropicschema.MessagesRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"m","max_tokens":1,"messages":[`+strings.Join(tt.messages, ",")+`]}`), &req))
+
+			_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, &req, false)
+			require.NoError(t, err)
+
+			var got struct {
+				Messages json.RawMessage `json:"messages"`
+			}
+			require.NoError(t, json.Unmarshal(body, &got))
+			assert.JSONEq(t, `[`+strings.Join(tt.want, ",")+`]`, string(got.Messages))
+		})
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_RejectedContent(t *testing.T) {
+	tests := []struct {
+		name    string
+		block   string
+		wantErr string
+	}{
+		{
+			name:    "URL document",
+			block:   `{"type":"document","source":{"type":"url","url":"https://example.com/a.pdf"}}`,
+			wantErr: "only base64 PDF and plain text document sources are supported",
+		},
+		{
+			name:    "content block document",
+			block:   `{"type":"document","source":{"type":"content","content":"hello"}}`,
+			wantErr: "only base64 PDF and plain text document sources are supported",
+		},
+		{
+			name:    "citations enabled",
+			block:   `{"type":"document","source":{"type":"text","media_type":"text/plain","data":"hello"},"citations":{"enabled":true}}`,
+			wantErr: "document citations are not supported",
+		},
+		{
+			name:    "undecodable PDF",
+			block:   `{"type":"document","source":{"type":"base64","media_type":"application/pdf","data":"!!"}}`,
+			wantErr: "failed to decode base64 document data",
+		},
+		{
+			name:    "URL image",
+			block:   `{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}`,
+			wantErr: "only base64 image sources are supported",
+		},
+		{
+			name:    "undecodable image",
+			block:   `{"type":"image","source":{"type":"base64","media_type":"image/png","data":"!!"}}`,
+			wantErr: "failed to decode base64 image data",
+		},
+		{
+			name:    "search result",
+			block:   `{"type":"search_result","source":"https://example.com","title":"t","content":[{"type":"text","text":"x"}]}`,
+			wantErr: "search_result content blocks are not supported",
+		},
+	}
+	for _, tt := range tests {
+		toolResult := `{"type":"tool_result","tool_use_id":"tu_1","content":[` + tt.block + `]}`
+		for placement, messages := range map[string]string{
+			"in user message": `{"role":"user","content":[` + tt.block + `]}`,
+			"in tool result":  `{"role":"user","content":[` + toolResult + `]}`,
+			"in mixed message": `{"role":"user","content":[{"type":"text","text":"see"},` +
+				toolResult + `]}`,
+			"in coalesced tool result": `{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_0"}]},` +
+				`{"role":"user","content":[` + toolResult + `]}`,
+		} {
+			t.Run(tt.name+" "+placement, func(t *testing.T) {
+				var req anthropicschema.MessagesRequest
+				require.NoError(t, json.Unmarshal([]byte(`{"model":"m","max_tokens":1,"messages":[`+messages+`]}`), &req))
+
+				_, _, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(nil, &req, false)
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				assert.ErrorContains(t, err, tt.wantErr)
+			})
+		}
+	}
 }
