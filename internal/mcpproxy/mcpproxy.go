@@ -74,6 +74,7 @@ func getMaxRequestBodySize() int64 {
 func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingapi.MCPTracer, sessionCrypto SessionCrypto, logRequestHeaderAttributes map[string]string) (*ProxyConfig, *http.ServeMux, error) {
 	toolChangeSignaler := newMultiWatcherSignaler() // used to signal changes to all active sessions.
 	cfg := &ProxyConfig{
+		sessions:                   newUpstreamSessionPool(defaultSessionLimits(), nil),
 		toolChangeSignaler:         toolChangeSignaler,
 		tracer:                     tracer,
 		sessionCrypto:              sessionCrypto,
@@ -92,7 +93,7 @@ func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingap
 		"/", func(w http.ResponseWriter, r *http.Request) {
 			proxy := &mcpRequestContext{
 				metrics:        mcpMetrics.WithRequestAttributes(r),
-				ProxyConfig:    cfg,
+				ProxyConfig:    cfg.forRequest(),
 				requestHeaders: r.Header,
 				originalPath:   originalPathForRequest(r),
 			}
@@ -127,8 +128,14 @@ func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingap
 			}
 			// The config bundle watcher tolerates an incomplete bundle on the initial load and retries on the next tick,
 			// so requests can arrive before any config is loaded, when there are no routes to serve them.
-			if !cfg.configLoaded.Load() {
+			if proxy.mcpProxyConfig == nil {
 				http.Error(w, "MCP proxy config is not loaded yet", http.StatusServiceUnavailable)
+				return
+			}
+			// A loaded bundle can have zero routes during deletion. Never
+			// restore a stale session against the remaining backend listener.
+			if len(proxy.routes) == 0 && r.Header.Get(sessionIDHeader) != "" {
+				http.Error(w, "MCP route no longer available", http.StatusNotFound)
 				return
 			}
 			serve(w, r)
@@ -276,7 +283,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 			}
 			m.metrics.WithBackend(backend.Name).RecordInitializationDuration(ctx, backendStartAt, p)
 			if m.l.Enabled(ctx, slog.LevelDebug) {
-				m.l.Debug("created MCP session", slog.String("backend", backend.Name), slog.String("session_id", string(initResult.sessionID)))
+				m.l.Debug("created MCP session", slog.String("backend", backend.Name))
 			}
 			if span != nil {
 				span.RecordRouteToBackend(backend.Name, string(initResult.sessionID), true)
@@ -571,7 +578,7 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 		// Note: some servers are stateless hence no (==empty) session ID.
 		sessionID = resp.Header.Get(sessionIDHeader)
 		if m.l.Enabled(ctx, slog.LevelDebug) {
-			m.l.Debug("initialized MCP session", slog.String("backend", backend.Name), slog.String("session_id", sessionID))
+			m.l.Debug("initialized MCP session", slog.String("backend", backend.Name))
 		}
 
 		var rawMsg jsonrpc.Message
@@ -667,7 +674,7 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 		m.metrics.WithBackend(backend.Name).RecordMethodCount(ctx, "notifications/initialized", p)
 	}
 	if m.l.Enabled(ctx, slog.LevelDebug) {
-		m.l.Debug("sent MCP notifications/initialized", slog.String("backend", backend.Name), slog.String("session_id", sessionID))
+		m.l.Debug("sent MCP notifications/initialized", slog.String("backend", backend.Name))
 	}
 	return &initializeResult{
 		sessionID: gatewayToMCPServerSessionID(sessionID),
