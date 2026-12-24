@@ -160,6 +160,18 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 	// Convert tools.
 	if len(body.Tools) > 0 {
 		a.convertTools(body, &bedrockReq)
+		if tc := body.ToolChoice; tc != nil {
+			var disable *bool
+			switch {
+			case tc.Auto != nil:
+				disable = tc.Auto.DisableParallelToolUse
+			case tc.Any != nil:
+				disable = tc.Any.DisableParallelToolUse
+			case tc.Tool != nil:
+				disable = tc.Tool.DisableParallelToolUse
+			}
+			applyBedrockToolRestrictions(&bedrockReq, a.requestModel, tc.None != nil, ptr.Deref(disable, false))
+		}
 	}
 
 	newBody, err = json.Marshal(bedrockReq)
@@ -477,8 +489,6 @@ func (a *anthropicToAWSBedrockTranslator) convertTools(body *anthropicschema.Mes
 					Name: &name,
 				},
 			}
-		case body.ToolChoice.None != nil:
-			// Bedrock doesn't have "none" tool choice, skip.
 		}
 	}
 }

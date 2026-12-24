@@ -7,6 +7,7 @@ package translator
 
 import (
 	"bytes"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -17,6 +18,7 @@ import (
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
@@ -2128,4 +2130,158 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func TestAWSBedrockTranslators_ToolRestrictions(t *testing.T) {
+	const (
+		claude = "us.anthropic.claude-sonnet-4-5-20250929-v1:0"
+		nova   = "us.amazon.nova-pro-v1:0"
+		arn    = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/abc123"
+	)
+	// run returns toolConfig.toolChoice, additionalModelRequestFields.tool_choice (JSON, "null" when absent) and the tool count.
+	run := func(t *testing.T, tr any, model, choice string, history bool, parallel *bool) (string, string, int, error) {
+		var body []byte
+		var err error
+		switch tr := tr.(type) {
+		case AnthropicMessagesTranslator:
+			messages := `[{"role":"user","content":"hi"}]`
+			if history {
+				messages = `[{"role":"user","content":"hi"},
+					{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"get_weather","input":{}}]},
+					{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"sunny"}]}]`
+			}
+			var req anthropicschema.MessagesRequest
+			require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+				`{"model":%q,"max_tokens":100,"messages":%s,"tool_choice":%s,"tools":[{"name":"get_weather","input_schema":{"type":"object"}}]}`,
+				model, messages, choice), &req))
+			_, body, err = tr.RequestBody(nil, &req, false)
+		case OpenAIChatCompletionTranslator:
+			messages := `[{"role":"user","content":"hi"}]`
+			if history {
+				messages = `[{"role":"user","content":"hi"},
+					{"role":"assistant","tool_calls":[{"id":"t1","type":"function","function":{"name":"get_weather","arguments":"{}"}}]},
+					{"role":"tool","tool_call_id":"t1","content":"sunny"}]`
+			}
+			parallelField := ""
+			if parallel != nil {
+				parallelField = fmt.Sprintf(`,"parallel_tool_calls":%t`, *parallel)
+			}
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal(fmt.Appendf(nil,
+				`{"model":%q,"messages":%s,"tool_choice":%s%s,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object"}}}]}`,
+				model, messages, choice, parallelField), &req))
+			_, body, err = tr.RequestBody(nil, &req, false)
+		}
+		if err != nil {
+			return "", "", 0, err
+		}
+		var out awsbedrock.ConverseInput
+		require.NoError(t, json.Unmarshal(body, &out))
+		var toolChoice *awsbedrock.ToolChoice
+		tools := 0
+		if out.ToolConfig != nil {
+			toolChoice, tools = out.ToolConfig.ToolChoice, len(out.ToolConfig.Tools)
+		}
+		native, err := json.Marshal(toolChoice)
+		require.NoError(t, err)
+		extra, err := json.Marshal(out.AdditionalModelRequestFields["tool_choice"])
+		require.NoError(t, err)
+		return string(native), string(extra), tools, nil
+	}
+
+	t.Run("claude messages", func(t *testing.T) {
+		for _, tc := range []struct{ choice, native, extra string }{
+			{`{"type":"auto"}`, `{"auto":{}}`, `null`},
+			{`{"type":"auto","disable_parallel_tool_use":false}`, `{"auto":{}}`, `null`},
+			{`{"type":"auto","disable_parallel_tool_use":true}`, `{"auto":{}}`, `{"disable_parallel_tool_use":true}`},
+			{`{"type":"any"}`, `{"any":{}}`, `null`},
+			{`{"type":"any","disable_parallel_tool_use":true}`, `{"any":{}}`, `{"disable_parallel_tool_use":true}`},
+			{`{"type":"tool","name":"get_weather"}`, `{"tool":{"name":"get_weather"}}`, `null`},
+			{`{"type":"tool","name":"get_weather","disable_parallel_tool_use":true}`, `{"tool":{"name":"get_weather"}}`, `{"disable_parallel_tool_use":true}`},
+			{`{"type":"none"}`, `null`, `{"type":"none"}`},
+		} {
+			for _, history := range []bool{false, true} {
+				for _, model := range []string{claude, arn} {
+					native, extra, tools, err := run(t, NewAnthropicToAWSBedrockTranslator(""), model, tc.choice, history, nil)
+					require.NoError(t, err, tc.choice)
+					assert.JSONEq(t, tc.native, native, "%s history=%t", tc.choice, history)
+					assert.JSONEq(t, tc.extra, extra, "%s history=%t", tc.choice, history)
+					assert.Equal(t, 1, tools)
+				}
+			}
+		}
+	})
+
+	t.Run("claude chat completions", func(t *testing.T) {
+		disabled := false
+		for _, tc := range []struct{ choice, native, extra string }{
+			{`null`, `null`, `{"type":"auto","disable_parallel_tool_use":true}`},
+			{`"auto"`, `{"auto":{}}`, `{"disable_parallel_tool_use":true}`},
+			{`"required"`, `{"any":{}}`, `{"disable_parallel_tool_use":true}`},
+			{`{"type":"function","function":{"name":"get_weather"}}`, `{"tool":{"name":"get_weather"}}`, `{"disable_parallel_tool_use":true}`},
+			{`"none"`, `null`, `{"type":"none"}`},
+		} {
+			for _, history := range []bool{false, true} {
+				native, extra, tools, err := run(t, NewChatCompletionOpenAIToAWSBedrockTranslator(""), claude, tc.choice, history, &disabled)
+				require.NoError(t, err, tc.choice)
+				assert.JSONEq(t, tc.native, native, "%s history=%t", tc.choice, history)
+				assert.JSONEq(t, tc.extra, extra, "%s history=%t", tc.choice, history)
+				assert.Equal(t, 1, tools)
+
+				_, extra, _, err = run(t, NewChatCompletionOpenAIToAWSBedrockTranslator(""), claude, tc.choice, history, nil)
+				require.NoError(t, err, tc.choice)
+				if tc.choice != `"none"` {
+					assert.JSONEq(t, `null`, extra)
+				}
+			}
+		}
+	})
+
+	t.Run("other models", func(t *testing.T) {
+		disabled := false
+		for _, tr := range []struct {
+			name           string
+			new            func() any
+			none, parallel string
+			disable        *bool
+		}{
+			{
+				name:     "messages",
+				new:      func() any { return NewAnthropicToAWSBedrockTranslator("") },
+				none:     `{"type":"none"}`,
+				parallel: `{"type":"auto","disable_parallel_tool_use":true}`,
+			},
+			{
+				name:     "chat completions",
+				new:      func() any { return NewChatCompletionOpenAIToAWSBedrockTranslator("") },
+				none:     `"none"`,
+				parallel: `"auto"`,
+				disable:  &disabled,
+			},
+		} {
+			t.Run(tr.name, func(t *testing.T) {
+				native, extra, tools, err := run(t, tr.new(), nova, tr.none, false, nil)
+				require.NoError(t, err)
+				assert.JSONEq(t, `null`, native)
+				assert.JSONEq(t, `null`, extra)
+				assert.Zero(t, tools)
+
+				// Converse requires the tools once the conversation used one, so these stay unrestricted.
+				for _, c := range []struct {
+					choice  string
+					history bool
+					disable *bool
+				}{
+					{choice: tr.none, history: true},
+					{choice: tr.parallel, history: false, disable: tr.disable},
+					{choice: tr.parallel, history: true, disable: tr.disable},
+				} {
+					_, extra, tools, err = run(t, tr.new(), nova, c.choice, c.history, c.disable)
+					require.NoError(t, err)
+					assert.JSONEq(t, `null`, extra)
+					assert.Equal(t, 1, tools)
+				}
+			})
+		}
+	})
 }
