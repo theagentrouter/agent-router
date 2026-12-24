@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
@@ -26,9 +25,11 @@ type (
 	// This implements [filterapi.ConfigReceiver] to gets the up-to-date configuration.
 	ProxyConfig struct {
 		*mcpProxyConfig
-		// configLoaded is set once mcpProxyConfig holds the first loaded config. Requests check it before they use
-		// the config, which is loaded on the config watcher's goroutine.
-		configLoaded       atomic.Bool
+		// Publish complete configuration snapshots to HTTP requests. Do not
+		// hold this lock across a backend operation or an SSE stream.
+		configMu           sync.RWMutex
+		sessions           *upstreamSessionPool
+		generation         uint64
 		toolChangeSignaler changeSignaler // signals tool changes to active sessions.
 		l                  *slog.Logger
 		// sessionCrypto is the session crypto configured at startup (from command line flags). It is
@@ -270,7 +271,8 @@ func (t *toolSelector) allows(tool string) bool {
 func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) error {
 	newConfig := &mcpProxyConfig{}
 	mcpConfig := config.MCPConfig
-	if config.MCPConfig == nil {
+	if mcpConfig == nil {
+		p.publishConfig(nil)
 		return nil
 	}
 
@@ -362,14 +364,40 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		newConfig.routes[route.Name] = r
 	}
 
-	toolsChanged := !p.sameTools(newConfig)
-	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
-	p.configLoaded.Store(true)
-	if toolsChanged {
+	p.publishConfig(newConfig)
+	return nil
+}
+
+func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
+	p.configMu.Lock()
+	changed := !p.sameTools(next)
+	if p.sessions != nil {
+		p.generation = p.sessions.publish(next != nil && len(next.routes) > 0)
+	}
+	p.mcpProxyConfig = next
+	p.configMu.Unlock()
+	if changed {
 		p.toolChangeSignaler.Signal()
 	}
+}
 
-	return nil
+// forRequest pins the routing table, listener and encryption settings to
+// the same load. A nil snapshot makes the existing readiness check fail.
+func (p *ProxyConfig) forRequest() *ProxyConfig {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return &ProxyConfig{
+		mcpProxyConfig:             p.mcpProxyConfig,
+		sessions:                   p.sessions,
+		generation:                 p.generation,
+		toolChangeSignaler:         p.toolChangeSignaler,
+		l:                          p.l,
+		sessionCrypto:              p.sessionCrypto,
+		tracer:                     p.tracer,
+		client:                     p.client,
+		logRequestHeaderAttributes: p.logRequestHeaderAttributes,
+		maxRequestBodySize:         p.maxRequestBodySize,
+	}
 }
 
 // newMultiWatcherSignaler creates a new multi-watcher signaler.
@@ -395,6 +423,8 @@ func (p *ProxyConfig) currentSessionCrypto() SessionCrypto {
 	if p == nil {
 		return nil
 	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	if c := p.mcpProxyConfig; c != nil && c.sessionCrypto != nil {
 		return c.sessionCrypto
 	}
