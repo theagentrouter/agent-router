@@ -262,7 +262,19 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 				return
 			}
 			switch msg.Method {
-			case "ping", "tools/list", "tools/call":
+			case "ping":
+			case "tools/list", "tools/call", "resources/list", "resources/templates/list",
+				"resources/read", "prompts/list", "prompts/get", "completion/complete":
+				// Capture the CEL view before tracing or routing modifies any
+				// fields. The same input bytes are used to build the backend call.
+				if route := m.routes[s.route]; route != nil && route.authorization != nil && len(msg.Params) > 0 {
+					m.translatedClientParams, err = translatedCELParams(msg.Params)
+					if err != nil {
+						errType = metrics.MCPErrorInvalidParam
+						onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
+						return
+					}
+				}
 			default:
 				errType = metrics.MCPErrorUnsupportedMethod
 				err = errors.New("method unavailable on translated session")
@@ -377,7 +389,6 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			}
 			result, err = m.handlePromptGetRequest(ctx, s, w, msg, params.(*mcp.GetPromptParams))
 		case "tools/call":
-			original := msg.Params
 			params = &mcp.CallToolParams{}
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
@@ -385,10 +396,6 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 				m.l.Error("Failed to unmarshal params", slog.String("method", msg.Method), slog.String("error", err.Error()))
 				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
-			}
-			if s.legacyToModern {
-				// Keep extension fields and integer arguments intact across the SDK decode.
-				msg.Params = original
 			}
 			result, err = m.handleToolCallRequest(ctx, s, w, msg, params.(*mcp.CallToolParams), span, r)
 		case "tools/list":
@@ -727,14 +734,15 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 			httpPath = r.URL.Path
 		}
 		allowed, requiredScopes := m.authorizeRequest(route.authorization, &authorizationRequest{
-			Headers:    r.Header,
-			HTTPMethod: r.Method,
-			Host:       r.Host,
-			HTTPPath:   httpPath,
-			MCPMethod:  req.Method,
-			Backend:    backendName,
-			Tool:       toolName,
-			Params:     p,
+			Headers:      r.Header,
+			HTTPMethod:   r.Method,
+			Host:         r.Host,
+			HTTPPath:     httpPath,
+			MCPMethod:    req.Method,
+			Backend:      backendName,
+			Tool:         toolName,
+			Params:       p,
+			clientParams: m.translatedClientParams,
 		})
 		if !allowed {
 			m.setInsufficientScopeChallenge(w, r, route, requiredScopes)
@@ -757,7 +765,7 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 		if span != nil {
 			span.RecordRouteToBackend(backend.Name, "", false)
 		}
-		return result, m.translatedToolCall(ctx, w, s, backend, req, p, span)
+		return result, m.translatedCall(ctx, w, s, backend, req, p, span)
 	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
@@ -1124,6 +1132,9 @@ func (m *mcpRequestContext) handleResourceReadRequest(ctx context.Context, s *se
 	}
 	// Send the request to the MCP backend listener.
 	p.URI = resourceName
+	if sess.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, p, nil)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("method", req.Method), slog.Any("session_", sess),
@@ -1287,6 +1298,9 @@ func (m *mcpRequestContext) handlePromptGetRequest(ctx context.Context, s *sessi
 	}
 	// Send the request to the MCP backend listener.
 	p.Name = promptName
+	if cse.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, p, nil)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("method", req.Method), slog.String("backend", backend.Name), slog.Any("session", cse),
@@ -1328,9 +1342,6 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 	}
 	result := handlerResult{backendName: backendName}
 
-	encodedParam, _ := json.Marshal(param)
-	req.Params = encodedParam
-
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
 		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
@@ -1356,6 +1367,10 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 	if span != nil {
 		span.RecordRouteToBackend(backend.Name, string(cse.sessionID), false)
 	}
+	if cse.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, param, span)
+	}
+	req.Params, _ = json.Marshal(param)
 	return result, m.invokeAndProxyResponse(ctx, s, w, backend, cse, req, param, nil)
 }
 
@@ -1609,10 +1624,11 @@ func sendToAllBackendsAndAggregateResponsesImpl[responseType any, paramsType mcp
 //
 // This aggregates and returns the list of tools from all backends.
 func (m *mcpRequestContext) handleToolsListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListToolsParams, span tracingapi.MCPSpan) error {
-	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	if s.legacyToModern {
-		return m.translatedToolsList(ctx, w, s, req, p, span)
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeToolsList, "tools",
+			func(r *mcp.ListToolsResult) *[]*mcp.Tool { return &r.Tools })
 	}
+	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeToolsList, span,
 		func(cse *compositeSessionEntry) bool { return cse.capabilities != nil && cse.capabilities.Tools != nil })
 }
@@ -1620,6 +1636,10 @@ func (m *mcpRequestContext) handleToolsListRequest(ctx context.Context, s *sessi
 // handleResourceListRequest handles the "resources/list" JSON-RPC method.
 // This aggregates and returns the list of resources from all backends.
 func (m *mcpRequestContext) handleResourceListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListResourcesParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeResourceList, "resources",
+			func(r *mcp.ListResourcesResult) *[]*mcp.Resource { return &r.Resources })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeResourceList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1629,6 +1649,10 @@ func (m *mcpRequestContext) handleResourceListRequest(ctx context.Context, s *se
 
 // handleResourcesTemplatesListRequest handles the "resources/templates/list" JSON-RPC method.
 func (m *mcpRequestContext) handleResourcesTemplatesListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListResourceTemplatesParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeResourcesTemplateList, "resourceTemplates",
+			func(r *mcp.ListResourceTemplatesResult) *[]*mcp.ResourceTemplate { return &r.ResourceTemplates })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeResourcesTemplateList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1639,6 +1663,10 @@ func (m *mcpRequestContext) handleResourcesTemplatesListRequest(ctx context.Cont
 // handlePromptListRequest handles the "prompts/list" JSON-RPC method.
 // This aggregates and returns the list of prompts from all backends.
 func (m *mcpRequestContext) handlePromptListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListPromptsParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergePromptsList, "prompts",
+			func(r *mcp.ListPromptsResult) *[]*mcp.Prompt { return &r.Prompts })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergePromptsList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1705,6 +1733,11 @@ func parseParamsAndMaybeStartSpan[paramType mcp.Params](ctx context.Context, m *
 	}
 
 	span := m.tracer.StartSpanAndInjectMeta(ctx, req, p, headers)
+	if m.translatedHeaders != nil {
+		// Translation overlays the traced metadata and resolved target on the
+		// original JSON, preserving extension fields and large integers.
+		return span, nil
+	}
 	// StartSpanAndInjectMeta mutates p's _meta in place. Write it back onto the
 	// request so outbound forwarding (especially the modern path, which used to
 	// re-parse the original req.Params bytes) carries the gateway's traceparent
