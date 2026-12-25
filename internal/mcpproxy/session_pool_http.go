@@ -288,6 +288,12 @@ func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Mess
 // and the response body, then invalidates on session loss and releases.
 // Do not hand the request to an http.Client that may follow redirects.
 func (l *upstreamLease) prepare(ctx context.Context, a *sessionAccess, body []byte) (*http.Request, http.RoundTripper, error) {
+	return l.prepareOperation(ctx, a, body, false)
+}
+
+// Only the serial tools/list cursor walk can continue a dispatched lease.
+// Every page rechecks the original identity, generation, owner and expiry.
+func (l *upstreamLease) prepareOperation(ctx context.Context, a *sessionAccess, body []byte, nextPage bool) (*http.Request, http.RoundTripper, error) {
 	p, e := l.pool, l.entry
 	key, err := p.partition(e.key.generation, a)
 	if err != nil {
@@ -309,9 +315,12 @@ func (l *upstreamLease) prepare(ctx context.Context, a *sessionAccess, body []by
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if !p.current(&key) || e.owner != l || l.dispatched || e.retired || ctx.Err() != nil || !a.valid(now) || p.expired(e, now) {
+	if !p.current(&key) || e.owner != l || l.dispatched != nextPage || e.retired || ctx.Err() != nil || !a.valid(now) || p.expired(e, now) {
 		cancel()
 		return nil, nil, errSessionStale
+	}
+	if l.finish != nil {
+		l.finish()
 	}
 	stop := context.AfterFunc(p.work, cancel)
 	l.finish = func() { stop(); cancel() }

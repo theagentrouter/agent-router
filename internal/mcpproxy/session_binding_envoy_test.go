@@ -161,7 +161,19 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"test","version":"1"},"capabilities":{"tools":{}}}}`, msg.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
+		case "tools/list":
+			assert.Equal(t, "tools", name)
+			assert.Empty(t, r.Header.Get(mcpMethodHeader))
+			assert.Equal(t, protocolVersion20251125, r.Header.Get(protocolVersionHeader))
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"tools":[{"name":"run","inputSchema":{"type":"object"}}]}}`, msg.ID)
 		case "tools/call":
+			if name == "tools" {
+				assert.Empty(t, r.Header.Get(mcpNameHeader))
+				assert.Empty(t, r.Header.Get("Mcp-Param-Forged"))
+				assert.Equal(t, protocolVersion20251125, r.Header.Get(protocolVersionHeader))
+				fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"content":[{"type":"text","text":"envoy-ok"}]}}`, msg.ID)
+				return
+			}
 			w.WriteHeader(http.StatusBadGateway)
 		case "DELETE":
 			if name == "quota" {
@@ -389,4 +401,22 @@ func TestBoundSessionEnvoyQuota(t *testing.T) {
 		counts[method]++
 	}
 	require.Equal(t, map[string]int{"initialize": 6, "notifications/initialized": 4, "DELETE": 4}, counts)
+}
+
+func TestModernToLegacyEnvoy(t *testing.T) {
+	peer := bindingFixture(t, "tools")
+	peer.start(t)
+	enableLegacyTools(&peer.config.MCPConfig.Routes[0])
+	p, h := modernToolGateway(t, peer.config, nil)
+	for _, tc := range []struct{ method, name, want string }{
+		{"server/discover", "", protocolVersion20260728},
+		{"tools/list", "", "b__run"},
+		{"tools/call", "b__run", "envoy-ok"},
+	} {
+		w := modernToolRequest(t, h, "team/r", tc.method, tc.name, "", "alice")
+		require.Equal(t, 200, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), tc.want)
+	}
+	require.NoError(t, p.ShutdownSessions(t.Context()))
+	require.Equal(t, []string{"initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"}, peer.methods())
 }
