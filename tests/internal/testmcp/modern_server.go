@@ -30,6 +30,8 @@ type ModernOptions struct {
 	Port           int
 	WriteTimeout   time.Duration
 	DumbEchoServer bool
+	// Strict checks the wire contract of the single-round translation fixtures.
+	Strict bool
 }
 
 // jsonRPCRequest is a minimal JSON-RPC request envelope.
@@ -71,7 +73,7 @@ func NewModernServer(opts *ModernOptions) *http.Server {
 	if opts.DumbEchoServer {
 		handler = newModernDumbHandler()
 	} else {
-		handler = newModernFullHandler()
+		handler = newModernFullHandler(opts.Strict)
 	}
 
 	server := &http.Server{
@@ -139,7 +141,41 @@ func newModernDumbHandler() http.Handler {
 	})
 }
 
-func newModernFullHandler() http.Handler {
+// Check the upstream request independently of the gateway's validator.
+// The translation fixtures use unencoded ASCII names and URIs.
+func validModernRequest(r *http.Request, req *jsonRPCRequest) bool {
+	if req.JSONRPC != "2.0" || req.Method == "" || r.Header.Get(mcpMethodHeader) != req.Method ||
+		r.Header.Get(mcpProtocolVerHeader) != modernProtocolVersion || len(r.Header.Values("Mcp-Session-Id")) != 0 {
+		return false
+	}
+	var params struct {
+		Name string `json:"name"`
+		URI  string `json:"uri"`
+		Meta struct {
+			Version string `json:"io.modelcontextprotocol/protocolVersion"`
+			Client  struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"io.modelcontextprotocol/clientInfo"`
+			Capabilities map[string]json.RawMessage `json:"io.modelcontextprotocol/clientCapabilities"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(req.Params, &params) != nil || params.Meta.Version != modernProtocolVersion ||
+		params.Meta.Client.Name == "" || params.Meta.Client.Version == "" || params.Meta.Capabilities == nil {
+		return false
+	}
+	name := r.Header.Get(mcpNameHeader)
+	switch req.Method {
+	case "tools/call", "prompts/get":
+		return name != "" && name == params.Name
+	case "resources/read":
+		return name != "" && name == params.URI
+	default:
+		return name == ""
+	}
+}
+
+func newModernFullHandler(strict bool) http.Handler {
 	allTools := []modernToolDef{
 		{Name: ToolEcho.Tool.Name, Description: ToolEcho.Tool.Description, InputSchema: ToolEcho.Tool.InputSchema},
 		{Name: ToolSum.Tool.Name, Description: ToolSum.Tool.Description, InputSchema: ToolSum.Tool.InputSchema},
@@ -171,16 +207,21 @@ func newModernFullHandler() http.Handler {
 			http.Error(w, "invalid json", http.StatusBadRequest)
 			return
 		}
+		if strict && !validModernRequest(r, &req) {
+			http.Error(w, "invalid modern request", http.StatusBadRequest)
+			return
+		}
 		method := r.Header.Get(mcpMethodHeader)
 		switch method {
 		case "server/discover":
 			writeJSONRPC(w, req.ID, map[string]any{
 				"supportedVersions": []string{modernProtocolVersion},
 				"capabilities": map[string]any{
-					"tools":     map[string]any{"listChanged": true},
-					"resources": map[string]any{"subscribe": true, "listChanged": true},
-					"prompts":   map[string]any{"listChanged": true},
-					"logging":   map[string]any{},
+					"tools":       map[string]any{"listChanged": true},
+					"resources":   map[string]any{"subscribe": true, "listChanged": true},
+					"prompts":     map[string]any{"listChanged": true},
+					"completions": map[string]any{},
+					"logging":     map[string]any{},
 				},
 			})
 		case "tools/list":
@@ -293,11 +334,11 @@ func handleModernResourceRead(w http.ResponseWriter, req *jsonRPCRequest) {
 	switch params.URI {
 	case DummyResource.URI:
 		writeJSONRPC(w, req.ID, map[string]any{
-			"contents": []map[string]any{{"uri": DummyResource.URI, "mimeType": DummyResource.MIMEType, "blob": "dummy"}},
+			"contents": []map[string]any{{"uri": DummyResource.URI, "mimeType": DummyResource.MIMEType, "blob": []byte("dummy")}},
 		})
 	case UIRendererResource.URI:
 		writeJSONRPC(w, req.ID, map[string]any{
-			"contents": []map[string]any{{"uri": UIRendererResource.URI, "mimeType": UIRendererResource.MIMEType, "blob": "<html>renderer</html>"}},
+			"contents": []map[string]any{{"uri": UIRendererResource.URI, "mimeType": UIRendererResource.MIMEType, "blob": []byte("<html>renderer</html>")}},
 		})
 	default:
 		writeJSONRPCError(w, req.ID, -32002, fmt.Sprintf("Resource not found: %s", params.URI))
@@ -341,16 +382,21 @@ func handleModernComplete(w http.ResponseWriter, req *jsonRPCRequest) {
 		writeJSONRPCError(w, req.ID, -32602, "invalid params")
 		return
 	}
-	if params.Ref.Name != "" {
-		writeJSONRPC(w, req.ID, map[string]any{
-			"completion": map[string]any{"values": []string{"python", "pytorch", "pyside"}},
-		})
-	} else {
-		updatedURI := strings.Replace(params.Ref.URI, "{id}", params.Argument.Value, 1)
-		writeJSONRPC(w, req.ID, map[string]any{
-			"completion": map[string]any{"values": []string{updatedURI}},
-		})
+	var values []string
+	switch {
+	case params.Ref.Type == "ref/prompt" && params.Ref.Name == CodeReviewPrompt.Name &&
+		params.Ref.URI == "" && params.Argument.Name == CodeReviewPrompt.Arguments[0].Name:
+		values = []string{"print()", "printf()"}
+	case params.Ref.Type == "ref/resource" && params.Ref.URI == DummyResourceTemplate.URITemplate &&
+		params.Ref.Name == "" && params.Argument.Name == "name":
+		values = []string{strings.Replace(params.Ref.URI, "{name}", params.Argument.Value, 1)}
+	default:
+		writeJSONRPCError(w, req.ID, -32602, "unknown completion reference or argument")
+		return
 	}
+	writeJSONRPC(w, req.ID, map[string]any{
+		"completion": map[string]any{"values": values},
+	})
 }
 
 // --- helpers ---

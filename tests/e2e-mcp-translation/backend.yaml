@@ -1,0 +1,27 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+apiVersion: v1
+kind: Pod
+metadata:
+  name: backend
+  labels:
+    app: mcp
+spec:
+  containers:
+    - name: backend
+      image: $images:fixture
+      imagePullPolicy: Never
+      readinessProbe:
+        tcpSocket:
+          port: 8443
+      volumeMounts:
+        - name: tls
+          mountPath: /certs
+          readOnly: true
+  volumes:
+    - name: tls
+      secret:
+        secretName: backend-tls

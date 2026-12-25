@@ -267,6 +267,10 @@ test-e2e: build-e2e ## Run the end-to-end tests with a local kind cluster.
 	@echo "Run E2E tests"
 	@go test -v ./tests/e2e/... $(GO_TEST_ARGS) $(GO_TEST_E2E_ARGS)
 
+.PHONY: test-e2e-mcp-translation
+test-e2e-mcp-translation: ## Run the MCP protocol matrix and approval lifecycle in a disposable kind cluster.
+	@tests/e2e-mcp-translation/run.sh
+
 # TODO: remove this once there's a new release for GAIE
 # contains https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/3033
 WORKAROUND_GAIE_EPP_IMAGE ?= us-central1-docker.pkg.dev/k8s-staging-images/gateway-api-inference-extension/lwepp:main
@@ -446,6 +450,8 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret | grep -q -- "mcp-session-encryption-fallback"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret --set controller.mcp.sessionEncryption.fallback.seed=my-old-seed | grep -q -- "mcp-session-encryption-fallback"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret --set controller.mcp.sessionEncryption.fallback.seed=my-old-seed | grep -q -- "bXktb2xkLXNlZWQ="
+	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--mcpSessionProfile="
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls --set-string 'controller.mcpSessionProfiles[0]=team/gw=ops/approval@00000000-0000-4000-8000-000000000001' | grep -q -- "--mcpSessionProfile=team/gw=ops/approval@00000000-0000-4000-8000-000000000001"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--extensionServerTLSCertFile"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "--extensionServerTLSCertFile=/extension-server-tls/tls.crt"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "port: 1065"
