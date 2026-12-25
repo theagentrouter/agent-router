@@ -42,6 +42,21 @@ import (
 // This is configured at the startup of the extproc server.
 var LogRequestHeaderAttributes map[string]string
 
+type factoryOptions struct {
+	normalizeErrorContract bool
+}
+
+// FactoryOption configures optional processor behavior without changing the
+// existing factory call signature.
+type FactoryOption func(*factoryOptions)
+
+// WithErrorContract enables or disables canonical upstream error responses.
+func WithErrorContract(enabled bool) FactoryOption {
+	return func(options *factoryOptions) {
+		options.normalizeErrorContract = enabled
+	}
+}
+
 // NewFactory creates a ProcessorFactory with the given parameters.
 //
 // Type Parameters:
@@ -55,6 +70,7 @@ var LogRequestHeaderAttributes map[string]string
 // * parseBody: Function to parse the request body.
 // * selectTranslator: Function to select the appropriate translator based on the output schema.
 // * spec: The endpoint spec used by the router processors; it also binds the type parameters.
+// * options: Optional processor behavior switches.
 //
 // Returns:
 // * ProcessorFactory: A factory function to create processors based on the configuration.
@@ -62,12 +78,18 @@ func NewFactory[ReqT any, RespT any, RespChunkT any, EndpointSpecT endpointspec.
 	f metrics.Factory,
 	tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT],
 	spec EndpointSpecT,
+	options ...FactoryOption,
 ) ProcessorFactory {
+	var opts factoryOptions
+	for _, option := range options {
+		option(&opts)
+	}
 	return func(config *filterapi.RuntimeConfig, requestHeaders map[string]string, logger *slog.Logger, isUpstreamFilter bool, enableRedaction bool) (Processor, error) {
 		logger = logger.With("isUpstreamFilter", fmt.Sprintf("%v", isUpstreamFilter))
 		if !isUpstreamFilter {
 			p := newRouterProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](config, requestHeaders, logger, tracer, enableRedaction)
 			p.eh = spec
+			p.normalizeErrorContract = opts.normalizeErrorContract
 			return p, nil
 		}
 		return newUpstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT](requestHeaders, f.NewMetrics(), logger), nil
@@ -98,6 +120,7 @@ type (
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
+		normalizeErrorContract bool
 		// tracer is the tracer used for requests.
 		tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT]
 		// span is the tracing span for this request, created in ProcessRequestBody.
@@ -644,19 +667,44 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if code, _ := strconv.Atoi(u.responseHeaders[":status"]); !isGoodStatusCode(code) {
 		var newHeaders []internalapi.Header
 		var newBody []byte
+		var rawErrorBody []byte
+		if u.parent.normalizeErrorContract {
+			rawErrorBody, err = io.ReadAll(decodingResult.reader)
+			if err != nil {
+				return nil, fmt.Errorf("failed to read upstream error body: %w", err)
+			}
+			decodingResult.reader = bytes.NewReader(rawErrorBody)
+		}
 		newHeaders, newBody, err = u.translator.ResponseError(u.responseHeaders, decodingResult.reader)
 		if err != nil {
-			return nil, fmt.Errorf("failed to transform response error: %w", err)
+			if !u.parent.normalizeErrorContract {
+				return nil, fmt.Errorf("failed to transform response error: %w", err)
+			}
+			// Normalized mode can still use the raw body and status when the
+			// translator cannot decode the provider payload.
+			newHeaders, newBody, err = nil, nil, nil
+		}
+		if u.parent.normalizeErrorContract {
+			classifier, _ := u.translator.(translator.ErrorContractClassifier)
+			newHeaders, newBody, err = canonicalizeErrorResponse(code, rawErrorBody, newBody, newHeaders, classifier)
+			if err != nil {
+				return nil, fmt.Errorf("failed to normalize response error: %w", err)
+			}
 		}
 		headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
-		// Remove content-encoding header if original body encoded but was mutated in the processor.
-		headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded)
+		// Canonical errors are plain JSON, so drop content-encoding even when an
+		// empty encoded body was passed through without decoding.
+		headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded || u.parent.normalizeErrorContract)
 		if u.parent.span != nil {
+			spanCode := code
+			if u.parent.normalizeErrorContract {
+				spanCode = canonicalStatusCode(newHeaders, code)
+			}
 			b := bodyMutation.GetBody()
 			if b == nil {
 				b = body.Body
 			}
-			u.parent.span.EndSpanOnError(code, b)
+			u.parent.span.EndSpanOnError(spanCode, b)
 		}
 		// Mark so the deferred handler records failure.
 		recordRequestCompletionErr = true
