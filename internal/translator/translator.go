@@ -204,6 +204,8 @@ type (
 	AnthropicCountTokensTranslator = Translator[anthropicschema.CountTokensRequest, tracingapi.CountTokensSpan]
 	// ConverseTranslator translates the AWS Bedrock Converse and ConverseStream endpoints.
 	ConverseTranslator = Translator[awsbedrock.ConverseRequest, tracingapi.ConverseSpan]
+	// InvokeModelTranslator translates the AWS Bedrock InvokeModel and InvokeModelWithResponseStream endpoints.
+	InvokeModelTranslator = Translator[awsbedrock.InvokeModelRequest, tracingapi.InvokeModelSpan]
 )
 
 var (

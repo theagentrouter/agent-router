@@ -40,6 +40,7 @@ type tracingImpl struct {
 	responsesInputTokensTracer tracingapi.ResponsesInputTokensTracer
 	countTokensTracer          tracingapi.CountTokensTracer
 	converseTracer             tracingapi.ConverseTracer
+	invokeModelTracer          tracingapi.InvokeModelTracer
 	mcpTracer                  tracingapi.MCPTracer
 	// shutdown is nil when we didn't create tp.
 	shutdown func(context.Context) error
@@ -123,6 +124,11 @@ func (t *tracingImpl) ResponsesInputTokensTracer() tracingapi.ResponsesInputToke
 // ConverseTracer implements the same method as documented on tracingapi.Tracing.
 func (t *tracingImpl) ConverseTracer() tracingapi.ConverseTracer {
 	return t.converseTracer
+}
+
+// InvokeModelTracer implements the same method as documented on tracingapi.Tracing.
+func (t *tracingImpl) InvokeModelTracer() tracingapi.InvokeModelTracer {
+	return t.invokeModelTracer
 }
 
 // CountTokensTracer implements the same method as documented on tracingapi.Tracing.
@@ -349,6 +355,12 @@ func NewTracingFromEnv(ctx context.Context, stdout io.Writer, headerAttributeMap
 			tracer,
 			propagator,
 			recorders.converse,
+			headerAttrs,
+		),
+		invokeModelTracer: newInvokeModelTracer(
+			tracer,
+			propagator,
+			recorders.invokeModel,
 			headerAttrs,
 		),
 		mcpTracer: newMCPTracer(tracer, propagator, headerAttrs, recorders.mcp),

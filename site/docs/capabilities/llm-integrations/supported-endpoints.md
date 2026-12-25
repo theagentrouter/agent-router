@@ -795,7 +795,6 @@ See the [Batch API](./batch-api.md) guide for full usage and caveats.
 
 **Unsupported:**
 
-- `InvokeModel` and `InvokeModelWithResponseStream` are not supported
 - `CountTokens`, `ApplyGuardrail` and any other Bedrock operation are not supported and return 404
 - An unknown action under `/model/{modelId}/` returns 404, and so does any method other than `POST`
 
@@ -804,6 +803,8 @@ See the [Batch API](./batch-api.md) guide for full usage and caveats.
 - AWS Bedrock (`AWSBedrock`, `AWSAnthropic` and `AWSOpenAI` schemas)
 
 The schema only selects how the other endpoints translate requests, so a native Converse request is forwarded the same way for all three. The backend must be the Bedrock runtime endpoint (`bedrock-runtime.<region>.amazonaws.com`).
+
+`InvokeModel` is served under the same prefix, see [AWS Bedrock InvokeModel (native)](#aws-bedrock-invokemodel-native).
 
 **Example:**
 
@@ -861,6 +862,56 @@ spec:
 
 :::
 
+### AWS Bedrock InvokeModel (native)
+
+**Endpoints:**
+
+- `POST /aws-bedrock/model/{modelId}/invoke`
+- `POST /aws-bedrock/model/{modelId}/invoke-with-response-stream`
+
+**Status:** ✅ Supported (passthrough only, AWS Bedrock backends only)
+
+**Description:** Native AWS Bedrock InvokeModel API for AWS SDK clients, for any model family (Anthropic Claude, Amazon Titan and Nova, Meta Llama, embeddings, and so on). The request body is forwarded to the backend as is, and the native AWS response, event stream or error is returned untouched. There is no translation: on an `AWSAnthropic` backend, for example, the gateway does not add `anthropic_version` or remove `model`, so the body must already be in the format Bedrock expects for the model. The model is only in the URL: the gateway never adds or rewrites a `model` field in the body, so one that is present reaches Bedrock, which may reject it. If the selected backend uses a schema other than `AWSBedrock`, `AWSAnthropic` or `AWSOpenAI`, the request fails with HTTP 422 `invalid request body`.
+
+**Features:**
+
+- ✅ Routing on the model in the URL, backend and client credentials (AWS credentials or a Bedrock API key on the backend, the SDKs' bearer token mode on the client) and the prefix work as for [Converse](#aws-bedrock-converse-native), including the note on model IDs that contain a slash
+- ✅ Streaming and non-streaming responses
+- ✅ Token usage tracking and cost calculation for every model family. Bedrock reports usage outside the model's own body: in the `x-amzn-bedrock-input-token-count` and `x-amzn-bedrock-output-token-count` response headers (plus the cache read and cache write headers when prompt caching is used), and in the `amazon-bedrock-invocationMetrics` object of the last streamed chunk. The gateway reads those, so it does not depend on the body format of the model. A response that carries neither records no usage
+- ✅ Metrics with the operation label `invoke_model`
+- ✅ Tracing records the model and token usage, with the `invoke_model` operation for the `gen_ai` convention and an `InvokeModel` span for OpenInference. The raw request is recorded as for Converse; responses and message content are not recorded
+- ✅ Provider fallback and load balancing across AWS Bedrock backends
+
+**Unsupported:**
+
+- `StartAsyncInvoke`, `CountTokens` and any other Bedrock operation return 404
+- Request bodies that do not parse as JSON return 400. Bedrock requires JSON for every model and rejects any other invalid body itself
+
+**Supported Providers:**
+
+- AWS Bedrock (`AWSBedrock`, `AWSAnthropic` and `AWSOpenAI` schemas). The backend must be the Bedrock runtime endpoint (`bedrock-runtime.<region>.amazonaws.com`)
+
+**Example:**
+
+With boto3, using the same client as in the Converse example:
+
+```python
+import json
+
+client.invoke_model(
+    modelId="<model>",
+    body=json.dumps({
+        "anthropic_version": "bedrock-2023-05-31",
+        "max_tokens": 256,
+        "messages": [{"role": "user", "content": "Hello"}],
+    }),
+)
+```
+
+This sends `POST /aws-bedrock/model/<model>/invoke`.
+
+**Errors:** as for Converse, errors produced by the gateway itself are not shaped like AWS errors, and errors returned by Bedrock are passed through untouched. An exception event inside a streamed response that started with HTTP 200 is passed through to the client, but the request is recorded as successful.
+
 ## Provider-Endpoint Compatibility Table
 
 The following table summarizes which providers support which endpoints:
@@ -868,7 +919,7 @@ The following table summarizes which providers support which endpoints:
 | Provider                                                                                              | Chat Completions | Completions | Embeddings | Image Generation | Anthropic Messages | Count Tokens | Rerank | System One | Tokenize | Files | Notes                                                                                                                |
 | ----------------------------------------------------------------------------------------------------- | :--------------: | :---------: | :--------: | :--------------: | :----------------: | :----------: | :----: | :--------: | :------: | :---: | -------------------------------------------------------------------------------------------------------------------- |
 | [OpenAI](https://platform.openai.com/docs/api-reference)                                              |        ✅        |     ✅      |     ✅     |        ❌        |         ✅         |      ❌      |   ❌   |     ❌     |    ❌    |  ✅   | OpenAI does not offer a tokenize REST API                                                                            |
-| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via API translation (embeddings: Titan models only); also native Converse passthrough (see AWS Bedrock Converse)     |
+| [AWS Bedrock](https://docs.aws.amazon.com/bedrock/latest/APIReference/)                               |        ✅        |     🚧      |     ✅     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via API translation (embeddings: Titan models only); also native Converse and InvokeModel passthrough                |
 | [Azure OpenAI](https://learn.microsoft.com/en-us/azure/ai-services/openai/reference)                  |        ✅        |     🚧      |     ✅     |        ❌        |         ⚠️         |      ❌      |   ❌   |     ❌     |    ❌    |  ⚠️   | Via API translation or via [OpenAI-compatible API](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/latest) |
 | [Google Gemini](https://ai.google.dev/gemini-api/docs/openai)                                         |        ✅        |     ⚠️      |     ✅     |        ⚠️        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
 | [Groq](https://console.groq.com/docs/openai)                                                          |        ✅        |     ❌      |     ❌     |        ❌        |         ❌         |      ❌      |   ❌   |     ❌     |    ❌    |  ❌   | Via OpenAI-compatible API                                                                                            |
@@ -904,7 +955,7 @@ By default, the gateway registers provider endpoints under these prefixes:
 - Cohere: `/cohere`
 - Anthropic: `/anthropic`
 - TypeSafe: `/typesafe`
-- AWS Bedrock Converse: `/aws-bedrock`
+- AWS Bedrock native APIs (Converse, InvokeModel): `/aws-bedrock`
 
 You can override them via Helm using values under `endpointConfig`:
 

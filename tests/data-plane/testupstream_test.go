@@ -435,11 +435,117 @@ func TestWithTestUpstream(t *testing.T) {
 		{
 			name:            "aws-bedrock - /aws-bedrock unknown action is not found",
 			backend:         "aws-bedrock",
-			path:            "/aws-bedrock/model/something/invoke",
+			path:            "/aws-bedrock/model/something/async-invoke",
 			method:          http.MethodPost,
 			requestBody:     `{"messages":[{"role":"user","content":[{"text":"hi"}]}]}`,
 			expStatus:       http.StatusNotFound,
-			expResponseBody: `unsupported path: /aws-bedrock/model/something/invoke`,
+			expResponseBody: `unsupported path: /aws-bedrock/model/something/async-invoke`,
+		},
+		{
+			name:            "aws-bedrock - /aws-bedrock invoke passthrough",
+			backend:         "aws-bedrock",
+			path:            "/aws-bedrock/model/amazon.nova-embed-v1%3A0/invoke",
+			method:          http.MethodPost,
+			requestBody:     `{"inputText":"hi","unknownFutureField":{"a":1}}`,
+			expRequestBody:  `{"inputText":"hi","unknownFutureField":{"a":1}}`,
+			expPath:         "/model/amazon.nova-embed-v1:0/invoke",
+			responseHeaders: "x-amzn-bedrock-input-token-count:2",
+			responseBody:    `{"embedding":[0.1,0.2],"inputTextTokenCount":2}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"embedding":[0.1,0.2],"inputTextTokenCount":2}`,
+		},
+		{
+			// AWSAnthropic backends normally get anthropic_version injected and model removed; a native
+			// InvokeModel body must reach Bedrock as the client sent it.
+			name:            "aws-anthropic - /aws-bedrock invoke passthrough leaves the Claude body alone",
+			backend:         "aws-anthropic",
+			path:            "/aws-bedrock/model/anthropic.claude-3-haiku-20240307-v1:0/invoke",
+			method:          http.MethodPost,
+			requestBody:     `{"anthropic_version":"bedrock-2023-05-31","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+			expRequestBody:  `{"anthropic_version":"bedrock-2023-05-31","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+			expPath:         "/model/anthropic.claude-3-haiku-20240307-v1:0/invoke",
+			responseHeaders: "x-amzn-bedrock-input-token-count:10,x-amzn-bedrock-output-token-count:20",
+			responseBody:    `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"id":"msg_1","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"stop_reason":"end_turn","usage":{"input_tokens":10,"output_tokens":20}}`,
+		},
+		{
+			name:           "aws-anthropic - /aws-bedrock invoke-with-response-stream passthrough keeps the event stream",
+			backend:        "aws-anthropic",
+			path:           "/aws-bedrock/model/anthropic.claude-3-haiku-20240307-v1:0/invoke-with-response-stream",
+			responseType:   "aws-event-stream",
+			method:         http.MethodPost,
+			requestBody:    `{"anthropic_version":"bedrock-2023-05-31","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+			expRequestBody: `{"anthropic_version":"bedrock-2023-05-31","max_tokens":8,"messages":[{"role":"user","content":"hi"}]}`,
+			expPath:        "/model/anthropic.claude-3-haiku-20240307-v1:0/invoke-with-response-stream",
+			responseBody: `{"bytes":"eyJ0eXBlIjoibWVzc2FnZV9zdGFydCIsIm1lc3NhZ2UiOnsidXNhZ2UiOnsiaW5wdXRfdG9rZW5zIjoxMCwib3V0cHV0X3Rva2VucyI6MX19fQ=="}
+{"bytes":"eyJ0eXBlIjoiY29udGVudF9ibG9ja19kZWx0YSIsImluZGV4IjowLCJkZWx0YSI6eyJ0eXBlIjoidGV4dF9kZWx0YSIsInRleHQiOiJoaSJ9fQ=="}
+{"bytes":"eyJ0eXBlIjoibWVzc2FnZV9zdG9wIiwiYW1hem9uLWJlZHJvY2staW52b2NhdGlvbk1ldHJpY3MiOnsiaW5wdXRUb2tlbkNvdW50IjoxMCwib3V0cHV0VG9rZW5Db3VudCI6MTUsImludm9jYXRpb25MYXRlbmN5IjoxNzk4LCJmaXJzdEJ5dGVMYXRlbmN5IjoxNTA3fX0="}
+`,
+			expStatus: http.StatusOK,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Equal(t, []string{
+					`:{"bytes":"eyJ0eXBlIjoibWVzc2FnZV9zdGFydCIsIm1lc3NhZ2UiOnsidXNhZ2UiOnsiaW5wdXRfdG9rZW5zIjoxMCwib3V0cHV0X3Rva2VucyI6MX19fQ=="}`,
+					`:{"bytes":"eyJ0eXBlIjoiY29udGVudF9ibG9ja19kZWx0YSIsImluZGV4IjowLCJkZWx0YSI6eyJ0eXBlIjoidGV4dF9kZWx0YSIsInRleHQiOiJoaSJ9fQ=="}`,
+					`:{"bytes":"eyJ0eXBlIjoibWVzc2FnZV9zdG9wIiwiYW1hem9uLWJlZHJvY2staW52b2NhdGlvbk1ldHJpY3MiOnsiaW5wdXRUb2tlbkNvdW50IjoxMCwib3V0cHV0VG9rZW5Db3VudCI6MTUsImludm9jYXRpb25MYXRlbmN5IjoxNzk4LCJmaXJzdEJ5dGVMYXRlbmN5IjoxNTA3fX0="}`,
+					"end:this-is-end",
+				}, decodeEventStream(t, body))
+			},
+		},
+		{
+			name:        "aws-bedrock - /aws-bedrock invoke client SigV4 is replaced",
+			backend:     "aws-bedrock",
+			path:        "/aws-bedrock/model/something/invoke",
+			method:      http.MethodPost,
+			requestBody: `{"inputText":"hi"}`,
+			expPath:     "/model/something/invoke",
+			requestHeaders: map[string]string{
+				"Authorization":        "AWS4-HMAC-SHA256 Credential=CLIENTKEY/20260101/us-east-1/bedrock/aws4_request, SignedHeaders=host;x-amz-date, Signature=deadbeef",
+				"X-Amz-Date":           "20260101T000000Z",
+				"X-Amz-Security-Token": "client-token",
+				"X-Amz-Content-Sha256": "deadbeef",
+			},
+			nonExpectedRequestHeaders: []string{"X-Amz-Security-Token", "X-Amz-Content-Sha256"},
+			nonExpectedHeaderValues:   map[string]string{"Authorization": "CLIENTKEY"},
+			responseBody:              `{"embedding":[0.1]}`,
+			expStatus:                 http.StatusOK,
+		},
+		{
+			// AWS SDKs in Bedrock API key mode send a bearer token instead of signing; it must not
+			// reach Bedrock next to the gateway's signature.
+			name:                    "aws-bedrock - /aws-bedrock invoke client bearer token is replaced",
+			backend:                 "aws-bedrock",
+			path:                    "/aws-bedrock/model/something/invoke",
+			method:                  http.MethodPost,
+			requestBody:             `{"inputText":"hi"}`,
+			expPath:                 "/model/something/invoke",
+			requestHeaders:          map[string]string{"Authorization": "Bearer client-token"},
+			nonExpectedHeaderValues: map[string]string{"Authorization": "client-token"},
+			responseBody:            `{"embedding":[0.1]}`,
+			expStatus:               http.StatusOK,
+			expResponseBody:         `{"embedding":[0.1]}`,
+		},
+		{
+			name:        "openai - /aws-bedrock invoke on a non-Bedrock backend",
+			backend:     "openai",
+			path:        "/aws-bedrock/model/something/invoke",
+			method:      http.MethodPost,
+			requestBody: `{"inputText":"hi"}`,
+			expStatus:   http.StatusUnprocessableEntity,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Contains(t, string(body), "only supports the AWSBedrock, AWSAnthropic and AWSOpenAI backend schemas")
+			},
+		},
+		{
+			name:        "aws-bedrock - /aws-bedrock invoke invalid JSON body",
+			backend:     "aws-bedrock",
+			path:        "/aws-bedrock/model/something/invoke",
+			method:      http.MethodPost,
+			requestBody: `{`,
+			expStatus:   http.StatusBadRequest,
+			expResponseBodyFunc: func(t require.TestingT, body []byte) {
+				require.Contains(t, string(body), "failed to parse JSON for Bedrock InvokeModel")
+			},
 		},
 		{
 			name:        "openai - /aws-bedrock converse on a non-Bedrock backend",

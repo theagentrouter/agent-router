@@ -208,7 +208,7 @@ Expected output:
 }
 ```
 
-AWS SDK clients can also call the native Bedrock Converse API through the gateway. See [AWS Bedrock Converse (native)](../../capabilities/llm-integrations/supported-endpoints.md#aws-bedrock-converse-native).
+AWS SDK clients can also call the native Bedrock Converse and InvokeModel APIs through the gateway. See [AWS Bedrock Converse (native)](../../capabilities/llm-integrations/supported-endpoints.md#aws-bedrock-converse-native) and [AWS Bedrock InvokeModel (native)](../../capabilities/llm-integrations/supported-endpoints.md#aws-bedrock-invokemodel-native).
 
 ## Troubleshooting
 

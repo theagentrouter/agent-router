@@ -887,6 +887,7 @@ func TestNewTracingFromEnv_everyTracerWired(t *testing.T) {
 			require.NotNil(t, tracing.ResponsesInputTokensTracer(), "ResponsesInputTokensTracer")
 			require.NotNil(t, tracing.CountTokensTracer(), "CountTokensTracer")
 			require.NotNil(t, tracing.ConverseTracer(), "ConverseTracer")
+			require.NotNil(t, tracing.InvokeModelTracer(), "InvokeModelTracer")
 			require.NotNil(t, tracing.MCPTracer(), "MCPTracer")
 		})
 	}

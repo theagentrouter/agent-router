@@ -26,6 +26,7 @@ import (
 	"google.golang.org/grpc/status"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	awsbedrockschema "github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
@@ -1585,7 +1586,7 @@ func TestServer_ProcessorForPath_FilesAndBatches(t *testing.T) {
 	require.ErrorIs(t, err, errNoProcessor)
 }
 
-func TestServer_ProcessorForPath_ConverseAndFilesPrefixes(t *testing.T) {
+func TestServer_ProcessorForPath_BedrockRuntimeAndFilesPrefixes(t *testing.T) {
 	s, err := NewServer(slog.Default(), false)
 	require.NoError(t, err)
 	require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{}))
@@ -1594,7 +1595,7 @@ func TestServer_ProcessorForPath_ConverseAndFilesPrefixes(t *testing.T) {
 	s.RegisterPrefix("/v1/files", func(*filterapi.RuntimeConfig, map[string]string, *slog.Logger, bool, bool) (Processor, error) {
 		return filesProc, nil
 	})
-	s.RegisterPrefix("/aws-bedrock/model", NewConverseFactory("/aws-bedrock", &mockMetricsFactory{}, tracingapi.NoopConverseTracer{}))
+	s.RegisterPrefix("/aws-bedrock/model", newTestBedrockRuntimeFactory())
 
 	t.Run("converse", func(t *testing.T) {
 		p, pErr := s.processorForPath(map[string]string{":method": "POST", ":path": "/aws-bedrock/model/m/converse"}, false, slog.Default())
@@ -1609,8 +1610,15 @@ func TestServer_ProcessorForPath_ConverseAndFilesPrefixes(t *testing.T) {
 		require.NoError(t, pErr)
 		require.NotNil(t, p)
 	})
+	t.Run("invoke upstream uses the original path", func(t *testing.T) {
+		p, pErr := s.processorForPath(map[string]string{
+			":method": "POST", ":path": "/model/m/invoke", originalPathHeader: "/aws-bedrock/model/m/invoke",
+		}, true, slog.Default())
+		require.NoError(t, pErr)
+		require.IsType(t, &upstreamProcessor[awsbedrockschema.InvokeModelRequest, awsbedrockschema.InvokeModelResponse, awsbedrockschema.InvokeModelStreamChunk, endpointspec.InvokeModelEndpointSpec]{}, p)
+	})
 	t.Run("unsupported operation", func(t *testing.T) {
-		p, pErr := s.processorForPath(map[string]string{":method": "POST", ":path": "/aws-bedrock/model/m/invoke"}, false, slog.Default())
+		p, pErr := s.processorForPath(map[string]string{":method": "POST", ":path": "/aws-bedrock/model/m/count-tokens"}, false, slog.Default())
 		require.ErrorIs(t, pErr, errNoProcessor)
 		require.Nil(t, p)
 	})

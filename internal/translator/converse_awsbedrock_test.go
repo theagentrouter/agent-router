@@ -214,7 +214,7 @@ func TestConverseToAWSBedrock_ResponseBody_Streaming(t *testing.T) {
 			require.NoError(t, err)
 			requireUsage(t, want, &usage)
 			requireRecordedEvents(t, span, "metadata")
-			require.False(t, tr.(*converseToAWSBedrockTranslator).undecodable, "offset %d", i)
+			require.False(t, tr.(*converseToAWSBedrockTranslator).events.undecodable, "offset %d", i)
 		}
 	})
 
@@ -225,8 +225,8 @@ func TestConverseToAWSBedrock_ResponseBody_Streaming(t *testing.T) {
 		_, _, usage, _, err := tr.ResponseBody(nil, bytes.NewReader(prelude), false, &mockConverseSpan{})
 		require.NoError(t, err)
 		require.True(t, usage.IsZero())
-		require.Equal(t, prelude, impl.buffered)
-		require.False(t, impl.undecodable)
+		require.Equal(t, prelude, impl.events.buf)
+		require.False(t, impl.events.undecodable)
 	})
 
 	t.Run("frames around metadata", func(t *testing.T) {
@@ -280,14 +280,14 @@ func TestConverseToAWSBedrock_ResponseBody_Streaming(t *testing.T) {
 			_, _, usage, _, err := tr.ResponseBody(nil, bytes.NewReader(first), false, span)
 			require.NoError(t, err)
 			require.True(t, usage.IsZero())
-			require.Empty(t, impl.buffered)
+			require.Empty(t, impl.events.buf)
 			require.Empty(t, span.chunks)
 
 			_, newBody, usage, _, err := tr.ResponseBody(nil, bytes.NewReader(meta), true, span)
 			require.NoError(t, err)
 			require.Nil(t, newBody)
 			require.True(t, usage.IsZero())
-			require.Empty(t, impl.buffered)
+			require.Empty(t, impl.events.buf)
 			require.Empty(t, span.chunks)
 		})
 	}

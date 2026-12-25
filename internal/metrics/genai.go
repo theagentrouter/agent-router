@@ -41,6 +41,7 @@ const (
 	GenAIOperationResponsesInputTokens GenAIOperation = "responses_input_tokens"
 	GenAIOperationCountTokens          GenAIOperation = "count_tokens"
 	GenAIOperationConverse             GenAIOperation = "converse"
+	GenAIOperationInvokeModel          GenAIOperation = "invoke_model"
 
 	// Provider names according to the Semantic Conventions for Generative AI Metrics.
 	// See: https://opentelemetry.io/docs/specs/semconv/attributes-registry/gen-ai/

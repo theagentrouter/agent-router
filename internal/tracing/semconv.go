@@ -48,6 +48,7 @@ type recorderSet struct {
 	responsesInputTokens tracingapi.ResponsesInputTokensRecorder
 	countTokens          tracingapi.CountTokensRecorder
 	converse             tracingapi.ConverseRecorder
+	invokeModel          tracingapi.InvokeModelRecorder
 
 	// mcp is the vocabulary used for MCP spans. MCP is not an LLM endpoint and
 	// has no recorder, but it is convention-scoped for the same reason the
@@ -125,6 +126,7 @@ func newOpenInferenceRecorders() recorderSet {
 		responsesInputTokens: openai.NewResponsesInputTokensRecorder(cfg),
 		countTokens:          anthropic.NewCountTokensRecorder(cfg),
 		converse:             awsbedrockoi.NewConverseRecorder(cfg),
+		invokeModel:          awsbedrockoi.NewInvokeModelRecorder(cfg),
 
 		// OpenInference defines no MCP conventions, so MCP spans keep the
 		// gateway-specific vocabulary they have always emitted.
@@ -156,6 +158,7 @@ func newOTelGenAIRecorders() recorderSet {
 		responsesInputTokens: otelgenai.NewResponsesInputTokensRecorder(cfg),
 		countTokens:          otelgenai.NewCountTokensRecorder(cfg),
 		converse:             otelgenai.NewConverseRecorder(cfg),
+		invokeModel:          otelgenai.NewInvokeModelRecorder(cfg),
 
 		mcp: mcpVocabularyOTel(cfg.CaptureMessageContent),
 

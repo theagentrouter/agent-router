@@ -73,4 +73,5 @@ type (
 	responsesInputTokensSpan = span[openai.ResponsesInputTokensResponse, struct{}]
 	countTokensSpan          = span[anthropicschema.CountTokensResponse, struct{}]
 	converseSpan             = span[awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
+	invokeModelSpan          = span[awsbedrockschema.InvokeModelResponse, awsbedrockschema.InvokeModelStreamChunk]
 )
