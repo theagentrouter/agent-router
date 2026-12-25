@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/credentials"
@@ -38,13 +39,19 @@ type testCA struct {
 
 func newTestCA(t *testing.T) *testCA {
 	t.Helper()
+	return newTestCAExpiring(t, time.Now().Add(time.Hour))
+}
+
+// newTestCAExpiring returns a CA that is valid until notAfter.
+func newTestCAExpiring(t *testing.T, notAfter time.Time) *testCA {
+	t.Helper()
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	require.NoError(t, err)
 	tmpl := &x509.Certificate{
 		SerialNumber:          big.NewInt(1),
 		Subject:               pkix.Name{CommonName: "test-ca"},
 		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
+		NotAfter:              notAfter,
 		IsCA:                  true,
 		BasicConstraintsValid: true,
 		KeyUsage:              x509.KeyUsageCertSign,
@@ -142,7 +149,7 @@ func TestExtensionServerTLS_mutualTLS(t *testing.T) {
 	ca := newTestCA(t)
 	files := newTLSFiles(t)
 	files.writeServerCert(t, ca, ca)
-	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard())
+	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard(), prometheus.NewRegistry())
 	require.NoError(t, err)
 	addr := startTLSServer(t, tlsConfig)
 
@@ -161,7 +168,7 @@ func TestExtensionServerTLS_serverOnly(t *testing.T) {
 	ca := newTestCA(t)
 	files := newTLSFiles(t)
 	files.writeServerCert(t, ca, ca)
-	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, "", logr.Discard())
+	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, "", logr.Discard(), prometheus.NewRegistry())
 	require.NoError(t, err)
 	addr := startTLSServer(t, tlsConfig)
 
@@ -172,7 +179,7 @@ func TestExtensionServerTLS_reload(t *testing.T) {
 	oldCA, newCA := newTestCA(t), newTestCA(t)
 	files := newTLSFiles(t)
 	files.writeServerCert(t, oldCA, oldCA)
-	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard())
+	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard(), prometheus.NewRegistry())
 	require.NoError(t, err)
 	addr := startTLSServer(t, tlsConfig)
 	require.NoError(t, checkHealth(t, addr, oldCA, oldCA.clientCert(t)))
@@ -211,7 +218,7 @@ func TestNewExtensionServerTLSConfig_errors(t *testing.T) {
 		{name: "invalid client CA", cert: files.cert, key: files.key, ca: invalid, expErrMsgSubstring: "no valid PEM certificates found"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			_, err := newExtensionServerTLSConfig(tc.cert, tc.key, tc.ca, logr.Discard())
+			_, err := newExtensionServerTLSConfig(tc.cert, tc.key, tc.ca, logr.Discard(), prometheus.NewRegistry())
 			require.ErrorContains(t, err, tc.expErrMsgSubstring)
 		})
 	}
@@ -221,7 +228,7 @@ func TestExtensionServerTLS_alpn(t *testing.T) {
 	ca := newTestCA(t)
 	files := newTLSFiles(t)
 	files.writeServerCert(t, ca, ca)
-	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard())
+	tlsConfig, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard(), prometheus.NewRegistry())
 	require.NoError(t, err)
 
 	// The per-handshake config must advertise HTTP/2 on its own, without relying on gRPC to add it.
@@ -241,4 +248,44 @@ func TestExtensionServerTLS_alpn(t *testing.T) {
 	require.NoError(t, err)
 	defer func() { _ = conn.Close() }()
 	require.Equal(t, "h2", conn.ConnectionState().NegotiatedProtocol)
+}
+
+func TestExtensionServerTLS_expiryMetric(t *testing.T) {
+	// Certificates issued by a testCA are valid for an hour.
+	certExpiry := time.Now().Add(time.Hour)
+	longCA := newTestCAExpiring(t, certExpiry.Add(24*time.Hour))
+	shortCA := newTestCAExpiring(t, certExpiry.Add(-30*time.Minute))
+
+	files := newTLSFiles(t)
+	files.writeServerCert(t, longCA, longCA)
+	reg := prometheus.NewRegistry()
+	_, err := newExtensionServerTLSConfig(files.cert, files.key, files.ca, logr.Discard(), reg)
+	require.NoError(t, err)
+	requireExpiry := func(exp time.Time) {
+		t.Helper()
+		families, gatherErr := reg.Gather()
+		require.NoError(t, gatherErr)
+		require.Len(t, families, 1)
+		require.Equal(t, "extension_server_certificate_expiry_timestamp_seconds", families[0].GetName())
+		require.InDelta(t, exp.Unix(), families[0].GetMetric()[0].GetGauge().GetValue(), 60)
+	}
+	requireExpiry(certExpiry)
+
+	// The client CA expires before the server certificate. No handshake is needed to notice the change.
+	files.writeServerCert(t, longCA, shortCA)
+	requireExpiry(shortCA.cert.NotAfter)
+
+	// Invalid files keep the last valid configuration in use, so its expiry is still reported.
+	require.NoError(t, os.WriteFile(files.ca, []byte("invalid"), 0o600))
+	requireExpiry(shortCA.cert.NotAfter)
+
+	// An old CA that is still in the bundle doesn't matter as long as another one is valid.
+	require.NoError(t, os.WriteFile(files.ca, append(append([]byte{}, shortCA.certPEM...), longCA.certPEM...), 0o600))
+	requireExpiry(certExpiry)
+
+	// Without mutual TLS, only the server certificate counts.
+	reg = prometheus.NewRegistry()
+	_, err = newExtensionServerTLSConfig(files.cert, files.key, "", logr.Discard(), reg)
+	require.NoError(t, err)
+	requireExpiry(certExpiry)
 }

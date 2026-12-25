@@ -9,12 +9,15 @@ import (
 	"bytes"
 	"crypto/tls"
 	"crypto/x509"
+	"encoding/pem"
 	"errors"
 	"fmt"
 	"os"
 	"sync"
+	"time"
 
 	"github.com/go-logr/logr"
+	"github.com/prometheus/client_golang/prometheus"
 )
 
 // extensionServerTLS serves the TLS configuration of the extension server.
@@ -31,6 +34,8 @@ type extensionServerTLS struct {
 	// certPEM, keyPEM and caPEM are the file contents the cached config was built from.
 	certPEM, keyPEM, caPEM []byte
 	config                 *tls.Config
+	// expiry is when handshakes using config start failing. See credentialsExpiry.
+	expiry time.Time
 }
 
 // newExtensionServerTLSConfig returns the TLS configuration for the extension server.
@@ -39,10 +44,18 @@ type extensionServerTLS struct {
 // present a certificate signed by one of the CAs in that file (mutual TLS).
 //
 // The files are loaded once here so that a misconfiguration fails at startup instead of at the first handshake.
-func newExtensionServerTLSConfig(certFile, keyFile, clientCAFile string, logger logr.Logger) (*tls.Config, error) {
+//
+// The expiry of the credentials is exposed as a metric in reg.
+func newExtensionServerTLSConfig(certFile, keyFile, clientCAFile string, logger logr.Logger, reg prometheus.Registerer) (*tls.Config, error) {
 	t := &extensionServerTLS{certFile: certFile, keyFile: keyFile, clientCAFile: clientCAFile, logger: logger}
 	if _, err := t.load(); err != nil {
 		return nil, err
+	}
+	if err := reg.Register(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
+		Name: "extension_server_certificate_expiry_timestamp_seconds",
+		Help: "Unix time at which the extension server's TLS credentials expire: the earlier of its certificate and the last of its client CAs.",
+	}, t.expirySeconds)); err != nil {
+		return nil, fmt.Errorf("failed to register extension server certificate expiry metric: %w", err)
 	}
 	return &tls.Config{
 		MinVersion:         tls.VersionTLS12,
@@ -63,6 +76,31 @@ func (t *extensionServerTLS) getConfigForClient(*tls.ClientHelloInfo) (*tls.Conf
 	}
 	t.logger.Error(err, "failed to reload extension server TLS files, using the last valid configuration")
 	return t.config, nil
+}
+
+// expirySeconds returns the expiry of the credentials that a handshake would use now, as a Unix time.
+func (t *extensionServerTLS) expirySeconds() float64 {
+	// On error, handshakes keep using the last valid configuration, so report its expiry. The error is
+	// logged by the handshakes.
+	_, _ = t.load()
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return float64(t.expiry.Unix())
+}
+
+// credentialsExpiry returns when handshakes start failing: once the server certificate or, with mutual TLS,
+// the last of the client CAs expires. An old CA kept in the bundle during a rotation is thus ignored.
+func credentialsExpiry(cert *x509.Certificate, caPEM []byte) time.Time {
+	var caExpiry time.Time
+	for block, rest := pem.Decode(caPEM); block != nil; block, rest = pem.Decode(rest) {
+		if ca, err := x509.ParseCertificate(block.Bytes); err == nil && ca.NotAfter.After(caExpiry) {
+			caExpiry = ca.NotAfter
+		}
+	}
+	if !caExpiry.IsZero() && caExpiry.Before(cert.NotAfter) {
+		return caExpiry
+	}
+	return cert.NotAfter
 }
 
 // load reads the TLS files and returns the configuration built from them, reusing the cached configuration
@@ -113,5 +151,6 @@ func (t *extensionServerTLS) load() (*tls.Config, error) {
 		t.logger.Info("reloaded extension server TLS configuration")
 	}
 	t.certPEM, t.keyPEM, t.caPEM, t.config = certPEM, keyPEM, caPEM, cfg
+	t.expiry = credentialsExpiry(cert.Leaf, caPEM)
 	return cfg, nil
 }
