@@ -100,7 +100,7 @@ jobs:
         run: |
           cache_path=$(go env GOCACHE)
           echo "path=$cache_path" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ${{ steps.go_cache.outputs.path }}
@@ -140,7 +140,7 @@ jobs:
         run: |
           cache_path=$(go env GOCACHE)
           echo "path=$cache_path" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ${{ steps.go_cache.outputs.path }}
@@ -171,7 +171,7 @@ jobs:
         run: |
           cache_path=$(go env GOCACHE)
           echo "path=$cache_path" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ${{ steps.go_cache.outputs.path }}
@@ -202,7 +202,7 @@ jobs:
         run: |
           cache_path=$(go env GOCACHE)
           echo "path=$cache_path" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ${{ steps.go_cache.outputs.path }}
@@ -245,7 +245,7 @@ jobs:
         run: |
           cache_path=$(go env GOCACHE)
           echo "path=$cache_path" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ${{ steps.go_cache.outputs.path }}
@@ -296,7 +296,7 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ~/.cache/go-build
@@ -339,7 +339,7 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ~/.cache/go-build
@@ -386,7 +386,7 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ~/.cache/go-build
@@ -424,7 +424,7 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ~/.cache/go-build
@@ -448,7 +448,7 @@ jobs:
         with:
           cache: false
           go-version-file: go.mod
-      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      - uses: ./.github/actions/go-cache
         with:
           path: |
             ~/.cache/go-build
