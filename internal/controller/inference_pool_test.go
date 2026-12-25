@@ -609,6 +609,108 @@ func TestInferencePoolController_gatewayEventHandler(t *testing.T) {
 	require.Equal(t, inferencePool.Namespace, res[0].Namespace, "Should return the correct InferencePool namespace")
 }
 
+func TestInferencePoolController_gatewayEventHandler_Errors(t *testing.T) {
+	fakeClient := fake.NewClientBuilder().WithScheme(Scheme).WithInterceptorFuncs(interceptor.Funcs{
+		List: func(context.Context, client.WithWatch, client.ObjectList, ...client.ListOption) error {
+			return errors.New("failed to list InferencePools")
+		},
+	}).Build()
+	c := NewInferencePoolController(fakeClient, kubefake.NewSimpleClientset(), ctrl.Log, make(chan event.GenericEvent), make(chan event.GenericEvent, 100))
+
+	require.Empty(t, c.gatewayEventHandler(t.Context(), nil))
+	require.Empty(t, c.gatewayEventHandler(t.Context(), &gwapiv1.HTTPRoute{}))
+	require.Empty(t, c.gatewayEventHandler(t.Context(), &gwapiv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-gateway", Namespace: "infra"},
+	}))
+}
+
+func TestInferencePoolController_gatewayEventHandler_CrossNamespace(t *testing.T) {
+	for _, routeKind := range []string{"AIGatewayRoute", "HTTPRoute"} {
+		t.Run(routeKind, func(t *testing.T) {
+			ctx := t.Context()
+			fakeClient := requireNewFakeClientWithIndexesAndInferencePool(t)
+			c := NewInferencePoolController(fakeClient, kubefake.NewSimpleClientset(), ctrl.Log, make(chan event.GenericEvent), make(chan event.GenericEvent, 100))
+			pool := &gwaiev1.InferencePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "app"},
+				Spec: gwaiev1.InferencePoolSpec{
+					Selector:          gwaiev1.LabelSelector{MatchLabels: map[gwaiev1.LabelKey]gwaiev1.LabelValue{"app": "test-app"}},
+					TargetPorts:       []gwaiev1.Port{{Number: 8080}},
+					EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
+				},
+			}
+			require.NoError(t, fakeClient.Create(ctx, pool))
+			require.NoError(t, fakeClient.Create(ctx, &corev1.Service{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-epp", Namespace: pool.Namespace},
+			}))
+			unrelatedPool := pool.DeepCopy()
+			unrelatedPool.Namespace = "unrelated"
+			unrelatedPool.ResourceVersion = ""
+			require.NoError(t, fakeClient.Create(ctx, unrelatedPool))
+
+			gateway := &gwapiv1.Gateway{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-gateway", Namespace: "infra"},
+				Spec:       gwapiv1.GatewaySpec{GatewayClassName: "test-class"},
+			}
+			parentRefs := []gwapiv1.ParentReference{{
+				Name: gwapiv1.ObjectName(gateway.Name), Namespace: ptr.To(gwapiv1.Namespace(gateway.Namespace)),
+			}}
+			routeMeta := metav1.ObjectMeta{Name: "test-route", Namespace: pool.Namespace}
+			switch routeKind {
+			case "AIGatewayRoute":
+				require.NoError(t, fakeClient.Create(ctx, &aigv1b1.AIGatewayRoute{
+					ObjectMeta: routeMeta,
+					Spec: aigv1b1.AIGatewayRouteSpec{
+						ParentRefs: parentRefs,
+						Rules: []aigv1b1.AIGatewayRouteRule{{
+							BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{
+								Name: pool.Name, Group: ptr.To("inference.networking.k8s.io"), Kind: ptr.To("InferencePool"),
+							}},
+						}},
+					},
+				}))
+			case "HTTPRoute":
+				require.NoError(t, fakeClient.Create(ctx, &gwapiv1.HTTPRoute{
+					ObjectMeta: routeMeta,
+					Spec: gwapiv1.HTTPRouteSpec{
+						CommonRouteSpec: gwapiv1.CommonRouteSpec{ParentRefs: parentRefs},
+						Rules: []gwapiv1.HTTPRouteRule{{
+							BackendRefs: []gwapiv1.HTTPBackendRef{{BackendRef: gwapiv1.BackendRef{
+								BackendObjectReference: gwapiv1.BackendObjectReference{
+									Name: gwapiv1.ObjectName(pool.Name), Group: ptr.To(gwapiv1.Group("inference.networking.k8s.io")), Kind: ptr.To(gwapiv1.Kind("InferencePool")),
+								},
+							}}},
+						}},
+					},
+				}))
+			}
+
+			request := ctrl.Request{NamespacedName: client.ObjectKeyFromObject(pool)}
+			_, err := c.Reconcile(ctx, request)
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, pool))
+			require.Empty(t, pool.Status.Parents)
+
+			require.NoError(t, fakeClient.Create(ctx, gateway))
+			requests := c.gatewayEventHandler(ctx, gateway)
+			require.Equal(t, []ctrl.Request{request}, requests)
+			_, err = c.Reconcile(ctx, requests[0])
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, pool))
+			require.Len(t, pool.Status.Parents, 1)
+			require.Equal(t, gwaiev1.ObjectName(gateway.Name), pool.Status.Parents[0].ParentRef.Name)
+			require.Equal(t, gwaiev1.Namespace(gateway.Namespace), pool.Status.Parents[0].ParentRef.Namespace)
+
+			require.NoError(t, fakeClient.Delete(ctx, gateway))
+			requests = c.gatewayEventHandler(ctx, gateway)
+			require.Equal(t, []ctrl.Request{request}, requests)
+			_, err = c.Reconcile(ctx, requests[0])
+			require.NoError(t, err)
+			require.NoError(t, fakeClient.Get(ctx, request.NamespacedName, pool))
+			require.Empty(t, pool.Status.Parents)
+		})
+	}
+}
+
 func TestInferencePoolController_aiGatewayRouteEventHandler(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexesAndInferencePool(t)
 	c := NewInferencePoolController(fakeClient, kubefake.NewSimpleClientset(), ctrl.Log, make(chan event.GenericEvent), make(chan event.GenericEvent, 100))
