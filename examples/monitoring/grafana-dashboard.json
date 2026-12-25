@@ -403,7 +403,7 @@
         "type": "prometheus",
         "uid": "${DS_PROMETHEUS}"
       },
-      "description": "Share of requests where gen_ai.error.type was set (non-empty). Note: the gateway currently only records a generic error marker for GenAI requests (no granular reason code), unlike its richer MCP error taxonomy.",
+      "description": "Share of requests where error.type was set (non-empty). error.type holds the HTTP status of the error response (for example 429, or 500 for 500, 502 and 503), or _OTHER for failures without an error status.",
       "fieldConfig": {
         "defaults": {
           "color": {
