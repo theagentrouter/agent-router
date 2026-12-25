@@ -1933,7 +1933,7 @@ const (
 
 // GCPVertexAIEmbeddingVendorFields contains GCP Vertex AI vendor-specific fields for embeddings.
 // The translator maps these to the appropriate wire format per endpoint:
-//   - predict: parameters.auto_truncate, instances[].task_type, instances[].title
+//   - predict: parameters.autoTruncate, instances[].task_type, instances[].title
 //   - embedContent: embedContentConfig.autoTruncate, embedContentConfig.taskType, embedContentConfig.title
 type GCPVertexAIEmbeddingVendorFields struct {
 	// Auto-truncate input text if it exceeds the model's max length. Defaults to true.
