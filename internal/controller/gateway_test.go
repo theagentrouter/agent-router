@@ -8,6 +8,7 @@ package controller
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"strconv"
 	"strings"
@@ -26,6 +27,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	fake2 "k8s.io/client-go/kubernetes/fake"
@@ -5095,6 +5097,63 @@ func TestGatewayController_getObjectsForGatewaySameNamespace(t *testing.T) {
 	require.Equal(t, ns, namespace)
 	require.Len(t, pods, 1)
 	require.Len(t, deployments, 1)
+}
+
+// TestGatewayController_getObjectsForGatewayForbiddenNamespace verifies that when the controller's
+// RBAC is scoped to the Envoy Gateway system namespace (see the ai-gateway-helm chart), listing the
+// Gateway's own namespace is forbidden and is skipped instead of failing the reconciliation.
+func TestGatewayController_getObjectsForGatewayForbiddenNamespace(t *testing.T) {
+	const gwName, gwNamespace, egNamespace = "gw", "ns", "envoy-gateway-system"
+	labels := map[string]string{
+		egOwningGatewayNameLabel:      gwName,
+		egOwningGatewayNamespaceLabel: gwNamespace,
+	}
+	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: gwNamespace}}
+
+	kube := fake2.NewClientset()
+	_, err := kube.AppsV1().Deployments(egNamespace).Create(t.Context(), &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "dep-1", Namespace: egNamespace, Labels: labels},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Simulate namespace-scoped RBAC: any list in the Gateway's namespace is denied.
+	kube.PrependReactor("list", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == gwNamespace {
+			return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: action.GetResource().Resource}, "", errors.New("RBAC access denied"))
+		}
+		return false, nil, nil
+	})
+
+	c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	namespace, _, deployments, _, err := c.getObjectsForGateway(t.Context(), gw)
+	require.NoError(t, err)
+	require.Equal(t, egNamespace, namespace)
+	require.Len(t, deployments, 1)
+}
+
+// TestGatewayController_getObjectsForGatewayAllNamespacesForbidden verifies that the lookup does not
+// error out when every candidate namespace is forbidden; it reports no objects, which makes the
+// caller requeue and surface the missing access in the logs.
+func TestGatewayController_getObjectsForGatewayAllNamespacesForbidden(t *testing.T) {
+	const gwName, gwNamespace, egNamespace = "gw", "ns", "envoy-gateway-system"
+	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Name: gwName, Namespace: gwNamespace}}
+
+	kube := fake2.NewClientset()
+	kube.PrependReactor("list", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: action.GetResource().Resource}, "", errors.New("RBAC access denied"))
+	})
+
+	c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	namespace, pods, deployments, daemonSets, err := c.getObjectsForGateway(t.Context(), gw)
+	require.NoError(t, err)
+	require.Empty(t, namespace)
+	require.Empty(t, pods)
+	require.Empty(t, deployments)
+	require.Empty(t, daemonSets)
 }
 
 func TestGatewayController_stampGatewayConfigHash(t *testing.T) {

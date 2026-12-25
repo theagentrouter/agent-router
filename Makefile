@@ -425,6 +425,11 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.logFormat=json --set extProc.logFormat=json | grep -q -- "extProcLogFormat=json"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "startupProbe:"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "failureThreshold: 75"
+# The gateway workload permissions (pods/deployments/daemonsets) must be namespace-scoped to
+# the Envoy Gateway system namespace via a Role/RoleBinding, not present in the ClusterRole.
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "kind: RoleBinding"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | awk '/^kind: Role$$/,/^---/' | grep -q -- "namespace: envoy-gateway-system"
+	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | awk '/^kind: ClusterRole$$/,/^---/' | grep -qE -- "pods|deployments|daemonsets"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: ai-gateway-controller-mcp-session-encryption"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: MCP_SESSION_ENCRYPTION_SEED"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--mcpSessionEncryptionSeed"
