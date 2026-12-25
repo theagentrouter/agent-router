@@ -5295,3 +5295,55 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 		require.Equal(t, []string{"gone"}, deletedPods(kube))
 	})
 }
+
+func TestMCPProtocolTranslation(t *testing.T) {
+	backend := func(name, protocol string) aigv1b1.MCPRouteBackendRef {
+		return aigv1b1.MCPRouteBackendRef{
+			BackendObjectReference: gwapiv1.BackendObjectReference{Name: gwapiv1.ObjectName(name)},
+			ProtocolVersion:        protocol,
+		}
+	}
+	routes := []aigv1b1.MCPRoute{
+		{ObjectMeta: metav1.ObjectMeta{Name: "plain"}, Spec: aigv1b1.MCPRouteSpec{
+			BackendRefs: []aigv1b1.MCPRouteBackendRef{backend("a", "")},
+		}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "modern"}, Spec: aigv1b1.MCPRouteSpec{
+			ProtocolTranslation: aigv1b1.MCPProtocolTranslationLegacyToModern,
+			BackendRefs:         []aigv1b1.MCPRouteBackendRef{backend("a", "2026-07-28")},
+		}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "legacy"}, Spec: aigv1b1.MCPRouteSpec{
+			ProtocolTranslation: aigv1b1.MCPProtocolTranslationModernToLegacy,
+			BackendRefs:         []aigv1b1.MCPRouteBackendRef{backend("a", "2025-11-25"), backend("b", "2025-06-18")},
+		}},
+	}
+	for _, tc := range []struct {
+		backends []string
+		ready    bool
+	}{
+		{nil, false}, {[]string{"a"}, false}, {[]string{"a", "wrong"}, false}, {[]string{"a", "b"}, true},
+	} {
+		cfg, ok := mcpConfig(routes)
+		require.True(t, ok)
+		legacy := &cfg.Routes[2]
+		legacy.SessionBindings = map[string]filterapi.MCPSessionBinding{}
+		for _, name := range tc.backends {
+			legacy.SessionBindings[name] = filterapi.MCPSessionBinding{Revision: name}
+		}
+		enableBoundTranslations(cfg)
+		plain, modern := cfg.Routes[0], cfg.Routes[1]
+		require.False(t, plain.LegacyToModern || plain.ModernToLegacy || plain.ModernToLegacyUnavailable)
+		require.Nil(t, plain.DiscoveryProtocols)
+		require.True(t, modern.LegacyToModern)
+		require.False(t, modern.ModernToLegacy || modern.ModernToLegacyUnavailable)
+		require.Equal(t, map[string]string{"a": "2026-07-28"}, modern.DiscoveryProtocols)
+		require.False(t, legacy.LegacyToModern)
+		require.Equal(t, tc.ready, legacy.ModernToLegacy)
+		require.Equal(t, !tc.ready, legacy.ModernToLegacyUnavailable)
+		require.Equal(t, map[string]string{"a": "2025-11-25", "b": "2025-06-18"}, legacy.DiscoveryProtocols)
+		if tc.ready {
+			require.Len(t, legacy.SessionBindings, 2)
+		} else {
+			require.Nil(t, legacy.SessionBindings)
+		}
+	}
+}
