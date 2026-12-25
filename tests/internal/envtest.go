@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/client-go/kubernetes"
@@ -39,7 +40,19 @@ func NewEnvTest(t *testing.T) (c client.Client, cfg *rest.Config, k kubernetes.I
 		k8sVersion = defaultK8sVersion
 	}
 	t.Logf("Using Kubernetes version %s", k8sVersion)
-	output, err := RunGoTool("setup-envtest", "use", k8sVersion, "-p", "path")
+	// setup-envtest downloads the binaries from GitHub releases when they are not on disk yet, and that download sometimes fails with a connection reset. A failed download leaves nothing behind in the store, so the next attempt downloads again.
+	const setupEnvtestAttempts = 3
+	var output string
+	for attempt := 1; attempt <= setupEnvtestAttempts; attempt++ {
+		output, err = RunGoTool("setup-envtest", "use", k8sVersion, "-p", "path")
+		if err == nil {
+			break
+		}
+		t.Logf("setup-envtest attempt %d/%d failed: %v", attempt, setupEnvtestAttempts, err)
+		if attempt < setupEnvtestAttempts {
+			time.Sleep(time.Duration(attempt) * 5 * time.Second)
+		}
+	}
 	require.NoError(t, err, "Failed to setup envtest: %s", err)
 	t.Logf("Using envtest assets from %s", output)
 	t.Setenv("KUBEBUILDER_ASSETS", output)
