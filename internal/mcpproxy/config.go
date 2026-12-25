@@ -42,6 +42,7 @@ type (
 	}
 
 	mcpProxyConfig struct {
+		discovery           *discoveryCache
 		backendListenerAddr string
 		routes              map[filterapi.MCPRouteName]*mcpProxyConfigRoute // route name -> backends of that route.
 		// sessionCrypto is built from the session encryption config delivered in the filter config.
@@ -321,6 +322,23 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 				}
 				r.promptSelectors[backend.Name] = ps
 			}
+		}
+
+		if len(route.DiscoveryProtocols) > 0 {
+			for name, mode := range route.DiscoveryProtocols {
+				if _, ok := r.backends[name]; !ok {
+					return fmt.Errorf("discoveryProtocols references unknown backend %s on route %s", name, route.Name)
+				}
+				switch mode {
+				case "", discoveryAuto, protocolVersion20250618, protocolVersion20251125, protocolVersion20260728:
+				default:
+					return fmt.Errorf("invalid discovery protocol for route %s backend %s", route.Name, name)
+				}
+			}
+			if newConfig.discovery == nil {
+				newConfig.discovery = newDiscoveryCache()
+			}
+			newConfig.discovery.protocols[route.Name] = maps.Clone(route.DiscoveryProtocols)
 		}
 
 		// Build the static Never-mode indexes now that backends/routePrefixMode are populated,
