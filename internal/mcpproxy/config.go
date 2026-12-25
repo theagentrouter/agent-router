@@ -51,6 +51,7 @@ type (
 	}
 
 	mcpProxyConfigRoute struct {
+		legacyToModern  bool
 		backends        map[filterapi.MCPBackendName]filterapi.MCPBackend
 		toolSelectors   map[filterapi.MCPBackendName]*toolSelector
 		promptSelectors map[filterapi.MCPBackendName]*toolSelector
@@ -297,6 +298,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		}
 
 		r := &mcpProxyConfigRoute{
+			legacyToModern:  route.LegacyToModern,
 			backends:        make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
 			toolSelectors:   make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
 			promptSelectors: make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
