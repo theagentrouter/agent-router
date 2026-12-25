@@ -22,6 +22,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/redaction"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
 )
@@ -880,4 +881,117 @@ data:[DONE]
 	total, ok := tokenUsage.TotalTokens()
 	require.True(t, ok)
 	require.Equal(t, uint32(25), total)
+}
+
+func TestOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreamingWithoutSpan(t *testing.T) {
+	// Without a span only the model and usage of each chunk are decoded. They must match what the
+	// full decode done for the span reports, chunk by chunk.
+	for _, tc := range []struct {
+		name     string
+		chunks   []string
+		expUsage metrics.TokenUsage
+		expModel string
+	}{
+		{
+			name: "usage null until the last chunk",
+			chunks: []string{
+				"data: {\"model\":\"m-1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"a\"}}],\"usage\":null}\n\n",
+				"data: {\"model\":\"m-1\",\"choices\":[],\"usage\":{\"prompt_tokens\":5,\"completion_tokens\":3,\"total_tokens\":8,\"prompt_tokens_details\":{\"cached_tokens\":2,\"cache_write_tokens\":1},\"completion_tokens_details\":{\"reasoning_tokens\":1}}}\n\n",
+				"data: [DONE]\n\n",
+			},
+			expUsage: tokenUsageFrom(5, 2, 1, 3, 8, 1),
+			expModel: "m-1",
+		},
+		{
+			name: "CRLF and event split across bodies",
+			chunks: []string{
+				"data: {\"model\":\"m-1\",\"choices\":[]}\r\n\r\ndata: {\"model\":\"m-1\",\"usa",
+				"ge\":{\"prompt_tokens\":1,\"completion_tokens\":2,\"total_tokens\":3}}\r\n\r\ndata: [DONE]\r\n\r\n",
+			},
+			expUsage: tokenUsageFrom(1, -1, -1, 2, 3, -1),
+			expModel: "m-1",
+		},
+		{
+			name: "duplicate keys",
+			chunks: []string{
+				"data: {\"model\":\"m-1\",\"model\":\"m-2\",\"usage\":{\"prompt_tokens\":1},\"usage\":{\"completion_tokens\":2}}\n\n",
+				"data: {\"model\":\"m-3\",\"usage\":{\"prompt_tokens\":9},\"usage\":null}\n\n",
+			},
+			expUsage: tokenUsageFrom(1, -1, -1, 2, 0, -1),
+			expModel: "m-3",
+		},
+		{
+			name: "lines that are not chunks",
+			chunks: []string{
+				": keep-alive\n\nevent: message\ndata:{\"mod\\u0065l\":\"m-1\"}\n\n",
+				"data: invalid\n\ndata: {\"model\":\"m-2\",\"choices\":[}\n\ndata: {\"model\":5}\n\ndata: {\"Model\":\"m-3\"}\n\n",
+				"data: null\n\ndata: {\"model\":\"\",\"usage\":{\"total_tokens\":4}}\n\ndata: [DONE]\n\n",
+			},
+			expUsage: tokenUsageFrom(0, -1, -1, 0, 4, -1),
+			expModel: "m-1",
+		},
+		{
+			name: "chunk the full type rejects",
+			chunks: []string{
+				"data: {\"created\":null,\"model\":\"resolved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4,\"total_tokens\":11}}\n\n",
+				"data: [DONE]\n\n",
+			},
+			expUsage: tokenUsageFrom(7, -1, -1, 4, 11, -1),
+			expModel: "resolved",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			traced := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, requestModel: "request-model"}
+			untraced := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, requestModel: "request-model"}
+			var lastUsage metrics.TokenUsage
+			var lastModel string
+			for _, chunk := range tc.chunks {
+				_, _, expUsage, expModel, err := traced.ResponseBody(nil, strings.NewReader(chunk), false, &testotel.MockSpan{})
+				require.NoError(t, err)
+				_, _, usage, model, err := untraced.ResponseBody(nil, strings.NewReader(chunk), false, nil)
+				require.NoError(t, err)
+				require.Equal(t, expUsage, usage)
+				require.Equal(t, expModel, model)
+				if usage != (metrics.TokenUsage{}) {
+					lastUsage = usage
+				}
+				lastModel = model
+			}
+			require.Equal(t, tc.expUsage, lastUsage)
+			require.Equal(t, tc.expModel, lastModel)
+		})
+	}
+}
+
+func TestOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreamingChunkNotRecorded(t *testing.T) {
+	// "created": null fails the full decode: the span does not get the chunk, the metrics still count it.
+	o := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, requestModel: "alias"}
+	span := &testotel.MockSpan{}
+	chunk := "data: {\"created\":null,\"model\":\"resolved\",\"choices\":[],\"usage\":{\"prompt_tokens\":7,\"completion_tokens\":4,\"total_tokens\":11}}\n\n"
+	_, _, usage, model, err := o.ResponseBody(nil, strings.NewReader(chunk), false, span)
+	require.NoError(t, err)
+	require.Equal(t, tokenUsageFrom(7, -1, -1, 4, 11, -1), usage)
+	require.Equal(t, "resolved", model)
+	require.Empty(t, span.RespChunks)
+}
+
+func BenchmarkOpenAIToOpenAITranslatorV1ChatCompletion_ResponseBodyStreaming(b *testing.B) {
+	// Upstreams usually flush one SSE event per write, so each event is a separate ResponseBody call.
+	content := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_1","choices":[{"index":0,"delta":{"content":" token"},"logprobs":null,"finish_reason":null}],"usage":null}` + "\n\n")
+	usage := []byte(`data: {"id":"chatcmpl-1","object":"chat.completion.chunk","created":1700000000,"model":"gpt-4o-2024-08-06","system_fingerprint":"fp_1","choices":[],"usage":{"prompt_tokens":1000,"completion_tokens":500,"total_tokens":1500,"prompt_tokens_details":{"cached_tokens":0},"completion_tokens_details":{"reasoning_tokens":0}}}` + "\n\n")
+	events := make([][]byte, 0, 502)
+	for range 500 {
+		events = append(events, content)
+	}
+	events = append(events, usage, []byte("data: [DONE]\n\n"))
+
+	b.ReportAllocs()
+	for b.Loop() {
+		o := &openAIToOpenAITranslatorV1ChatCompletion{stream: true}
+		for _, event := range events {
+			if _, _, _, _, err := o.ResponseBody(nil, bytes.NewReader(event), false, nil); err != nil {
+				b.Fatal(err)
+			}
+		}
+	}
 }

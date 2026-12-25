@@ -151,7 +151,12 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) ResponseBody(_ map[string]str
 		if err != nil {
 			return nil, nil, tokenUsage, o.requestModel, fmt.Errorf("failed to read body: %w", err)
 		}
-		o.buffered = append(o.buffered, buf...)
+		// Skip the copy when no partial line is pending, which is the case for most stream chunks.
+		if len(o.buffered) == 0 {
+			o.buffered = buf
+		} else {
+			o.buffered = append(o.buffered, buf...)
+		}
 		tokenUsage = o.extractUsageFromBufferEvent(span)
 		// Use stored streaming response model, fallback to request model for non-compliant backends
 		responseModel = cmp.Or(o.streamingResponseModel, o.requestModel)
@@ -210,18 +215,32 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEvent(s
 		if !ok {
 			continue
 		}
-		event := &openai.ChatCompletionResponseChunk{}
-		if err := json.Unmarshal(data, event); err != nil {
-			continue
+		// Metrics only need the model and the usage, so the whole chunk is decoded only for the span.
+		var chunk struct {
+			Model string        `json:"model"`
+			Usage *openai.Usage `json:"usage"`
 		}
+		decoded := false
 		if span != nil {
-			span.RecordResponseChunk(event)
+			event := &openai.ChatCompletionResponseChunk{}
+			if err := json.Unmarshal(data, event); err == nil {
+				span.RecordResponseChunk(event)
+				chunk.Model, chunk.Usage = event.Model, event.Usage
+				decoded = true
+			}
 		}
-		if event.Model != "" {
+		// A chunk the full type rejects (e.g. "created": null) is not recorded, but its model and usage
+		// still count, so the metrics do not depend on whether the request is traced.
+		if !decoded {
+			if err := json.Unmarshal(data, &chunk); err != nil {
+				continue
+			}
+		}
+		if chunk.Model != "" {
 			// Store the response model for future batches
-			o.streamingResponseModel = event.Model
+			o.streamingResponseModel = chunk.Model
 		}
-		if usage := event.Usage; usage != nil {
+		if usage := chunk.Usage; usage != nil {
 			tokenUsage.SetInputTokens(uint32(usage.PromptTokens))      //nolint:gosec
 			tokenUsage.SetOutputTokens(uint32(usage.CompletionTokens)) //nolint:gosec
 			tokenUsage.SetTotalTokens(uint32(usage.TotalTokens))       //nolint:gosec
