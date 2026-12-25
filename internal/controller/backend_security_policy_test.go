@@ -304,7 +304,7 @@ func TestBackendSecurityPolicyController_RotateCredential(t *testing.T) {
 	}
 	err = cl.Create(ctx, secret)
 	require.NoError(t, err)
-	_, err = c.rotateCredential(ctx, bsp)
+	_, _, err = c.rotateCredential(ctx, bsp)
 	require.NoError(t, err)
 
 	// Check the generated secret contains the owner reference to the BackendSecurityPolicy.
@@ -595,7 +595,7 @@ func TestNewBackendSecurityPolicyController_RotateCredentialAzureCrossNamespaceB
 	}
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
-	_, err := c.rotateCredential(t.Context(), bsp)
+	_, _, err := c.rotateCredential(t.Context(), bsp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "is not permitted")
 	require.NotContains(t, err.Error(), "not found",
@@ -678,7 +678,7 @@ func TestNewBackendSecurityPolicyController_RotateCredentialGCPCrossNamespaceBlo
 	}
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
-	_, err := c.rotateCredential(t.Context(), bsp)
+	_, _, err := c.rotateCredential(t.Context(), bsp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "is not permitted")
 	require.NotContains(t, err.Error(), "not found",
@@ -740,7 +740,7 @@ func TestNewBackendSecurityPolicyController_RotateCredentialGCPCrossNamespaceAll
 	}
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	// As in TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_CredentialsFile, the
 	// test behavior past the ReferenceGrant check varies depending on environment mocking, but both
 	// outcomes prove the ReferenceGrant was honored:
@@ -866,11 +866,14 @@ func TestNewBackendSecurityPolicyController_RotateCredentialInvalidType(t *testi
 	require.Equal(t, time.Duration(0), res.RequeueAfter)
 }
 
-func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC(t *testing.T) {
-	var gotBody map[string]string
+// newOpenAIOIDCBackendSecurityPolicy starts a server that issues OpenAI access tokens, and returns a BackendSecurityPolicy
+// that uses it. The client secret of the policy is created, but the policy itself is not. exchangeBody is the body of the
+// last token exchange request.
+func newOpenAIOIDCBackendSecurityPolicy(t *testing.T, cl client.Client, namespace, name string) (bsp *aigv1b1.BackendSecurityPolicy, exchangeBody map[string]string) {
+	exchangeBody = make(map[string]string)
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
-	defer server.Close()
+	t.Cleanup(server.Close)
 	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = fmt.Fprintf(w, `{"issuer": %q, "token_endpoint": %q, "authorization_endpoint": "authorization_endpoint", "jwks_uri": "jwks_uri", "scopes_supported": []}`,
 			server.URL, server.URL+"/oidc/token")
@@ -880,7 +883,7 @@ func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC
 		_, _ = w.Write([]byte(`{"access_token": "subject-token", "token_type": "Bearer", "expires_in": 3600}`))
 	})
 	mux.HandleFunc("/exchange", func(w http.ResponseWriter, r *http.Request) {
-		require.NoError(t, json.NewDecoder(r.Body).Decode(&gotBody))
+		require.NoError(t, json.NewDecoder(r.Body).Decode(&exchangeBody))
 		w.Header().Add("Content-Type", "application/json")
 		_, _ = fmt.Fprintf(w, `{"access_token": "openai-access-token", "token_type": "Bearer", "expires_in": 3600, "expires_at": %d}`, time.Now().Add(time.Hour).Unix())
 	})
@@ -889,17 +892,13 @@ func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC
 	tokenprovider.OpenAITokenExchangeURL = server.URL + "/exchange"
 	t.Cleanup(func() { tokenprovider.OpenAITokenExchangeURL = origTokenURL })
 
-	eventCh := internaltesting.NewControllerEventChan[*aigv1b1.AIServiceBackend]()
-	cl := fake.NewClientBuilder().WithScheme(Scheme).Build()
-	c := NewBackendSecurityPolicyController(cl, fake2.NewClientset(), ctrl.Log, eventCh.Ch, nil, DefaultPreRotationWindow)
-	const bspNamespace = "default"
 	require.NoError(t, cl.Create(t.Context(), &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: "oidc-client-secret", Namespace: bspNamespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "oidc-client-secret", Namespace: namespace},
 		Data:       map[string][]byte{"client-secret": []byte("client-secret")},
 	}))
 
-	bsp := &aigv1b1.BackendSecurityPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "openai-oidc", Namespace: bspNamespace},
+	bsp = &aigv1b1.BackendSecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace},
 		Spec: aigv1b1.BackendSecurityPolicySpec{
 			Type: aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
 			OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{
@@ -913,7 +912,7 @@ func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC
 								ClientID: ptr.To("some-client-id"),
 								ClientSecret: gwapiv1.SecretObjectReference{
 									Name:      "oidc-client-secret",
-									Namespace: ptr.To(gwapiv1.Namespace(bspNamespace)),
+									Namespace: ptr.To(gwapiv1.Namespace(namespace)),
 								},
 							},
 						},
@@ -922,9 +921,18 @@ func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC
 			},
 		},
 	}
+	return bsp, exchangeBody
+}
+
+func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_OIDC(t *testing.T) {
+	eventCh := internaltesting.NewControllerEventChan[*aigv1b1.AIServiceBackend]()
+	cl := fake.NewClientBuilder().WithScheme(Scheme).Build()
+	c := NewBackendSecurityPolicyController(cl, fake2.NewClientset(), ctrl.Log, eventCh.Ch, nil, DefaultPreRotationWindow)
+	const bspNamespace = "default"
+	bsp, gotBody := newOpenAIOIDCBackendSecurityPolicy(t, cl, bspNamespace, "openai-oidc")
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	require.NoError(t, err)
 	require.Greater(t, res.RequeueAfter, 50*time.Minute)
 
@@ -985,7 +993,7 @@ func TestBackendSecurityPolicyController_RotateCredential_OpenAICredentials_NoSu
 			OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{},
 		},
 	}
-	_, err := c.rotateCredential(t.Context(), bsp)
+	_, _, err := c.rotateCredential(t.Context(), bsp)
 	require.EqualError(t, err, "one of spiffeJWTSVID or oidcExchangeToken must be defined, namespace default name openai-bsp")
 }
 
@@ -1072,7 +1080,7 @@ func TestNewBackendSecurityPolicyController_RotateCredentialAzureIncorrectSecret
 	err = cl.Create(t.Context(), bsp)
 	require.NoError(t, err)
 
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	require.Error(t, err)
 	require.Equal(t, time.Duration(0), res.RequeueAfter)
 }
@@ -1168,7 +1176,7 @@ func TestBackendSecurityPolicyController_ExecutionRotation(t *testing.T) {
 		nil,
 	)
 	require.NoError(t, err)
-	res, err := c.executeRotation(ctx, rotator, bsp)
+	res, _, err := c.executeRotation(ctx, rotator, bsp)
 	require.NoError(t, err)
 	require.Less(t, res.RequeueAfter, time.Hour)
 }
@@ -1329,7 +1337,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials(t *test
 			Spec: *tt.bsp,
 		}
 		t.Run(tt.name, func(t *testing.T) {
-			res, err := c.rotateCredential(context.Background(), bsp)
+			res, _, err := c.rotateCredential(context.Background(), bsp)
 
 			switch {
 			case tt.expectedErrMsg != "" && err == nil:
@@ -1362,7 +1370,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_ADC(t *
 		},
 	}
 
-	res, err := c.rotateCredential(context.Background(), bsp)
+	res, _, err := c.rotateCredential(context.Background(), bsp)
 	require.NoError(t, err)
 	require.Zero(t, res.RequeueAfter)
 }
@@ -1422,7 +1430,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_OIDC(t 
 
 	// Test that the OIDC path validation passes and the method attempts to create OIDC provider
 	// (which will fail due to network issues, but that confirms the OIDC path logic is working).
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 
 	// We expect an error due to network calls in the OIDC provider initialization.
 	require.Error(t, err)
@@ -1481,7 +1489,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_Credent
 	require.NoError(t, err)
 
 	// Test that credentials file path is correctly selected and reaches token provider creation.
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 
 	// The test behavior varies depending on environment mocking, but both outcomes are valid:
 	// 1. Error at token provider creation confirms the credentials file path worked
@@ -1520,7 +1528,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_Missing
 	require.NoError(t, err)
 
 	// Test that rotation fails when the referenced secret doesn't exist.
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "secrets \"non-existent-secret\" not found")
 	require.Equal(t, ctrl.Result{}, res)
@@ -1566,7 +1574,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPCredentials_Missing
 	require.NoError(t, err)
 
 	// Test that rotation fails when the secret doesn't contain the required key.
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "missing gcp service account key service_account.json")
 	require.Equal(t, ctrl.Result{}, res)
@@ -1669,7 +1677,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 					},
 				},
 			},
-			expectedName: "",
+			expectedName: "ai-eg-bsp-gcp-bsp",
 		},
 		{
 			name: "GCP with service account credential file",
@@ -1688,7 +1696,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 					},
 				},
 			},
-			expectedName: "",
+			expectedName: "ai-eg-bsp-gcp-bsp-sa",
 		},
 		{
 			name: "APIKey type",
@@ -1719,9 +1727,7 @@ func TestGetBSPGeneratedSecretName(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			resultName := getBSPGeneratedSecretName(tt.bsp)
-			if resultName != "" {
-				require.Equal(t, tt.expectedName, resultName)
-			}
+			require.Equal(t, tt.expectedName, resultName)
 		})
 	}
 }
@@ -1825,7 +1831,7 @@ func TestBackendSecurityPolicyController_executeRotation(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			c := NewBackendSecurityPolicyController(fake.NewFakeClient(), fake2.NewClientset(), ctrl.Log, nil, nil, tc.preRotationWindow)
-			res, err := c.executeRotation(t.Context(), tc.rotator, bsp)
+			res, _, err := c.executeRotation(t.Context(), tc.rotator, bsp)
 			if tc.expErr != "" {
 				require.ErrorContains(t, err, tc.expErr)
 			} else {
@@ -1913,12 +1919,50 @@ func TestBackendSecurityPolicyController_syncBackendSecurityPolicy(t *testing.T)
 	}
 }
 
-func TestGetBSPGeneratedSecretName_UnsupportedType(t *testing.T) {
-	require.PanicsWithValue(t, "BUG: unsupported backend security policy type: Unknown", func() {
-		getBSPGeneratedSecretName(&aigv1b1.BackendSecurityPolicy{
-			Spec: aigv1b1.BackendSecurityPolicySpec{Type: "Unknown"},
+// TestGetBSPGeneratedSecretName_InvalidPolicy checks that a policy that the CRD validation would reject does not cause a
+// panic, which would crash the controller since this is called by an indexer.
+func TestGetBSPGeneratedSecretName_InvalidPolicy(t *testing.T) {
+	for _, typ := range []aigv1b1.BackendSecurityPolicyType{
+		"Unknown",
+		aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+		aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
+		aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+	} {
+		t.Run(string(typ), func(t *testing.T) {
+			require.Empty(t, getBSPGeneratedSecretName(&aigv1b1.BackendSecurityPolicy{
+				ObjectMeta: metav1.ObjectMeta{Name: "bsp"},
+				Spec:       aigv1b1.BackendSecurityPolicySpec{Type: typ},
+			}))
 		})
-	})
+	}
+}
+
+// TestBackendSecurityPolicyController_Reconcile_NotifiesTargetsUnlessRotated checks that the targets are not notified by the
+// reconcile that rotates the credential.
+func TestBackendSecurityPolicyController_Reconcile_NotifiesTargetsUnlessRotated(t *testing.T) {
+	aiServiceBackendEventCh := internaltesting.NewControllerEventChan[*aigv1b1.AIServiceBackend]()
+	cl := requireNewFakeClientWithIndexes(t)
+	c := NewBackendSecurityPolicyController(cl, fake2.NewClientset(), ctrl.Log, aiServiceBackendEventCh.Ch, nil, DefaultPreRotationWindow)
+
+	require.NoError(t, cl.Create(t.Context(), &aigv1b1.AIServiceBackend{ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: "default"}}))
+	bsp, _ := newOpenAIOIDCBackendSecurityPolicy(t, cl, "default", "bsp")
+	bsp.Spec.TargetRefs = []gwapiv1a2.LocalPolicyTargetReference{{Group: aiServiceBackendGroup, Kind: aiServiceBackendKind, Name: "backend"}}
+	require.NoError(t, cl.Create(t.Context(), bsp))
+	req := reconcile.Request{NamespacedName: client.ObjectKeyFromObject(bsp)}
+
+	// The first reconcile creates the generated secret.
+	// The targets must not be notified here, since the event of the secret does so in the secret controller.
+	_, err := c.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	_, err = rotators.LookupSecret(t.Context(), cl, "default", rotators.GetBSPSecretName("bsp"))
+	require.NoError(t, err)
+	require.Empty(t, aiServiceBackendEventCh.Ch)
+
+	// The second one has nothing to rotate.
+	// The targets must be notified here, since no event of the secret follows to do so.
+	_, err = c.Reconcile(t.Context(), req)
+	require.NoError(t, err)
+	require.Equal(t, "backend", aiServiceBackendEventCh.RequireItemsEventually(t, 1)[0].Name)
 }
 
 // TestBackendSecurityPolicyController_RotateCredential_AzureClientSecretUsesPreRotationWindow verifies that
@@ -1957,7 +2001,7 @@ func TestBackendSecurityPolicyController_RotateCredential_AzureClientSecretUsesP
 	}
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
-	res, err := c.rotateCredential(t.Context(), bsp)
+	res, _, err := c.rotateCredential(t.Context(), bsp)
 	require.NoError(t, err)
 	// Expiration is in one hour, so the next rotation should be scheduled one hour minus the window from now.
 	require.InDelta(t, (time.Hour - preRotationWindow).Seconds(), res.RequeueAfter.Seconds(), 5)
@@ -2021,7 +2065,7 @@ func TestBackendSecurityPolicyController_RotateCredential_GCPOIDCUsesPreRotation
 	require.NoError(t, cl.Create(t.Context(), bsp))
 
 	ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
-	res, err := c.rotateCredential(ctx, bsp)
+	res, _, err := c.rotateCredential(ctx, bsp)
 	require.NoError(t, err)
 	// Expiration is in one hour, so the next rotation should be scheduled one hour minus the window from now.
 	require.InDelta(t, (time.Hour - preRotationWindow).Seconds(), res.RequeueAfter.Seconds(), 5)
