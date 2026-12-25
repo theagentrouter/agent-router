@@ -551,6 +551,22 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              promptCaching:
+                description: |-
+                  PromptCaching configures how the gateway marks prompt cache breakpoints in requests sent to
+                  this backend.
+                properties:
+                  cachePoints:
+                    default: None
+                    description: |-
+                      CachePoints selects whether the gateway adds cache breakpoints to requests. Defaults to None.
+
+                      With None, requests are forwarded with only the breakpoints the client set.
+                    enum:
+                    - None
+                    - Automatic
+                    type: string
+                type: object
               schema:
                 description: |-
                   APISchema specifies the API schema of the output format of requests from
@@ -608,6 +624,10 @@ spec:
             - message: headerValueFilters is only honored by GCPAnthropic and AWSAnthropic
                 backends
               rule: '!has(self.headerValueFilters) || self.schema.name == ''GCPAnthropic''
+                || self.schema.name == ''AWSAnthropic'''
+            - message: promptCaching is only honored by GCPAnthropic and AWSAnthropic
+                backends
+              rule: '!has(self.promptCaching) || self.schema.name == ''GCPAnthropic''
                 || self.schema.name == ''AWSAnthropic'''
           status:
             description: Status defines the status details of the AIServiceBackend.

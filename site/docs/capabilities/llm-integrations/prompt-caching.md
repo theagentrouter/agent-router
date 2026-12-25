@@ -10,11 +10,11 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Supported Providers
 
-| Provider               | API Schema            | Cache Support |
-| ---------------------- | --------------------- | ------------- |
-| Anthropic (Direct)     | `Anthropic`           | Native        |
-| GCP Vertex AI (Claude) | `GCPAnthropic`        | Translated    |
-| AWS Bedrock (Claude)   | `AWSBedrockAnthropic` | Translated    |
+| Provider               | API Schema     | Cache Support |
+| ---------------------- | -------------- | ------------- |
+| Anthropic (Direct)     | `Anthropic`    | Native        |
+| GCP Vertex AI (Claude) | `GCPAnthropic` | Translated    |
+| AWS Bedrock (Claude)   | `AWSAnthropic` | Translated    |
 
 ## How It Works
 
@@ -26,7 +26,7 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Usage
 
-No gateway-side configuration is needed. Caching is controlled entirely at the request level by adding `cache_control` to the content blocks you want cached.
+Clients choose what to cache by adding `cache_control` to content blocks, which needs no gateway-side configuration. The gateway can also place the breakpoints itself, see [Automatic Cache Points](#automatic-cache-points).
 
 ### Basic Example: System Prompt Caching
 
@@ -125,6 +125,30 @@ Cache complex tool schemas that remain the same across requests:
   ]
 }
 ```
+
+### Automatic Cache Points
+
+OpenAI clients usually do not set `cache_control`. For chat completion requests to a `GCPAnthropic` or `AWSAnthropic` backend, the gateway can place the breakpoints:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: my-bedrock-claude
+spec:
+  schema:
+    name: AWSAnthropic
+  backendRef:
+    name: my-bedrock-backend
+    kind: Backend
+    group: gateway.envoyproxy.io
+  promptCaching:
+    cachePoints: Automatic
+```
+
+A request without any `cache_control` then gets a breakpoint at the end of its tools, at the end of its system prompt, and on the last content block of its last user turn. A request that already has a breakpoint is forwarded unchanged. The default is `None`, which adds no breakpoints.
+
+Cache writes cost more than regular input tokens. Use `Automatic` for models that support prompt caching and requests that repeat a long prefix, such as multi-turn conversations and agent loops.
 
 ## Response Format
 
