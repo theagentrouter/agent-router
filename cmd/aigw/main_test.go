@@ -20,6 +20,28 @@ import (
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 )
 
+func TestRunDirectoryFlags(t *testing.T) {
+	internaltesting.ClearTestEnv(t)
+	t.Setenv("OPENAI_API_KEY", "dummy-key")
+	t.Setenv("AIGW_CONFIG_HOME", t.TempDir())
+	t.Setenv("AIGW_DATA_HOME", t.TempDir())
+	t.Setenv("AIGW_STATE_HOME", t.TempDir())
+	t.Setenv("AIGW_RUNTIME_DIR", t.TempDir())
+	dirs := newTempDirectories(t)
+	config := filepath.Join(dirs.ConfigHome, "config.yaml")
+	require.NoError(t, os.WriteFile(config, []byte("test"), 0o600))
+	args := []string{
+		"run", "--config-home", dirs.ConfigHome, "--data-home", dirs.DataHome,
+		"--state-home", dirs.StateHome, "--runtime-dir", dirs.RuntimeDir,
+	}
+	doMain(t.Context(), io.Discard, os.Stderr, args, func(code int) { t.Fatalf("unexpected exit %d", code) },
+		func(_ context.Context, _ *cmdRun, opts *runOpts, _, _ io.Writer) error {
+			require.Equal(t, *dirs, opts.Directories)
+			require.Equal(t, config, opts.configPath)
+			return nil
+		}, nil, nil)
+}
+
 func Test_doMain(t *testing.T) {
 	internaltesting.ClearTestEnv(t)
 	// Don't pick up a config.yaml saved in the real config home.
@@ -261,7 +283,7 @@ Flags:
 	}
 }
 
-func TestCmd_BeforeApply(t *testing.T) {
+func TestCmd_Validate(t *testing.T) {
 	internaltesting.ClearTestEnv(t)
 	tests := []struct {
 		name            string
@@ -325,7 +347,7 @@ func TestCmd_BeforeApply(t *testing.T) {
 				RuntimeDir: tt.runtimeDir,
 			}
 
-			err := c.BeforeApply(nil)
+			err := c.Validate()
 			require.NoError(t, err)
 
 			require.Equal(t, tt.expectedConfig, c.ConfigHome)
@@ -343,7 +365,7 @@ func TestCmd_BeforeApply(t *testing.T) {
 	}
 }
 
-func TestCmdRun_BeforeApply(t *testing.T) {
+func TestCmdRun_setDefaults(t *testing.T) {
 	tests := []struct {
 		name         string
 		path         string
@@ -421,8 +443,7 @@ func TestCmdRun_BeforeApply(t *testing.T) {
 				dirs:  dirs,
 			}
 
-			err := c.BeforeApply(nil)
-			require.NoError(t, err)
+			c.setDefaults()
 
 			// Check Path
 			if tt.expectedPath == "" && tt.path == "" && tt.setupDirs != nil {
