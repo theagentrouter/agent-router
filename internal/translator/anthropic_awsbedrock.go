@@ -51,6 +51,10 @@ type anthropicToAWSBedrockTranslator struct {
 func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropicschema.MessagesRequest, _ bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
+	if body.HasThread() {
+		return nil, nil, internalapi.ErrMessageThreadUnsupported
+	}
+
 	a.stream = body.Stream
 	a.requestModel = cmp.Or(a.modelNameOverride, body.Model)
 
