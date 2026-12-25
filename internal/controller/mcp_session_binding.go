@@ -18,7 +18,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/google/uuid"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -29,12 +28,6 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
-
-// MCPSessionProfiles is an internal allowlist of immutable, controller-owned
-// Secret revisions. There is deliberately no CLI, annotation or CRD source.
-// Both reconcilers receive the same deployment-approved references. A change
-// or rollback requires a fresh Secret UID, never a mutable credential alias.
-type MCPSessionProfiles map[client.ObjectKey][]MCPSessionRef
 
 type MCPSessionRef struct {
 	Name string
@@ -82,30 +75,16 @@ func (d *MCPSessionDestination) TLSMaterial(cleanup bool) (ca, cert, key []byte)
 	return data["ca.crt"], data["tls.crt"], data["tls.key"]
 }
 
-// Resolve reads only explicitly approved Secret UIDs. Re-read dependencies
-// for both projections. During skew, either side may omit a revoked target,
-// but a valid revision cannot describe two different endpoints.
-func (profiles MCPSessionProfiles) Resolve(ctx context.Context, reader client.Reader, gateway client.ObjectKey) ([]MCPSessionDestination, error) {
-	refs := profiles[gateway]
-	if len(refs) == 0 {
-		return nil, nil
-	}
-	if reader == nil {
-		return nil, errors.New("MCP session profiles require an API reader")
-	}
-	var gw gwapiv1.Gateway
-	if err := reader.Get(ctx, gateway, &gw); err != nil {
-		return nil, err
-	}
+func resolveSessionRefs(ctx context.Context, reader client.Reader, gw *gwapiv1.Gateway, refs []MCPSessionRef) ([]MCPSessionDestination, error) {
 	if gw.UID == "" || gw.Generation < 1 || gw.DeletionTimestamp != nil {
 		return nil, errors.New("inactive MCP session gateway")
 	}
 	var out []MCPSessionDestination
 	seen := map[[2]string]bool{}
 	for _, ref := range refs {
-		d, err := resolveSessionDestination(ctx, reader, &gw, ref)
+		d, err := resolveSessionDestination(ctx, reader, gw, ref)
 		if err != nil {
-			return nil, fmt.Errorf("invalid MCP session profile for %s: %w", gateway, err)
+			return nil, fmt.Errorf("invalid MCP session profile for %s: %w", client.ObjectKeyFromObject(gw), err)
 		}
 		k := [2]string{d.Route, d.Backend}
 		if seen[k] {
@@ -123,9 +102,8 @@ func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gw
 	if err := reader.Get(ctx, key, &secret); err != nil {
 		return nil, err
 	}
-	id, err := uuid.Parse(string(ref.UID))
 	owner := metav1.GetControllerOf(&secret)
-	if err != nil || id.Version() != 4 || id.String() != string(ref.UID) || secret.UID != ref.UID || secret.DeletionTimestamp != nil ||
+	if !validSessionUID(string(ref.UID)) || secret.UID != ref.UID || secret.DeletionTimestamp != nil ||
 		secret.Immutable == nil || !*secret.Immutable || owner == nil || owner.APIVersion != "gateway.networking.k8s.io/v1" || owner.Kind != "Gateway" || owner.UID != gw.UID || owner.Name != gw.Name {
 		return nil, errors.New("untrusted MCP session revision")
 	}
@@ -170,7 +148,7 @@ func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gw
 	d := &MCPSessionDestination{
 		Route: NamespacedNameKey(route.Namespace, route.Name), Backend: service.Name, Path: "/mcp", ServerSPKI: c.ServerSPKI,
 		ServerName: service.Name + "." + service.Namespace + ".svc", credentials: &secret, routeUID: route.UID, routeGeneration: route.Generation,
-		Binding: filterapi.MCPSessionBinding{Version: 1, Revision: id.String(), Domain: c.Domain, RemoteTTLMillis: c.RemoteTTLMillis},
+		Binding: filterapi.MCPSessionBinding{Version: 1, Revision: string(ref.UID), Domain: c.Domain, RemoteTTLMillis: c.RemoteTTLMillis},
 	}
 	for i := range route.Spec.BackendRefs {
 		b := &route.Spec.BackendRefs[i]
