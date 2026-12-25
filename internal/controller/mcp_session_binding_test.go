@@ -77,3 +77,33 @@ func TestMCPSessionProfileRejection(t *testing.T) {
 		})
 	}
 }
+
+func TestCompleteSessionDestinations(t *testing.T) {
+	a := MCPSessionDestination{Route: "team/r", routeUID: "r", routeGeneration: 1, Backend: "a", requiredBackends: 2}
+	b := a
+	b.Backend = "b"
+	healthy := MCPSessionDestination{Route: "team/healthy", Backend: "a", requiredBackends: 1}
+	native := MCPSessionDestination{Route: "team/native", Backend: "b"}
+	for _, tc := range []struct {
+		name     string
+		in, want []MCPSessionDestination
+	}{
+		{"complete", []MCPSessionDestination{a, healthy, b, native}, []MCPSessionDestination{a, healthy, b, native}},
+		{"partial", []MCPSessionDestination{a, healthy, native}, []MCPSessionDestination{healthy, native}},
+		{"last withdrawn", []MCPSessionDestination{b}, []MCPSessionDestination{}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := completeSessionDestinations(tc.in)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+			require.Equal(t, revisionStamp(tc.want), revisionStamp(got))
+		})
+	}
+	b.routeGeneration++
+	_, err := completeSessionDestinations([]MCPSessionDestination{a, b})
+	require.ErrorContains(t, err, "route changed")
+	b.routeGeneration = a.routeGeneration
+	b.routeUID = "replacement"
+	_, err = completeSessionDestinations([]MCPSessionDestination{a, b})
+	require.ErrorContains(t, err, "route changed")
+}

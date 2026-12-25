@@ -123,6 +123,7 @@ func TestTranslatedLegacyToolSession(t *testing.T) {
 	}))
 	defer server.Close()
 	route := translationRoute()
+	route.DiscoveryProtocols = map[string]string{"b": protocolVersion20260728}
 	route.ForwardHeaders = append(route.ForwardHeaders, sessionIDHeader, "Mcp-Param-Spoof")
 	a := testTranslationGateway(t, server.URL, route)
 	b := testTranslationGateway(t, server.URL, route)
@@ -264,10 +265,14 @@ func TestTranslatedSessionRejectsIncompatibleDiscovery(t *testing.T) {
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":%s}`, req.ID, response)
 		}))
 		t.Cleanup(server.Close)
-		h := testTranslationGateway(t, server.URL, translationRoute())
-		rr := testTranslationRequest(t, h, http.MethodPost, "", legacyInit)
-		require.Equal(t, http.StatusInternalServerError, rr.Code)
-		require.Empty(t, rr.Header().Get(sessionIDHeader))
+		for _, protocols := range []map[string]string{nil, {"b": protocolVersion20260728}} {
+			route := translationRoute()
+			route.DiscoveryProtocols = protocols
+			h := testTranslationGateway(t, server.URL, route)
+			rr := testTranslationRequest(t, h, http.MethodPost, "", legacyInit)
+			require.Equal(t, http.StatusInternalServerError, rr.Code)
+			require.Empty(t, rr.Header().Get(sessionIDHeader))
+		}
 	}
 }
 

@@ -24,7 +24,7 @@ import (
 )
 
 func TestUpstreamSessionHTTP(t *testing.T) {
-	for _, mode := range []string{"json", "open SSE", "multiline", "unfinished", "ping", "ping refused", "no ID", "wrong ID", "wrong protocol", "missing capabilities", "oversized", "event limit", "redirect", "missing ack", "invalid ID"} {
+	for _, mode := range []string{"json", "pinned June", "pin mismatch", "open SSE", "multiline", "unfinished", "ping", "ping refused", "no ID", "wrong ID", "wrong protocol", "missing capabilities", "oversized", "event limit", "redirect", "missing ack", "invalid ID"} {
 		t.Run(mode, func(t *testing.T) {
 			var initCalls, ackCalls, deleteCalls, pongs atomic.Int32
 			pong := make(chan struct{}, 1)
@@ -98,7 +98,11 @@ func TestUpstreamSessionHTTP(t *testing.T) {
 				assert.True(t, rpc.ID.IsValid())
 				assert.Empty(t, r.Header.Get(protocolVersionHeader))
 				assert.Empty(t, r.Header.Get(sessionIDHeader))
-				assert.JSONEq(t, legacyClientProfile, string(rpc.Params))
+				wantProfile := legacyClientProfile
+				if mode == "pinned June" {
+					wantProfile = strings.Replace(wantProfile, "2025-11-25", "2025-06-18", 1)
+				}
+				assert.JSONEq(t, wantProfile, string(rpc.Params))
 				if mode != "no ID" {
 					w.Header().Set(sessionIDHeader, "issued")
 				}
@@ -164,6 +168,12 @@ func TestUpstreamSessionHTTP(t *testing.T) {
 			})
 			p.publish(true, nil)
 			a := sessionCaller()
+			switch mode {
+			case "pinned June":
+				a.protocol = protocolVersion20250618
+			case "pin mismatch":
+				a.protocol = protocolVersion20251125
+			}
 			for _, k := range []string{sessionIDHeader, lastEventIDHeader, mcpNameHeader, mcpMethodHeader, protocolVersionHeader, internalapi.MCPBackendHeader, internalapi.MCPRouteHeader, "Idempotency-Key"} {
 				a.headers.Set(k, "downstream")
 			}
@@ -171,7 +181,7 @@ func TestUpstreamSessionHTTP(t *testing.T) {
 			var wantAck, wantDelete int32
 			wantOpen := int32(1)
 			switch mode {
-			case "json", "open SSE", "multiline", "ping", "no ID":
+			case "json", "pinned June", "open SSE", "multiline", "ping", "no ID":
 				require.NoError(t, err)
 				require.NotNil(t, l.capabilities().Tools)
 				l.release()

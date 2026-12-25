@@ -210,6 +210,8 @@ func TestModernToLegacyGuards(t *testing.T) {
 	p, h := modernToolGateway(t, cfg, bind)
 	for _, change := range []func(*filterapi.MCPRoute){
 		func(r *filterapi.MCPRoute) { r.LegacyToModern = true },
+		func(r *filterapi.MCPRoute) { r.ModernToLegacyUnavailable = true },
+		func(r *filterapi.MCPRoute) { r.ModernToLegacy = false; r.ModernToLegacyUnavailable = true },
 		func(r *filterapi.MCPRoute) { r.SessionBindings = nil },
 		func(r *filterapi.MCPRoute) { r.DiscoveryProtocols = nil },
 		func(r *filterapi.MCPRoute) { r.DiscoveryProtocols["b"] = discoveryAuto },
@@ -219,6 +221,8 @@ func TestModernToLegacyGuards(t *testing.T) {
 		bad := legacyToolConfig()
 		change(&bad.MCPConfig.Routes[0])
 		require.Error(t, p.LoadConfig(t.Context(), bad))
+		require.Equal(t, http.StatusServiceUnavailable, modernToolRequest(t, h, "r", "server/discover", "", "", "alice").Code)
+		require.NoError(t, p.LoadConfig(t.Context(), cfg))
 	}
 	for _, extra := range []string{`,"inputResponses":{}`, `,"requestState":"s"`, `,"task":{}`} {
 		require.Equal(t, 400, modernToolRequest(t, h, "r", "tools/call", "b__run", extra, "alice").Code)
@@ -664,4 +668,158 @@ func TestModernToLegacyClientError(t *testing.T) {
 	require.Equal(t, 400, w.Code)
 	require.JSONEq(t, `{"jsonrpc":"2.0","id":42,"error":{"code":-32602,"message":"invalid input","data":{"field":"sku"}}}`, w.Body.String())
 	require.EqualValues(t, 1, peer.calls.Load())
+}
+
+func TestModernToLegacyProtocolMismatch(t *testing.T) {
+	// The test peer always selects November. A June pin must fail before
+	// notifications/initialized or any application request is sent.
+	cfg := legacyToolConfig()
+	cfg.MCPConfig.Routes[0].DiscoveryProtocols["b"] = protocolVersion20250618
+	peer, bind := legacyToolPeer(t, `{"tools":{}}`, nil)
+	_, h := modernToolGateway(t, cfg, bind)
+	w := modernToolRequest(t, h, "r", "tools/call", "b__run", "", "alice")
+	require.Equal(t, http.StatusInternalServerError, w.Code, w.Body.String())
+	require.Equal(t, int32(1), peer.initialize.Load())
+	require.Zero(t, peer.notify.Load())
+	require.Zero(t, peer.calls.Load())
+}
+
+func TestModernToLegacyWithdrawal(t *testing.T) {
+	peer, bind := legacyToolPeer(t, `{"tools":{}}`, nil)
+	// A live native route also detects accidental direct forwarding.
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		assert.Equal(t, "native", r.Header.Get(internalapi.MCPRouteHeader))
+		var msg legacyTestMessage
+		assert.NoError(t, json.NewDecoder(r.Body).Decode(&msg))
+		w.Header().Set("Content-Type", "application/json")
+		fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"native","inputSchema":{"type":"object"}}]}}`, msg.ID)
+	}))
+	defer server.Close()
+	config := func(ready bool) *filterapi.Config {
+		cfg := legacyToolConfig()
+		cfg.MCPConfig.BackendListenerAddr = server.URL
+		r := &cfg.MCPConfig.Routes[0]
+		if !ready {
+			r.ModernToLegacy = false
+			r.ModernToLegacyUnavailable = true
+			r.SessionBindings = nil
+		}
+		cfg.MCPConfig.Routes = append(cfg.MCPConfig.Routes, filterapi.MCPRoute{Name: "native", Backends: r.Backends})
+		return cfg
+	}
+	p, h := modernToolGateway(t, config(false), bind)
+	unavailable := func() {
+		t.Helper()
+		require.Empty(t, p.forRequest().sessionTargets)
+		for _, method := range []string{"server/discover", "tools/list", "resources/list", "prompts/list"} {
+			w := modernToolRequest(t, h, "r", method, "", "", "alice")
+			require.Equal(t, http.StatusServiceUnavailable, w.Code, w.Body.String())
+			require.Contains(t, w.Body.String(), `"code":-32603`)
+		}
+		w := modernToolRequest(t, h, "r", "tools/call", "b__run", "", "notification")
+		require.Equal(t, http.StatusServiceUnavailable, w.Code)
+		require.Empty(t, w.Body.String())
+		w = modernToolRequest(t, h, "native", "tools/list", "", "", "alice")
+		require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+		require.Contains(t, w.Body.String(), "b__native")
+	}
+	unavailable()
+	require.Zero(t, peer.initialize.Load())
+	require.NoError(t, p.LoadConfig(t.Context(), config(true)))
+	w := modernToolRequest(t, h, "r", "server/discover", "", "", "alice")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	old := p.forRequest()
+	target := old.routes["r"].legacyTargets["b"]
+	require.Equal(t, protocolVersion20251125, old.discovery.protocol("r", "b"))
+	require.NoError(t, p.LoadConfig(t.Context(), config(false)))
+	unavailable()
+	a := sessionCaller()
+	a.target = target
+	_, err := old.acquireUpstream(t.Context(), &a)
+	require.ErrorIs(t, err, errSessionStale)
+	require.Equal(t, int32(1), peer.initialize.Load())
+	require.NoError(t, p.LoadConfig(t.Context(), config(true)))
+	require.NotEqual(t, target.revision, p.forRequest().routes["r"].legacyTargets["b"].revision)
+	w = modernToolRequest(t, h, "r", "server/discover", "", "", "alice")
+	require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	require.Equal(t, int32(2), peer.initialize.Load())
+}
+
+func TestModernToLegacyRejectedReload(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*filterapi.MCPConfig)
+	}{
+		{"withdraw", func(c *filterapi.MCPConfig) {
+			r := &c.Routes[0]
+			r.ModernToLegacy = false
+			r.ModernToLegacyUnavailable = true
+			r.SessionBindings = nil
+		}},
+		{"remove", func(c *filterapi.MCPConfig) { c.Routes = c.Routes[1:] }},
+		{"rotate", func(c *filterapi.MCPConfig) {
+			b := c.Routes[0].SessionBindings["node1"]
+			b.Revision = uuid.NewString()
+			c.Routes[0].SessionBindings["node1"] = b
+		}},
+		{"version", func(c *filterapi.MCPConfig) { c.Routes[0].DiscoveryProtocols["node1"] = protocolVersion20250618 }},
+		{"partial", func(c *filterapi.MCPConfig) { delete(c.Routes[0].SessionBindings, "node1") }},
+		{"duplicate", func(c *filterapi.MCPConfig) { c.Routes = append(c.Routes, c.Routes[0]) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer, bind := legacyToolPeer(t, `{"tools":{}}`, nil)
+			healthy := legacyToolConfig().MCPConfig.Routes[0]
+			healthy.Name = "healthy"
+			config := func() *filterapi.Config {
+				cfg := legacyCatalogConfig(2)
+				cfg.MCPConfig.Routes = append(cfg.MCPConfig.Routes, healthy)
+				return cfg
+			}
+			cfg := config()
+			p, h := modernToolGateway(t, cfg, bind)
+			discover := func(route string) int {
+				return modernToolRequest(t, h, route, "server/discover", "", "", "alice").Code
+			}
+			require.Equal(t, 200, discover("r"))
+			require.Equal(t, 200, discover("healthy"))
+			opened := peer.initialize.Load()
+			old := p.forRequest()
+			target := old.routes["r"].legacyTargets["b"]
+			bad := filterapi.MCPRoute{Name: "broken", Backends: []filterapi.MCPBackend{{Name: "bad", ToolSelector: &filterapi.MCPToolSelector{IncludeRegex: []string{"["}}}}}
+			cfg.MCPConfig.Routes = append(cfg.MCPConfig.Routes, bad)
+			require.ErrorContains(t, p.LoadConfig(t.Context(), cfg), "compile include regex")
+			require.Equal(t, old.generation, p.forRequest().generation)
+			tc.change(cfg.MCPConfig)
+			require.Error(t, p.LoadConfig(t.Context(), cfg))
+			blocked := p.forRequest()
+			require.NotSame(t, old.mcpProxyConfig, blocked.mcpProxyConfig)
+			require.Equal(t, old.generation, blocked.generation)
+			require.Len(t, blocked.sessionTargets, 1)
+			require.NotContains(t, blocked.routes, "broken")
+			require.True(t, blocked.routes["r"].modernToLegacyUnavailable)
+			require.Equal(t, 503, discover("r"))
+			require.Equal(t, 200, discover("healthy"))
+			require.Equal(t, opened, peer.initialize.Load(), "healthy session should be reused")
+			inFlight := &mcpRequestContext{ProxyConfig: old}
+			require.ErrorIs(t, inFlight.legacyCatalogError(t.Context(), "r", false), errSessionStale)
+			require.NoError(t, inFlight.legacyCatalogError(t.Context(), "healthy", false))
+			require.Len(t, old.sessionTargets, 3)
+			require.Equal(t, target, old.routes["r"].legacyTargets["b"])
+			a := sessionCaller()
+			a.target = target
+			_, err := old.acquireUpstream(t.Context(), &a)
+			require.ErrorIs(t, err, errSessionStale)
+
+			// Neither retrying the bad update nor supplying fresh bindings
+			// alongside a bad selector may reactivate the route.
+			require.Error(t, p.LoadConfig(t.Context(), cfg))
+			recovery := config()
+			recovery.MCPConfig.Routes = append(recovery.MCPConfig.Routes, bad)
+			require.Error(t, p.LoadConfig(t.Context(), recovery))
+			require.Same(t, blocked.mcpProxyConfig, p.forRequest().mcpProxyConfig)
+			require.Equal(t, 503, discover("r"))
+			require.NoError(t, p.LoadConfig(t.Context(), config()))
+			require.Equal(t, 200, discover("r"))
+		})
+	}
 }

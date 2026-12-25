@@ -1,6 +1,56 @@
 # Operator approvals for MCP session bindings
 
-Session bindings are disabled by default. They prepare a dedicated loopback listener and non-secret filter bindings for a single Gateway snapshot. Neither a binding nor an approval enables protocol translation. There is no new MCPRoute field.
+Session bindings are disabled by default. They prepare a dedicated loopback listener and non-secret filter bindings for a single Gateway snapshot. The route owner must opt in to protocol translation separately.
+
+## Select translation on an MCPRoute
+
+Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit both `spec.protocolTranslation` and `spec.backendRefs[].protocolVersion` to keep the existing same-era behavior.
+
+For legacy clients using a modern backend, configure the following route. The proxy requires a successful `server/discover` advertising `2026-07-28` and capabilities before creating a translated session. This direction does not require operator session bindings.
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: MCPRoute
+metadata:
+  name: modern-tools
+  namespace: team
+spec:
+  parentRefs:
+    - name: gateway
+  path: /modern
+  protocolTranslation: LegacyToModern
+  backendRefs:
+    - name: modern
+      port: 8080
+      protocolVersion: "2026-07-28"
+```
+
+For modern clients using legacy backends, set the direction and each backend version before preparing the operator revisions. Use a separate route for modern backends. The legacy versions `2025-06-18` and `2025-11-25` can coexist on a single route. Each upstream handshake requests the configured version and rejects a different reply.
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: MCPRoute
+metadata:
+  name: legacy-tools
+  namespace: team
+spec:
+  parentRefs:
+    - name: gateway
+  path: /legacy
+  protocolTranslation: ModernToLegacy
+  backendRefs:
+    - name: legacy
+      port: 443
+      protocolVersion: "2025-11-25"
+```
+
+Both directions cover single-round tools, resources, prompts and completion. Subscriptions and interactive callbacks are outside this scope. Same-era clients retain the native path. With `ModernToLegacy`, the proxy rejects modern requests with HTTP 503 when the filter snapshot lacks any required binding. Notifications receive no JSON-RPC body. Publishing that state retires existing sessions. A stale dependency can withdraw approvals across the enrolled Gateway. The filter and xDS updates arrive independently. A missing listener or mismatched revision can cause a handshake failure (HTTP 500) while the filter still has a binding. Wait for both updates before routing traffic.
+
+Removing even one approval from a `ModernToLegacy` route withdraws the dedicated clusters for every backend on that route. If the proxy rejects a filter update because another route is invalid, it still disables translations with missing or changed bindings or protocol versions. The proxy retires sessions on the affected routes. Unchanged routes keep their previous configuration and sessions. Fix the invalid configuration and reload the complete set of approvals to restore service.
+
+`aigw run` and `aigw translate` validate the direction and backend versions for both API versions before reconciliation. For `ModernToLegacy`, use Services in the route namespace with explicit ports and no backend `securityPolicy`. Validating a route locally grants no session approval.
+
+Before rolling back to older binaries, drain translated traffic, follow the withdrawal procedure below and remove both route fields together.
 
 ## Trust boundary
 

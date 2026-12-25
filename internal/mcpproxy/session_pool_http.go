@@ -29,6 +29,13 @@ import (
 // field would advertise a capability the adapter cannot answer.
 const legacyClientProfile = `{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"agent-router","version":"1"}}`
 
+func (a *sessionAccess) clientProfile() string {
+	if a.protocol == protocolVersion20250618 {
+		return strings.Replace(legacyClientProfile, protocolVersion20251125, protocolVersion20250618, 1)
+	}
+	return legacyClientProfile
+}
+
 type legacySession struct {
 	id, version, flags string
 	// The latest possible allocation expiry, independent of the cutoff
@@ -128,7 +135,7 @@ func (p *upstreamSessionPool) handshakePost(ctx context.Context, key *sessionKey
 func (p *upstreamSessionPool) initialize(ctx context.Context, key *sessionKey, a *sessionAccess) (legacySession, error) {
 	var s legacySession
 	id := mustJSONRPCRequestID()
-	resp, err := p.handshakePost(ctx, key, a, &s, &jsonrpc.Request{Method: "initialize", Params: []byte(legacyClientProfile), ID: id})
+	resp, err := p.handshakePost(ctx, key, a, &s, &jsonrpc.Request{Method: "initialize", Params: []byte(a.clientProfile()), ID: id})
 	if err != nil {
 		return s, err
 	}
@@ -215,6 +222,9 @@ func (p *upstreamSessionPool) readLegacySession(ctx context.Context, resp *http.
 	case protocolVersion20250618:
 		s.version = protocolVersion20250618
 	default:
+		return errSessionHandshake
+	}
+	if a.protocol != "" && a.protocol != s.version {
 		return errSessionHandshake
 	}
 	s.flags = encodeCapabilityFlags(result.Capabilities)

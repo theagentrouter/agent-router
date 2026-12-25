@@ -17,6 +17,7 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/util/cert"
@@ -28,6 +29,7 @@ import (
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
@@ -59,7 +61,9 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 		Listeners:        []gwapiv1.Listener{{Name: "http", Port: 80, Protocol: gwapiv1.HTTPProtocolType}},
 	}}
 	route := &aigv1b1.MCPRoute{ObjectMeta: meta("r"), Spec: aigv1b1.MCPRouteSpec{
-		ParentRefs: []gwapiv1.ParentReference{{Name: "gw"}}, BackendRefs: []aigv1b1.MCPRouteBackendRef{{
+		ProtocolTranslation: aigv1b1.MCPProtocolTranslationModernToLegacy,
+		ParentRefs:          []gwapiv1.ParentReference{{Name: "gw"}}, BackendRefs: []aigv1b1.MCPRouteBackendRef{{
+			ProtocolVersion:        "2025-11-25",
 			BackendObjectReference: gwapiv1.BackendObjectReference{Name: "b", Port: ptr.To(int32(443))},
 		}},
 	}}
@@ -67,6 +71,9 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 	for _, obj := range []client.Object{gw, route, svc} {
 		require.NoError(t, c.Create(ctx, obj))
 	}
+	t.Run("protocol translation admission and conversion", func(t *testing.T) {
+		checkMCPTranslationAPI(t, c, route)
+	})
 	key := client.ObjectKeyFromObject(gw)
 	contract := MCPSessionContract{
 		ServerSPKI: base64.StdEncoding.EncodeToString(make([]byte, 32)),
@@ -125,7 +132,10 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 		out := requireFilterConfigFromBundle(t, kube, "default", "gw", "default")
 		require.Len(t, out.MCPConfig.Routes, 1)
 		got := out.MCPConfig.Routes[0]
-		require.False(t, got.ModernToLegacy || got.LegacyToModern)
+		require.False(t, got.LegacyToModern)
+		require.Equal(t, want != "", got.ModernToLegacy)
+		require.Equal(t, want == "", got.ModernToLegacyUnavailable)
+		require.Equal(t, "2025-11-25", got.DiscoveryProtocols["b"])
 		require.Equal(t, want, got.SessionBindings["b"].Revision)
 		wire, marshalErr := json.Marshal(out)
 		require.NoError(t, marshalErr)
@@ -199,6 +209,27 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 	approval.Data["revisions"] = ref(fourth)
 	require.NoError(t, c.Update(ctx, approval))
 	check("new-service-revision", string(fourth.UID))
+	// An additional, partially approved route must not contribute a
+	// destination or invalidate the stamp for the fully approved route.
+	partial := route.DeepCopy()
+	partial.ObjectMeta = meta("partial")
+	second := partial.Spec.BackendRefs[0]
+	second.Name = "missing"
+	partial.Spec.BackendRefs = append(partial.Spec.BackendRefs, second)
+	require.NoError(t, c.Create(ctx, partial))
+	contract.Route, contract.RouteUID, contract.RouteGeneration = partial.Name, partial.UID, partial.Generation
+	firstOnly := makeRevision("partial-first")
+	approval.Data["revisions"] = append(append(ref(fourth), '\n'), ref(firstOnly)...)
+	require.NoError(t, c.Update(ctx, approval))
+	for _, resolve := range []func(context.Context, client.Reader, client.ObjectKey) ([]MCPSessionDestination, error){
+		sources.Resolve, standby.ResolveForTranslation,
+	} {
+		resolved, err = resolve(ctx, c, key)
+		require.NoError(t, err)
+		require.Len(t, resolved, 1)
+		require.Equal(t, string(fourth.UID), resolved[0].Binding.Revision)
+	}
+	t.Log("partial approvals suppressed in both projections, unrelated binding preserved")
 	require.NoError(t, c.Delete(ctx, approval))
 	replacement := &corev1.Secret{ObjectMeta: meta("approval"), Type: approvalType, Data: approval.Data}
 	require.NoError(t, c.Create(ctx, replacement))
@@ -217,4 +248,64 @@ func (r *failApprovalOnce) Get(ctx context.Context, key client.ObjectKey, obj cl
 		return context.DeadlineExceeded
 	}
 	return r.Reader.Get(ctx, key, obj, options...)
+}
+
+func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRoute) {
+	ctx := t.Context()
+	key := client.ObjectKeyFromObject(route)
+	var alpha aigv1a1.MCPRoute
+	require.NoError(t, c.Get(ctx, key, &alpha))
+	require.Equal(t, aigv1a1.MCPProtocolTranslationModernToLegacy, alpha.Spec.ProtocolTranslation)
+	require.Equal(t, "2025-11-25", alpha.Spec.BackendRefs[0].ProtocolVersion)
+	alpha.ObjectMeta = metav1.ObjectMeta{Namespace: key.Namespace, Name: "other"}
+	alpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationLegacyToModern
+	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
+	alpha.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
+	require.NoError(t, c.Create(ctx, &alpha))
+	var beta aigv1b1.MCPRoute
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&alpha), &beta))
+	require.Equal(t, aigv1b1.MCPProtocolTranslationLegacyToModern, beta.Spec.ProtocolTranslation)
+	require.Equal(t, "2026-07-28", beta.Spec.BackendRefs[0].ProtocolVersion)
+
+	for _, tc := range []struct {
+		direction aigv1b1.MCPProtocolTranslation
+		version   string
+		valid     bool
+	}{
+		{"", "", true},
+		{"", "2025-06-18", false},
+		{"Auto", "2025-11-25", false},
+		{"ModernToLegacy", "", false},
+		{"ModernToLegacy", "2024-11-05", false},
+		{"ModernToLegacy", "2026-07-28", false},
+		{"ModernToLegacy", "2025-06-18", true},
+		{"LegacyToModern", "2025-06-18", false},
+		{"LegacyToModern", "", false},
+	} {
+		r := beta.DeepCopy()
+		r.Spec.ProtocolTranslation = tc.direction
+		r.Spec.BackendRefs[0].ProtocolVersion = tc.version
+		err := c.Update(ctx, r, client.DryRunAll)
+		if tc.valid {
+			require.NoError(t, err)
+		} else {
+			require.True(t, apierrors.IsInvalid(err), "%+v: %v", tc, err)
+		}
+	}
+	for _, mutate := range []func(*aigv1b1.MCPRouteBackendRef){
+		func(b *aigv1b1.MCPRouteBackendRef) { b.Port = nil },
+		func(b *aigv1b1.MCPRouteBackendRef) { b.Kind = ptr.To(gwapiv1.Kind("Backend")) },
+		func(b *aigv1b1.MCPRouteBackendRef) { b.Group = ptr.To(gwapiv1.Group("example.org")) },
+	} {
+		r := route.DeepCopy()
+		mutate(&r.Spec.BackendRefs[0])
+		require.True(t, apierrors.IsInvalid(c.Update(ctx, r, client.DryRunAll)))
+	}
+	other := beta.Spec.BackendRefs[0]
+	other.Name, other.ProtocolVersion = "legacy", "2025-11-25"
+	beta.Spec.BackendRefs = append(beta.Spec.BackendRefs, other)
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, &beta, client.DryRunAll)))
+	beta.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationModernToLegacy
+	beta.Spec.BackendRefs[0].ProtocolVersion = "2025-06-18"
+	require.NoError(t, c.Update(ctx, &beta, client.DryRunAll))
 }

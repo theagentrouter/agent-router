@@ -156,7 +156,7 @@ func (m *mcpRequestContext) legacySessionAccess(route string, backend filterapi.
 			delete(h.Header, key)
 		}
 	}
-	a := &sessionAccess{target: target, headers: h.Header, authorized: true}
+	a := &sessionAccess{target: target, headers: h.Header, authorized: true, protocol: m.discovery.protocol(route, backend.Name)}
 	if (cfg.authorization != nil && cfg.authorization.VerifiedJWT) || (cfg.backendSelector != nil && cfg.backendSelector.VerifiedJWT) {
 		claims := m.newAuthzContext(&authorizationRequest{Headers: m.requestHeaders}, true).claims
 		exp, err := claims.GetExpirationTime()
@@ -216,7 +216,7 @@ func (m *mcpRequestContext) legacyCatalogError(ctx context.Context, route string
 		return errSessionStale
 	}
 	p.mu.Lock()
-	current := p.currentGeneration(m.generation)
+	current := p.currentRoute(m.generation, route)
 	p.mu.Unlock()
 	if !current {
 		return errSessionStale
