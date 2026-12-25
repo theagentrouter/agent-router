@@ -43,6 +43,8 @@ AI Gateway has specific behavior for token tracking and rate limiting:
    - `TotalToken`: Combines both input and output tokens
    - `CEL`: Allows custom token calculations using CEL expressions
 
+   Token counting requests (`/anthropic/v1/messages/count_tokens`, `/v1/responses/input_tokens` and `/tokenize`) run no inference, so they report no token usage.
+
 4. **Multiple Rate Limits**: You can configure multiple rate limit rules for the same user-model combination. For example:
    - Limit total tokens per hour
    - Separate limits for input and output tokens

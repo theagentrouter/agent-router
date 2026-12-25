@@ -416,7 +416,6 @@ curl -H "Content-Type: application/json" \
 
 - ✅ Same request body format as `/v1/responses`
 - ✅ Model selection via request body or `x-ai-eg-model` header
-- ✅ Token usage tracking
 - ✅ Provider fallback and load balancing
 
 **Supported Providers:**
