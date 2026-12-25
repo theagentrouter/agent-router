@@ -158,7 +158,7 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 			id := name + "-" + uuid.NewString()
 			active[id] = true
 			w.Header().Set(sessionIDHeader, id)
-			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"test","version":"1"},"capabilities":{"tools":{}}}}`, msg.ID)
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"test","version":"1"},"capabilities":{"tools":{},"resources":{},"prompts":{},"completions":{}}}}`, msg.ID)
 		case "notifications/initialized":
 			w.WriteHeader(http.StatusAccepted)
 		case "tools/list":
@@ -166,6 +166,20 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 			assert.Empty(t, r.Header.Get(mcpMethodHeader))
 			assert.Equal(t, protocolVersion20251125, r.Header.Get(protocolVersionHeader))
 			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"tools":[{"name":"run","inputSchema":{"type":"object"}}]}}`, msg.ID)
+		case "resources/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"resources":[{"name":"doc","uri":"file:///doc"}]}}`, msg.ID)
+		case "resources/templates/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"resourceTemplates":[{"name":"doc","uriTemplate":"file:///{id}"}]}}`, msg.ID)
+		case "resources/read":
+			assert.Empty(t, r.Header.Get(mcpNameHeader))
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"contents":[{"uri":"file:///doc","text":"ok"}]}}`, msg.ID)
+		case "prompts/list":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"prompts":[{"name":"review"}]}}`, msg.ID)
+		case "prompts/get":
+			assert.Empty(t, r.Header.Get(mcpNameHeader))
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"messages":[{"role":"user","content":{"type":"text","text":"review"}}]}}`, msg.ID)
+		case "completion/complete":
+			fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%q,"result":{"completion":{"values":["sample"]}}}`, msg.ID)
 		case "tools/call":
 			if name == "tools" {
 				assert.Empty(t, r.Header.Get(mcpNameHeader))
@@ -408,15 +422,24 @@ func TestModernToLegacyEnvoy(t *testing.T) {
 	peer.start(t)
 	enableLegacyTools(&peer.config.MCPConfig.Routes[0])
 	p, h := modernToolGateway(t, peer.config, nil)
-	for _, tc := range []struct{ method, name, want string }{
-		{"server/discover", "", protocolVersion20260728},
-		{"tools/list", "", "b__run"},
-		{"tools/call", "b__run", "envoy-ok"},
+	for _, tc := range []struct{ method, name, extra, want string }{
+		{"server/discover", "", "", protocolVersion20260728},
+		{"tools/list", "", "", "b__run"},
+		{"tools/call", "b__run", "", "envoy-ok"},
+		{"resources/list", "", "", "b+file:///doc"},
+		{"resources/templates/list", "", "", "b+file:///{id}"},
+		{"resources/read", "b+file:///doc", "", "b+file:///doc"},
+		{"prompts/list", "", "", "b__review"},
+		{"prompts/get", "b__review", "", "review"},
+		{"completion/complete", "", `,"ref":{"type":"ref/prompt","name":"b__review"},"argument":{"name":"id","value":""}`, "sample"},
 	} {
-		w := modernToolRequest(t, h, "team/r", tc.method, tc.name, "", "alice")
+		w := modernToolRequest(t, h, "team/r", tc.method, tc.name, tc.extra, "alice")
 		require.Equal(t, 200, w.Code, w.Body.String())
 		require.Contains(t, w.Body.String(), tc.want)
 	}
 	require.NoError(t, p.ShutdownSessions(t.Context()))
-	require.Equal(t, []string{"initialize", "notifications/initialized", "tools/list", "tools/call", "DELETE"}, peer.methods())
+	require.Equal(t, []string{
+		"initialize", "notifications/initialized", "tools/list", "tools/call",
+		"resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get", "completion/complete", "DELETE",
+	}, peer.methods())
 }

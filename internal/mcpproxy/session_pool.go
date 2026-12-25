@@ -257,7 +257,7 @@ func (c *ProxyConfig) acquireUpstream(ctx context.Context, a *sessionAccess) (*u
 	if _, ok := route.backends[a.target.backend]; !ok {
 		return nil, errSessionDenied
 	}
-	if route.legacyToolTargets != nil {
+	if route.legacyTargets != nil {
 		return c.sessions.acquireWithBackoff(ctx, c.generation, a, 5*time.Millisecond)
 	}
 	return c.sessions.acquire(ctx, c.generation, a)

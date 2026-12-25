@@ -150,27 +150,32 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		}()
 	}
 
-	if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
+	if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
 		switch req.Method {
-		case "tools/call", "tools/list", "server/discover":
-			if req.Method != "tools/call" {
-				// All batches of this catalog share one deadline, including
-				// time spent waiting for local session capacity.
-				var cancel context.CancelFunc
-				ctx, cancel = context.WithTimeoutCause(ctx, legacyCatalogTimeout, errSessionBudget)
-				defer cancel()
-			}
-			if !validLegacyToolParams(req.Params) {
-				errType = metrics.MCPErrorInvalidParam
-				err = errors.New("unsupported legacy tool parameters")
-				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, err.Error(), req.ID)
-				return
+		case "server/discover", "tools/list", "tools/call":
+		case "resources/list", "resources/templates/list", "prompts/list",
+			"resources/read", "prompts/get", "completion/complete":
+			m.legacyCatalogParams = req.Params
+			if cfg.authorization.hasCEL() {
+				m.translatedClientParams, err = translatedCELParams(req.Params)
 			}
 		default:
 			errType = metrics.MCPErrorUnsupportedMethod
-			err = errors.New("unsupported method on legacy tools route")
+			err = errors.New("unsupported method on legacy route")
 			onRequestError(w, http.StatusNotFound, errCodeMethodNotFound, err.Error(), req.ID)
 			return
+		}
+		if err != nil || !validLegacyParams(req.Params) {
+			errType = metrics.MCPErrorInvalidParam
+			err = errors.New("unsupported legacy request parameters")
+			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, err.Error(), req.ID)
+			return
+		}
+		if req.Method == "server/discover" || legacyListMethod(req.Method) {
+			// All batches share a deadline, including local admission.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeoutCause(ctx, legacyCatalogTimeout, errSessionBudget)
+			defer cancel()
 		}
 	}
 
@@ -240,7 +245,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid params", req.ID)
 			return
 		}
-		if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
+		if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
 			var raw mcp.CallToolParamsRaw
 			if err = json.Unmarshal(original, &raw); err != nil {
 				errType = metrics.MCPErrorInvalidParam
@@ -457,6 +462,10 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		merged.CacheScope = "private"
 	}
 	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(results)), instructions)
+	if m.routes[route].legacyTargets != nil {
+		merged.ResultType = "complete"
+		return m.writeLegacyCatalog(ctx, w, route, req.ID, merged)
+	}
 	writeJSONRPCResult(w, req.ID, merged)
 	return handlerResult{}, nil
 }
@@ -466,8 +475,8 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*mcp.DiscoverResult, error) {
 	switch protocol := m.discovery.protocol(route, backend.Name); protocol {
 	case protocolVersion20250618, protocolVersion20251125:
-		if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
-			return m.discoverLegacyTools(ctx, route, backend)
+		if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
+			return m.discoverLegacy(ctx, route, backend)
 		}
 		return nil, errBackendNotModern
 	case discoveryAuto, protocolVersion20260728:
@@ -584,17 +593,11 @@ func (m *mcpRequestContext) handleModernToolsList(ctx context.Context, w http.Re
 		return handlerResult{}, err
 	}
 
-	var responses []broadCastResponse[mcp.ListToolsResult]
-	if m.routes[route].legacyToolTargets != nil {
-		responses, err = aggregateModernList(ctx, m, req, route, selected, span, func(backend filterapi.MCPBackend) (mcp.ListToolsResult, error) {
-			return m.listLegacyTools(ctx, route, backend, req)
-		})
-		if catalogErr := m.legacyCatalogError(ctx, route, errors.Is(err, errSessionOverload)); catalogErr != nil {
-			return rejectLegacySession(w, req.ID, catalogErr)
-		}
-	} else {
-		responses, err = sendToAllModernBackendsAndAggregateResponses[mcp.ListToolsResult](ctx, m, req, route, selected, span)
+	if m.routes[route].legacyTargets != nil {
+		return aggregateLegacyList(ctx, m, w, req, route, selected, span, m.mergeToolsList, "tools",
+			func(r *mcp.ListToolsResult) *[]*mcp.Tool { return &r.Tools })
 	}
+	responses, err := sendToAllModernBackendsAndAggregateResponses[mcp.ListToolsResult](ctx, m, req, route, selected, span)
 	if err != nil {
 		onRequestError(w, http.StatusInternalServerError, -32603, "failed to list tools for all backends", req.ID)
 		return handlerResult{}, err
@@ -622,6 +625,10 @@ func (m *mcpRequestContext) handleModernResourcesList(ctx context.Context, w htt
 	}
 
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListResourcesParams{})
+	if routeConfig.legacyTargets != nil {
+		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergeResourceList, "resources",
+			func(r *mcp.ListResourcesResult) *[]*mcp.Resource { return &r.Resources })
+	}
 	if len(authorized) == 0 {
 		// The authorization policy denies this method on every selected backend: answer with
 		// an empty list without contacting any backend, as the legacy fan-out does.
@@ -654,6 +661,10 @@ func (m *mcpRequestContext) handleModernResourceTemplatesList(ctx context.Contex
 		return handlerResult{}, err
 	}
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListResourceTemplatesParams{})
+	if routeConfig.legacyTargets != nil {
+		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergeResourcesTemplateList, "resourceTemplates",
+			func(r *mcp.ListResourceTemplatesResult) *[]*mcp.ResourceTemplate { return &r.ResourceTemplates })
+	}
 	if len(authorized) == 0 {
 		// The authorization policy denies this method on every selected backend: answer with
 		// an empty list without contacting any backend, as the legacy fan-out does.
@@ -688,6 +699,10 @@ func (m *mcpRequestContext) handleModernPromptsList(ctx context.Context, w http.
 	}
 
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListPromptsParams{})
+	if routeConfig.legacyTargets != nil {
+		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergePromptsList, "prompts",
+			func(r *mcp.ListPromptsResult) *[]*mcp.Prompt { return &r.Prompts })
+	}
 	if len(authorized) == 0 {
 		// The authorization policy denies this method on every selected backend: answer with
 		// an empty list without contacting any backend, as the legacy fan-out does.
@@ -789,15 +804,10 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 		}
 	}
 
-	if routeConfig.legacyToolTargets != nil {
-		if span != nil {
-			span.RecordRouteToBackend(backend.Name, "", false)
-		}
-		return m.callLegacyTool(ctx, w, route, backend, req, upstreamName, result)
-	}
-
-	// Rewrite the params with the unprefixed name.
 	params.Name = upstreamName
+	if routeConfig.legacyTargets != nil {
+		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
+	}
 	rewrittenParams, err := json.Marshal(params)
 	if err != nil {
 		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid tools/call params: %v", err), req.ID)
@@ -846,6 +856,9 @@ func (m *mcpRequestContext) handleModernResourcesRead(ctx context.Context, w htt
 	}
 
 	params.URI = upstreamURI
+	if routeConfig.legacyTargets != nil {
+		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
+	}
 	rewrittenParams, err := json.Marshal(params)
 	if err != nil {
 		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid resources/read params: %v", err), req.ID)
@@ -955,6 +968,9 @@ func (m *mcpRequestContext) handleModernPromptsGet(ctx context.Context, w http.R
 	}
 
 	params.Name = upstreamName
+	if routeConfig.legacyTargets != nil {
+		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
+	}
 	rewrittenParams, err := json.Marshal(params)
 	if err != nil {
 		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid prompts/get params: %v", err), req.ID)
@@ -1036,7 +1052,9 @@ func (m *mcpRequestContext) handleModernComplete(ctx context.Context, w http.Res
 		return result, errAuthorizationDenied
 	}
 
-	// Rewrite params with the unprefixed ref.
+	if routeConfig.legacyTargets != nil {
+		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
+	}
 	rewrittenParams, err := json.Marshal(&params)
 	if err != nil {
 		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, fmt.Sprintf("invalid completion/complete params: %v", err), req.ID)
@@ -1988,11 +2006,18 @@ func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *
 	)
 	launch := m.catalogLauncher(route, &wg)
 	var overloaded bool
+	var unsupported int
 	for backendName, backend := range backends {
 		launch(func() {
 			backendStartAt := time.Now()
 			backendMetrics := m.metrics.WithBackend(backendName)
 			result, err := fetch(backend)
+			if errors.Is(err, errLegacyUnsupported) {
+				mu.Lock()
+				unsupported++
+				mu.Unlock()
+				return
+			}
 			if err != nil {
 				if errors.Is(err, errSessionOverload) {
 					mu.Lock()
@@ -2018,6 +2043,9 @@ func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *
 		})
 	}
 	wg.Wait()
+	if unsupported == len(backends) {
+		return nil, errLegacyUnsupported
+	}
 	if overloaded {
 		return nil, errSessionOverload
 	}
@@ -2747,15 +2775,19 @@ func writeJSONRPCResult(w http.ResponseWriter, id jsonrpc.ID, result any) {
 }
 
 func writeRawJSONRPCResult(w http.ResponseWriter, id jsonrpc.ID, result json.RawMessage) {
-	// P1.12: Ensure resultType: "complete" is present.
-	result = ensureResultType(result)
+	encoded, _ := encodeJSONRPCResult(id, ensureResultType(result))
+	writeEncodedJSONRPCResult(w, encoded)
+}
 
-	resp := map[string]any{
+func encodeJSONRPCResult(id jsonrpc.ID, result any) ([]byte, error) {
+	return json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
 		"id":      id.Raw(),
 		"result":  result,
-	}
-	encoded, _ := json.Marshal(resp)
+	})
+}
+
+func writeEncodedJSONRPCResult(w http.ResponseWriter, encoded []byte) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(encoded)

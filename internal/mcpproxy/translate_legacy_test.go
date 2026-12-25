@@ -289,8 +289,9 @@ type translatedTestRequest struct {
 	ID     json.RawMessage `json:"id"`
 	Method string          `json:"method"`
 	Params struct {
-		Cursor string         `json:"cursor"`
-		Meta   map[string]any `json:"_meta"`
+		Cursor string          `json:"cursor"`
+		Score  json.RawMessage `json:"score"`
+		Meta   map[string]any  `json:"_meta"`
 	} `json:"params"`
 	backend string
 }

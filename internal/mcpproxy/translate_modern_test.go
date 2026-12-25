@@ -51,7 +51,9 @@ func modernToolRequest(t *testing.T, h http.Handler, route, method, name, extra,
 	t.Helper()
 	fields := strings.TrimSuffix(string(discoverParams()), "}}") + `,"progressToken":"local","example.org/key":"app"}}`
 	fields = strings.TrimSuffix(fields, "}") + extra
-	if name != "" {
+	if method == "resources/read" {
+		fields += fmt.Sprintf(`,"uri":%q`, name)
+	} else if name != "" {
 		fields += fmt.Sprintf(`,"name":%q`, name)
 	}
 	id := `"id":42,`
@@ -166,7 +168,7 @@ func TestModernToLegacyTools(t *testing.T) {
 		case 2:
 			assert.Equal(t, `"secret-page"`, string(msg.Params["cursor"]))
 			w.Header().Set("Content-Type", "text/event-stream")
-			fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"tools\":[{\"name\":\"run\",\"inputSchema\":{\"type\":\"object\"}}]}}\r\n\r\n", msg.ID)
+			fmt.Fprintf(w, `data: {"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"run","inputSchema":{"type":"object"},"_meta":{"example.org/id":9007199254740993}}]}}`+"\r\n\r\n", msg.ID)
 		case 3:
 			assert.Equal(t, "tools/call", msg.Method)
 			assert.Equal(t, `"run"`, string(msg.Params["name"]))
@@ -182,11 +184,12 @@ func TestModernToLegacyTools(t *testing.T) {
 	require.Contains(t, w.Body.String(), protocolVersion20260728)
 	require.Contains(t, w.Body.String(), `"tools":{}`)
 	require.NotContains(t, w.Body.String(), "listChanged")
-	require.NotContains(t, w.Body.String(), "resources")
+	require.Contains(t, w.Body.String(), `"resources":{}`)
 	require.Contains(t, w.Body.String(), `"cacheScope":"private"`)
 	w = modernToolRequest(t, h, "r", "tools/list", "", "", "alice")
 	require.Equal(t, 200, w.Code, w.Body.String())
 	require.Contains(t, w.Body.String(), "b__run")
+	require.Contains(t, w.Body.String(), `"example.org/id":9007199254740993`)
 	require.Contains(t, w.Body.String(), `"cacheScope":"private"`)
 	require.NotContains(t, w.Body.String(), "hidden")
 	require.NotContains(t, w.Body.String(), "secret-page")
@@ -221,7 +224,7 @@ func TestModernToLegacyGuards(t *testing.T) {
 		require.Equal(t, 400, modernToolRequest(t, h, "r", "tools/call", "b__run", extra, "alice").Code)
 	}
 	require.Equal(t, 400, modernToolRequest(t, h, "r", "tools/list", "", `,"cursor":"foreign"`, "alice").Code)
-	require.Equal(t, 404, modernToolRequest(t, h, "r", "resources/list", "", "", "alice").Code)
+	require.Equal(t, 404, modernToolRequest(t, h, "r", "subscriptions/listen", "", "", "alice").Code)
 	require.GreaterOrEqual(t, modernToolRequest(t, h, "r", "tools/call", "b__run", "", "expired").Code, 400)
 	r := &cfg.MCPConfig.Routes[0]
 	r.Backends[0].ToolSelector = &filterapi.MCPToolSelector{Exclude: []string{"hidden"}}
@@ -276,7 +279,7 @@ func TestModernToLegacyNoReplay(t *testing.T) {
 		{"4xx invalid error", `{"jsonrpc":"2.0","id":ID,"error":{"message":"private upstream response"}}`, 400},
 		{"4xx ambiguous", `{"jsonrpc":"2.0","id":ID,"result":{},"error":{"code":-32602,"message":"private upstream response"}}`, 400},
 		{"4xx result", `{"jsonrpc":"2.0","id":ID,"result":{"content":[]}}`, 400},
-		{"4xx oversize", strings.Repeat(" ", maxLegacyToolResponse) + `{"jsonrpc":"2.0","id":ID,"error":{"code":-32602,"message":"private upstream response"}}`, 400},
+		{"4xx oversize", strings.Repeat(" ", maxLegacyResponse) + `{"jsonrpc":"2.0","id":ID,"error":{"code":-32602,"message":"private upstream response"}}`, 400},
 		{"error page", "<html>private upstream response</html>", 400},
 		{"server failure", "private upstream response", 502},
 		{"redirect", "", 307},
@@ -285,7 +288,7 @@ func TestModernToLegacyNoReplay(t *testing.T) {
 		{"missing result", `{"jsonrpc":"2.0","id":ID}`, 200},
 		{"wrong shape", `{"jsonrpc":"2.0","id":ID,"result":{}}`, 200},
 		{"multi round", `{"jsonrpc":"2.0","id":ID,"result":{"resultType":"input_required","content":[]}}`, 200},
-		{"oversize", strings.Repeat(" ", maxLegacyToolResponse) + `{"jsonrpc":"2.0","id":ID,"result":{"content":[]}}`, 200},
+		{"oversize", strings.Repeat(" ", maxLegacyResponse) + `{"jsonrpc":"2.0","id":ID,"result":{"content":[]}}`, 200},
 	} {
 		t.Run(tc.label, func(t *testing.T) {
 			peer, bind := legacyToolPeer(t, `{"tools":{}}`, func(w http.ResponseWriter, _ *http.Request, msg legacyTestMessage, _ int32) {
@@ -463,7 +466,7 @@ func TestModernToLegacyWaiterLimits(t *testing.T) {
 				wait := func(access sessionAccess) <-chan error {
 					done := make(chan error, 1)
 					go func() {
-						l, err := m.acquireLegacyToolSession(ctx, &access)
+						l, err := m.acquireLegacySession(ctx, &access)
 						if l != nil {
 							l.release()
 						}

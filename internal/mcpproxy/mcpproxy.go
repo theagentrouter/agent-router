@@ -40,6 +40,9 @@ type mcpRequestContext struct {
 	// Original, client-facing parameters for CEL on translated requests. The
 	// SDK structs used for routing can drop extensions, including nested ones.
 	translatedClientParams map[string]any
+	// Keep extension fields that would be lost when tracing re-encodes the
+	// SDK params. Each legacy backend receives a separate, unprefixed copy.
+	legacyCatalogParams []byte
 	*ProxyConfig
 	metrics                   metrics.MCPMetrics
 	requestHeaders            http.Header
