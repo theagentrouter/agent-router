@@ -18,12 +18,17 @@ import (
 	"github.com/go-logr/logr"
 	"github.com/go-logr/logr/funcr"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"sigs.k8s.io/controller-runtime/pkg/client"
+	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
 func TestNew(t *testing.T) {
 	t.Run("default port", func(t *testing.T) {
 		r := New(logr.Discard(), 0)
 		require.Equal(t, DefaultPort, r.port)
+		require.NotNil(t, r.cache)
 	})
 	t.Run("custom port", func(t *testing.T) {
 		r := New(logr.Discard(), 9999)
@@ -31,13 +36,47 @@ func TestNew(t *testing.T) {
 	})
 }
 
+func TestNeedLeaderElection(t *testing.T) {
+	r := New(logr.Discard(), 0)
+	require.True(t, r.NeedLeaderElection())
+}
+
+func TestLeaderPodRestartAndFailover(t *testing.T) {
+	ctx := t.Context()
+	oldPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{
+		Namespace: "default",
+		Name:      "old",
+		Labels:    map[string]string{"app": "controller", leaderPodLabel: "true"},
+	}}
+	newPod := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "new"}}
+	kubeClient := fake.NewClientBuilder().WithObjects(oldPod, newPod).Build()
+	leader := New(logr.Discard(), 0)
+	require.NoError(t, leader.SetLeaderPod(ctx, kubeClient, newPod.Namespace, newPod.Name))
+	require.NoError(t, leader.syncLeaderPod(ctx, true))
+
+	// The old leader restarts as a follower and never calls Start.
+	follower := New(logr.Discard(), 0)
+	require.NoError(t, follower.SetLeaderPod(ctx, kubeClient, oldPod.Namespace, oldPod.Name))
+	var restarted corev1.Pod
+	require.NoError(t, kubeClient.Get(ctx, client.ObjectKeyFromObject(oldPod), &restarted))
+	require.Equal(t, map[string]string{"app": "controller"}, restarted.Labels)
+
+	var selected corev1.PodList
+	selector := client.MatchingLabels{leaderPodLabel: "true"}
+	require.NoError(t, kubeClient.List(ctx, &selected, selector))
+	require.Len(t, selected.Items, 1)
+	require.Equal(t, newPod.Name, selected.Items[0].Name)
+
+	require.NoError(t, leader.syncLeaderPod(ctx, false))
+	require.NoError(t, kubeClient.List(ctx, &selected, selector))
+	require.Empty(t, selected.Items)
+}
+
 func TestUpdateConfigs(t *testing.T) {
-	t.Run("error when cache not initialized", func(t *testing.T) {
+	t.Run("works before server starts", func(t *testing.T) {
 		r := New(logr.Discard(), 0)
-		// cache is nil before Start is called.
-		err := r.UpdateConfigs(t.Context(), nil)
-		require.Error(t, err)
-		require.Contains(t, err.Error(), "snapshot cache not initialized")
+		require.NoError(t, r.UpdateConfigs(t.Context(), nil))
+		require.Equal(t, int64(1), r.snapshotVersion)
 	})
 
 	t.Run("empty configs", func(t *testing.T) {
