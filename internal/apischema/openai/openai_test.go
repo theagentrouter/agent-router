@@ -14,6 +14,7 @@ import (
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/packages/param"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"google.golang.org/genai"
 	"k8s.io/utils/ptr"
 
@@ -14269,4 +14270,67 @@ func TestResponseContentPartDoneEventPartUnionUnmarshalJSON(t *testing.T) {
 			require.Equal(t, tc.expect, result)
 		})
 	}
+}
+
+func TestChatCompletionContentPartPromptEmbeds(t *testing.T) {
+	const part = `{"type":"prompt_embeds","prompt_embeds":"UEsDBAAACAgAAAAAAAAAAAAAAAAAAAAAAAAQ"}`
+
+	t.Run("unmarshal keeps the raw part", func(t *testing.T) {
+		var contentPart ChatCompletionContentPartUserUnionParam
+		require.NoError(t, json.Unmarshal([]byte(part), &contentPart))
+		require.NotNil(t, contentPart.OfPromptEmbeds)
+		require.Equal(t, ChatCompletionContentPartPromptEmbedsTypePromptEmbeds, contentPart.OfPromptEmbeds.Type)
+		require.JSONEq(t, part, string(contentPart.OfPromptEmbeds.Raw))
+		require.Nil(t, contentPart.OfText)
+	})
+
+	t.Run("marshal round trip preserves unknown fields", func(t *testing.T) {
+		const withExtra = `{"type":"prompt_embeds","prompt_embeds":"abc","vendor_field":{"a":[1,2]}}`
+		var contentPart ChatCompletionContentPartUserUnionParam
+		require.NoError(t, json.Unmarshal([]byte(withExtra), &contentPart))
+		out, err := json.Marshal(contentPart)
+		require.NoError(t, err)
+		require.JSONEq(t, withExtra, string(out))
+	})
+
+	t.Run("marshal without raw", func(t *testing.T) {
+		out, err := json.Marshal(ChatCompletionContentPartUserUnionParam{
+			OfPromptEmbeds: &ChatCompletionContentPartPromptEmbedsParam{},
+		})
+		require.NoError(t, err)
+		require.JSONEq(t, `{"type":"prompt_embeds"}`, string(out))
+	})
+
+	t.Run("chat completion request", func(t *testing.T) {
+		body := `{"model":"m","messages":[{"role":"user","content":[` + part + `,{"type":"text","text":"hi"}]}]}`
+		var req ChatCompletionRequest
+		require.NoError(t, json.Unmarshal([]byte(body), &req))
+		parts, ok := req.Messages[0].OfUser.Content.Value.([]ChatCompletionContentPartUserUnionParam)
+		require.True(t, ok)
+		require.Len(t, parts, 2)
+		require.NotNil(t, parts[0].OfPromptEmbeds)
+		require.NotNil(t, parts[1].OfText)
+
+		out, err := json.Marshal(&req)
+		require.NoError(t, err)
+		require.JSONEq(t, part, gjsonGetRaw(t, out, "messages.0.content.0"))
+	})
+}
+
+func TestChatCompletionContentPartFileMarshal(t *testing.T) {
+	out, err := json.Marshal(ChatCompletionContentPartUserUnionParam{
+		OfFile: &ChatCompletionContentPartFileParam{
+			Type: ChatCompletionContentPartFileTypeFile,
+			File: ChatCompletionContentPartFileFileParam{FileID: "file-123"},
+		},
+	})
+	require.NoError(t, err)
+	require.JSONEq(t, `{"type":"file","file":{"file_id":"file-123"}}`, string(out))
+}
+
+func gjsonGetRaw(t *testing.T, data []byte, path string) string {
+	t.Helper()
+	r := gjson.GetBytes(data, path)
+	require.True(t, r.Exists(), "path %s not found in %s", path, data)
+	return r.Raw
 }
