@@ -29,12 +29,10 @@ func NewBodyMutator(bodyMutations *filterapi.HTTPBodyMutation, originalBody []by
 	}
 }
 
-// HasMutations reports whether this BodyMutator was constructed with a
-// non-nil HTTPBodyMutation config. When false, Mutate is a no-op that
-// returns its input unchanged, so callers can short-circuit the
-// upstream filter's body-replacement path entirely.
+// HasMutations reports whether any request fields need to change. Response
+// rules alone must not trigger replacement of the upstream request body.
 func (b *BodyMutator) HasMutations() bool {
-	return b != nil && b.bodyMutations != nil
+	return b != nil && b.bodyMutations != nil && (len(b.bodyMutations.Set) != 0 || len(b.bodyMutations.Remove) != 0)
 }
 
 // isJSONValue checks if a string represents a JSON value (not a plain string)

@@ -375,10 +375,10 @@ type AIGatewayRouteRuleBackendRef struct {
 	// +optional
 	HeaderMutation *HTTPHeaderMutation `json:"headerMutation,omitempty"`
 
-	// BodyMutation defines the request body mutation to be applied to this backend.
-	// This allows modification of JSON fields in the request body before sending to the backend.
+	// BodyMutation modifies request and response JSON fields for this backend.
 	// When both route-level and backend-level BodyMutation are defined,
-	// route-level takes precedence over backend-level for conflicting operations.
+	// route-level operations take precedence for conflicting request fields.
+	// A route response configuration replaces the entire backend response configuration.
 	// This field is ignored when referencing InferencePool resources.
 	//
 	// +optional
@@ -429,8 +429,12 @@ type AIGatewayRouteRuleMatch struct {
 	ModelDisplayName string `json:"modelDisplayName,omitempty"`
 }
 
-// HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
+// HTTPBodyMutation modifies request fields and optionally configures response rules.
 type HTTPBodyMutation struct {
+	// Response controls response mutation independently of request set and remove operations.
+	// +optional
+	Response *HTTPResponseBodyMutation `json:"response,omitempty"`
+
 	// Set overwrites/adds the request body with the given JSON field (name, value)
 	// before sending to the backend. Only top-level fields are currently supported.
 	//
@@ -479,6 +483,82 @@ type HTTPBodyMutation struct {
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	Remove []string `json:"remove,omitempty"`
+}
+
+// HTTPResponseBodyMutation edits a Chat Completions response or each JSON event in a stream.
+type HTTPResponseBodyMutation struct {
+	HTTPResponseBodyFields `json:",inline"`
+
+	// ToolCallArguments applies to each function's decoded arguments before response fields.
+	// +optional
+	ToolCallArguments *HTTPResponseBodyFields `json:"toolCallArguments,omitempty"`
+}
+
+// HTTPResponseBodyFields removes fields before setting fields on each matching object.
+type HTTPResponseBodyFields struct {
+	// Set adds or replaces top-level fields.
+	// +optional
+	// +listType=map
+	// +listMapKey=path
+	// +kubebuilder:validation:MaxItems=16
+	Set []HTTPResponseBodyField `json:"set,omitempty"`
+
+	// Remove lists top-level field names to remove.
+	// +optional
+	// +listType=set
+	// +kubebuilder:validation:MaxItems=16
+	// +kubebuilder:validation:items:Pattern="^[a-zA-Z0-9_-]+$"
+	Remove []string `json:"remove,omitempty"`
+}
+
+// HTTPResponseBodyField defines a static or dynamic response field.
+// +kubebuilder:validation:XValidation:rule="has(self.value) != has(self.valueFrom)",message="specify exactly one of value or valueFrom"
+type HTTPResponseBodyField struct {
+	// Path is a top-level field name relative to the target.
+	// +kubebuilder:validation:Pattern="^[a-zA-Z0-9_-]+$"
+	Path string `json:"path"`
+
+	// Value is a JSON literal or a plain string.
+	// +optional
+	Value *string `json:"value,omitempty"`
+
+	// ValueFrom resolves a string for each matched object.
+	// +optional
+	ValueFrom *HTTPResponseBodyValueSource `json:"valueFrom,omitempty"`
+}
+
+// HTTPResponseBodyValueSource reads a request header or queries a service.
+// +kubebuilder:validation:XValidation:rule="has(self.requestHeader) != has(self.http)",message="specify exactly one of requestHeader or http"
+type HTTPResponseBodyValueSource struct {
+	// RequestHeader names an incoming request header, matched case-insensitively.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	RequestHeader string `json:"requestHeader,omitempty"`
+
+	// HTTP sends an empty request to a fixed URL without forwarding client headers.
+	// +optional
+	HTTP *HTTPResponseValueRequest `json:"http,omitempty"`
+}
+
+// HTTPResponseValueRequest selects a string field from a JSON response.
+type HTTPResponseValueRequest struct {
+	// URL is the absolute HTTP or HTTPS endpoint of a trusted service.
+	// +kubebuilder:validation:Pattern="^https?://[^/]+"
+	URL string `json:"url"`
+
+	// Method defaults to POST.
+	// +optional
+	// +kubebuilder:validation:Enum=GET;POST
+	Method string `json:"method,omitempty"`
+
+	// ResponseField names a top-level string field in the service response.
+	// +kubebuilder:validation:MinLength=1
+	ResponseField string `json:"responseField"`
+
+	// Timeout is a positive Go duration such as 500ms. Defaults to 3s.
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	Timeout string `json:"timeout,omitempty"`
 }
 
 // HTTPBodyField represents a JSON field name and value for body mutation

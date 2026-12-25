@@ -110,9 +110,8 @@ spec:
                   rule: '(size(self.group) == 0 && self.kind == ''Service'') ? has(self.port)
                     : true'
               bodyMutation:
-                description: |-
-                  BodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
-                  before sending it to the backend.
+                description: BodyMutation modifies request and response JSON fields
+                  for this backend.
                 properties:
                   remove:
                     description: |-
@@ -123,6 +122,168 @@ spec:
                     maxItems: 16
                     type: array
                     x-kubernetes-list-type: set
+                  response:
+                    description: Response controls response mutation independently
+                      of request set and remove operations.
+                    properties:
+                      remove:
+                        description: Remove lists top-level field names to remove.
+                        items:
+                          pattern: ^[a-zA-Z0-9_-]+$
+                          type: string
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: set
+                      set:
+                        description: Set adds or replaces top-level fields.
+                        items:
+                          description: HTTPResponseBodyField defines a static or dynamic
+                            response field.
+                          properties:
+                            path:
+                              description: Path is a top-level field name relative
+                                to the target.
+                              pattern: ^[a-zA-Z0-9_-]+$
+                              type: string
+                            value:
+                              description: Value is a JSON literal or a plain string.
+                              type: string
+                            valueFrom:
+                              description: ValueFrom resolves a string for each matched
+                                object.
+                              properties:
+                                http:
+                                  description: HTTP sends an empty request to a fixed
+                                    URL without forwarding client headers.
+                                  properties:
+                                    method:
+                                      description: Method defaults to POST.
+                                      enum:
+                                      - GET
+                                      - POST
+                                      type: string
+                                    responseField:
+                                      description: ResponseField names a top-level
+                                        string field in the service response.
+                                      minLength: 1
+                                      type: string
+                                    timeout:
+                                      description: Timeout is a positive Go duration
+                                        such as 500ms. Defaults to 3s.
+                                      minLength: 1
+                                      type: string
+                                    url:
+                                      description: URL is the absolute HTTP or HTTPS
+                                        endpoint of a trusted service.
+                                      pattern: ^https?://[^/]+
+                                      type: string
+                                  required:
+                                  - responseField
+                                  - url
+                                  type: object
+                                requestHeader:
+                                  description: RequestHeader names an incoming request
+                                    header, matched case-insensitively.
+                                  minLength: 1
+                                  type: string
+                              type: object
+                              x-kubernetes-validations:
+                              - message: specify exactly one of requestHeader or http
+                                rule: has(self.requestHeader) != has(self.http)
+                          required:
+                          - path
+                          type: object
+                          x-kubernetes-validations:
+                          - message: specify exactly one of value or valueFrom
+                            rule: has(self.value) != has(self.valueFrom)
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - path
+                        x-kubernetes-list-type: map
+                      toolCallArguments:
+                        description: ToolCallArguments applies to each function's
+                          decoded arguments before response fields.
+                        properties:
+                          remove:
+                            description: Remove lists top-level field names to remove.
+                            items:
+                              pattern: ^[a-zA-Z0-9_-]+$
+                              type: string
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-list-type: set
+                          set:
+                            description: Set adds or replaces top-level fields.
+                            items:
+                              description: HTTPResponseBodyField defines a static
+                                or dynamic response field.
+                              properties:
+                                path:
+                                  description: Path is a top-level field name relative
+                                    to the target.
+                                  pattern: ^[a-zA-Z0-9_-]+$
+                                  type: string
+                                value:
+                                  description: Value is a JSON literal or a plain
+                                    string.
+                                  type: string
+                                valueFrom:
+                                  description: ValueFrom resolves a string for each
+                                    matched object.
+                                  properties:
+                                    http:
+                                      description: HTTP sends an empty request to
+                                        a fixed URL without forwarding client headers.
+                                      properties:
+                                        method:
+                                          description: Method defaults to POST.
+                                          enum:
+                                          - GET
+                                          - POST
+                                          type: string
+                                        responseField:
+                                          description: ResponseField names a top-level
+                                            string field in the service response.
+                                          minLength: 1
+                                          type: string
+                                        timeout:
+                                          description: Timeout is a positive Go duration
+                                            such as 500ms. Defaults to 3s.
+                                          minLength: 1
+                                          type: string
+                                        url:
+                                          description: URL is the absolute HTTP or
+                                            HTTPS endpoint of a trusted service.
+                                          pattern: ^https?://[^/]+
+                                          type: string
+                                      required:
+                                      - responseField
+                                      - url
+                                      type: object
+                                    requestHeader:
+                                      description: RequestHeader names an incoming
+                                        request header, matched case-insensitively.
+                                      minLength: 1
+                                      type: string
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: specify exactly one of requestHeader
+                                      or http
+                                    rule: has(self.requestHeader) != has(self.http)
+                              required:
+                              - path
+                              type: object
+                              x-kubernetes-validations:
+                              - message: specify exactly one of value or valueFrom
+                                rule: has(self.value) != has(self.valueFrom)
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - path
+                            x-kubernetes-list-type: map
+                        type: object
+                    type: object
                   set:
                     description: |-
                       Set overwrites/adds the request body with the given JSON field (name, value)
@@ -412,9 +573,8 @@ spec:
                   rule: '(size(self.group) == 0 && self.kind == ''Service'') ? has(self.port)
                     : true'
               bodyMutation:
-                description: |-
-                  BodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
-                  before sending it to the backend.
+                description: BodyMutation modifies request and response JSON fields
+                  for this backend.
                 properties:
                   remove:
                     description: |-
@@ -425,6 +585,168 @@ spec:
                     maxItems: 16
                     type: array
                     x-kubernetes-list-type: set
+                  response:
+                    description: Response controls response mutation independently
+                      of request set and remove operations.
+                    properties:
+                      remove:
+                        description: Remove lists top-level field names to remove.
+                        items:
+                          pattern: ^[a-zA-Z0-9_-]+$
+                          type: string
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-type: set
+                      set:
+                        description: Set adds or replaces top-level fields.
+                        items:
+                          description: HTTPResponseBodyField defines a static or dynamic
+                            response field.
+                          properties:
+                            path:
+                              description: Path is a top-level field name relative
+                                to the target.
+                              pattern: ^[a-zA-Z0-9_-]+$
+                              type: string
+                            value:
+                              description: Value is a JSON literal or a plain string.
+                              type: string
+                            valueFrom:
+                              description: ValueFrom resolves a string for each matched
+                                object.
+                              properties:
+                                http:
+                                  description: HTTP sends an empty request to a fixed
+                                    URL without forwarding client headers.
+                                  properties:
+                                    method:
+                                      description: Method defaults to POST.
+                                      enum:
+                                      - GET
+                                      - POST
+                                      type: string
+                                    responseField:
+                                      description: ResponseField names a top-level
+                                        string field in the service response.
+                                      minLength: 1
+                                      type: string
+                                    timeout:
+                                      description: Timeout is a positive Go duration
+                                        such as 500ms. Defaults to 3s.
+                                      minLength: 1
+                                      type: string
+                                    url:
+                                      description: URL is the absolute HTTP or HTTPS
+                                        endpoint of a trusted service.
+                                      pattern: ^https?://[^/]+
+                                      type: string
+                                  required:
+                                  - responseField
+                                  - url
+                                  type: object
+                                requestHeader:
+                                  description: RequestHeader names an incoming request
+                                    header, matched case-insensitively.
+                                  minLength: 1
+                                  type: string
+                              type: object
+                              x-kubernetes-validations:
+                              - message: specify exactly one of requestHeader or http
+                                rule: has(self.requestHeader) != has(self.http)
+                          required:
+                          - path
+                          type: object
+                          x-kubernetes-validations:
+                          - message: specify exactly one of value or valueFrom
+                            rule: has(self.value) != has(self.valueFrom)
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - path
+                        x-kubernetes-list-type: map
+                      toolCallArguments:
+                        description: ToolCallArguments applies to each function's
+                          decoded arguments before response fields.
+                        properties:
+                          remove:
+                            description: Remove lists top-level field names to remove.
+                            items:
+                              pattern: ^[a-zA-Z0-9_-]+$
+                              type: string
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-list-type: set
+                          set:
+                            description: Set adds or replaces top-level fields.
+                            items:
+                              description: HTTPResponseBodyField defines a static
+                                or dynamic response field.
+                              properties:
+                                path:
+                                  description: Path is a top-level field name relative
+                                    to the target.
+                                  pattern: ^[a-zA-Z0-9_-]+$
+                                  type: string
+                                value:
+                                  description: Value is a JSON literal or a plain
+                                    string.
+                                  type: string
+                                valueFrom:
+                                  description: ValueFrom resolves a string for each
+                                    matched object.
+                                  properties:
+                                    http:
+                                      description: HTTP sends an empty request to
+                                        a fixed URL without forwarding client headers.
+                                      properties:
+                                        method:
+                                          description: Method defaults to POST.
+                                          enum:
+                                          - GET
+                                          - POST
+                                          type: string
+                                        responseField:
+                                          description: ResponseField names a top-level
+                                            string field in the service response.
+                                          minLength: 1
+                                          type: string
+                                        timeout:
+                                          description: Timeout is a positive Go duration
+                                            such as 500ms. Defaults to 3s.
+                                          minLength: 1
+                                          type: string
+                                        url:
+                                          description: URL is the absolute HTTP or
+                                            HTTPS endpoint of a trusted service.
+                                          pattern: ^https?://[^/]+
+                                          type: string
+                                      required:
+                                      - responseField
+                                      - url
+                                      type: object
+                                    requestHeader:
+                                      description: RequestHeader names an incoming
+                                        request header, matched case-insensitively.
+                                      minLength: 1
+                                      type: string
+                                  type: object
+                                  x-kubernetes-validations:
+                                  - message: specify exactly one of requestHeader
+                                      or http
+                                    rule: has(self.requestHeader) != has(self.http)
+                              required:
+                              - path
+                              type: object
+                              x-kubernetes-validations:
+                              - message: specify exactly one of value or valueFrom
+                                rule: has(self.value) != has(self.valueFrom)
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - path
+                            x-kubernetes-list-type: map
+                        type: object
+                    type: object
                   set:
                     description: |-
                       Set overwrites/adds the request body with the given JSON field (name, value)

@@ -71,8 +71,7 @@ type AIServiceBackendSpec struct {
 	// +optional
 	HeaderMutation *HTTPHeaderMutation `json:"headerMutation,omitempty"`
 
-	// BodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
-	// before sending it to the backend.
+	// BodyMutation modifies request and response JSON fields for this backend.
 	// +optional
 	BodyMutation *HTTPBodyMutation `json:"bodyMutation,omitempty"`
 

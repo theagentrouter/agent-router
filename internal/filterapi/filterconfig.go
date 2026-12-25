@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/yaml"
 
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 )
 
 // Config is the configuration for the Envoy AI Gateway filter.
@@ -237,7 +238,7 @@ type Backend struct {
 	Auth *BackendAuth `json:"auth,omitempty"`
 	// Sensitive Headers to be removed from the request before sending to the backend. Optional.
 	HeaderMutation *HTTPHeaderMutation `json:"httpHeaderMutation,omitempty"`
-	// Body mutations to be applied to the request before sending to the backend. Optional.
+	// Request and response body mutations for this backend. Optional.
 	BodyMutation *HTTPBodyMutation `json:"httpBodyMutation,omitempty"`
 	// HeaderValueFilters filter individual values out of multi-valued request headers before sending
 	// the request to the backend. Optional.
@@ -431,8 +432,10 @@ func (h HTTPHeader) LogValue() slog.Value {
 	)
 }
 
-// HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
+// HTTPBodyMutation groups request fields and optional response rules.
 type HTTPBodyMutation struct {
+	Response *responsemutator.Config `json:"response,omitempty"`
+
 	// Set overwrites/adds the request body with the given JSON field (name, value)
 	// before sending to the backend. Only top-level fields are currently supported.
 	Set []HTTPBodyField `json:"set,omitempty"`
