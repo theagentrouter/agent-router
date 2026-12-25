@@ -52,6 +52,7 @@ type sessionBinding func(ctx context.Context, target sessionTarget, cleanup bool
 // Supplied only after backend selection and authorization. Never retain
 // this request, its headers or the caller's context in an idle session.
 type sessionAccess struct {
+	protocol                                string
 	target                                  sessionTarget
 	authorized, verified                    bool
 	issuer, tenant, subject, policy, claims string
@@ -116,7 +117,7 @@ func (p *upstreamSessionPool) partition(generation uint64, a *sessionAccess) (se
 	}
 	field(a.policy)
 	field(a.claims)
-	field(legacyClientProfile)
+	field(a.clientProfile())
 	for _, k := range slices.Sorted(maps.Keys(a.headers)) {
 		field(k)
 		var n [8]byte
@@ -147,10 +148,11 @@ func defaultSessionLimits() *sessionLimits {
 }
 
 type upstreamSessionPool struct {
-	targets map[sessionTarget]struct{} // Protected by mu, published with generation.
-	limits  sessionLimits
-	bind    sessionBinding
-	secret  [32]byte
+	targets   map[sessionTarget]struct{}      // Protected by mu, published with generation.
+	withdrawn map[filterapi.MCPRouteName]bool // Revocations within this generation.
+	limits    sessionLimits
+	bind      sessionBinding
+	secret    [32]byte
 
 	mu                         sync.Mutex
 	generation                 uint64
@@ -228,6 +230,7 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.generation++
+	p.withdrawn = nil
 	p.enabled = enabled
 	p.targets = targets
 	for e := range p.live {
@@ -236,12 +239,34 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 	return p.generation
 }
 
-func (p *upstreamSessionPool) current(key *sessionKey) bool {
-	return p.currentGeneration(key.generation)
+// Called under configMu with a subset of the last accepted targets.
+// Fence old requests on affected routes without retiring healthy sessions.
+// Only a successful publication can clear a withdrawal.
+func (p *upstreamSessionPool) withdraw(remaining map[sessionTarget]struct{}) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.withdrawn == nil {
+		p.withdrawn = make(map[filterapi.MCPRouteName]bool)
+	}
+	for t := range p.targets {
+		if _, ok := remaining[t]; !ok {
+			p.withdrawn[t.route] = true
+		}
+	}
+	p.targets = remaining
+	for e := range p.live {
+		if p.withdrawn[e.key.route] {
+			p.retire(e)
+		}
+	}
 }
 
-func (p *upstreamSessionPool) currentGeneration(generation uint64) bool {
-	return p.enabled && !p.stopped && generation == p.generation
+func (p *upstreamSessionPool) current(key *sessionKey) bool {
+	return p.currentRoute(key.generation, key.route)
+}
+
+func (p *upstreamSessionPool) currentRoute(generation uint64, route filterapi.MCPRouteName) bool {
+	return p.enabled && !p.stopped && generation == p.generation && !p.withdrawn[route]
 }
 
 // acquireUpstream uses the request snapshot. The caller must first apply

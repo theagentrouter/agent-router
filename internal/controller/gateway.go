@@ -660,6 +660,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 				ec.MCPConfig.Routes[i].SessionBindings = nil
 			}
 		}
+		enableBoundTranslations(ec.MCPConfig)
 	}
 	hasEffectiveRoute = hasEffectiveRoute || effectiveMCPRoute
 	ec.FileIDEncryption = c.fileIDEncryption()
@@ -695,7 +696,21 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 			Name:     NamespacedNameKey(route.Namespace, route.Name),
 			Backends: []filterapi.MCPBackend{},
 		}
-		for _, b := range route.Spec.BackendRefs {
+		switch route.Spec.ProtocolTranslation {
+		case aigv1b1.MCPProtocolTranslationLegacyToModern:
+			mcpRoute.LegacyToModern = true
+		case aigv1b1.MCPProtocolTranslationModernToLegacy:
+			// Start unavailable even if the operator has not configured profiles.
+			mcpRoute.ModernToLegacyUnavailable = true
+		}
+		if mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable {
+			mcpRoute.DiscoveryProtocols = make(map[string]string, len(route.Spec.BackendRefs))
+		}
+		for j := range route.Spec.BackendRefs {
+			b := &route.Spec.BackendRefs[j]
+			if mcpRoute.DiscoveryProtocols != nil {
+				mcpRoute.DiscoveryProtocols[string(b.Name)] = b.ProtocolVersion
+			}
 			mcpBackend := filterapi.MCPBackend{
 				// MCPRoute doesn't support cross-namespace backend reference so just use the name.
 				Name: filterapi.MCPBackendName(b.Name),
