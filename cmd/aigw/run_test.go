@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/require"
 	"github.com/tetratelabs/func-e/api"
+	"google.golang.org/grpc/test/bufconn"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
@@ -68,6 +69,106 @@ func TestRunExtprocStartFailure(t *testing.T) {
 		require.ErrorIs(t, err, errExtProcRun)
 		require.ErrorIs(t, err, mockErr)
 	}
+}
+
+func TestRunWaitsForExtProc(t *testing.T) {
+	for _, setupFailure := range []bool{false, true} {
+		name := "parent canceled"
+		if setupFailure {
+			name = "gateway setup failed"
+		}
+		t.Run(name, func(t *testing.T) {
+			internaltesting.ClearTestEnv(t)
+			t.Setenv("HOME", t.TempDir())
+			t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+			t.Setenv("OPENAI_BASE_URL", "http://localhost:11434/v1")
+			t.Setenv("OPENAI_API_KEY", "unused")
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			draining, release := make(chan struct{}), make(chan struct{})
+			unblock := sync.OnceFunc(func() { close(release) })
+			defer unblock()
+			failure := errors.New("extproc drain failed")
+			opts := testRunOpts(t, func(ctx context.Context, _ []string, _ io.Writer) error {
+				if !setupFailure {
+					cancel()
+				}
+				<-ctx.Done()
+				close(draining)
+				<-release
+				return failure
+			})
+			if setupFailure {
+				opts.egResourcesPath = t.TempDir()
+			}
+			result := make(chan error, 1)
+			go func() { result <- run(ctx, &cmdRun{}, opts, io.Discard, io.Discard) }()
+			select {
+			case <-draining:
+			case err := <-result:
+				t.Fatalf("returned before drain: %v", err)
+			case <-time.After(30 * time.Second):
+				t.Fatal("processor not canceled")
+			}
+			unblock()
+			select {
+			case err := <-result:
+				require.ErrorIs(t, err, errExtProcRun)
+				require.ErrorIs(t, err, failure)
+				if setupFailure {
+					require.ErrorContains(t, err, "failed to write file")
+				}
+			case <-time.After(60 * time.Second):
+				t.Fatal("run did not finish")
+			}
+		})
+	}
+}
+
+func TestRunShutdown(t *testing.T) {
+	t.Run("stalled processor", func(t *testing.T) {
+		require.ErrorIs(t, waitForRunShutdown(make(chan error), nil, time.Millisecond), context.DeadlineExceeded)
+	})
+	t.Run("stalled extension keeps processor failure", func(t *testing.T) {
+		release := make(chan struct{})
+		defer close(release)
+		failure := errors.New("processor failed")
+		done := make(chan error, 1)
+		done <- failure
+		err := waitForRunShutdown(done, func() { <-release }, 100*time.Millisecond)
+		require.ErrorIs(t, err, context.DeadlineExceeded)
+		require.ErrorIs(t, err, failure)
+	})
+	t.Run("unfinished handshake", func(t *testing.T) {
+		lis := bufconn.Listen(32 << 10)
+		defer lis.Close()
+		server := newRunExtensionServer()
+		served := make(chan struct{})
+		go func() { defer close(served); _ = server.Serve(lis) }()
+		conn, err := lis.Dial()
+		require.NoError(t, err)
+		defer conn.Close()
+		// Wait until the server starts its HTTP/2 handshake, without
+		// completing the client side of the connection.
+		require.NoError(t, conn.SetReadDeadline(time.Now().Add(3*time.Second)))
+		_, err = conn.Read(make([]byte, 32))
+		require.NoError(t, err)
+		drained := make(chan struct{})
+		go func() { defer close(drained); server.GracefulStop() }()
+		done := make(chan error)
+		close(done)
+		require.NoError(t, waitForRunShutdown(done, server.Stop, 5*time.Second))
+		select {
+		case <-drained:
+		case <-time.After(2 * time.Second):
+			t.Fatal("graceful shutdown did not finish")
+		}
+		select {
+		case <-served:
+		case <-time.After(2 * time.Second):
+			t.Fatal("Serve did not return")
+		}
+	})
 }
 
 func TestRunCmdContext_writeEnvoyResourcesAndRunExtProc(t *testing.T) {
