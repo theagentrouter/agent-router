@@ -25,6 +25,7 @@ import (
 type contentDecodingResult struct {
 	reader    io.Reader
 	isEncoded bool
+	decoded   []byte
 }
 
 // decodeContentIfNeeded decompresses the response body based on the content-encoding header.

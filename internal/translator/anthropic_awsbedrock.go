@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"io"
 	"strconv"
@@ -45,6 +46,11 @@ type anthropicToAWSBedrockTranslator struct {
 	pendingBlockStartIdx int
 	// streamingUsage tracks the latest usage from metadata events for emission in SSE.
 	streamingUsage *awsbedrock.TokenUsage
+	// streamFailed: an in-stream exception became an error event; nothing after it is forwarded.
+	streamFailed bool
+	streamError  error
+	// pendingStop holds the stop reason until the metadata frame, so a failure in between never follows a message_stop.
+	pendingStop *string
 }
 
 // RequestBody implements [AnthropicMessagesTranslator.RequestBody].
@@ -498,12 +504,15 @@ func (a *anthropicToAWSBedrockTranslator) ResponseHeaders(headers map[string]str
 }
 
 // ResponseBody implements [AnthropicMessagesTranslator.ResponseBody].
-func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.MessageSpan) (
+func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body io.Reader, endOfStream bool, span tracingapi.MessageSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
 	responseModel = a.requestModel
 	if a.stream {
 		newBody = make([]byte, 0)
+		if a.streamFailed {
+			return
+		}
 		var buf []byte
 		buf, err = io.ReadAll(body)
 		if err != nil {
@@ -524,8 +533,16 @@ func (a *anthropicToAWSBedrockTranslator) ResponseBody(_ map[string]string, body
 			if usage := event.Usage; usage != nil {
 				tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
+				tokenUsage.SetFinal()
 			}
 			a.convertEventToAnthropicSSE(event, &newBody)
+			if a.streamFailed {
+				// Hand the error to the processor now so it records the failure and drops later chunks.
+				return nil, newBody, tokenUsage, responseModel, a.streamError
+			}
+		}
+		if endOfStream && !a.streamFailed {
+			a.flushStop(&newBody)
 		}
 		return
 	}
@@ -638,6 +655,12 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 			return
 		}
 		var event awsbedrock.ConverseStreamEvent
+		if exception := streamException(&msg); exception != nil {
+			event.Exception = exception
+			a.events = append(a.events, event)
+			a.bufferedBody = nil
+			return
+		}
 		eventType := msg.Headers.Get(":event-type")
 		if eventType != nil {
 			event.EventType = eventType.String()
@@ -649,7 +672,72 @@ func (a *anthropicToAWSBedrockTranslator) extractAmazonEventStreamEvents() {
 	}
 }
 
+func streamException(msg *eventstream.Message) *awsbedrock.ConverseStreamException {
+	header := func(name string) string {
+		if v := msg.Headers.Get(name); v != nil {
+			return v.String()
+		}
+		return ""
+	}
+	switch header(":message-type") {
+	case "exception":
+		var payload awsbedrock.BedrockException
+		_ = json.Unmarshal(msg.Payload, &payload)
+		return &awsbedrock.ConverseStreamException{Type: header(":exception-type"), Message: payload.Message}
+	case "error":
+		return &awsbedrock.ConverseStreamException{Type: header(":error-code"), Message: header(":error-message")}
+	}
+	return nil
+}
+
+// https://platform.claude.com/docs/en/api/errors. Unknown exceptions are api_error.
+func bedrockStreamExceptionToAnthropicErrorType(exceptionType string) string {
+	switch exceptionType {
+	case "throttlingException":
+		return "rate_limit_error"
+	case "validationException":
+		return "invalid_request_error"
+	case "accessDeniedException":
+		return "permission_error"
+	case "resourceNotFoundException":
+		return "not_found_error"
+	case "serviceUnavailableException":
+		return "overloaded_error"
+	case "modelTimeoutException":
+		return "timeout_error"
+	default:
+		// internalServerException, modelStreamErrorException and anything Bedrock adds later.
+		return "api_error"
+	}
+}
+
 func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsbedrock.ConverseStreamEvent, out *[]byte) {
+	if event.Exception != nil {
+		a.streamFailed = true
+		message := event.Exception.Message
+		if message == "" {
+			message = event.Exception.Type
+		}
+		cause := errors.New(message)
+		errType := bedrockStreamExceptionToAnthropicErrorType(event.Exception.Type)
+		if errType == "overloaded_error" {
+			a.streamError = &StreamOverloadedError{Err: cause}
+		} else {
+			a.streamError = &StreamResponseError{Err: cause}
+		}
+		errEvent := map[string]any{
+			"type": "error",
+			"error": map[string]any{
+				"type":    bedrockStreamExceptionToAnthropicErrorType(event.Exception.Type),
+				"message": message,
+			},
+		}
+		if a.responseID != "" {
+			errEvent["request_id"] = a.responseID
+		}
+		a.writeSSEEvent("error", errEvent, out)
+		return
+	}
 	switch event.EventType {
 	case awsbedrock.ConverseStreamEventTypeMessageStart.String():
 		if event.Role == nil {
@@ -763,32 +851,42 @@ func (a *anthropicToAWSBedrockTranslator) convertEventToAnthropicSSE(event *awsb
 		if event.StopReason == nil {
 			return
 		}
-		stopReason := a.bedrockStopReasonToAnthropicStopReason(*event.StopReason)
-		outputTokens := 0
-		if a.streamingUsage != nil {
-			outputTokens = int(a.streamingUsage.OutputTokens)
-		}
-		msgDelta := map[string]any{
-			"type": "message_delta",
-			"delta": map[string]any{
-				"stop_reason":   string(stopReason),
-				"stop_sequence": nil,
-			},
-			"usage": map[string]any{
-				"output_tokens": outputTokens,
-			},
-		}
-		a.writeSSEEvent("message_delta", msgDelta, out)
-		msgStop := map[string]any{
-			"type": "message_stop",
-		}
-		a.writeSSEEvent("message_stop", msgStop, out)
+		a.pendingStop = event.StopReason
 
 	case awsbedrock.ConverseStreamEventTypeMetadata.String():
 		if event.Usage != nil {
 			a.streamingUsage = event.Usage
 		}
+		a.flushStop(out)
 	}
+}
+
+func (a *anthropicToAWSBedrockTranslator) flushStop(out *[]byte) {
+	if a.pendingStop == nil {
+		return
+	}
+	stopReason := a.bedrockStopReasonToAnthropicStopReason(*a.pendingStop)
+	outputTokens := 0
+	if a.streamingUsage != nil {
+		outputTokens = int(a.streamingUsage.OutputTokens)
+	}
+	msgDelta := map[string]any{
+		"type": "message_delta",
+		"delta": map[string]any{
+			"stop_reason":   string(stopReason),
+			"stop_sequence": nil,
+		},
+		"usage": map[string]any{
+			"output_tokens": outputTokens,
+		},
+	}
+	a.writeSSEEvent("message_delta", msgDelta, out)
+	msgStop := map[string]any{
+		"type": "message_stop",
+	}
+	a.writeSSEEvent("message_stop", msgStop, out)
+
+	a.pendingStop = nil
 }
 
 // flushPendingBlockStart emits a deferred content_block_start with the resolved block type.
@@ -849,11 +947,17 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 	statusCode := respHeaders[statusHeaderName]
 	var errorMessage string
 	if v, ok := respHeaders[contentTypeHeaderName]; ok && strings.Contains(v, jsonContentType) {
-		var bedrockError awsbedrock.BedrockException
-		if err = json.NewDecoder(body).Decode(&bedrockError); err != nil {
-			return nil, nil, fmt.Errorf("failed to unmarshal error body: %w", err)
+		buf, readErr := io.ReadAll(body)
+		if readErr != nil {
+			return nil, nil, fmt.Errorf("failed to read error body: %w", readErr)
 		}
-		errorMessage = bedrockError.Message
+		var bedrockError awsbedrock.BedrockException
+		if len(bytes.TrimSpace(buf)) > 0 {
+			if err = json.Unmarshal(buf, &bedrockError); err != nil {
+				return nil, nil, fmt.Errorf("failed to unmarshal error body: %w", err)
+			}
+			errorMessage = bedrockError.Message
+		}
 	} else {
 		var buf []byte
 		buf, err = io.ReadAll(body)
@@ -868,6 +972,9 @@ func (a *anthropicToAWSBedrockTranslator) ResponseError(respHeaders map[string]s
 // anthropicErrorResponse builds an Anthropic error envelope for an upstream error, with the error type derived
 // from the HTTP status, and the headers for the new body.
 func anthropicErrorResponse(statusCode, message string) (newHeaders []internalapi.Header, mutatedBody []byte, err error) {
+	if strings.TrimSpace(message) == "" {
+		message = fmt.Sprintf("AWS Bedrock returned an empty error response (HTTP %s)", statusCode)
+	}
 	anthropicError := anthropicschema.ErrorResponse{
 		Type: "error",
 		Error: anthropicschema.ErrorResponseMessage{

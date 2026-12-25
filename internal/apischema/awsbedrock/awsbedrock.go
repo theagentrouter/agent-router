@@ -482,6 +482,17 @@ type ConverseStreamEvent struct {
 	Usage             *TokenUsage                           `json:"usage,omitempty"`
 	Start             *ContentBlockStart                    `json:"start,omitempty"`
 	ServiceTier       *ServiceTier                          `json:"serviceTier,omitempty"`
+	// Set by the decoder for exception and error frames, never by the payload.
+	Exception *ConverseStreamException `json:"-"`
+}
+
+// Bedrock sends in-stream failures as frames whose ":message-type" header is "exception" or "error".
+// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ConverseStream.html#API_runtime_ConverseStream_ResponseElements
+type ConverseStreamException struct {
+	// Type is the ":exception-type" or ":error-code" header.
+	Type string
+	// Message is the payload "message" or the ":error-message" header; it can be empty.
+	Message string
 }
 
 // ConverseStreamEventContentBlockDelta is defined in the AWS Bedrock API:

@@ -382,6 +382,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 			if usage := event.Usage; usage != nil {
 				tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(usage.InputTokens, usage.OutputTokens,
 					usage.CacheReadInputTokens, usage.CacheWriteInputTokens)
+				tokenUsage.SetFinal()
 			}
 			oaiEvent, ok := o.convertEvent(event)
 			if !ok {

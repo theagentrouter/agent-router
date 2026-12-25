@@ -150,10 +150,15 @@ func (a *anthropicToAWSAnthropicTranslator) SetHeaderValueFilter(name, mode stri
 func (a *anthropicToAWSAnthropicTranslator) ResponseError(respHeaders map[string]string, body io.Reader) (
 	newHeaders []internalapi.Header, mutatedBody []byte, err error,
 ) {
-	if !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
-		return a.anthropicToAnthropicTranslator.ResponseError(respHeaders, body)
+	buf, err := io.ReadAll(body)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to read error body: %w", err)
 	}
-	return bedrockJSONErrorToAnthropic(respHeaders[statusHeaderName], body)
+	// An empty body has no framing to rely on: it may be Content-Length 0 or chunked, with or without a content type.
+	if len(buf) != 0 && !strings.Contains(respHeaders[contentTypeHeaderName], jsonContentType) {
+		return a.anthropicToAnthropicTranslator.ResponseError(respHeaders, bytes.NewReader(buf))
+	}
+	return bedrockJSONErrorToAnthropic(respHeaders[statusHeaderName], bytes.NewReader(buf))
 }
 
 // bedrockJSONErrorToAnthropic wraps a Bedrock JSON error body in an Anthropic error envelope. A body that already is

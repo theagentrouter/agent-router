@@ -139,6 +139,13 @@ type RequestHeadersRemover interface {
 	RemovedRequestHeaders() []string
 }
 
+// StreamedTextCounter is implemented by translators that pass a non-SSE stream through, so its
+// text can only be counted while decoding it.
+type StreamedTextCounter interface {
+	// StreamedTextBytes returns the size of the generated text decoded so far.
+	StreamedTextBytes() int
+}
+
 // HeaderValueFilterSetter is an optional interface for translators that can filter individual
 // values out of a multi-valued request header before forwarding upstream.
 //
