@@ -771,6 +771,35 @@ func effortAvailable(model internalapi.RequestModel) bool {
 	return modelContainsAny(model, effortModels)
 }
 
+// adaptiveThinkingOffByDefaultModels lists model identifiers that support adaptive
+// thinking but do not think unless the request sets "thinking": Claude Opus 4.8,
+// Claude Opus 4.7, Claude Opus 4.6, and Claude Sonnet 4.6. Claude 5 and later
+// models run adaptive thinking when "thinking" is omitted.
+// See: https://platform.claude.com/docs/en/build-with-claude/thinking
+var adaptiveThinkingOffByDefaultModels = []string{
+	"opus-4-6",   // Claude Opus 4.6
+	"opus-4-7",   // Claude Opus 4.7
+	"opus-4-8",   // Claude Opus 4.8
+	"sonnet-4-6", // Claude Sonnet 4.6
+}
+
+// minTopPWithThinking is the lowest top_p Anthropic accepts while thinking is on.
+// temperature other than 1 cannot be combined with thinking at all.
+// See: https://platform.claude.com/docs/en/build-with-claude/thinking
+const minTopPWithThinking = 0.95
+
+// samplingAllowsThinking reports whether the request's sampling parameters can be
+// sent together with a thinking config.
+func samplingAllowsThinking(openAIReq *openai.ChatCompletionRequest) bool {
+	if openAIReq.Temperature != nil && *openAIReq.Temperature != 1 {
+		return false
+	}
+	if openAIReq.TopP != nil && *openAIReq.TopP < minTopPWithThinking {
+		return false
+	}
+	return true
+}
+
 // mapReasoningEffortToOutputConfigEffort converts OpenAI reasoning effort levels to Anthropic output config effort levels.
 // Supported levels: "low", "medium", "high", "xhigh", "max".
 func mapReasoningEffortToOutputConfigEffort(reasonEffort openai.ReasoningEffort) (anthropic.OutputConfigEffort, error) {
@@ -862,13 +891,30 @@ func buildAnthropicParams(openAIReq *openai.ChatCompletionRequest, apiSchema fil
 		}
 	}
 
-	// Map OpenAI reasoning_effort to Anthropic output_config.effort.
+	// Map OpenAI reasoning_effort to Anthropic output_config.effort, and on models
+	// that do not think unless asked, also to adaptive thinking.
 	if openAIReq.ReasoningEffort != "" && effortAvailable(featureCheckModel) {
-		effort, effortErr := mapReasoningEffortToOutputConfigEffort(openAIReq.ReasoningEffort)
-		if effortErr != nil {
-			return nil, effortErr
+		thinkingOffByDefault := modelContainsAny(featureCheckModel, adaptiveThinkingOffByDefaultModels)
+		// "none" asks for no reasoning. These models do not think without a thinking
+		// config, so neither effort nor thinking is sent.
+		if openAIReq.ReasoningEffort != openai.ReasoningEffortNone || !thinkingOffByDefault {
+			effort, effortErr := mapReasoningEffortToOutputConfigEffort(openAIReq.ReasoningEffort)
+			if effortErr != nil {
+				return nil, effortErr
+			}
+			params.OutputConfig.Effort = effort
+			// In OpenAI, reasoning_effort sets how much a model reasons. In Anthropic,
+			// effort only sets how many tokens Claude spends; it does not turn thinking
+			// on. Adaptive thinking is added so the model reasons at that effort, unless
+			// the caller sent its own thinking config (applied below) or sampling
+			// parameters that Anthropic rejects together with thinking. display is set
+			// because Opus 4.7 and 4.8 otherwise return empty thinking text.
+			if thinkingOffByDefault && openAIReq.Thinking == nil && samplingAllowsThinking(openAIReq) {
+				params.Thinking = anthropic.ThinkingConfigParamUnion{OfAdaptive: &anthropic.ThinkingConfigAdaptiveParam{
+					Display: anthropic.ThinkingConfigAdaptiveDisplaySummarized,
+				}}
+			}
 		}
-		params.OutputConfig.Effort = effort
 	}
 
 	if openAIReq.Temperature != nil {

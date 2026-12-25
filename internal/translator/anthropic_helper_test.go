@@ -14,6 +14,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -1896,6 +1897,112 @@ func TestBuildAnthropicParamsWithReasoningEffort(t *testing.T) {
 		require.NoError(t, err)
 		require.NotNil(t, params)
 		require.Equal(t, anthropic.OutputConfigEffort(""), params.OutputConfig.Effort)
+	})
+}
+
+func TestBuildAnthropicParamsReasoningEffortThinking(t *testing.T) {
+	adaptiveSummarized := `{"type":"adaptive","display":"summarized"}`
+	userMessages := []openai.ChatCompletionMessageParamUnion{
+		{OfUser: &openai.ChatCompletionUserMessageParam{
+			Role:    "user",
+			Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+		}},
+	}
+	// Sampling values held in variables so the comparisons run on float64 values, not constants.
+	temperatureLow, temperatureOne := 0.2, 1.0
+	topPLow, topPAtMin, topPBelowMin := 0.5, 0.95, 0.1*9.4
+	tests := []struct {
+		name              string
+		model             string
+		modelNameOverride internalapi.ModelNameOverride
+		effort            openai.ReasoningEffort
+		thinking          *openai.ThinkingUnion
+		temperature       *float64
+		topP              *float64
+		// expectedEffort is the output_config.effort sent; "" means not sent.
+		expectedEffort anthropic.OutputConfigEffort
+		// expectedThinking is the JSON of the thinking config sent; "" means not sent.
+		expectedThinking string
+	}{
+		{name: "sonnet-4-6 medium adds adaptive thinking", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortMedium, expectedEffort: anthropic.OutputConfigEffortMedium, expectedThinking: adaptiveSummarized},
+		{name: "opus-4-6 high adds adaptive thinking", model: "claude-opus-4-6", effort: openai.ReasoningEffortHigh, expectedEffort: anthropic.OutputConfigEffortHigh, expectedThinking: adaptiveSummarized},
+		{name: "opus-4-7 xhigh adds adaptive thinking", model: "claude-opus-4-7", effort: openai.ReasoningEffortXhigh, expectedEffort: anthropic.OutputConfigEffortXhigh, expectedThinking: adaptiveSummarized},
+		{name: "opus-4-8 low adds adaptive thinking", model: "claude-opus-4-8", effort: openai.ReasoningEffortLow, expectedEffort: anthropic.OutputConfigEffortLow, expectedThinking: adaptiveSummarized},
+		{name: "Bedrock model ID via override adds adaptive thinking", model: "my-alias", modelNameOverride: "us.anthropic.claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, expectedEffort: anthropic.OutputConfigEffortHigh, expectedThinking: adaptiveSummarized},
+		{name: "sonnet-5 thinks by default, so only effort is sent", model: "claude-sonnet-5", effort: openai.ReasoningEffortHigh, expectedEffort: anthropic.OutputConfigEffortHigh},
+		{name: "opus-5-5 thinks by default, so only effort is sent", model: "claude-opus-5-5", effort: openai.ReasoningEffortMedium, expectedEffort: anthropic.OutputConfigEffortMedium},
+		{name: "opus-4-5 has no adaptive thinking, so only effort is sent", model: "claude-opus-4-5", effort: openai.ReasoningEffortHigh, expectedEffort: anthropic.OutputConfigEffortHigh},
+		{name: "no reasoning_effort sends neither", model: "claude-sonnet-4-6"},
+		{
+			name: "caller thinking config is kept", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh,
+			thinking:       &openai.ThinkingUnion{OfEnabled: &openai.ThinkingEnabled{Type: "enabled", BudgetTokens: 2048}},
+			expectedEffort: anthropic.OutputConfigEffortHigh, expectedThinking: `{"budget_tokens":2048,"type":"enabled"}`,
+		},
+		{
+			name: "caller disabled thinking is kept", model: "claude-opus-4-7", effort: openai.ReasoningEffortLow,
+			thinking:       &openai.ThinkingUnion{OfDisabled: &openai.ThinkingDisabled{Type: "disabled"}},
+			expectedEffort: anthropic.OutputConfigEffortLow, expectedThinking: `{"type":"disabled"}`,
+		},
+		{name: "temperature other than 1 keeps effort only", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, temperature: &temperatureLow, expectedEffort: anthropic.OutputConfigEffortHigh},
+		{name: "temperature 1 adds adaptive thinking", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, temperature: &temperatureOne, expectedEffort: anthropic.OutputConfigEffortHigh, expectedThinking: adaptiveSummarized},
+		{name: "top_p below 0.95 keeps effort only", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, topP: &topPLow, expectedEffort: anthropic.OutputConfigEffortHigh},
+		{name: "top_p just below 0.95 keeps effort only", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, topP: &topPBelowMin, expectedEffort: anthropic.OutputConfigEffortHigh},
+		{name: "top_p 0.95 adds adaptive thinking", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortHigh, topP: &topPAtMin, expectedEffort: anthropic.OutputConfigEffortHigh, expectedThinking: adaptiveSummarized},
+		{name: "none on sonnet-4-6 sends neither", model: "claude-sonnet-4-6", effort: openai.ReasoningEffortNone},
+		{
+			name: "none with caller thinking keeps the caller config only", model: "claude-opus-4-6", effort: openai.ReasoningEffortNone,
+			thinking:         &openai.ThinkingUnion{OfAdaptive: &openai.ThinkingAdaptive{Type: "adaptive"}},
+			expectedThinking: `{"type":"adaptive"}`,
+		},
+	}
+	for _, tt := range tests {
+		for _, schema := range []filterapi.APISchemaName{filterapi.APISchemaAWSAnthropic, filterapi.APISchemaGCPAnthropic} {
+			t.Run(tt.name+"/"+string(schema), func(t *testing.T) {
+				req := &openai.ChatCompletionRequest{
+					Model:           tt.model,
+					ReasoningEffort: tt.effort,
+					Thinking:        tt.thinking,
+					Temperature:     tt.temperature,
+					TopP:            tt.topP,
+					Messages:        userMessages,
+				}
+				params, err := buildAnthropicParams(req, schema, tt.modelNameOverride)
+				require.NoError(t, err)
+				require.Equal(t, tt.expectedEffort, params.OutputConfig.Effort)
+				body, err := json.Marshal(params)
+				require.NoError(t, err)
+				thinking := gjson.GetBytes(body, "thinking")
+				if tt.expectedThinking == "" {
+					require.False(t, thinking.Exists(), "thinking: %s", thinking.Raw)
+				} else {
+					require.JSONEq(t, tt.expectedThinking, thinking.Raw)
+				}
+			})
+		}
+	}
+
+	t.Run("translated request bodies carry effort and adaptive thinking", func(t *testing.T) {
+		translators := map[string]OpenAIChatCompletionTranslator{
+			"GCPAnthropic": NewChatCompletionOpenAIToGCPAnthropicTranslator("", ""),
+			"AWSAnthropic": NewChatCompletionOpenAIToAWSAnthropicTranslator("", ""),
+		}
+		for name, translator := range translators {
+			req := &openai.ChatCompletionRequest{Model: "claude-sonnet-4-6", ReasoningEffort: openai.ReasoningEffortMedium, Messages: userMessages}
+			_, body, err := translator.RequestBody(nil, req, false)
+			require.NoError(t, err, name)
+			require.Equal(t, "medium", gjson.GetBytes(body, "output_config.effort").String(), name)
+			require.JSONEq(t, adaptiveSummarized, gjson.GetBytes(body, "thinking").Raw, name)
+		}
+	})
+	t.Run("none still errors on models that think by default", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{Model: "claude-opus-5", ReasoningEffort: openai.ReasoningEffortNone, Messages: userMessages}
+		_, err := buildAnthropicParams(req, filterapi.APISchemaGCPAnthropic, "")
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+	})
+	t.Run("minimal still errors on sonnet-4-6", func(t *testing.T) {
+		req := &openai.ChatCompletionRequest{Model: "claude-sonnet-4-6", ReasoningEffort: openai.ReasoningEffortMinimal, Messages: userMessages}
+		_, err := buildAnthropicParams(req, filterapi.APISchemaGCPAnthropic, "")
+		require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 	})
 }
 
