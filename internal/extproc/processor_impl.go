@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"strconv"
 	"strings"
 
@@ -105,6 +106,9 @@ type (
 		// upstreamFilterCount is the number of upstream filters that have been processed.
 		// This is used to determine if the request is a retry request.
 		upstreamFilterCount int
+		// firstUpstreamHeaders are the first upstream attempt's request headers, which also carry
+		// headers set after the router snapshot, such as the injected trace context.
+		firstUpstreamHeaders map[string]string
 		// localReplyEmitted records that the gateway answered the request itself with an
 		// ImmediateResponse. Envoy sends that local reply back through the response path,
 		// where it would otherwise be handled as if it came from the upstream.
@@ -812,7 +816,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.bedrockOpenAI = isBedrockOpenAIBackend(backend.Backend.Schema.Name, u.requestHeaders[internalapi.UpstreamHostHeader])
 	u.routeName = routeName
 	u.handler = backend.Handler
-	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
+	if rp.firstUpstreamHeaders == nil {
+		rp.firstUpstreamHeaders = maps.Clone(u.requestHeaders)
+	}
+	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders, rp.firstUpstreamHeaders)
 	u.bodyMutator = bodymutator.NewBodyMutator(backend.Backend.BodyMutation, rp.originalRequestBodyRaw)
 	// Header-derived labels/CEL must be able to see the overridden request model.
 	if u.modelNameOverride != "" {

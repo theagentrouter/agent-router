@@ -247,7 +247,7 @@ type HTTPHeaderMutation struct {
 	// +listType=map
 	// +listMapKey=name
 	// +kubebuilder:validation:MaxItems=16
-	Set []gwapiv1.HTTPHeader `json:"set,omitempty"`
+	Set []HTTPHeaderSet `json:"set,omitempty"`
 
 	// Remove the given header(s) from the HTTP request before the action. The
 	// value of Remove is a list of HTTP header names. Note that the header
@@ -271,4 +271,31 @@ type HTTPHeaderMutation struct {
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=16
 	Remove []string `json:"remove,omitempty"`
+}
+
+// HTTPHeaderSet sets a request header to a literal value or to the value of another request header.
+//
+// +kubebuilder:validation:XValidation:rule="has(self.value) != has(self.valueFrom)",message="exactly one of value or valueFrom must be set"
+type HTTPHeaderSet struct {
+	// Name is the name of the HTTP header to set.
+	Name gwapiv1.HTTPHeaderName `json:"name"`
+
+	// Value is the literal value of the header.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=4096
+	Value string `json:"value,omitempty"`
+
+	// ValueFrom sets the header to the value of another request header.
+	//
+	// +optional
+	ValueFrom *HTTPHeaderValueSource `json:"valueFrom,omitempty"`
+}
+
+// HTTPHeaderValueSource is the source of an HTTP header value.
+type HTTPHeaderValueSource struct {
+	// RequestHeader is the request header to copy. If it is absent or empty, the header is
+	// not set. It is read before Remove applies, so set plus remove moves a header.
+	RequestHeader gwapiv1.HTTPHeaderName `json:"requestHeader"`
 }

@@ -221,7 +221,11 @@ func headerMutationToFilterAPI(m *aigv1b1.HTTPHeaderMutation) *filterapi.HTTPHea
 		ret.Remove = append(ret.Remove, strings.ToLower(h))
 	}
 	for _, h := range m.Set {
-		ret.Set = append(ret.Set, filterapi.HTTPHeader{Name: strings.ToLower(string(h.Name)), Value: h.Value})
+		set := filterapi.HTTPHeader{Name: strings.ToLower(string(h.Name)), Value: h.Value}
+		if h.ValueFrom != nil {
+			set.ValueFromRequestHeader = strings.ToLower(string(h.ValueFrom.RequestHeader))
+		}
+		ret.Set = append(ret.Set, set)
 	}
 	return ret
 }
@@ -367,7 +371,7 @@ func mergeHeaderMutations(routeLevel, backendLevel *aigv1b1.HTTPHeaderMutation) 
 	result := &aigv1b1.HTTPHeaderMutation{}
 
 	// Merge Set operations (route-level wins conflicts)
-	headerMap := make(map[string]gwapiv1.HTTPHeader)
+	headerMap := make(map[string]aigv1b1.HTTPHeaderSet)
 
 	// Add backend-level headers first
 	for _, h := range backendLevel.Set {

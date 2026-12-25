@@ -792,30 +792,45 @@ spec:
                                   Input:
                                     GET /foo HTTP/1.
                                 items:
-                                  description: HTTPHeader represents an HTTP Header
-                                    name and value as defined by RFC 7230.
+                                  description: HTTPHeaderSet sets a request header
+                                    to a literal value or to the value of another
+                                    request header.
                                   properties:
                                     name:
-                                      description: |-
-                                        Name is the name of the HTTP Header to be matched. Name matching MUST be
-                                        case-insensitive. (See https://tools.ietf.org/html/rfc7230#section-3.2).
+                                      description: Name is the name of the HTTP header
+                                        to set.
                                       maxLength: 256
                                       minLength: 1
                                       pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
                                       type: string
                                     value:
-                                      description: |-
-                                        Value is the value of HTTP Header to be matched.
-                                        <gateway:experimental:description>
-                                        Must consist of printable US-ASCII characters, optionally separated
-                                        by single tabs or spaces. See: https://tools.
+                                      description: Value is the literal value of the
+                                        header.
                                       maxLength: 4096
                                       minLength: 1
                                       type: string
+                                    valueFrom:
+                                      description: ValueFrom sets the header to the
+                                        value of another request header.
+                                      properties:
+                                        requestHeader:
+                                          description: |-
+                                            RequestHeader is the request header to copy. If it is absent or empty, the header is
+                                            not set. It is read before Remove applies, so set plus remove moves a header.
+                                          maxLength: 256
+                                          minLength: 1
+                                          pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                                          type: string
+                                      required:
+                                      - requestHeader
+                                      type: object
                                   required:
                                   - name
-                                  - value
                                   type: object
+                                  x-kubernetes-validations:
+                                  - message: exactly one of value or valueFrom must
+                                      be set
+                                    rule: has(self.value) != has(self.valueFrom)
                                 maxItems: 16
                                 type: array
                                 x-kubernetes-list-map-keys:

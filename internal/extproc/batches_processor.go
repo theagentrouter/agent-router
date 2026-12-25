@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"maps"
 	"net/http"
 	"net/url"
 	"strconv"
@@ -89,6 +90,8 @@ type batchesProcessor struct {
 	requestHeaders   map[string]string
 	logger           *slog.Logger
 	isUpstreamFilter bool
+	// firstUpstreamHeaders are the first upstream attempt's request headers; set only by SetBackend.
+	firstUpstreamHeaders map[string]string
 
 	op batchesOperation
 	// backend is the LB-selected backend used to encode response ids; set only by SetBackend.
@@ -533,7 +536,10 @@ func (p *batchesProcessor) SetBackend(_ context.Context, backend *filterapi.Runt
 	p.routeProcessor = rp
 	p.handler = backend.Handler
 	p.backendName = backend.Backend.Name
-	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
+	if rp.firstUpstreamHeaders == nil {
+		rp.firstUpstreamHeaders = maps.Clone(p.requestHeaders)
+	}
+	p.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders, rp.firstUpstreamHeaders)
 	if rp.op == batchesOpCreate {
 		// Only create carries a JSON body; the other operations have none to mutate.
 		p.bodyMutator = bodymutator.NewBodyMutator(backend.Backend.BodyMutation, rp.requestBody)
