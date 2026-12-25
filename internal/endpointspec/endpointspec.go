@@ -163,6 +163,9 @@ func (ChatCompletionsEndpointSpec) ParseBody(
 	return req.Model, &req, req.Stream, mutatedBody, nil
 }
 
+// streamOptionsIncludeUsage is the stream_options member added to streaming requests that have none.
+const streamOptionsIncludeUsage = `"stream_options":{"include_usage":true}`
+
 // forceStreamOptionsIncludeUsage rewrites body so that it has exactly one top-level
 // "stream_options" key with include_usage forced to true. Other fields on it (e.g. vLLM's
 // continuous_usage_stats) are preserved. If the body contains duplicate top-level
@@ -170,19 +173,31 @@ func (ChatCompletionsEndpointSpec) ParseBody(
 // json.Unmarshal, which is what populates the already-parsed request -- so that the mutated
 // body cannot disagree with the parsed request about which stream_options applies.
 func forceStreamOptionsIncludeUsage(body []byte) ([]byte, error) {
+	// Most requests have no stream_options: append it before the closing brace with a single copy,
+	// producing the same bytes as the sjson calls below, which scan the body several times.
+	res := gjson.GetBytes(body, "stream_options")
+	if !res.Exists() {
+		if obj := bytes.TrimSpace(body); len(obj) >= 2 && obj[0] == '{' && obj[len(obj)-1] == '}' {
+			mutatedBody := make([]byte, 0, len(obj)+len(streamOptionsIncludeUsage)+1)
+			mutatedBody = append(mutatedBody, obj[:len(obj)-1]...)
+			if len(bytes.TrimSpace(obj[1:len(obj)-1])) > 0 {
+				mutatedBody = append(mutatedBody, ',')
+			}
+			mutatedBody = append(mutatedBody, streamOptionsIncludeUsage...)
+			return append(mutatedBody, '}'), nil
+		}
+	}
+
 	mutatedBody := body
 	streamOptions := "{}"
-	for {
-		res := gjson.GetBytes(mutatedBody, "stream_options")
-		if !res.Exists() {
-			break
-		}
+	for res.Exists() {
 		streamOptions = res.Raw
 		var err error
 		mutatedBody, err = sjson.DeleteBytes(mutatedBody, "stream_options")
 		if err != nil {
 			return nil, fmt.Errorf("failed to remove existing stream_options: %w", err)
 		}
+		res = gjson.GetBytes(mutatedBody, "stream_options")
 	}
 
 	streamOptions, err := sjson.SetRawOptions(streamOptions, "include_usage", "true", &sjson.Options{Optimistic: true})
