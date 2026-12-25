@@ -46,7 +46,7 @@ func TestSessionListenerReservation(t *testing.T) {
 	l := &listenerv3.Listener{Name: "ordinary", Address: sessionSocket("0.0.0.0", internalapi.MCPSessionListenerPort)}
 	req := &egextension.PostTranslateModifyRequest{Listeners: []*listenerv3.Listener{l}}
 	require.NoError(t, s.addMCPSessionResources(t.Context(), req))
-	s.MCPSessionProfiles = controller.MCPSessionProfiles{}
+	s.MCPSessionProfiles = controller.MCPSessionSources{}
 	require.ErrorContains(t, s.addMCPSessionResources(t.Context(), req), "conflict")
 	l.Address = sessionSocket("127.0.0.1", 8080)
 	l.AdditionalAddresses = []*listenerv3.AdditionalAddress{{Address: sessionSocket("::", internalapi.MCPSessionListenerPort)}}

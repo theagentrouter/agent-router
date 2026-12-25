@@ -37,8 +37,7 @@ func TestMCPSessionProfileRejection(t *testing.T) {
 	}
 	service := &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "ns", UID: "b", ResourceVersion: "7"}, Spec: corev1.ServiceSpec{ClusterIP: "10.0.0.1", Ports: []corev1.ServicePort{{Protocol: corev1.ProtocolTCP, Port: 443}}}}
 	ref := MCPSessionRef{Name: "profile", UID: types.UID(uuid.NewString())}
-	profiles := MCPSessionProfiles{key: {ref}}
-	disabled, err := MCPSessionProfiles(nil).Resolve(t.Context(), nil, key)
+	disabled, err := MCPSessionSources(nil).Resolve(t.Context(), nil, key)
 	require.NoError(t, err)
 	require.Empty(t, disabled)
 	for _, tc := range []struct {
@@ -73,7 +72,7 @@ func TestMCPSessionProfileRejection(t *testing.T) {
 			require.NoError(t, marshalErr)
 			secret.Data = map[string][]byte{"binding.json": wire}
 			kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, route, service, secret).Build()
-			_, resolveErr := profiles.Resolve(t.Context(), kube, key)
+			_, resolveErr := resolveSessionRefs(t.Context(), kube, gw, []MCPSessionRef{ref})
 			require.ErrorContains(t, resolveErr, tc.reason)
 		})
 	}

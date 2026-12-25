@@ -68,7 +68,7 @@ var Scheme = runtime.NewScheme()
 // Options defines the program configurable options that may be passed on the command line.
 type Options struct {
 	// MCPSessionProfiles is shared with the extension server. Nil disables bindings.
-	MCPSessionProfiles MCPSessionProfiles
+	MCPSessionProfiles MCPSessionSources
 	// ExtProcLogLevel is the log level for the external processor, e.g., debug, info, warn, or error.
 	ExtProcLogLevel string
 	// ExtProcLogFormat is the log output format for the external processor, "text" or "json".
@@ -163,6 +163,10 @@ func StartControllers(ctx context.Context, mgr manager.Manager, config *rest.Con
 		logger.WithName("gateway"), options.EnvoyGatewayNamespace,
 		false, uuid.NewString, options, isKubernetes133OrLater(versionInfo, logger),
 		mgr.GetEventRecorder("envoy-ai-gateway-controller"))
+	gatewayC.sessionReader = mgr.GetAPIReader()
+	if err = registerMCPSessionRefresh(mgr, options.MCPSessionProfiles, gatewayEventChan, logger.WithName("mcp-session-profiles"), profileRefresh); err != nil {
+		return fmt.Errorf("failed to register MCP session refresh: %w", err)
+	}
 	if err = TypedControllerBuilderForCRD(mgr, &gwapiv1.Gateway{}).
 		WatchesRawSource(source.Channel(
 			gatewayEventChan,
