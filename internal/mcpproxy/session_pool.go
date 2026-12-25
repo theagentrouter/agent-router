@@ -44,7 +44,8 @@ type sessionTarget struct {
 // requires a separately authorized transport for that same revision.
 // A transport may return errSessionUnavailable only when it knows that
 // nothing was sent. Any ambiguous failure retains the remote reservation.
-// No production binding is installed until the data plane guarantees these.
+// Tests may substitute a binding. The default uses the validated control
+// plane snapshot and the isolated session listener.
 type sessionBinding func(ctx context.Context, target sessionTarget, cleanup bool) (endpoint string, transport http.RoundTripper)
 
 // Supplied only after backend selection and authorization. Never retain
@@ -76,7 +77,7 @@ func (p *upstreamSessionPool) partition(generation uint64, a *sessionAccess) (se
 	if !a.valid(time.Now()) {
 		return sessionKey{}, errSessionDenied
 	}
-	if p.bind == nil || t.route == "" || t.backend == "" || t.domain == "" || t.revision == "" || t.remoteTTL <= 0 ||
+	if t.route == "" || t.backend == "" || t.domain == "" || t.revision == "" || t.remoteTTL <= 0 ||
 		len(t.route)+len(t.backend)+len(t.domain)+len(t.revision) > 2048 {
 		return sessionKey{}, errSessionUnavailable
 	}
@@ -145,9 +146,10 @@ func defaultSessionLimits() *sessionLimits {
 }
 
 type upstreamSessionPool struct {
-	limits sessionLimits
-	bind   sessionBinding
-	secret [32]byte
+	targets map[sessionTarget]struct{} // Protected by mu, published with generation.
+	limits  sessionLimits
+	bind    sessionBinding
+	secret  [32]byte
 
 	mu                         sync.Mutex
 	generation                 uint64
@@ -219,11 +221,12 @@ func newUpstreamSessionPool(limits *sessionLimits, bind sessionBinding) *upstrea
 
 // Called under configMu. Publication, acquisition and dispatch use the
 // same generation fence. A rejected configuration never reaches this point.
-func (p *upstreamSessionPool) publish(enabled bool) uint64 {
+func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]struct{}) uint64 {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.generation++
 	p.enabled = enabled
+	p.targets = targets
 	for e := range p.live {
 		p.retire(e)
 	}
@@ -258,6 +261,9 @@ func (p *upstreamSessionPool) acquire(ctx context.Context, generation uint64, a 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	for {
+		if _, ok := p.targets[key.sessionTarget]; p.bind == nil && !ok {
+			return nil, errSessionUnavailable
+		}
 		now := time.Now()
 		if err = ctx.Err(); err != nil {
 			return nil, err
