@@ -289,3 +289,21 @@ func TestExtensionServerTLS_expiryMetric(t *testing.T) {
 	require.NoError(t, err)
 	requireExpiry(certExpiry)
 }
+
+func TestExtensionServerTLS_expiryMetricIntermediate(t *testing.T) {
+	// The intermediate CA that is served along with the certificate expires before it.
+	intermediate := newTestCAExpiring(t, time.Now().Add(30*time.Minute))
+	files := newTLSFiles(t)
+	files.writeServerCert(t, intermediate, intermediate)
+	certPEM, err := os.ReadFile(files.cert)
+	require.NoError(t, err)
+	require.NoError(t, os.WriteFile(files.cert, append(certPEM, intermediate.certPEM...), 0o600))
+
+	reg := prometheus.NewRegistry()
+	_, err = newExtensionServerTLSConfig(files.cert, files.key, "", logr.Discard(), reg)
+	require.NoError(t, err)
+	families, err := reg.Gather()
+	require.NoError(t, err)
+	require.Len(t, families, 1)
+	require.InDelta(t, intermediate.cert.NotAfter.Unix(), families[0].GetMetric()[0].GetGauge().GetValue(), 1)
+}

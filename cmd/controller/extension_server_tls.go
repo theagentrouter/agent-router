@@ -53,7 +53,7 @@ func newExtensionServerTLSConfig(certFile, keyFile, clientCAFile string, logger 
 	}
 	if err := reg.Register(prometheus.NewGaugeFunc(prometheus.GaugeOpts{
 		Name: "extension_server_certificate_expiry_timestamp_seconds",
-		Help: "Unix time at which the extension server's TLS credentials expire: the earlier of its certificate and the last of its client CAs.",
+		Help: "Unix time at which the extension server's TLS credentials expire: the earlier of the first certificate to expire in its chain and the last of its client CAs.",
 	}, t.expirySeconds)); err != nil {
 		return nil, fmt.Errorf("failed to register extension server certificate expiry metric: %w", err)
 	}
@@ -88,19 +88,27 @@ func (t *extensionServerTLS) expirySeconds() float64 {
 	return float64(t.expiry.Unix())
 }
 
-// credentialsExpiry returns when handshakes start failing: once the server certificate or, with mutual TLS,
-// the last of the client CAs expires. An old CA kept in the bundle during a rotation is thus ignored.
-func credentialsExpiry(cert *x509.Certificate, caPEM []byte) time.Time {
+// credentialsExpiry returns when handshakes start failing: once any certificate in the server's chain or, with
+// mutual TLS, the last of the client CAs expires. An old CA kept in the bundle during a rotation is thus ignored.
+//
+// chain is the DER encoded server certificate followed by its intermediates, as in [tls.Certificate.Certificate].
+func credentialsExpiry(chain [][]byte, caPEM []byte) time.Time {
+	var expiry time.Time
+	for _, der := range chain {
+		if cert, err := x509.ParseCertificate(der); err == nil && (expiry.IsZero() || cert.NotAfter.Before(expiry)) {
+			expiry = cert.NotAfter
+		}
+	}
 	var caExpiry time.Time
 	for block, rest := pem.Decode(caPEM); block != nil; block, rest = pem.Decode(rest) {
 		if ca, err := x509.ParseCertificate(block.Bytes); err == nil && ca.NotAfter.After(caExpiry) {
 			caExpiry = ca.NotAfter
 		}
 	}
-	if !caExpiry.IsZero() && caExpiry.Before(cert.NotAfter) {
+	if !caExpiry.IsZero() && caExpiry.Before(expiry) {
 		return caExpiry
 	}
-	return cert.NotAfter
+	return expiry
 }
 
 // load reads the TLS files and returns the configuration built from them, reusing the cached configuration
@@ -151,6 +159,6 @@ func (t *extensionServerTLS) load() (*tls.Config, error) {
 		t.logger.Info("reloaded extension server TLS configuration")
 	}
 	t.certPEM, t.keyPEM, t.caPEM, t.config = certPEM, keyPEM, caPEM, cfg
-	t.expiry = credentialsExpiry(cert.Leaf, caPEM)
+	t.expiry = credentialsExpiry(cert.Certificate, caPEM)
 	return cfg, nil
 }
