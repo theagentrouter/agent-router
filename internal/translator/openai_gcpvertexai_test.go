@@ -821,10 +821,12 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_RequestBody(t *testing.T)
 
 func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {
 	tests := []struct {
-		name      string
-		modelName string
-		headers   map[string]string
-		wantError bool
+		name            string
+		modelName       string
+		stream          bool
+		headers         map[string]string
+		expectedHeaders []internalapi.Header
+		wantError       bool
 	}{
 		{
 			name:      "basic headers",
@@ -832,20 +834,29 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseHeaders(t *testin
 			headers: map[string]string{
 				"content-type": "application/json",
 			},
-			wantError: false,
 		},
-		// TODO: Add more test cases when implementation is ready.
+		{
+			name:      "streaming headers",
+			modelName: "gemini-pro",
+			stream:    true,
+			headers: map[string]string{
+				"content-type": "application/json",
+			},
+			expectedHeaders: []internalapi.Header{{contentTypeHeaderName, eventStreamContentType}},
+		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			translator := NewChatCompletionOpenAIToGCPVertexAITranslator(tc.modelName)
-			_, err := translator.ResponseHeaders(tc.headers)
+			translator := NewChatCompletionOpenAIToGCPVertexAITranslator(tc.modelName).(*openAIToGCPVertexAITranslatorV1ChatCompletion)
+			translator.stream = tc.stream
+			newHeaders, err := translator.ResponseHeaders(tc.headers)
 			if tc.wantError {
 				assert.Error(t, err)
 				return
 			}
 			require.NoError(t, err)
+			assert.Equal(t, tc.expectedHeaders, newHeaders)
 		})
 	}
 }
