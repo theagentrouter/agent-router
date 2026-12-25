@@ -43,6 +43,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/encoding/protojson"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/structpb"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -231,9 +232,15 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 	for _, add := range []func(*runtime.Scheme) error{corev1.AddToScheme, gwapiv1.AddToScheme, aigv1a1.AddToScheme, aigv1b1.AddToScheme} {
 		require.NoError(t, add(scheme))
 	}
-	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, route, svc, secret).Build()
 	gwKey := client.ObjectKeyFromObject(gw)
-	profiles := controller.MCPSessionProfiles{gwKey: {{Name: secret.Name, UID: secret.UID}}}
+	approval := &corev1.Secret{
+		ObjectMeta: meta("approval"), Type: "aigateway.envoyproxy.io/mcp-session-approvals",
+		Data: map[string][]byte{"gateway": []byte(gwKey.String()), "revisions": []byte(secret.Name + "@" + string(secret.UID))},
+	}
+	gw.Annotations = map[string]string{"gateway.envoyproxy.io/aigateway-mcp-session-revisions": fmt.Sprintf("%x", sha256.Sum256([]byte(secret.UID)))}
+	kube := fake.NewClientBuilder().WithScheme(scheme).WithObjects(gw, route, svc, secret, approval).Build()
+	profiles, err := controller.ParseMCPSessionSources([]string{gwKey.String() + "=team/approval@" + string(approval.UID)}, nil)
+	require.NoError(t, err)
 	dest, err := profiles.Resolve(t.Context(), kube, gwKey)
 	require.NoError(t, err)
 	p.config = &filterapi.Config{MCPConfig: &filterapi.MCPConfig{Routes: []filterapi.MCPRoute{{Name: "team/r", Backends: []filterapi.MCPBackend{{Name: "b"}}}}}}
@@ -250,7 +257,7 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 	md, err := structpb.NewStruct(map[string]any{"resources": []any{map[string]any{"kind": "Gateway", "name": "gateway", "namespace": "team"}}})
 	require.NoError(t, err)
 	req := &egextension.PostTranslateModifyRequest{Routes: []*routev3.RouteConfiguration{{VirtualHosts: []*routev3.VirtualHost{{Metadata: &corev3.Metadata{FilterMetadata: map[string]*structpb.Struct{"envoy-gateway": md}}}}}}}
-	out, err := s.PostTranslateModify(t.Context(), req)
+	out, err := s.PostTranslateModify(t.Context(), proto.CloneOf(req))
 	require.NoError(t, err)
 	require.Len(t, out.Listeners, 1)
 	resources := &bootstrapv3.Bootstrap_StaticResources{Listeners: out.Listeners}
@@ -262,6 +269,17 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 	require.Len(t, resources.Clusters, 2)
 	p.bootstrap, err = protojson.Marshal(&bootstrapv3.Bootstrap{StaticResources: resources})
 	require.NoError(t, err)
+
+	// Even before the next Gateway stamp, a new snapshot must omit both
+	// the listener and its credential-bearing clusters after withdrawal.
+	approval.Data["revisions"] = []byte{}
+	require.NoError(t, kube.Update(t.Context(), approval))
+	withdrawn, err := s.PostTranslateModify(t.Context(), req)
+	require.NoError(t, err)
+	require.Empty(t, withdrawn.Listeners)
+	for _, cluster := range withdrawn.Clusters {
+		require.NotContains(t, cluster.Name, string(secret.UID))
+	}
 	return p
 }
 

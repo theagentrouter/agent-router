@@ -51,10 +51,10 @@ func (s *Server) addMCPSessionResources(ctx context.Context, req *egextension.Po
 	}
 	keys := gatewaysInSnapshot(req.Routes)
 	// Never export another Gateway's credentials into a shared snapshot.
-	if len(keys) != 1 || len(s.MCPSessionProfiles[keys[0]]) == 0 {
+	if len(keys) != 1 {
 		return nil
 	}
-	destinations, err := s.MCPSessionProfiles.Resolve(ctx, s.apiReader, keys[0])
+	destinations, err := s.MCPSessionProfiles.ResolveForTranslation(ctx, s.apiReader, keys[0])
 	if err != nil {
 		// Withdraw the listener, rather than NACKing a revocation and
 		// continuing to serve the last accepted credential revision.

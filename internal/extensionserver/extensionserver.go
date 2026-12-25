@@ -30,7 +30,7 @@ type Server struct {
 	egextension.UnimplementedEnvoyGatewayExtensionServer
 	// MCPSessionProfiles must be set before serving, from the same trusted
 	// source as controller.Options.MCPSessionProfiles. Nil keeps this dormant.
-	MCPSessionProfiles controller.MCPSessionProfiles
+	MCPSessionProfiles controller.MCPSessionSources
 	log                logr.Logger
 	k8sClient          client.Client
 	// apiReader reads from the API server, bypassing the informer cache of k8sClient. Envoy Gateway
