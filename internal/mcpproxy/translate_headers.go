@@ -32,9 +32,7 @@ func applyTranslatedHeaders(h, generated http.Header) {
 			delete(h, key)
 		}
 	}
-	if name := h.Get(mcpNameHeader); name != "" && h.Get(mcpMethodHeader) == "tools/call" {
-		h.Set(mcpNameHeader, encodeTranslatedHeader(name))
-	} else {
+	if _, needsName := methodsRequiringMcpName[h.Get(mcpMethodHeader)]; !needsName {
 		h.Del(mcpNameHeader)
 	}
 	for key, values := range generated {
@@ -129,7 +127,7 @@ func toolHeaderBindings(schema any) ([]translatedBinding, error) {
 // a caller's schema on the route or in the session token.
 func (m *mcpRequestContext) translatedParamHeaders(ctx context.Context, route string, backend filterapi.MCPBackend, call *jsonrpc.Request, name string) (http.Header, error) {
 	var tool *mcp.Tool
-	err := m.walkTranslatedTools(ctx, route, backend, discoverParams(), func(item *mcp.Tool) bool {
+	err := walkTranslatedItems(ctx, m, route, backend, "tools/list", "tools", discoverParams(), func(item *mcp.Tool) bool {
 		if item.Name != name {
 			return false
 		}
