@@ -52,12 +52,12 @@ type (
 	}
 
 	mcpProxyConfigRoute struct {
-		legacyToModern    bool
-		legacyToolTargets map[filterapi.MCPBackendName]sessionTarget
-		backends          map[filterapi.MCPBackendName]filterapi.MCPBackend
-		toolSelectors     map[filterapi.MCPBackendName]*toolSelector
-		promptSelectors   map[filterapi.MCPBackendName]*toolSelector
-		authorization     *compiledAuthorization
+		legacyToModern  bool
+		legacyTargets   map[filterapi.MCPBackendName]sessionTarget
+		backends        map[filterapi.MCPBackendName]filterapi.MCPBackend
+		toolSelectors   map[filterapi.MCPBackendName]*toolSelector
+		promptSelectors map[filterapi.MCPBackendName]*toolSelector
+		authorization   *compiledAuthorization
 		// backendSelector reuses the same compiledAuthorization machinery as authorization
 		// above, but is evaluated once per candidate backend in newSession() instead of
 		// per JSON-RPC method call.
@@ -338,15 +338,15 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 			if route.LegacyToModern || len(route.Backends) == 0 {
 				return fmt.Errorf("invalid modernToLegacy route %s", route.Name)
 			}
-			r.legacyToolTargets = make(map[filterapi.MCPBackendName]sessionTarget, len(route.Backends))
+			r.legacyTargets = make(map[filterapi.MCPBackendName]sessionTarget, len(route.Backends))
 			for target := range targets {
 				if target.route == route.Name {
-					r.legacyToolTargets[target.backend] = target
+					r.legacyTargets[target.backend] = target
 				}
 			}
 			for name := range r.backends {
 				version := route.DiscoveryProtocols[name]
-				if _, ok := r.legacyToolTargets[name]; !ok || (version != protocolVersion20250618 && version != protocolVersion20251125) {
+				if _, ok := r.legacyTargets[name]; !ok || (version != protocolVersion20250618 && version != protocolVersion20251125) {
 					return fmt.Errorf("modernToLegacy needs a session binding and legacy protocol for %s on %s", name, route.Name)
 				}
 			}
