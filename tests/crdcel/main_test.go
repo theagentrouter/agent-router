@@ -186,6 +186,14 @@ func TestAIServiceBackendResponsesTranslation(t *testing.T) {
 func TestGatewayConfigs(t *testing.T) {
 	c, _, _ := testsinternal.NewEnvTest(t)
 	ctx := t.Context()
+	for _, entry := range []string{"10.0.0.0/33", "fd00::/129", "1.2.3.4.5", "::::", "...."} {
+		t.Run(entry, func(t *testing.T) {
+			gc := &aigv1b1.GatewayConfig{}
+			gc.Name, gc.Namespace = "invalid-entry", "default"
+			gc.Spec.ForwardProxy = &aigv1b1.GatewayConfigForwardProxy{Address: "192.0.2.10:3128", NoProxy: []string{"*", entry}}
+			require.ErrorContains(t, c.Create(ctx, gc), "each noProxy entry")
+		})
+	}
 
 	for _, tc := range []struct {
 		name   string
@@ -195,6 +203,11 @@ func TestGatewayConfigs(t *testing.T) {
 		{
 			name:   "bad_metadata_forwarding_namespace.yaml",
 			expErr: "metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'",
+		},
+		{name: "no_proxy.yaml"},
+		{
+			name:   "bad_no_proxy.yaml",
+			expErr: "each noProxy entry must be '*', a domain name, or an IP address or CIDR range",
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

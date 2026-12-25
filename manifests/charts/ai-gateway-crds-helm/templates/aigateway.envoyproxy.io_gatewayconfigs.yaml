@@ -524,6 +524,21 @@ spec:
                       IP address; the port is required.
                     minLength: 1
                     type: string
+                  noProxy:
+                    description: |-
+                      NoProxy lists direct egress exceptions. EDS endpoints require "*" to bypass the proxy.
+                      An endpoint can match both its IP and its hostname. Bare IPs never match domains.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-validations:
+                    - message: each noProxy entry must be '*', a domain name, or an
+                        IP address or CIDR range
+                      rule: self.all(n, n == '*' || isIP(n) || isCIDR(n) || (n.matches('^[.]?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$')
+                        && !n.matches('^[.]?[0-9]+([.][0-9]+){3,}$')))
                 required:
                 - address
                 type: object
@@ -1146,6 +1161,21 @@ spec:
                       IP address; the port is required.
                     minLength: 1
                     type: string
+                  noProxy:
+                    description: |-
+                      NoProxy lists direct egress exceptions. EDS endpoints require "*" to bypass the proxy.
+                      An endpoint can match both its IP and its hostname. Bare IPs never match domains.
+                    items:
+                      maxLength: 253
+                      minLength: 1
+                      type: string
+                    maxItems: 64
+                    type: array
+                    x-kubernetes-validations:
+                    - message: each noProxy entry must be '*', a domain name, or an
+                        IP address or CIDR range
+                      rule: self.all(n, n == '*' || isIP(n) || isCIDR(n) || (n.matches('^[.]?[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?([.][a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?)*$')
+                        && !n.matches('^[.]?[0-9]+([.][0-9]+){3,}$')))
                 required:
                 - address
                 type: object

@@ -134,9 +134,9 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	}
 
 	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
-	var mergedClusterForwardProxyAddr string
+	var mergedClusterForwardProxyConfig *aigv1b1.GatewayConfigForwardProxy
 	if len(mergedClusters) > 0 {
-		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, snapshotGateways); err != nil {
+		if mergedClusterForwardProxyConfig, err = s.forwardProxyConfigForSnapshot(ctx, snapshotGateways); err != nil {
 			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
 		}
 	}
@@ -144,7 +144,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 	// Process existing clusters - may add metadata or modify configurations.
 	for _, cluster := range req.Clusters {
 		if usage, ok := mergedClusters[cluster.Name]; ok {
-			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
+			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyConfig, metadataForwardingNamespaces); err != nil {
 				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
 			}
 		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
@@ -612,8 +612,8 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	}
 
 	// Route upstream egress through a forward proxy when the GatewayConfig of the snapshot's Gateway
-	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
-	// excluded.
+	// configures one; endpoints matching the forwardProxy.noProxy list connect directly.
+	// InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are excluded.
 	if len(pools) == 0 {
 		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute, snapshotGateways); err != nil {
 			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
