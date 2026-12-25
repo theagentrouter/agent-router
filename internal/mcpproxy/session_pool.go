@@ -25,6 +25,7 @@ var (
 	errSessionUnavailable = errors.New("upstream session binding unavailable")
 	errSessionDenied      = errors.New("upstream session access denied")
 	errSessionOverload    = errors.New("upstream session capacity exhausted")
+	errSessionBudget      = errors.New("gateway session budget elapsed")
 	errSessionStale       = errors.New("upstream session is no longer current")
 	errSessionHandshake   = errors.New("legacy upstream handshake failed")
 )
@@ -156,6 +157,7 @@ type upstreamSessionPool struct {
 	enabled, stopped, sweeping bool
 	live                       map[*pooledSession]struct{}
 	shared                     map[sessionKey]*pooledSession
+	waitingByKey               map[sessionKey]int
 	debt                       []remoteAllocation
 	opens                      []time.Time
 	stats                      sessionStats
@@ -212,6 +214,7 @@ func newUpstreamSessionPool(limits *sessionLimits, bind sessionBinding) *upstrea
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &upstreamSessionPool{
 		limits: *limits, bind: bind, live: make(map[*pooledSession]struct{}), shared: make(map[sessionKey]*pooledSession),
+		waitingByKey: make(map[sessionKey]int),
 		cleanupSlots: make(chan struct{}, limits.cleanupWorkers),
 		stop:         make(chan struct{}), drained: make(chan struct{}), work: ctx, cancel: cancel,
 	}
@@ -234,7 +237,11 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 }
 
 func (p *upstreamSessionPool) current(key *sessionKey) bool {
-	return p.enabled && !p.stopped && key.generation == p.generation
+	return p.currentGeneration(key.generation)
+}
+
+func (p *upstreamSessionPool) currentGeneration(generation uint64) bool {
+	return p.enabled && !p.stopped && generation == p.generation
 }
 
 // acquireUpstream uses the request snapshot. The caller must first apply
@@ -250,10 +257,19 @@ func (c *ProxyConfig) acquireUpstream(ctx context.Context, a *sessionAccess) (*u
 	if _, ok := route.backends[a.target.backend]; !ok {
 		return nil, errSessionDenied
 	}
+	if route.legacyToolTargets != nil {
+		return c.sessions.acquireWithBackoff(ctx, c.generation, a, 5*time.Millisecond)
+	}
 	return c.sessions.acquire(ctx, c.generation, a)
 }
 
 func (p *upstreamSessionPool) acquire(ctx context.Context, generation uint64, a *sessionAccess) (*upstreamLease, error) {
+	return p.acquireWithBackoff(ctx, generation, a, 0)
+}
+
+// Only a local refusal to open can benefit from retrying after asynchronous
+// cleanup or a rate-limit window. Never replay a handshake or an operation.
+func (p *upstreamSessionPool) acquireWithBackoff(ctx context.Context, generation uint64, a *sessionAccess, delay time.Duration) (*upstreamLease, error) {
 	key, err := p.partition(generation, a)
 	if err != nil {
 		return nil, err
@@ -280,57 +296,82 @@ func (p *upstreamSessionPool) acquire(ctx context.Context, generation uint64, a 
 			p.retire(e)
 			e = nil
 		}
-		switch {
-		case e == nil:
-			if !p.admit(&key, now) {
+		if e == nil {
+			if p.admit(&key, now) {
+				return p.open(ctx, &key, a, now)
+			}
+			if delay == 0 {
 				p.stats.overloaded++
 				return nil, errSessionOverload
 			}
-			return p.open(ctx, &key, a, now)
-		case e.opening == nil && e.owner == nil && len(e.waiters) == 0:
+		} else if e.opening == nil && e.owner == nil && len(e.waiters) == 0 {
 			p.stats.reused++
 			return p.lease(e), nil
-		default:
-			l, waitErr := p.wait(ctx, a, e)
-			if l != nil || waitErr != nil {
-				return l, waitErr
-			}
+		}
+		l, waitErr := p.wait(ctx, a, &key, e, delay)
+		if l != nil || waitErr != nil {
+			return l, waitErr
+		}
+		if e == nil {
+			delay = min(100*time.Millisecond, delay*2)
 		}
 	}
 }
 
-// Preserve the head waiter's place even between notification and re-lock.
-// Opening failures and retirement broadcast, ordinary releases wake one.
-// All methods that temporarily drop mu return with it held.
-func (p *upstreamSessionPool) wait(ctx context.Context, a *sessionAccess, e *pooledSession) (*upstreamLease, error) {
-	if len(e.waiters) >= p.limits.perKey || p.stats.waiting >= p.limits.waiters {
+// Charge both admission backoff and exclusive lease waiters to the same
+// limits, even before the first session for this key exists. A full queue
+// is final. Hold mu across registration and return with it held.
+func (p *upstreamSessionPool) wait(ctx context.Context, a *sessionAccess, key *sessionKey, e *pooledSession, delay time.Duration) (*upstreamLease, error) {
+	if p.waitingByKey[*key] >= p.limits.perKey || p.stats.waiting >= p.limits.waiters {
 		p.stats.overloaded++
 		return nil, errSessionOverload
 	}
-	ready := make(chan struct{}, 1)
-	e.waiters = append(e.waiters, ready)
+	var ready chan struct{}
+	var retry <-chan time.Time
+	if e == nil {
+		p.stats.overloaded++
+		retry = time.After(delay)
+	} else {
+		ready = make(chan struct{}, 1)
+		e.waiters = append(e.waiters, ready)
+	}
+	p.waitingByKey[*key]++
 	p.stats.waiting++
 	start := time.Now()
 	p.mu.Unlock()
 	select {
 	case <-ctx.Done():
+	case <-p.stop:
+	case <-retry:
 	case <-ready:
 	}
 	p.mu.Lock()
+	p.waitingByKey[*key]--
+	if p.waitingByKey[*key] == 0 {
+		delete(p.waitingByKey, *key)
+	}
 	p.stats.waiting--
 	p.stats.waitTime += time.Since(start)
+	err := ctx.Err()
+	// Only a gateway deadline spent waiting for capacity is overload.
+	// Preserve caller cancellation and shorter client deadlines.
+	if errors.Is(context.Cause(ctx), errSessionBudget) {
+		err = errSessionOverload
+	}
+	if e == nil {
+		return nil, err
+	}
 	if p.shared[e.key] != e {
 		// The opening was cancelled, failed or produced a one-use lease.
 		// Recheck the generation on the next acquire iteration.
-		if ctx.Err() != nil {
-			return nil, ctx.Err()
+		if err != nil {
+			return nil, err
 		}
 		return nil, e.failure
 	}
 	i := slices.Index(e.waiters, ready)
 	e.waiters = slices.Delete(e.waiters, i, i+1)
 	now := time.Now()
-	err := ctx.Err()
 	if err == nil && !a.valid(now) {
 		err = errSessionDenied
 	}

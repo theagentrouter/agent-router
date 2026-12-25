@@ -207,26 +207,41 @@ func mirrorTranslatedArguments(bindings []translatedBinding, args json.RawMessag
 	return h, nil
 }
 
-// Normalize a JSON number exactly, without rounding fractional arguments or
-// expanding an untrusted exponent. Only annotated integers have the 53-bit limit.
-func translatedInteger(raw string) (string, bool) {
+// Compare or check a JSON decimal without ever expanding its exponent.
+// The input must already be a syntactically valid JSON number.
+type toolDecimal struct {
+	digits   string
+	zeros    int64
+	negative bool
+}
+
+func splitToolDecimal(raw string) (toolDecimal, bool) {
 	mantissa, neg := strings.CutPrefix(raw, "-")
 	var exp int64
 	if i := strings.IndexAny(mantissa, "eE"); i >= 0 {
 		var err error
 		exp, err = strconv.ParseInt(mantissa[i+1:], 10, 32)
 		if err != nil {
-			return "", false
+			return toolDecimal{}, false
 		}
 		mantissa = mantissa[:i]
 	}
 	whole, fraction, _ := strings.Cut(mantissa, ".")
 	digits := strings.TrimLeft(whole+fraction, "0")
 	if digits == "" {
-		return "0", true
+		return toolDecimal{digits: "0"}, true
 	}
 	significant := strings.TrimRight(digits, "0")
 	zeros := exp - int64(len(fraction)) + int64(len(digits)-len(significant))
+	return toolDecimal{digits: significant, zeros: zeros, negative: neg}, true
+}
+
+func translatedInteger(raw string) (string, bool) {
+	number, ok := splitToolDecimal(raw)
+	if !ok {
+		return "", false
+	}
+	significant, zeros, neg := number.digits, number.zeros, number.negative
 	if zeros < 0 || int64(len(significant))+zeros > 16 {
 		return "", false
 	}
