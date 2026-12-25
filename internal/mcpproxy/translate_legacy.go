@@ -39,25 +39,30 @@ func (m *mcpRequestContext) initializeModernBackend(ctx context.Context, route s
 	if !slices.Contains(result.SupportedVersions, protocolVersion20260728) || result.Capabilities == nil {
 		return nil, errors.New("missing compatible version or capabilities in server/discover")
 	}
-	// Only advertise what this adapter implements, including sub-capabilities.
-	caps := &mcp.ServerCapabilities{}
-	if result.Capabilities.Tools != nil {
-		caps.Tools = &mcp.ToolCapabilities{}
-	}
-	if result.Capabilities.Resources != nil {
-		caps.Resources = &mcp.ResourceCapabilities{}
-	}
-	if result.Capabilities.Prompts != nil {
-		caps.Prompts = &mcp.PromptCapabilities{}
-	}
-	if result.Capabilities.Completions != nil {
-		caps.Completions = &mcp.CompletionCapabilities{}
-	}
 	return &initializeResult{result: &mcp.InitializeResult{
 		ProtocolVersion: protocolVersion20251125,
-		Capabilities:    caps,
+		Capabilities:    singleRoundCapabilities(result.Capabilities),
 		Instructions:    result.Instructions,
 	}}, nil
+}
+
+// Both translation directions support the same single-round methods.
+// Do not advertise subscriptions, change notifications or callbacks.
+func singleRoundCapabilities(reported *mcp.ServerCapabilities) *mcp.ServerCapabilities {
+	caps := &mcp.ServerCapabilities{}
+	if reported.Tools != nil {
+		caps.Tools = &mcp.ToolCapabilities{}
+	}
+	if reported.Resources != nil {
+		caps.Resources = &mcp.ResourceCapabilities{}
+	}
+	if reported.Prompts != nil {
+		caps.Prompts = &mcp.PromptCapabilities{}
+	}
+	if reported.Completions != nil {
+		caps.Completions = &mcp.CompletionCapabilities{}
+	}
+	return caps
 }
 
 // The legacy side only consumes a single terminal result. Never wait for
@@ -122,7 +127,7 @@ func normalizeCELNumbers(value any) (any, error) {
 			return n, nil
 		}
 		f, err := strconv.ParseFloat(raw, 64)
-		if err != nil || math.Abs(f) >= 1<<53 {
+		if err != nil || math.Abs(f) >= 1<<53 || !safeToolNumbers(v, f) {
 			return nil, errors.New("number outside CEL precision range")
 		}
 		return f, nil
@@ -153,32 +158,8 @@ func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params) (*jsonrpc.Reques
 			delete(params, "cursor")
 		}
 	}
-	// Use the target resolved by the legacy handler after authorization.
-	switch target := p.(type) {
-	case *mcp.CallToolParams:
-		params["name"], _ = json.Marshal(target.Name)
-	case *mcp.ReadResourceParams:
-		params["uri"], _ = json.Marshal(target.URI)
-	case *mcp.GetPromptParams:
-		params["name"], _ = json.Marshal(target.Name)
-	case *mcp.CompleteParams:
-		var ref map[string]json.RawMessage
-		if err := json.Unmarshal(params["ref"], &ref); err != nil || ref == nil || target.Ref == nil {
-			return nil, errors.New("missing completion reference")
-		}
-		switch target.Ref.Type {
-		case "ref/prompt":
-			ref["name"], _ = json.Marshal(target.Ref.Name)
-		case "ref/resource":
-			ref["uri"], _ = json.Marshal(target.Ref.URI)
-		default:
-			return nil, errors.New("unsupported completion reference")
-		}
-		encoded, err := json.Marshal(ref)
-		if err != nil {
-			return nil, err
-		}
-		params["ref"] = encoded
+	if err := rewriteTranslatedTarget(params, p); err != nil {
+		return nil, err
 	}
 	// The SDK decodes numeric metadata through float64. Read the original
 	// tokens and overlay the string values injected by the trace propagator.
@@ -208,6 +189,38 @@ func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params) (*jsonrpc.Reques
 		return nil, err
 	}
 	return &jsonrpc.Request{Method: req.Method, ID: req.ID, Params: encoded}, nil
+}
+
+// Only the routing fields change. Both directions authorize the original
+// client parameters before replacing the resolved name, URI or nested ref.
+func rewriteTranslatedTarget(params map[string]json.RawMessage, p mcp.Params) error {
+	switch target := p.(type) {
+	case *mcp.CallToolParams:
+		params["name"], _ = json.Marshal(target.Name)
+	case *mcp.ReadResourceParams:
+		params["uri"], _ = json.Marshal(target.URI)
+	case *mcp.GetPromptParams:
+		params["name"], _ = json.Marshal(target.Name)
+	case *mcp.CompleteParams:
+		var ref map[string]json.RawMessage
+		if err := json.Unmarshal(params["ref"], &ref); err != nil || ref == nil || target.Ref == nil {
+			return errors.New("missing completion reference")
+		}
+		switch target.Ref.Type {
+		case "ref/prompt":
+			ref["name"], _ = json.Marshal(target.Ref.Name)
+		case "ref/resource":
+			ref["uri"], _ = json.Marshal(target.Ref.URI)
+		default:
+			return errors.New("unsupported completion reference")
+		}
+		encoded, err := json.Marshal(ref)
+		if err != nil {
+			return err
+		}
+		params["ref"] = encoded
+	}
+	return nil
 }
 
 func supportsTranslatedMethod(caps *mcp.ServerCapabilities, method string) bool {
@@ -387,7 +400,7 @@ func legacyReadError(raw json.RawMessage, uri, backend string) json.RawMessage {
 	return out
 }
 
-// Check required fields before emitting a successful legacy response.
+// Check required fields before translating either direction.
 // Keep the original JSON for forwarding so unknown fields survive validation.
 func validTranslatedResult(method string, fields map[string]json.RawMessage) bool {
 	switch method {
@@ -423,7 +436,7 @@ func validTranslatedResult(method string, fields map[string]json.RawMessage) boo
 			Total   int       `json:"total"`
 		}
 		return json.Unmarshal(fields["completion"], &completion) == nil &&
-			completion.Values != nil && !slices.Contains(completion.Values, nil)
+			completion.Values != nil && len(completion.Values) <= 100 && !slices.Contains(completion.Values, nil)
 	}
 	return true
 }
