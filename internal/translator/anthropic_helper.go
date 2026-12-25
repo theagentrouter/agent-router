@@ -19,7 +19,6 @@ import (
 	anthropicParam "github.com/anthropics/anthropic-sdk-go/packages/param"
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	openAIconstant "github.com/openai/openai-go/shared/constant"
-	"github.com/tidwall/gjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -468,10 +467,7 @@ func appendAssistantThinkingBlocks(contentBlocks []anthropic.ContentBlockParamUn
 			}
 			text := b.Thinking
 			if signedThinkingCount == 1 && text == "" && b.Data == "" {
-				reasoning := gjson.ParseBytes(openAiMessage.ReasoningContent)
-				if reasoning.Type == gjson.String {
-					text = reasoning.Str
-				}
+				text = openAiMessage.ReasoningContent
 			}
 			contentBlocks = append(contentBlocks, anthropic.NewThinkingBlock(b.Signature, text))
 		case string(openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking):
