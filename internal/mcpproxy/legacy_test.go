@@ -701,6 +701,64 @@ func TestServePOST_ToolsCallRequest_CrossRouteSessionReuse(t *testing.T) {
 	}
 }
 
+func TestServePOST_ToolsCallRequest_AuthorizationReloadAppliesToOpenSession(t *testing.T) {
+	var backendCalls atomic.Int32
+	backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		backendCalls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"jsonrpc":"2.0","id":"1","result":"success"}`))
+	}))
+	t.Cleanup(backendServer.Close)
+
+	proxy := newTestMCPProxy()
+	var sessionID string
+	loadRules := func(rules []filterapi.MCPRouteAuthorizationRule) {
+		require.NoError(t, proxy.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{
+			BackendListenerAddr: backendServer.URL,
+			Routes: []filterapi.MCPRoute{{
+				Name:     "test-route",
+				Backends: []filterapi.MCPBackend{{Name: "backend1"}},
+				Authorization: &filterapi.MCPRouteAuthorization{
+					DefaultAction: filterapi.AuthorizationActionDeny,
+					Rules:         rules,
+				},
+			}},
+		}}))
+	}
+	callTool := func() *httptest.ResponseRecorder {
+		id, err := jsonrpc.MakeID("1")
+		require.NoError(t, err)
+		paramsData, err := json.Marshal(&mcp.CallToolParams{Name: "backend1__test-tool"})
+		require.NoError(t, err)
+		body, err := jsonrpc.EncodeMessage(&jsonrpc.Request{Method: "tools/call", ID: id, Params: paramsData})
+		require.NoError(t, err)
+		req := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(internalapi.MCPRouteHeader, "test-route")
+		req.Header.Set(sessionIDHeader, sessionID)
+		rr := httptest.NewRecorder()
+		proxy.servePOST(rr, req)
+		return rr
+	}
+
+	loadRules([]filterapi.MCPRouteAuthorizationRule{{
+		Action: filterapi.AuthorizationActionAllow,
+		Target: &filterapi.MCPAuthorizationTarget{Tools: []filterapi.ToolCall{{Backend: "backend1", Tool: "test-tool"}}},
+	}})
+	sessionID = secureID(t, proxy, "test-route@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+
+	rr := callTool()
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.Equal(t, int32(1), backendCalls.Load())
+
+	loadRules(nil)
+
+	rr = callTool()
+	require.Equal(t, http.StatusForbidden, rr.Code, rr.Body.String())
+	require.Equal(t, int32(1), backendCalls.Load(), "the revoked tool reached the backend")
+}
+
 func TestServePOST_ToolsCallRequest(t *testing.T) {
 	tests := []struct {
 		name        string
