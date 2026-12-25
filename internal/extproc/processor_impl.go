@@ -130,6 +130,7 @@ type (
 		modelNameOverride        internalapi.ModelNameOverride
 		headerMutator            *headermutator.HeaderMutator
 		bodyMutator              *bodymutator.BodyMutator
+		responseBodyMutator      *bodymutator.BodyMutator
 		backendName              string
 		aiServiceBackendName     string
 		bedrockOpenAI            bool
@@ -672,6 +673,18 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		}, nil
 	}
 
+	// Capture the decoded body when response mutation is configured: passthrough
+	// translators return a nil newBody, in which case the mutator must operate on
+	// the decoded bytes rather than the (possibly compressed) raw chunk.
+	var decodedBody []byte
+	if u.responseBodyMutator.HasMutations() {
+		decodedBody, err = io.ReadAll(decodingResult.reader)
+		if err != nil {
+			return nil, fmt.Errorf("failed to read decoded response body: %w", err)
+		}
+		decodingResult.reader = bytes.NewReader(decodedBody)
+	}
+
 	newHeaders, newBody, tokenUsage, responseModel, err := u.translator.ResponseBody(u.responseHeaders, decodingResult.reader, body.EndOfStream, u.parent.span)
 	if err != nil {
 		var streamErr *translator.StreamOverloadedError
@@ -682,6 +695,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 			}
 			u.responseStreamTerminated = true
 			recordRequestCompletionErr = true
+			if u.responseBodyMutator.HasMutations() {
+				// The body may carry content events translated before the error. Nothing is sent
+				// after it, so flush the mutator as at end of stream.
+				newBody = u.responseBodyMutator.MutateResponseSSE(newBody, true)
+			}
 			headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
 			headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded)
 			if u.parent.span != nil {
@@ -702,6 +720,38 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		return nil, fmt.Errorf("failed to transform response: %w", err)
 	}
 	headerMutation, bodyMutation := mutationsFromTranslationResult(newHeaders, newBody)
+
+	// Apply response body mutation (field stripping) if configured.
+	if u.responseBodyMutator.HasMutations() {
+		// Get the body to mutate: use newBody if translator already mutated it, else the decoded body.
+		bodyToMutate := newBody
+		if bodyToMutate == nil {
+			bodyToMutate = decodedBody
+		}
+		if u.parent.stream {
+			// Streaming mutation is stateful and never errors: per-line sjson
+			// failures leave the line unchanged, and incomplete trailing lines
+			// are buffered across calls.
+			newBody = u.responseBodyMutator.MutateResponseSSE(bodyToMutate, body.EndOfStream)
+			// Recompute mutations after body changed.
+			// Content-length is intentionally not updated for streaming responses:
+			// SSE uses Transfer-Encoding: chunked; setting content-length per chunk is incorrect.
+			headerMutation, bodyMutation = mutationsFromTranslationResult(newHeaders, newBody)
+		} else {
+			mutatedBody, mutateErr := u.responseBodyMutator.MutateResponse(bodyToMutate)
+			if mutateErr != nil {
+				u.logger.Error("failed to apply response body mutation", "error", mutateErr)
+			} else {
+				newBody = mutatedBody
+				// Recompute mutations after body changed.
+				headerMutation, bodyMutation = mutationsFromTranslationResult(newHeaders, newBody)
+				headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
+					AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+					Header:       &corev3.HeaderValue{Key: "content-length", RawValue: []byte(strconv.Itoa(len(newBody)))},
+				})
+			}
+		}
+	}
 
 	// Remove content-encoding header if original body encoded but was mutated in the processor.
 	headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, decodingResult.isEncoded)
@@ -814,6 +864,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.handler = backend.Handler
 	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
 	u.bodyMutator = bodymutator.NewBodyMutator(backend.Backend.BodyMutation, rp.originalRequestBodyRaw)
+	u.responseBodyMutator = bodymutator.NewBodyMutator(backend.Backend.ResponseBodyMutation, nil)
 	// Header-derived labels/CEL must be able to see the overridden request model.
 	if u.modelNameOverride != "" {
 		u.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = u.modelNameOverride
