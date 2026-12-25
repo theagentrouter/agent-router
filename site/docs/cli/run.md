@@ -4,6 +4,9 @@ title: aigw run
 sidebar_position: 2
 ---
 
+import CodeBlock from '@theme/CodeBlock';
+import vars from '../\_vars.json';
+
 # `aigw run`
 
 ## Overview
@@ -100,7 +103,7 @@ curl -H "Content-Type: application/json" -XPOST http://localhost:1975/v1/chat/co
 
 ### Supported Environment Variables
 
-The following environment variables are compatible with the OpenAI SDK:
+Set the environment variables for your provider before running `aigw run`.
 
 **OpenAI / OpenAI-compatible backends:**
 
@@ -163,21 +166,22 @@ The best way to start customizing the configuration is to start with an [example
 
 First, download an example configuration to use as a starting point:
 
-```shell
-curl -o ollama.yaml https://raw.githubusercontent.com/theagentrouter/agent-router/refs/heads/{vars.aigwGitRef}/examples/aigw/ollama.yaml
-```
+<CodeBlock language="shell">
+{`curl -fL -o ollama.yaml https://raw.githubusercontent.com/theagentrouter/agent-router/${vars.aigwGitRef}/examples/aigw/ollama.yaml`}
+</CodeBlock>
 
 Next, let's say change the model matcher from `.*` (match all) to specifically match `deepseek-r1:1.5b` and save the configuration to `custom.yaml`:
 
 ```diff
 --- ollama.yaml
 +++ custom.yaml
-@@ -135,7 +135,7 @@
+@@ -135,5 +135,5 @@
          - headers:
              - type: RegularExpression
                name: x-ai-eg-model
 -              value: ".*"
 +              value: "deepseek-r1:1.5b"
+       backendRefs:
 ```
 
 You can also use environment variable substitution (`envsubst`) to allow small
@@ -187,12 +191,13 @@ instead, to default the model to the `CHAT_MODEL` variable.
 ```diff
 --- ollama.yaml
 +++ custom.yaml
-@@ -135,7 +135,7 @@
+@@ -135,5 +135,5 @@
          - headers:
              - type: RegularExpression
                name: x-ai-eg-model
 -              value: ".*"
 +              value: "${CHAT_MODEL:=deepseek-r1:1.5b}"
+       backendRefs:
 ```
 
 ### Run with the Custom Configuration
