@@ -283,6 +283,15 @@ func TestExtensionServerTLS_expiryMetric(t *testing.T) {
 	require.NoError(t, os.WriteFile(files.ca, append(append([]byte{}, shortCA.certPEM...), longCA.certPEM...), 0o600))
 	requireExpiry(certExpiry)
 
+	// CAs that the trust pool ignores, because of their PEM type or headers, don't count.
+	for _, ignored := range []*pem.Block{
+		{Type: "TRUSTED CERTIFICATE", Bytes: longCA.cert.Raw},
+		{Type: "CERTIFICATE", Headers: map[string]string{"key": "value"}, Bytes: longCA.cert.Raw},
+	} {
+		require.NoError(t, os.WriteFile(files.ca, append(pem.EncodeToMemory(ignored), shortCA.certPEM...), 0o600))
+		requireExpiry(shortCA.cert.NotAfter)
+	}
+
 	// Without mutual TLS, only the server certificate counts.
 	reg = prometheus.NewRegistry()
 	_, err = newExtensionServerTLSConfig(files.cert, files.key, "", logr.Discard(), reg)

@@ -101,6 +101,10 @@ func credentialsExpiry(chain [][]byte, caPEM []byte) time.Time {
 	}
 	var caExpiry time.Time
 	for block, rest := pem.Decode(caPEM); block != nil; block, rest = pem.Decode(rest) {
+		// [x509.CertPool.AppendCertsFromPEM] ignores these blocks, so they are not trusted.
+		if block.Type != "CERTIFICATE" || len(block.Headers) != 0 {
+			continue
+		}
 		if ca, err := x509.ParseCertificate(block.Bytes); err == nil && ca.NotAfter.After(caExpiry) {
 			caExpiry = ca.NotAfter
 		}
