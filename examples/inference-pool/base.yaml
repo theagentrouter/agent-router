@@ -108,7 +108,7 @@ spec:
       terminationGracePeriodSeconds: 130
       containers:
         - name: epp
-          image: ghcr.io/llm-d/llm-d-router-endpoint-picker:main
+          image: ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0
           imagePullPolicy: IfNotPresent
           args:
             - --pool-name
@@ -157,7 +157,7 @@ metadata:
   namespace: default
 data:
   default-plugins.yaml: |
-    apiVersion: llm-d.ai/v1alpha1
+    apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
     - type: queue-scorer
@@ -356,7 +356,7 @@ spec:
       terminationGracePeriodSeconds: 130
       containers:
         - name: epp
-          image: ghcr.io/llm-d/llm-d-router-endpoint-picker:main
+          image: ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.1.0
           imagePullPolicy: IfNotPresent
           args:
             - --pool-name
@@ -405,7 +405,7 @@ metadata:
   namespace: default
 data:
   default-plugins.yaml: |
-    apiVersion: llm-d.ai/v1alpha1
+    apiVersion: llm-d.ai/v1
     kind: EndpointPickerConfig
     plugins:
     - type: queue-scorer
