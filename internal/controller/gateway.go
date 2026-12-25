@@ -322,8 +322,12 @@ func mergeBodyMutations(routeLevel, backendLevel *aigv1b1.HTTPBodyMutation) *aig
 	// Merge Set operations (route-level wins conflicts)
 	fieldMap := make(map[string]aigv1b1.HTTPBodyField)
 
-	// Add backend-level fields first
+	// Add backend-level fields first, except those the route removes: a remove
+	// runs before a set, so the backend value would otherwise reach the upstream.
 	for _, f := range backendLevel.Set {
+		if slices.Contains(routeLevel.Remove, f.Path) {
+			continue
+		}
 		fieldMap[f.Path] = f
 	}
 
@@ -369,9 +373,18 @@ func mergeHeaderMutations(routeLevel, backendLevel *aigv1b1.HTTPHeaderMutation) 
 	// Merge Set operations (route-level wins conflicts)
 	headerMap := make(map[string]gwapiv1.HTTPHeader)
 
-	// Add backend-level headers first
+	// Add backend-level headers first, except those the route removes: a remove
+	// runs before a set, so the backend value would otherwise reach the upstream.
+	routeRemoves := make(map[string]struct{}, len(routeLevel.Remove))
+	for _, h := range routeLevel.Remove {
+		routeRemoves[strings.ToLower(h)] = struct{}{}
+	}
 	for _, h := range backendLevel.Set {
-		headerMap[strings.ToLower(string(h.Name))] = h
+		name := strings.ToLower(string(h.Name))
+		if _, removed := routeRemoves[name]; removed {
+			continue
+		}
+		headerMap[name] = h
 	}
 
 	// Override with route-level headers (route-level wins)
