@@ -168,6 +168,8 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 		if err != nil {
 			return nil, nil, err
 		}
+		none := openAIReq.ToolChoice != nil && openAIReq.ToolChoice.Value == string(openai.ToolChoiceTypeNone)
+		applyBedrockToolRestrictions(&bedrockReq, o.requestModel, none, !ptr.Deref(openAIReq.ParallelToolCalls, true))
 	}
 
 	newBody, err = json.Marshal(bedrockReq)
