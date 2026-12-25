@@ -218,6 +218,39 @@ func TestMergeToolsList_PreservesExplicitFalseToolHints(t *testing.T) {
 	require.Contains(t, string(encoded), `"idempotentHint":false`)
 }
 
+func TestMergeToolsListHTTPAuthorization(t *testing.T) {
+	const rule = `request.method == "POST" && request.host == "tenant.example" &&
+		request.path == "/tenant/mcp" && request.headers["x-tenant"] == "blue" &&
+		request.mcp.method == "tools/call" && request.mcp.backend == "backend1" &&
+		request.mcp.tool == "test-tool"`
+	for _, tc := range []struct {
+		name, method, target, expression string
+		want                             int
+	}{
+		{"allowed", "POST", "https://tenant.example/tenant/mcp?trace=1", rule, 1},
+		{"wrong method", "GET", "https://tenant.example/tenant/mcp", rule, 0},
+		{"wrong host", "POST", "https://other.example/tenant/mcp", rule, 0},
+		{"wrong path", "POST", "https://tenant.example/other", rule, 0},
+		{"needs call arguments", "POST", "https://tenant.example/tenant/mcp", `request.mcp.params.arguments.mode == "read"`, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			proxy := newTestMCPProxy()
+			proxy.httpRequest = httptest.NewRequest(tc.method, tc.target, nil)
+			proxy.httpRequest.Header.Set("X-Tenant", "blue")
+			policy, err := compileAuthorization(&filterapi.MCPRouteAuthorization{
+				DefaultAction: filterapi.AuthorizationActionDeny,
+				Rules:         []filterapi.MCPRouteAuthorizationRule{{Action: filterapi.AuthorizationActionAllow, CEL: &tc.expression}},
+			})
+			require.NoError(t, err)
+			proxy.routes["test-route"].authorization = policy
+			result := proxy.mergeToolsList(&session{route: "test-route"}, []broadCastResponse[mcp.ListToolsResult]{
+				{backendName: "backend1", res: mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "test-tool"}}}},
+			})
+			require.Len(t, result.Tools, tc.want)
+		})
+	}
+}
+
 // TestMergeListResults_MergesCachingHints verifies SEP-2549 ttlMs/cacheScope are
 // folded into the shared merge* helpers (legacy and modern). Older servers may
 // omit the fields; missing ttlMs is treated as 0 (immediately stale).

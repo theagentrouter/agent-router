@@ -521,12 +521,15 @@ func (m *mcpRequestContext) authorizeMethod(route *mcpProxyConfigRoute, method s
 
 // newMethodAuthorizationRequest builds an authorizationRequest for the current client request.
 func (m *mcpRequestContext) newMethodAuthorizationRequest(method string, backend filterapi.MCPBackendName, params mcp.Params) *authorizationRequest {
-	req := &authorizationRequest{
-		Headers:   m.requestHeaders,
-		MCPMethod: method,
-		Backend:   backend,
-		Params:    params,
-	}
+	req := m.newHTTPAuthorizationRequest()
+	req.MCPMethod = method
+	req.Backend = backend
+	req.Params = params
+	return req
+}
+
+func (m *mcpRequestContext) newHTTPAuthorizationRequest() *authorizationRequest {
+	req := &authorizationRequest{Headers: m.requestHeaders}
 	if r := m.httpRequest; r != nil {
 		req.Headers = r.Header
 		req.HTTPMethod = r.Method
