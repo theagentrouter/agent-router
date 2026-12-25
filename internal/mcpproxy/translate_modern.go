@@ -24,13 +24,14 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
-var errLegacyTool = errors.New("legacy tool operation failed")
+var errLegacyOperation = errors.New("legacy operation failed")
 
 // Continuations and cursors belong to one upstream lease. Never accept
 // caller-supplied state or silently turn a continuation into a fresh call.
-func validLegacyToolParams(raw []byte) bool {
+func validLegacyParams(raw []byte) bool {
 	var fields map[string]json.RawMessage
 	return json.Unmarshal(raw, &fields) == nil && fields != nil &&
 		fields["inputResponses"] == nil && fields["requestState"] == nil && fields["task"] == nil && fields["cursor"] == nil
@@ -40,18 +41,13 @@ func validLegacyToolParams(raw []byte) bool {
 // compare each original number with the decimal representation seen by
 // the policy. Equivalent spellings (0.1, 0.10, 1e-1) must compare equal.
 func legacyArgumentsSafeForCEL(policy *compiledAuthorization, raw []byte, args any) bool {
-	if policy == nil || len(raw) == 0 {
+	if len(raw) == 0 || !policy.hasCEL() {
 		return true
 	}
-	for i := range policy.Rules {
-		if policy.Rules[i].celProgram != nil {
-			var exact any
-			d := json.NewDecoder(bytes.NewReader(raw))
-			d.UseNumber()
-			return d.Decode(&exact) == nil && safeToolNumbers(exact, args)
-		}
-	}
-	return true
+	var exact any
+	d := json.NewDecoder(bytes.NewReader(raw))
+	d.UseNumber()
+	return d.Decode(&exact) == nil && safeToolNumbers(exact, args)
 }
 
 func safeToolNumbers(exact, normalized any) bool {
@@ -88,43 +84,66 @@ func safeToolNumbers(exact, normalized any) bool {
 	return true
 }
 
-// Keep raw arguments (including integers beyond float64 precision) and
-// application metadata. This gateway does not relay progress or callbacks.
-func legacyToolParams(raw []byte, name string) (map[string]json.RawMessage, error) {
-	var in map[string]json.RawMessage
-	if !validLegacyToolParams(raw) || json.Unmarshal(raw, &in) != nil {
-		return nil, errLegacyTool
-	}
-	out := make(map[string]json.RawMessage)
-	if name != "" {
-		out["name"], _ = json.Marshal(name)
-		if args := in["arguments"]; args != nil {
-			out["arguments"] = args
+// Rebuild each backend request from client JSON. Keep extension fields
+// and integer arguments intact, overlay trace metadata, and strip modern
+// protocol state. No caller-supplied cursor or progress token crosses eras.
+func (m *mcpRequestContext) legacyParams(req *jsonrpc.Request, target mcp.Params) (map[string]json.RawMessage, error) {
+	fields := make(map[string]json.RawMessage)
+	if m.legacyCatalogParams != nil {
+		if json.Unmarshal(m.legacyCatalogParams, &fields) != nil || fields == nil {
+			return nil, errLegacyOperation
+		}
+	} else {
+		// The original tools adapter forwards only arguments and metadata.
+		var raw map[string]json.RawMessage
+		if json.Unmarshal(req.Params, &raw) != nil {
+			return nil, errLegacyOperation
+		}
+		if arg := raw["arguments"]; req.Method == "tools/call" && arg != nil {
+			fields["arguments"] = arg
+		}
+		if meta := raw["_meta"]; meta != nil {
+			fields["_meta"] = meta
 		}
 	}
-	if in["_meta"] != nil {
-		var meta map[string]json.RawMessage
-		if json.Unmarshal(in["_meta"], &meta) != nil {
-			return nil, errLegacyTool
+	if err := rewriteTranslatedTarget(fields, target); err != nil {
+		return nil, err
+	}
+	meta := make(map[string]json.RawMessage)
+	if raw := fields["_meta"]; raw != nil && (json.Unmarshal(raw, &meta) != nil || meta == nil) {
+		return nil, errLegacyOperation
+	}
+	if m.legacyCatalogParams != nil {
+		var traced struct {
+			Meta map[string]json.RawMessage `json:"_meta"`
 		}
-		for k := range meta {
-			if strings.HasPrefix(k, "io.modelcontextprotocol/") || k == "progressToken" {
-				delete(meta, k)
+		if json.Unmarshal(req.Params, &traced) != nil {
+			return nil, errLegacyOperation
+		}
+		for k, v := range traced.Meta {
+			if len(v) > 0 && v[0] == '"' {
+				meta[k] = v
 			}
 		}
-		if len(meta) > 0 {
-			out["_meta"], _ = json.Marshal(meta)
+	}
+	for k := range meta {
+		if strings.HasPrefix(k, "io.modelcontextprotocol/") || k == "progressToken" {
+			delete(meta, k)
 		}
 	}
-	return out, nil
+	delete(fields, "_meta")
+	if len(meta) > 0 {
+		fields["_meta"], _ = json.Marshal(meta)
+	}
+	return fields, nil
 }
 
-// The caller has already selected the backend and, for tools/call,
-// authorized the unprefixed name. Only verified claims with a complete
-// identity and expiry can enable reuse. Authorization itself is opaque.
-func (m *mcpRequestContext) legacyToolAccess(route string, backend filterapi.MCPBackend) (*sessionAccess, error) {
+// Backend selection and method authorization precede session acquisition.
+// Only verified claims with a complete identity and expiry can enable
+// reuse. Authorization itself is opaque.
+func (m *mcpRequestContext) legacySessionAccess(route string, backend filterapi.MCPBackend) (*sessionAccess, error) {
 	cfg := m.routes[route]
-	target, ok := cfg.legacyToolTargets[backend.Name]
+	target, ok := cfg.legacyTargets[backend.Name]
 	if !ok {
 		return nil, errSessionUnavailable
 	}
@@ -163,7 +182,7 @@ const legacyCatalogTimeout = 10 * time.Second
 // Queue work before starting goroutines. A single catalog cannot occupy
 // more workers than the pool could admit for one principal.
 func (m *mcpRequestContext) catalogLauncher(route string, wg *sync.WaitGroup) func(func()) {
-	if cfg := m.routes[route]; cfg == nil || cfg.legacyToolTargets == nil || m.sessions == nil {
+	if cfg := m.routes[route]; cfg == nil || cfg.legacyTargets == nil || m.sessions == nil {
 		return wg.Go
 	}
 	limits := &m.sessions.limits
@@ -177,9 +196,9 @@ func (m *mcpRequestContext) catalogLauncher(route string, wg *sync.WaitGroup) fu
 	}
 }
 
-// Bound admission separately so a tools/call keeps its original context
+// Bound admission separately so a single-target call keeps its original context
 // after acquiring the lease. The catalog's shared deadline still wins.
-func (m *mcpRequestContext) acquireLegacyToolSession(ctx context.Context, a *sessionAccess) (*upstreamLease, error) {
+func (m *mcpRequestContext) acquireLegacySession(ctx context.Context, a *sessionAccess) (*upstreamLease, error) {
 	ctx, cancel := context.WithTimeoutCause(ctx, legacyCatalogTimeout, errSessionBudget)
 	defer cancel()
 	return m.acquireUpstream(ctx, a)
@@ -189,7 +208,7 @@ func (m *mcpRequestContext) acquireLegacyToolSession(ctx context.Context, a *ses
 // retired configuration invalidates the entire translated catalog, even if
 // a transport masked cancellation or returned a successful last page.
 func (m *mcpRequestContext) legacyCatalogError(ctx context.Context, route string, overloaded bool) error {
-	if cfg := m.routes[route]; cfg == nil || cfg.legacyToolTargets == nil {
+	if cfg := m.routes[route]; cfg == nil || cfg.legacyTargets == nil {
 		return nil
 	}
 	p := m.sessions
@@ -223,136 +242,102 @@ func rejectLegacySession(w http.ResponseWriter, id jsonrpc.ID, err error) (handl
 	return handlerResult{}, err
 }
 
-func (m *mcpRequestContext) discoverLegacyTools(ctx context.Context, route string, backend filterapi.MCPBackend) (*mcp.DiscoverResult, error) {
-	a, err := m.legacyToolAccess(route, backend)
+func (m *mcpRequestContext) discoverLegacy(ctx context.Context, route string, backend filterapi.MCPBackend) (*mcp.DiscoverResult, error) {
+	a, err := m.legacySessionAccess(route, backend)
 	if err != nil {
 		return nil, err
 	}
-	l, err := m.acquireLegacyToolSession(ctx, a)
+	l, err := m.acquireLegacySession(ctx, a)
 	if err != nil {
 		return nil, err
 	}
 	defer l.release()
-	caps := &mcp.ServerCapabilities{}
-	if l.capabilities().Tools != nil {
-		caps.Tools = &mcp.ToolCapabilities{}
-	}
+	caps := singleRoundCapabilities(l.capabilities())
 	return &mcp.DiscoverResult{
 		SupportedVersions: []string{protocolVersion20260728},
 		Capabilities:      caps, Cacheable: mcp.Cacheable{CacheScope: "private"},
 	}, nil
 }
 
-func (m *mcpRequestContext) listLegacyTools(ctx context.Context, route string, backend filterapi.MCPBackend, req *jsonrpc.Request) (mcp.ListToolsResult, error) {
-	var empty mcp.ListToolsResult
-	params, err := legacyToolParams(req.Params, "")
-	if err != nil {
-		return empty, err
+func (m *mcpRequestContext) callLegacy(ctx context.Context, w http.ResponseWriter, route string, backend filterapi.MCPBackend, req *jsonrpc.Request,
+	target mcp.Params, result handlerResult, span tracingapi.MCPSpan,
+) (handlerResult, error) {
+	if span != nil {
+		span.RecordRouteToBackend(backend.Name, "", false)
 	}
-	a, err := m.legacyToolAccess(route, backend)
-	if err != nil {
-		return empty, err
+	params, err := m.legacyParams(req, target)
+	if err != nil || !validLegacyTarget(target, params) {
+		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid legacy request parameters", req.ID)
+		return result, errLegacyOperation
 	}
-	l, err := m.acquireLegacyToolSession(ctx, a)
-	if err != nil {
-		return empty, err
-	}
-	defer l.release()
-	if l.capabilities().Tools == nil {
-		return empty, errLegacyTool
-	}
-
-	catalog := mcp.ListToolsResult{Cacheable: mcp.Cacheable{CacheScope: "private"}}
-	seen := map[string]bool{}
-	budget := int64(maxLegacyToolResponse)
-	// Keep the entire walk on the same exclusive lease and deadline.
-	for range 32 {
-		raw, _ := json.Marshal(params)
-		msg := &jsonrpc.Request{ID: mustJSONRPCRequestID(), Method: "tools/list", Params: raw}
-		response, err := l.legacyToolExchange(ctx, a, msg, &budget, len(seen) > 0)
-		if err != nil {
-			return empty, errLegacyTool
-		}
-		var page mcp.ListToolsResult
-		if json.Unmarshal(response, &page) != nil || page.Tools == nil || seen[page.NextCursor] {
-			l.invalidate()
-			return empty, errLegacyTool
-		}
-		for _, tool := range page.Tools {
-			if tool == nil || tool.Name == "" {
-				return empty, errLegacyTool
-			}
-		}
-		catalog.Tools = append(catalog.Tools, page.Tools...)
-		if page.NextCursor == "" {
-			return catalog, nil
-		}
-		seen[page.NextCursor] = true
-		params["cursor"], _ = json.Marshal(page.NextCursor)
-	}
-	return empty, errLegacyTool
-}
-
-func (m *mcpRequestContext) callLegacyTool(ctx context.Context, w http.ResponseWriter, route string, backend filterapi.MCPBackend, req *jsonrpc.Request, name string, result handlerResult) (handlerResult, error) {
-	params, err := legacyToolParams(req.Params, name)
-	if err != nil || name == "" {
-		onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid legacy tool parameters", req.ID)
-		return result, errLegacyTool
-	}
-	a, err := m.legacyToolAccess(route, backend)
+	a, err := m.legacySessionAccess(route, backend)
 	if err != nil {
 		return m.writeModernCallError(w, req, backend, result, err)
 	}
-	l, err := m.acquireLegacyToolSession(ctx, a)
+	l, err := m.acquireLegacySession(ctx, a)
 	if errors.Is(err, errSessionOverload) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return rejectLegacySession(w, req.ID, err)
 	}
 	if err != nil {
 		return m.writeModernCallError(w, req, backend, result, err)
 	}
-	defer l.release()
-	if l.capabilities().Tools == nil {
-		onRequestError(w, http.StatusNotFound, errCodeMethodNotFound, "tools unavailable", req.ID)
-		return result, errLegacyTool
+	reply, err := l.callLegacyOnce(ctx, a, req, params)
+	if errors.Is(err, errLegacyUnsupported) {
+		onRequestError(w, http.StatusNotFound, errCodeMethodNotFound, "method unavailable", req.ID)
+		return result, err
 	}
-	raw, _ := json.Marshal(params)
-	msg := &jsonrpc.Request{Method: "tools/call", Params: raw}
-	if req.IsCall() {
-		msg.ID = mustJSONRPCRequestID()
-	}
-	budget := int64(maxLegacyToolResponse)
-	reply, err := l.legacyToolExchange(ctx, a, msg, &budget, false)
 	if err != nil {
+		var rpcErr *backendJSONRPCError
+		if read, ok := target.(*mcp.ReadResourceParams); ok && errors.As(err, &rpcErr) {
+			rpcErr.raw = modernReadError(rpcErr.raw, read.URI, backend.Name)
+		}
 		return m.writeModernCallError(w, req, backend, result, err)
 	}
 	if !req.IsCall() {
 		return result, nil
 	}
-	var call struct {
-		Content []json.RawMessage `json:"content"`
-	}
-	if json.Unmarshal(reply, &call) != nil || call.Content == nil {
-		l.invalidate()
-		return m.writeModernCallError(w, req, backend, result, errLegacyTool)
-	}
-	if rewritten, ok := rewriteToolsCallResult(reply, backend.Name); ok {
-		reply = rewritten
-	}
 	writeRawJSONRPCResult(w, req.ID, reply)
 	return m.finishModernCallResult(req, backend, result, reply)
 }
 
-const maxLegacyToolResponse = 4 << 20
+// Consume the exclusive lease through validation. A slow downstream write
+// must not hold up another caller waiting for this session.
+func (l *upstreamLease) callLegacyOnce(ctx context.Context, a *sessionAccess, req *jsonrpc.Request, params map[string]json.RawMessage) (json.RawMessage, error) {
+	defer l.release()
+	if !supportsTranslatedMethod(l.capabilities(), req.Method) {
+		return nil, errLegacyUnsupported
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return nil, errLegacyOperation
+	}
+	msg := &jsonrpc.Request{Method: req.Method, Params: raw}
+	if req.IsCall() {
+		msg.ID = mustJSONRPCRequestID()
+	}
+	budget := int64(maxLegacyResponse)
+	reply, err := l.legacyExchange(ctx, a, msg, &budget, false)
+	if err != nil || !req.IsCall() {
+		return reply, err
+	}
+	reply, err = modernizeLegacyResult(req.Method, reply, a.target.backend)
+	if err != nil {
+		l.invalidate()
+	}
+	return reply, err
+}
 
-// One terminal response per POST. Only tools/list may advance a cursor.
+const maxLegacyResponse = 4 << 20
+
+// One terminal response per POST. Only list operations may advance a cursor.
 // On ambiguous failure the session is retired and the RPC is never replayed.
-func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess, msg *jsonrpc.Request, budget *int64, next bool) (json.RawMessage, error) {
+func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, msg *jsonrpc.Request, budget *int64, next bool) (json.RawMessage, error) {
 	body, err := jsonrpc.EncodeMessage(msg)
 	if err != nil {
-		return nil, errLegacyTool
+		return nil, errLegacyOperation
 	}
-	if next && msg.Method != "tools/list" {
-		return nil, errLegacyTool
+	if next && !legacyListMethod(msg.Method) {
+		return nil, errLegacyOperation
 	}
 	r, rt, err := l.prepareOperation(ctx, a, body, next)
 	if err != nil {
@@ -361,7 +346,7 @@ func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess
 	resp, err := rt.RoundTrip(r)
 	if err != nil {
 		l.invalidate()
-		return nil, errLegacyTool
+		return nil, errLegacyOperation
 	}
 	defer resp.Body.Close()
 	if !msg.IsCall() && resp.StatusCode == http.StatusAccepted {
@@ -375,10 +360,10 @@ func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess
 		status != http.StatusGone && isJSONContentType(content)
 	if !msg.IsCall() || (status != http.StatusOK && !clientError) {
 		l.invalidate()
-		return nil, errLegacyTool
+		return nil, errLegacyOperation
 	}
 	reader := &io.LimitedReader{R: resp.Body, N: *budget + 1}
-	reply, err := readLegacyToolResponse(msg, content, reader, func(id jsonrpc.ID) error {
+	reply, err := readLegacyResponse(msg, content, reader, func(id jsonrpc.ID) error {
 		// Use the same binding, credentials and remaining operation deadline.
 		// postAccepted updates its local handshake accounting. The lease
 		// accounts for the entire business operation once, at release.
@@ -389,7 +374,7 @@ func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess
 	var rpcErr *backendJSONRPCError
 	if *budget < 0 || (err != nil && !errors.As(err, &rpcErr)) || (clientError && rpcErr == nil) {
 		l.invalidate()
-		return nil, errLegacyTool
+		return nil, errLegacyOperation
 	}
 	if rpcErr != nil {
 		var detail struct {
@@ -398,7 +383,7 @@ func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess
 		}
 		if json.Unmarshal(rpcErr.raw, &detail) != nil || detail.Code == nil || detail.Message == nil {
 			l.invalidate()
-			return nil, errLegacyTool
+			return nil, errLegacyOperation
 		}
 		if clientError {
 			rpcErr.status = status
@@ -412,23 +397,23 @@ func (l *upstreamLease) legacyToolExchange(ctx context.Context, a *sessionAccess
 	if json.Unmarshal(reply, &fields) != nil || fields == nil || fields["inputRequests"] != nil ||
 		fields["requestState"] != nil || (fields["resultType"] != nil && string(fields["resultType"]) != `"complete"`) {
 		l.invalidate()
-		return nil, errLegacyTool
+		return nil, errLegacyOperation
 	}
 	return reply, nil
 }
 
-func readLegacyToolResponse(req *jsonrpc.Request, content string, body io.Reader, pong func(jsonrpc.ID) error) (json.RawMessage, error) {
+func readLegacyResponse(req *jsonrpc.Request, content string, body io.Reader, pong func(jsonrpc.ID) error) (json.RawMessage, error) {
 	media, _, _ := mime.ParseMediaType(content)
 	switch media {
 	case "application/json":
 		raw, err := io.ReadAll(body)
 		if err != nil {
-			return nil, errLegacyTool
+			return nil, errLegacyOperation
 		}
 		var fields map[string]json.RawMessage
 		if json.Unmarshal(raw, &fields) != nil || string(fields["jsonrpc"]) != `"2.0"` ||
 			fields["method"] != nil || (fields["error"] != nil && fields["result"] != nil) {
-			return nil, errLegacyTool
+			return nil, errLegacyOperation
 		}
 		if err = validateModernJSONRPCResponse(req, fields); err != nil {
 			return nil, err
@@ -441,5 +426,5 @@ func readLegacyToolResponse(req *jsonrpc.Request, content string, body io.Reader
 			return modernResultFromResponse(req, resp)
 		}
 	}
-	return nil, errLegacyTool
+	return nil, errLegacyOperation
 }

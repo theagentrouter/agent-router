@@ -291,7 +291,7 @@ func (l *upstreamLease) prepare(ctx context.Context, a *sessionAccess, body []by
 	return l.prepareOperation(ctx, a, body, false)
 }
 
-// Only the serial tools/list cursor walk can continue a dispatched lease.
+// Only a serial list cursor walk can continue a dispatched lease.
 // Every page rechecks the original identity, generation, owner and expiry.
 func (l *upstreamLease) prepareOperation(ctx context.Context, a *sessionAccess, body []byte, nextPage bool) (*http.Request, http.RoundTripper, error) {
 	p, e := l.pool, l.entry

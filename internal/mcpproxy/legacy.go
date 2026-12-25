@@ -267,7 +267,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 				"resources/read", "prompts/list", "prompts/get", "completion/complete":
 				// Capture the CEL view before tracing or routing modifies any
 				// fields. The same input bytes are used to build the backend call.
-				if route := m.routes[s.route]; route != nil && route.authorization != nil && len(msg.Params) > 0 {
+				if route := m.routes[s.route]; route != nil && route.authorization.hasCEL() && len(msg.Params) > 0 {
 					m.translatedClientParams, err = translatedCELParams(msg.Params)
 					if err != nil {
 						errType = metrics.MCPErrorInvalidParam
@@ -498,6 +498,9 @@ func errorType(err error) metrics.MCPErrorType {
 	}
 
 	// Check for specific error types
+	if errors.Is(err, errLegacyUnsupported) {
+		return metrics.MCPErrorUnsupportedMethod
+	}
 	if errors.Is(err, errBackendNotFound) || errors.Is(err, errSessionNotFound) ||
 		errors.Is(err, errInvalidToolName) || errors.Is(err, errInvalidPromptName) ||
 		errors.Is(err, errInvalidResourceURI) {

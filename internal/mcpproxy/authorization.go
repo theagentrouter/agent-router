@@ -43,6 +43,12 @@ type compiledAuthorizationRule struct {
 	celProgram    cel.Program
 }
 
+func (a *compiledAuthorization) hasCEL() bool {
+	return a != nil && slices.ContainsFunc(a.Rules, func(rule compiledAuthorizationRule) bool {
+		return rule.celProgram != nil
+	})
+}
+
 // same reports whether two compiledAuthorization values are semantically equivalent.
 // celProgram is excluded because it is derived from celExpression and is not comparable.
 func (a *compiledAuthorization) same(other *compiledAuthorization) bool {
