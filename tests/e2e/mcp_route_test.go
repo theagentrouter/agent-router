@@ -285,7 +285,7 @@ spec:
 	manifest := strings.Join(services, "---\n")
 	require.NoError(t, e2elib.KubectlApplyManifestStdin(t.Context(), manifest))
 	t.Cleanup(func() {
-		_ = e2elib.KubectlDeleteManifest(context.Background(), manifest)
+		_ = e2elib.KubectlDeleteManifestStdin(context.Background(), manifest)
 	})
 
 	const mcpRouteTemplate = `
@@ -307,7 +307,7 @@ spec:
 	routeManifest := fmt.Sprintf(mcpRouteTemplate, strings.Join(backendRefs, "\n"))
 	require.NoError(t, e2elib.KubectlApplyManifestStdin(t.Context(), routeManifest))
 	t.Cleanup(func() {
-		_ = e2elib.KubectlDeleteManifest(context.Background(), routeManifest)
+		_ = e2elib.KubectlDeleteManifestStdin(context.Background(), routeManifest)
 	})
 	return toolNames
 }
@@ -368,7 +368,7 @@ spec:
 	manifest := fmt.Sprintf(routeTemplate, string(quotedJWKS))
 	require.NoError(t, e2elib.KubectlApplyManifestStdin(t.Context(), manifest))
 	t.Cleanup(func() {
-		_ = e2elib.KubectlDeleteManifest(context.Background(), manifest)
+		_ = e2elib.KubectlDeleteManifestStdin(context.Background(), manifest)
 	})
 
 	return "/mcp/backend-selector-jwt", priv
@@ -425,7 +425,7 @@ spec:
 `
 	require.NoError(t, e2elib.KubectlApplyManifestStdin(t.Context(), manifest))
 	t.Cleanup(func() {
-		_ = e2elib.KubectlDeleteManifest(context.Background(), manifest)
+		_ = e2elib.KubectlDeleteManifestStdin(context.Background(), manifest)
 	})
 }
 
