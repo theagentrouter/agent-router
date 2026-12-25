@@ -14270,3 +14270,102 @@ func TestResponseContentPartDoneEventPartUnionUnmarshalJSON(t *testing.T) {
 		})
 	}
 }
+
+// roundTripRaw unmarshals data into T, checks that the expected raw field was populated with an
+// unchanged copy of data, and checks that marshaling T returns the original JSON.
+func roundTripRaw[T any](t *testing.T, data string, field func(*T) *json.RawMessage) {
+	t.Helper()
+	var v T
+	require.NoError(t, json.Unmarshal([]byte(data), &v))
+	raw := field(&v)
+	require.NotNil(t, raw)
+	require.JSONEq(t, data, string(*raw))
+	out, err := json.Marshal(v)
+	require.NoError(t, err)
+	require.JSONEq(t, data, string(out))
+}
+
+func TestResponsesAudioAndVideoReadItemsRoundTrip(t *testing.T) {
+	const (
+		audioURL       = `{"type":"input_audio","audio_url":"data:audio/pcm;base64,AAAA","format":{"type":"audio/pcm","sample_rate":16000},"prompt_cache_breakpoint":{"mode":"auto"}}`
+		audioFile      = `{"type":"input_audio","file_id":"file-abc123"}`
+		videoReference = `{"type":"input_video_reference","execution":"server","file_id":"file-abc123"}`
+		videoRead      = `{"type":"video_read_call","id":"vr_1","call_id":"call_1","status":"completed","arguments":{"start_seconds":0,"end_seconds":5}}`
+		videoReadOut   = `{"type":"video_read_call_output","call_id":"call_1","output":{"audio":{"start_seconds":0},"frames":[{"timestamp_seconds":1.5,"image_url":"data:image/png;base64,AAAA"}]}}`
+		videoMetaOut   = `{"type":"video_metadata_call_output","call_id":"call_2","output":{"duration_seconds":12.5}}`
+	)
+
+	t.Run("input content input_audio url", func(t *testing.T) {
+		roundTripRaw(t, audioURL, func(v *ResponseInputContentUnionParam) *json.RawMessage { return v.OfInputAudio })
+	})
+	t.Run("input content input_audio file", func(t *testing.T) {
+		roundTripRaw(t, audioFile, func(v *ResponseInputContentUnionParam) *json.RawMessage { return v.OfInputAudio })
+	})
+	t.Run("input content input_video_reference", func(t *testing.T) {
+		roundTripRaw(t, videoReference, func(v *ResponseInputContentUnionParam) *json.RawMessage { return v.OfInputVideoReference })
+	})
+	t.Run("input function call output input_audio", func(t *testing.T) {
+		roundTripRaw(t, audioURL, func(v *ResponseInputItemFunctionCallOutputItemUnionParam) *json.RawMessage { return v.OfInputAudio })
+	})
+	t.Run("function call output input_audio", func(t *testing.T) {
+		roundTripRaw(t, audioURL, func(v *ResponseFunctionCallOutputItemUnionParam) *json.RawMessage { return v.OfInputAudio })
+	})
+	t.Run("custom tool call output input_audio", func(t *testing.T) {
+		roundTripRaw(t, audioFile, func(v *ResponseCustomToolCallOutputContentListItemUnionParam) *json.RawMessage { return v.OfInputAudio })
+	})
+	t.Run("input item video_read_call", func(t *testing.T) {
+		roundTripRaw(t, videoRead, func(v *ResponseInputItemUnionParam) *json.RawMessage { return v.OfVideoReadCall })
+	})
+	t.Run("input item video_read_call_output", func(t *testing.T) {
+		roundTripRaw(t, videoReadOut, func(v *ResponseInputItemUnionParam) *json.RawMessage { return v.OfVideoReadCallOutput })
+	})
+	t.Run("input item video_metadata_call_output", func(t *testing.T) {
+		roundTripRaw(t, videoMetaOut, func(v *ResponseInputItemUnionParam) *json.RawMessage { return v.OfVideoMetadataCallOutput })
+	})
+	t.Run("output item video_read_call", func(t *testing.T) {
+		roundTripRaw(t, videoRead, func(v *ResponseOutputItemUnion) *json.RawMessage { return v.OfVideoReadCall })
+	})
+
+	t.Run("raw copy does not alias the input buffer", func(t *testing.T) {
+		data := []byte(audioFile)
+		var v ResponseInputContentUnionParam
+		require.NoError(t, json.Unmarshal(data, &v))
+		for i := range data {
+			data[i] = ' '
+		}
+		require.JSONEq(t, audioFile, string(*v.OfInputAudio))
+	})
+
+	t.Run("request", func(t *testing.T) {
+		req := `{"model":"some-model","input":[` +
+			`{"role":"user","content":[` + audioURL + `,` + videoReference + `,{"type":"input_text","text":"What happens?"}]},` +
+			videoRead + `,` + videoReadOut + `,` + videoMetaOut + `,` +
+			`{"type":"function_call_output","call_id":"call_3","output":[` + audioFile + `]},` +
+			`{"type":"custom_tool_call_output","call_id":"call_4","output":[` + audioFile + `]}` +
+			`],"tools":[{"type":"video_read"}]}`
+		var r ResponseRequest
+		require.NoError(t, json.Unmarshal([]byte(req), &r))
+		require.Len(t, r.Input.OfInputItemList, 6)
+		out, err := json.Marshal(r)
+		require.NoError(t, err)
+		require.JSONEq(t, req, string(out))
+	})
+
+	t.Run("response", func(t *testing.T) {
+		resp := `{"id":"resp_1","object":"response","status":"completed","output":[` + videoRead +
+			`,{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}]}`
+		var r Response
+		require.NoError(t, json.Unmarshal([]byte(resp), &r))
+		require.Len(t, r.Output, 2)
+		require.NotNil(t, r.Output[0].OfVideoReadCall)
+		require.JSONEq(t, videoRead, string(*r.Output[0].OfVideoReadCall))
+		out, err := json.Marshal(r.Output)
+		require.NoError(t, err)
+		require.JSONEq(t, `[`+videoRead+`,{"type":"message","id":"msg_1","role":"assistant","status":"completed","content":[{"type":"output_text","text":"done","annotations":[]}]}]`, string(out))
+	})
+
+	t.Run("unknown input content type still fails", func(t *testing.T) {
+		var v ResponseInputContentUnionParam
+		require.ErrorContains(t, json.Unmarshal([]byte(`{"type":"input_hologram"}`), &v), "unknown type for input content")
+	})
+}

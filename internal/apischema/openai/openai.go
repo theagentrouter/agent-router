@@ -4066,6 +4066,12 @@ type ResponseInputItemUnionParam struct {
 	OfAgentMessage    *json.RawMessage
 	OfAgentReasoning  *json.RawMessage
 	OfAdditionalTools *ResponseInputItemAdditionalToolsParam
+	// Items of the video understanding tool (video_read), sent back for stateless multi-turn
+	// conversations. Their schema is still evolving, so the raw JSON is preserved and forwarded
+	// unchanged.
+	OfVideoReadCall           *json.RawMessage
+	OfVideoReadCallOutput     *json.RawMessage
+	OfVideoMetadataCallOutput *json.RawMessage
 }
 
 func (r ResponseInputItemUnionParam) MarshalJSON() ([]byte, error) { // nolint:gocritic
@@ -4134,6 +4140,12 @@ func (r ResponseInputItemUnionParam) MarshalJSON() ([]byte, error) { // nolint:g
 		return json.Marshal(r.OfAgentReasoning)
 	case r.OfAdditionalTools != nil:
 		return json.Marshal(r.OfAdditionalTools)
+	case r.OfVideoReadCall != nil:
+		return json.Marshal(r.OfVideoReadCall)
+	case r.OfVideoReadCallOutput != nil:
+		return json.Marshal(r.OfVideoReadCallOutput)
+	case r.OfVideoMetadataCallOutput != nil:
+		return json.Marshal(r.OfVideoMetadataCallOutput)
 	default:
 		return nil, errors.New("no input item to marshal")
 	}
@@ -4364,6 +4376,15 @@ func (r *ResponseInputItemUnionParam) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.OfAdditionalTools = &at
+	case "video_read_call":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfVideoReadCall = &raw
+	case "video_read_call_output":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfVideoReadCallOutput = &raw
+	case "video_metadata_call_output":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfVideoMetadataCallOutput = &raw
 	// Add other cases here for different input item types as needed.
 	default:
 		return errors.New("cannot unmarshal unknown input type: " + typ.String())
@@ -4434,6 +4455,10 @@ type ResponseInputContentUnionParam struct {
 	OfInputText  *ResponseInputTextParam
 	OfInputImage *ResponseInputImageParam
 	OfInputFile  *ResponseInputFileParam
+	// Audio (input_audio) and video reference (input_video_reference) parts. Their schema is
+	// still evolving, so the raw JSON is preserved and forwarded unchanged.
+	OfInputAudio          *json.RawMessage
+	OfInputVideoReference *json.RawMessage
 }
 
 func (r ResponseInputContentUnionParam) MarshalJSON() ([]byte, error) {
@@ -4444,6 +4469,10 @@ func (r ResponseInputContentUnionParam) MarshalJSON() ([]byte, error) {
 		return json.Marshal(r.OfInputImage)
 	case r.OfInputFile != nil:
 		return json.Marshal(r.OfInputFile)
+	case r.OfInputAudio != nil:
+		return json.Marshal(r.OfInputAudio)
+	case r.OfInputVideoReference != nil:
+		return json.Marshal(r.OfInputVideoReference)
 	default:
 		return nil, errors.New("no input content to marshal")
 	}
@@ -4470,6 +4499,12 @@ func (r *ResponseInputContentUnionParam) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.OfInputFile = &ifp
+	case "input_audio":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfInputAudio = &raw
+	case "input_video_reference":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfInputVideoReference = &raw
 	default:
 		return errors.New("unknown type for input content: " + typ.String())
 	}
@@ -5447,6 +5482,8 @@ type ResponseInputItemFunctionCallOutputItemUnionParam struct {
 	OfInputImage *ResponseInputImageContentParam
 	OfInputFile  *ResponseInputFileContentParam
 	OfInputVideo *ResponseInputVideoContentParam
+	// OfInputAudio preserves the raw JSON of an input_audio part, whose schema is still evolving.
+	OfInputAudio *json.RawMessage
 }
 
 func (r ResponseInputItemFunctionCallOutputItemUnionParam) MarshalJSON() ([]byte, error) {
@@ -5459,6 +5496,8 @@ func (r ResponseInputItemFunctionCallOutputItemUnionParam) MarshalJSON() ([]byte
 		return json.Marshal(r.OfInputFile)
 	case r.OfInputVideo != nil:
 		return json.Marshal(r.OfInputVideo)
+	case r.OfInputAudio != nil:
+		return json.Marshal(r.OfInputAudio)
 	default:
 		return nil, errors.New("no function call output item to marshal in function call output item")
 	}
@@ -5491,6 +5530,9 @@ func (r *ResponseInputItemFunctionCallOutputItemUnionParam) UnmarshalJSON(data [
 			return err
 		}
 		r.OfInputVideo = &ivp
+	case "input_audio":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfInputAudio = &raw
 	default:
 		return errors.New("unknown type for function call output item: " + typ.String())
 	}
@@ -6174,6 +6216,8 @@ type ResponseCustomToolCallOutputContentListItemUnionParam struct {
 	OfInputText  *ResponseInputTextParam
 	OfInputImage *ResponseInputImageParam
 	OfInputFile  *ResponseInputFileParam
+	// OfInputAudio preserves the raw JSON of an input_audio part, whose schema is still evolving.
+	OfInputAudio *json.RawMessage
 }
 
 func (r ResponseCustomToolCallOutputContentListItemUnionParam) MarshalJSON() ([]byte, error) {
@@ -6184,6 +6228,8 @@ func (r ResponseCustomToolCallOutputContentListItemUnionParam) MarshalJSON() ([]
 		return json.Marshal(r.OfInputImage)
 	case r.OfInputFile != nil:
 		return json.Marshal(r.OfInputFile)
+	case r.OfInputAudio != nil:
+		return json.Marshal(r.OfInputAudio)
 	default:
 		return nil, errors.New("no custom tool call output content list item to marshal")
 	}
@@ -6210,6 +6256,9 @@ func (r *ResponseCustomToolCallOutputContentListItemUnionParam) UnmarshalJSON(da
 			return err
 		}
 		r.OfInputFile = &ifile
+	case "input_audio":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfInputAudio = &raw
 	default:
 		return errors.New("unknown type for custom tool call output content list item: " + typ.String())
 	}
@@ -6731,6 +6780,9 @@ type ResponseOutputItemUnion struct {
 	OfMcpApprovalResponse  *ResponseInputItemMcpApprovalResponseParam
 	OfCustomToolCall       *ResponseCustomToolCall
 	OfCustomToolCallOutput *ResponseCustomToolCallOutputItem
+	// OfVideoReadCall preserves the raw JSON of a video_read_call item emitted by the video
+	// understanding tool, whose schema is still evolving.
+	OfVideoReadCall *json.RawMessage
 }
 
 func (r ResponseOutputItemUnion) MarshalJSON() ([]byte, error) { // nolint:gocritic
@@ -6785,6 +6837,8 @@ func (r ResponseOutputItemUnion) MarshalJSON() ([]byte, error) { // nolint:gocri
 		return json.Marshal(r.OfCustomToolCall)
 	case r.OfCustomToolCallOutput != nil:
 		return json.Marshal(r.OfCustomToolCallOutput)
+	case r.OfVideoReadCall != nil:
+		return json.Marshal(r.OfVideoReadCall)
 	default:
 		return nil, errors.New("no output item to marshal")
 	}
@@ -6943,6 +6997,9 @@ func (r *ResponseOutputItemUnion) UnmarshalJSON(data []byte) error {
 			return err
 		}
 		r.OfCustomToolCallOutput = &c
+	case "video_read_call":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfVideoReadCall = &raw
 	default:
 		return fmt.Errorf("unknown type field value '%s' for response output item union", typ.String())
 	}
@@ -7013,6 +7070,8 @@ type ResponseFunctionCallOutputItemUnionParam struct {
 	OfInputText  *ResponseInputTextContentParam
 	OfInputImage *ResponseInputImageContentParam
 	OfInputFile  *ResponseInputFileContentParam
+	// OfInputAudio preserves the raw JSON of an input_audio part, whose schema is still evolving.
+	OfInputAudio *json.RawMessage
 }
 
 func (r ResponseFunctionCallOutputItemUnionParam) MarshalJSON() ([]byte, error) {
@@ -7023,6 +7082,8 @@ func (r ResponseFunctionCallOutputItemUnionParam) MarshalJSON() ([]byte, error) 
 		return json.Marshal(r.OfInputImage)
 	case r.OfInputFile != nil:
 		return json.Marshal(r.OfInputFile)
+	case r.OfInputAudio != nil:
+		return json.Marshal(r.OfInputAudio)
 	default:
 		return nil, errors.New("no function call output item to marshal in function call output item")
 	}
@@ -7049,6 +7110,9 @@ func (r *ResponseFunctionCallOutputItemUnionParam) UnmarshalJSON(data []byte) er
 			return err
 		}
 		r.OfInputFile = &ifp
+	case "input_audio":
+		raw := json.RawMessage(append([]byte(nil), data...))
+		r.OfInputAudio = &raw
 	default:
 		return errors.New("unknown type for function call output item: " + typ.String())
 	}
