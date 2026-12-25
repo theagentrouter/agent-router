@@ -138,7 +138,7 @@ func TestTranslatedLegacyToolSession(t *testing.T) {
 	}
 	require.NoError(t, json.Unmarshal(init.Body.Bytes(), &got))
 	require.Equal(t, protocolVersion20251125, got.Result.Version)
-	require.JSONEq(t, `{"tools":{}}`, string(got.Result.Caps))
+	require.JSONEq(t, `{"tools":{},"resources":{},"prompts":{}}`, string(got.Result.Caps))
 
 	post := func(body string) *httptest.ResponseRecorder {
 		return testTranslationRequest(t, b, http.MethodPost, token, body)
@@ -151,7 +151,7 @@ func TestTranslatedLegacyToolSession(t *testing.T) {
 	call := post(legacyCall)
 	require.Equal(t, 200, call.Code, call.Body.String())
 	require.JSONEq(t, `{"jsonrpc":"2.0","id":"call","result":{"content":[{"type":"text","text":"ok"}],"structuredContent":{"x":1}}}`, call.Body.String())
-	require.Contains(t, post(`{"jsonrpc":"2.0","id":7,"method":"resources/list"}`).Body.String(), "-32601")
+	require.Contains(t, post(`{"jsonrpc":"2.0","id":7,"method":"resources/subscribe"}`).Body.String(), "-32601")
 	require.Equal(t, 405, testTranslationRequest(t, b, http.MethodGet, token, "").Code)
 	require.Equal(t, 200, testTranslationRequest(t, b, http.MethodDelete, token, "").Code)
 	route.LegacyToModern = false
@@ -489,7 +489,7 @@ func (m *translatedTestMetrics) RecordMethodCount(_ context.Context, method stri
 }
 
 func (m *translatedTestMetrics) RecordMethodErrorCount(_ context.Context, method string, _ mcp.Params, status metrics.MCPStatusType) {
-	if method == "resources/list" && status == metrics.MCPStatusError {
+	if method == "resources/subscribe" && status == metrics.MCPStatusError {
 		m.rejected.Add(1)
 	}
 }
@@ -505,7 +505,7 @@ func TestTranslatedMetrics(t *testing.T) {
 	require.EqualValues(t, 2, recorder.initialized.Load())
 	require.EqualValues(t, 2, recorder.capabilities.Load())
 	require.Empty(t, post(`{"jsonrpc":"2.0","method":"notifications/initialized"}`))
-	require.Contains(t, post(`{"jsonrpc":"2.0","id":7,"method":"resources/list"}`), "-32601")
+	require.Contains(t, post(`{"jsonrpc":"2.0","id":7,"method":"resources/subscribe"}`), "-32601")
 	require.EqualValues(t, 1, recorder.rejected.Load())
 	require.Zero(t, recorder.unnamed.Load())
 }
