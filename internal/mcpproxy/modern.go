@@ -1884,6 +1884,20 @@ func (m *mcpRequestContext) authorizedModernBackends(route *mcpProxyConfigRoute,
 // (mergeToolsList, mergeResourceList, ...) and avoid drifting from the legacy
 // prefixing/filtering/authorization/caching-hint logic.
 func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m *mcpRequestContext, req *jsonrpc.Request, route filterapi.MCPRouteName, backends map[filterapi.MCPBackendName]filterapi.MCPBackend, span tracingapi.MCPSpan) ([]broadCastResponse[T], error) {
+	return aggregateModernList(ctx, m, req, route, backends, span, func(backend filterapi.MCPBackend) (T, error) {
+		var result T
+		resp, err := m.sendModernRequest(ctx, req, route, backend)
+		if err != nil {
+			return result, err
+		}
+		err = json.Unmarshal(resp, &result)
+		return result, err
+	})
+}
+
+// Keep fan-out, partial failure and metrics per backend even when the adapter
+// needs several pages to produce one complete list.
+func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *jsonrpc.Request, route filterapi.MCPRouteName, backends map[filterapi.MCPBackendName]filterapi.MCPBackend, span tracingapi.MCPSpan, fetch func(filterapi.MCPBackend) (T, error)) ([]broadCastResponse[T], error) {
 	if span != nil {
 		span.AddEvent(req.Method + " aggregation begin")
 	}
@@ -1903,7 +1917,7 @@ func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m 
 		wg.Go(func() {
 			backendStartAt := time.Now()
 			backendMetrics := m.metrics.WithBackend(backendName)
-			resp, err := m.sendModernRequest(ctx, req, route, backend)
+			result, err := fetch(backend)
 			if err != nil {
 				m.l.Warn("modern list request failed for backend",
 					slog.String("method", req.Method),
@@ -1911,16 +1925,6 @@ func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m 
 					slog.String("error", err.Error()))
 				backendMetrics.RecordMethodErrorCount(ctx, req.Method, nil, metrics.MCPStatusError)
 				backendMetrics.RecordRequestErrorDuration(ctx, backendStartAt, errorType(err), nil)
-				return
-			}
-			var result T
-			if err := json.Unmarshal(resp, &result); err != nil {
-				m.l.Warn("failed to unmarshal modern list response from backend",
-					slog.String("method", req.Method),
-					slog.String("backend", backendName),
-					slog.String("error", err.Error()))
-				backendMetrics.RecordMethodErrorCount(ctx, req.Method, nil, metrics.MCPStatusError)
-				backendMetrics.RecordRequestErrorDuration(ctx, backendStartAt, metrics.MCPErrorInternal, nil)
 				return
 			}
 			backendMetrics.RecordMethodCount(ctx, req.Method, nil)
@@ -2329,7 +2333,9 @@ func (m *mcpRequestContext) sendModernHTTP(ctx context.Context, req *jsonrpc.Req
 	// Backends validate Mcp-Param-* against x-mcp-header tool arguments
 	// (SEP-2243). The gateway rewrites only the tool name, never arguments, so
 	// the client's values still match the forwarded body.
-	if req.Method == "tools/call" {
+	if m.translatedHeaders != nil {
+		applyTranslatedHeaders(httpReq.Header, m.translatedHeaders)
+	} else if req.Method == "tools/call" {
 		for key, values := range m.requestHeaders {
 			if strings.HasPrefix(http.CanonicalHeaderKey(key), mcpParamHeaderPrefix) {
 				httpReq.Header[http.CanonicalHeaderKey(key)] = slices.Clone(values)
@@ -2337,7 +2343,16 @@ func (m *mcpRequestContext) sendModernHTTP(ctx context.Context, req *jsonrpc.Req
 		}
 	}
 
-	resp, err := m.client.Do(httpReq)
+	client := &m.client
+	if m.translatedHeaders != nil {
+		// A 307/308 would replay a POST with its body. Keep the shared client
+		// unmodified and do not let the transport recreate a translated call.
+		local := m.client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+		httpReq.GetBody = nil
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -2374,13 +2389,22 @@ func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *json
 		return modernBackendReply{}, backendHTTPStatusError(resp)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	contentType := resp.Header.Get("Content-Type")
+	var body io.Reader = resp.Body
+	if m.translatedHeaders != nil {
+		reader := bufio.NewReader(body)
+		if strings.Contains(contentType, "text/event-stream") || bodyLooksLikeSSE(reader) {
+			result, readErr := readTranslatedSSE(req, reader, backend.Name)
+			return modernBackendReply{result: result}, readErr
+		}
+		body = reader
+	}
+	respBody, err := io.ReadAll(body)
 	if err != nil {
 		return modernBackendReply{}, fmt.Errorf("read response: %w", err)
 	}
 
 	// Determine response format: SSE or plain JSON.
-	contentType := resp.Header.Get("Content-Type")
 	if strings.Contains(contentType, "text/event-stream") || strings.HasPrefix(string(respBody), "event:") || strings.HasPrefix(string(respBody), "data:") {
 		return parseModernSSEReply(req, respBody, backend.Name)
 	}
