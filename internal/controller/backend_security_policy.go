@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"time"
 
@@ -55,11 +56,10 @@ const (
 //
 // Exported for testing purposes.
 type BackendSecurityPolicyController struct {
-	client                    client.Client
-	kube                      kubernetes.Interface
-	logger                    logr.Logger
-	aiServiceBackendEventChan chan event.GenericEvent
-	inferencePoolEventChan    chan event.GenericEvent
+	client         client.Client
+	kube           kubernetes.Interface
+	logger         logr.Logger
+	targetNotifier *backendSecurityPolicyTargetNotifier
 	// referenceGrantValidator authorizes cross-namespace Secret references (static credential,
 	// Azure/GCP and OIDC SecretRefs) via Gateway API ReferenceGrant.
 	referenceGrantValidator *referenceGrantValidator
@@ -69,13 +69,17 @@ type BackendSecurityPolicyController struct {
 
 func NewBackendSecurityPolicyController(client client.Client, kube kubernetes.Interface, logger logr.Logger, aiServiceBackendEventChan chan event.GenericEvent, inferencePoolEventChan chan event.GenericEvent, preRotationWindow time.Duration) *BackendSecurityPolicyController {
 	return &BackendSecurityPolicyController{
-		client:                    client,
-		kube:                      kube,
-		logger:                    logger,
-		aiServiceBackendEventChan: aiServiceBackendEventChan,
-		inferencePoolEventChan:    inferencePoolEventChan,
-		referenceGrantValidator:   newReferenceGrantValidator(client),
-		preRotationWindow:         preRotationWindow,
+		client: client,
+		kube:   kube,
+		logger: logger,
+		targetNotifier: &backendSecurityPolicyTargetNotifier{
+			client:                    client,
+			logger:                    logger,
+			aiServiceBackendEventChan: aiServiceBackendEventChan,
+			inferencePoolEventChan:    inferencePoolEventChan,
+		},
+		referenceGrantValidator: newReferenceGrantValidator(client),
+		preRotationWindow:       preRotationWindow,
 	}
 }
 
@@ -130,9 +134,15 @@ func (c *BackendSecurityPolicyController) reconcile(ctx context.Context, bsp *ai
 	}
 
 	if requiresRotation {
-		res, err = c.rotateCredential(ctx, bsp)
+		var rotated bool
+		res, rotated, err = c.rotateCredential(ctx, bsp)
 		if err != nil {
 			return res, err
+		}
+		if rotated {
+			// Leave notifying the targets to the secret controller, which does so on the watch event of the
+			// secret written above. The informer cache may not have the new credential until then.
+			return res, c.validateStaticCredentialSecretRef(ctx, bsp)
 		}
 	}
 	// A static credential whose Secret isn't allowed by a ReferenceGrant marks the policy NotAccepted.
@@ -164,8 +174,9 @@ func (c *BackendSecurityPolicyController) validateStaticCredentialSecretRef(ctx 
 	return c.referenceGrantValidator.validateSecretReference(ctx, bsp.Namespace, namespace, name)
 }
 
-// rotateCredential rotates the credentials using the access token from OIDC provider and return the requeue time for next rotation.
-func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) (res ctrl.Result, err error) {
+// rotateCredential rotates the credentials using the access token from OIDC provider. It returns the requeue time for the next
+// rotation, and whether the generated secret was written.
+func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) (res ctrl.Result, rotated bool, err error) {
 	var rotator rotators.Rotator
 
 	switch bsp.Spec.Type {
@@ -176,10 +187,10 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 			roleArn := bsp.Spec.AWSCredentials.OIDCExchangeToken.AwsRoleArn
 			rotator, err = rotators.NewAWSOIDCRotator(ctx, c.client, nil, c.kube, c.logger, bsp.Namespace, bsp.Name, c.preRotationWindow, oidc, roleArn, region, c.referenceGrantValidator.validateSecretReference)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 		} else {
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, false, nil
 		}
 	case aigv1b1.BackendSecurityPolicyTypeAzureCredentials:
 		clientID := bsp.Spec.AzureCredentials.ClientID
@@ -192,11 +203,11 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 			var oidcProvider tokenprovider.TokenProvider
 			oidcProvider, err = tokenprovider.NewOidcTokenProvider(ctx, c.client, oidc, bsp.Namespace, c.referenceGrantValidator.validateSecretReference)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 			provider, err = tokenprovider.NewAzureTokenProvider(ctx, tenantID, clientID, oidcProvider, options)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 		} else if secretRef := bsp.Spec.AzureCredentials.ClientSecretRef; secretRef != nil {
 			secretNamespace := bsp.Namespace
@@ -205,34 +216,34 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 			}
 			secretName := string(secretRef.Name)
 			if err = c.referenceGrantValidator.validateSecretReference(ctx, bsp.Namespace, secretNamespace, secretName); err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 			var secret *corev1.Secret
 			secret, err = rotators.LookupSecret(ctx, c.client, secretNamespace, secretName)
 			if err != nil {
 				c.logger.Error(err, "failed to lookup azure client secret", "namespace", secretNamespace, "name", secretName)
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 			secretValue, exists := secret.Data[clientSecretKey]
 			if !exists {
-				return ctrl.Result{}, fmt.Errorf("missing azure client secret key %s", clientSecretKey)
+				return ctrl.Result{}, false, fmt.Errorf("missing azure client secret key %s", clientSecretKey)
 			}
 			clientSecret := string(secretValue)
 			provider, err = tokenprovider.NewAzureClientSecretTokenProvider(tenantID, clientID, clientSecret, options)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 		} else {
-			return ctrl.Result{}, fmt.Errorf("one of secret ref or oidc must be defined, namespace %s name %s", bsp.Namespace, bsp.Name)
+			return ctrl.Result{}, false, fmt.Errorf("one of secret ref or oidc must be defined, namespace %s name %s", bsp.Namespace, bsp.Name)
 		}
 
 		rotator, err = rotators.NewAzureTokenRotator(c.client, c.kube, c.logger, bsp.Namespace, bsp.Name, c.preRotationWindow, provider)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	case aigv1b1.BackendSecurityPolicyTypeGCPCredentials:
 		if err = validateGCPCredentialsParams(bsp.Spec.GCPCredentials); err != nil {
-			return ctrl.Result{}, fmt.Errorf("invalid GCP credentials configuration: %w", err)
+			return ctrl.Result{}, false, fmt.Errorf("invalid GCP credentials configuration: %w", err)
 		}
 		oidc := getBackendSecurityPolicyAuthOIDC(&bsp.Spec)
 		if oidc != nil {
@@ -240,11 +251,11 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 			var oidcProvider tokenprovider.TokenProvider
 			oidcProvider, err = tokenprovider.NewOidcTokenProvider(ctx, c.client, oidc, bsp.Namespace, c.referenceGrantValidator.validateSecretReference)
 			if err != nil {
-				return ctrl.Result{}, fmt.Errorf("failed to initialize OIDC provider: %w", err)
+				return ctrl.Result{}, false, fmt.Errorf("failed to initialize OIDC provider: %w", err)
 			}
 			rotator, err = rotators.NewGCPOIDCTokenRotator(c.client, c.logger, bsp, c.preRotationWindow, oidcProvider)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 		} else if credentialFile := bsp.Spec.GCPCredentials.CredentialsFile; credentialFile != nil {
 			secretNamespace := bsp.Namespace
@@ -253,61 +264,61 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 			}
 			secretName := string(credentialFile.SecretRef.Name)
 			if err = c.referenceGrantValidator.validateSecretReference(ctx, bsp.Namespace, secretNamespace, secretName); err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 			var secret *corev1.Secret
 			secret, err = rotators.LookupSecret(ctx, c.client, secretNamespace, secretName)
 			if err != nil {
 				c.logger.Error(err, "failed to lookup gcp service account key secret", "namespace", secretNamespace, "name", secretName)
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 			serviceAccountKeyJSON, exists := secret.Data[rotators.GCPServiceAccountJSON]
 			if !exists {
-				return ctrl.Result{}, fmt.Errorf("missing gcp service account key %s", rotators.GCPServiceAccountJSON)
+				return ctrl.Result{}, false, fmt.Errorf("missing gcp service account key %s", rotators.GCPServiceAccountJSON)
 			}
 			var tokenProvider tokenprovider.TokenProvider
 			tokenProvider, err = tokenprovider.NewGCPTokenProvider(ctx, serviceAccountKeyJSON)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 
 			rotator, err = rotators.NewGCPTokenRotator(c.client, c.kube, c.logger, bsp.Namespace, bsp.Name, c.preRotationWindow, tokenProvider)
 			if err != nil {
-				return ctrl.Result{}, err
+				return ctrl.Result{}, false, err
 			}
 		} else {
 			// Use Application Default Credentials (ADC) - handled by extproc, skip rotation
 			c.logger.Info("Using GCP Application Default Credentials (ADC), skipping rotation",
 				"namespace", bsp.Namespace, "name", bsp.Name)
-			return ctrl.Result{}, nil
+			return ctrl.Result{}, false, nil
 		}
 
 	case aigv1b1.BackendSecurityPolicyTypeOpenAICredentials:
 		var provider tokenprovider.TokenProvider
 		provider, err = c.newOpenAITokenProvider(ctx, bsp)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 		rotator, err = rotators.NewOpenAITokenRotator(c.client, c.kube, c.logger, bsp.Namespace, bsp.Name, c.preRotationWindow, provider)
 		if err != nil {
-			return ctrl.Result{}, err
+			return ctrl.Result{}, false, err
 		}
 	default:
 		err = fmt.Errorf("backend security type %s does not support OIDC token exchange", bsp.Spec.Type)
 		c.logger.Error(err, "unsupported backend security type", "namespace", bsp.Namespace, "name", bsp.Name)
-		return ctrl.Result{}, err
+		return ctrl.Result{}, false, err
 	}
-	res, err = c.executeRotation(ctx, rotator, bsp)
+	res, rotated, err = c.executeRotation(ctx, rotator, bsp)
 	if err != nil {
 		c.logger.Error(err, "failed to execute rotation", "namespace", bsp.Namespace, "name", bsp.Name)
-		return res, fmt.Errorf("failed to execute rotation for backend security policy %s/%s: %w", bsp.Namespace, bsp.Name, err)
+		return res, rotated, fmt.Errorf("failed to execute rotation for backend security policy %s/%s: %w", bsp.Namespace, bsp.Name, err)
 	}
 
 	if secretName := getBSPGeneratedSecretName(bsp); secretName != "" {
 		var secret *corev1.Secret
 		secret, err = rotators.LookupSecret(ctx, c.client, bsp.Namespace, secretName)
 		if err != nil {
-			return res, fmt.Errorf("failed to lookup backend security policy secret %s/%s: %w",
+			return res, rotated, fmt.Errorf("failed to lookup backend security policy secret %s/%s: %w",
 				bsp.Namespace, secretName, err)
 		}
 		ok, _ := ctrlutil.HasOwnerReference(secret.OwnerReferences, bsp, c.client.Scheme())
@@ -317,15 +328,15 @@ func (c *BackendSecurityPolicyController) rotateCredential(ctx context.Context, 
 				panic(fmt.Errorf("BUG: failed to set controller reference for secret %s/%s: %w", bsp.Namespace, bsp.Name, err))
 			}
 			if err = c.client.Update(ctx, updated); err != nil {
-				return res, fmt.Errorf("failed to update secret %s/%s with owner reference: %w",
+				return res, rotated, fmt.Errorf("failed to update secret %s/%s with owner reference: %w",
 					updated.Namespace, updated.Name, err)
 			}
 		}
 	}
-	return res, nil
+	return res, rotated, nil
 }
 
-func (c *BackendSecurityPolicyController) executeRotation(ctx context.Context, rotator rotators.Rotator, bsp *aigv1b1.BackendSecurityPolicy) (res ctrl.Result, err error) {
+func (c *BackendSecurityPolicyController) executeRotation(ctx context.Context, rotator rotators.Rotator, bsp *aigv1b1.BackendSecurityPolicy) (res ctrl.Result, rotated bool, err error) {
 	requeue := time.Minute
 	var rotationTime time.Time
 	rotationTime, err = rotator.GetPreRotationTime(ctx)
@@ -338,6 +349,7 @@ func (c *BackendSecurityPolicyController) executeRotation(ctx context.Context, r
 			if err != nil {
 				c.logger.Error(err, "failed to rotate token, retry in one minute")
 			} else {
+				rotated = true
 				rotationTime = expirationTime.Add(-c.preRotationWindow)
 				if r := time.Until(rotationTime); r > 0 {
 					requeue = r
@@ -355,7 +367,7 @@ func (c *BackendSecurityPolicyController) executeRotation(ctx context.Context, r
 				bsp.Name, bsp.Namespace, bsp.Spec.Type, requeue.Minutes()))
 		}
 	}
-	return ctrl.Result{RequeueAfter: requeue}, err
+	return ctrl.Result{RequeueAfter: requeue}, rotated, err
 }
 
 // newOpenAITokenProvider returns a TokenProvider that exchanges the configured subject token for an
@@ -408,48 +420,54 @@ func getBackendSecurityPolicyAuthOIDC(spec *aigv1b1.BackendSecurityPolicySpec) *
 	return nil
 }
 
-// backendSecurityPolicyKey returns the key used for indexing and caching the backendSecurityPolicy.
-func backendSecurityPolicyKey(namespace, name string) string {
-	return namespacedNameIndexKey(name, namespace)
+// syncBackendSecurityPolicy notifies the targets of the BackendSecurityPolicy.
+func (c *BackendSecurityPolicyController) syncBackendSecurityPolicy(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+	return c.targetNotifier.notify(ctx, bsp)
 }
 
-func (c *BackendSecurityPolicyController) syncBackendSecurityPolicy(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+// backendSecurityPolicyTargetNotifier sends events for the targets of a BackendSecurityPolicy, which propagate all the
+// way up to the Gateways using them and rebuild their filter config.
+type backendSecurityPolicyTargetNotifier struct {
+	client                    client.Client
+	logger                    logr.Logger
+	aiServiceBackendEventChan chan event.GenericEvent
+	inferencePoolEventChan    chan event.GenericEvent
+}
+
+// notify sends an event for each of the targets that exist. A failure on one target does not stop the others from being notified.
+func (n *backendSecurityPolicyTargetNotifier) notify(ctx context.Context, bsp *aigv1b1.BackendSecurityPolicy) error {
+	var errs []error
 	for _, targetRef := range bsp.Spec.TargetRefs {
+		// targetRefs are local to the policy's namespace.
+		key := client.ObjectKey{Name: string(targetRef.Name), Namespace: bsp.Namespace}
 		switch {
 		case targetRef.Group == aiServiceBackendGroup && targetRef.Kind == aiServiceBackendKind:
 			var aiBackend aigv1b1.AIServiceBackend
-			err := c.client.Get(ctx, client.ObjectKey{
-				Name:      string(targetRef.Name),
-				Namespace: bsp.Namespace, // targetRefs are local to the policy's namespace.
-			}, &aiBackend)
-			if err != nil {
+			if err := n.client.Get(ctx, key, &aiBackend); err != nil {
 				if client.IgnoreNotFound(err) != nil {
-					return fmt.Errorf("failed to get targeted AIServiceBackend %s: %w", targetRef.Name, err)
+					errs = append(errs, fmt.Errorf("failed to get targeted AIServiceBackend %s: %w", targetRef.Name, err))
+					continue
 				}
-				c.logger.Info("Targeted AIServiceBackend not found", "name", string(targetRef.Name), "namespace", bsp.Namespace)
+				n.logger.Info("Targeted AIServiceBackend not found", "name", key.Name, "namespace", key.Namespace)
 				continue
 			}
-			c.logger.Info("Syncing AIServiceBackend", "namespace", aiBackend.Namespace, "name", aiBackend.Name)
-			c.aiServiceBackendEventChan <- event.GenericEvent{Object: &aiBackend}
+			n.logger.Info("Syncing AIServiceBackend", "namespace", aiBackend.Namespace, "name", aiBackend.Name)
+			n.aiServiceBackendEventChan <- event.GenericEvent{Object: &aiBackend}
 		case targetRef.Group == inferencePoolGroup && targetRef.Kind == inferencePoolKind:
 			var inferencePool gwaiev1.InferencePool
-			err := c.client.Get(ctx, client.ObjectKey{
-				Name:      string(targetRef.Name),
-				Namespace: bsp.Namespace, // targetRefs are local to the policy's namespace.
-			}, &inferencePool)
-			if err != nil {
+			if err := n.client.Get(ctx, key, &inferencePool); err != nil {
 				if client.IgnoreNotFound(err) != nil {
-					return fmt.Errorf("failed to get targeted InferencePool %s: %w", targetRef.Name, err)
+					errs = append(errs, fmt.Errorf("failed to get targeted InferencePool %s: %w", targetRef.Name, err))
+					continue
 				}
-				c.logger.Info("Targeted InferencePool not found", "name", string(targetRef.Name), "namespace", bsp.Namespace)
+				n.logger.Info("Targeted InferencePool not found", "name", key.Name, "namespace", key.Namespace)
 				continue
 			}
-			c.logger.Info("Syncing InferencePool", "namespace", inferencePool.Namespace, "name", inferencePool.Name)
-			c.inferencePoolEventChan <- event.GenericEvent{Object: &inferencePool}
+			n.logger.Info("Syncing InferencePool", "namespace", inferencePool.Namespace, "name", inferencePool.Name)
+			n.inferencePoolEventChan <- event.GenericEvent{Object: &inferencePool}
 		}
 	}
-
-	return nil
+	return errors.Join(errs...)
 }
 
 // updateBackendSecurityPolicyStatus updates the status of the BackendSecurityPolicy.
@@ -500,30 +518,25 @@ func validateGCPCredentialsParams(gcpCreds *aigv1b1.BackendSecurityPolicyGCPCred
 	return nil
 }
 
-// getBSPGeneratedSecretName returns a secret's name generated by the input bsp
-// if there's any. This returns an empty string if there's no generated secret.
+// getBSPGeneratedSecretName returns the name of the secret that credential rotation generates for the bsp,
+// or an empty string if its credential is not rotated.
 func getBSPGeneratedSecretName(bsp *aigv1b1.BackendSecurityPolicy) string {
+	var rotated bool
 	switch bsp.Spec.Type {
 	case aigv1b1.BackendSecurityPolicyTypeAWSCredentials:
-		if bsp.Spec.AWSCredentials.OIDCExchangeToken == nil {
-			return ""
-		}
+		creds := bsp.Spec.AWSCredentials
+		rotated = creds != nil && creds.OIDCExchangeToken != nil
 	case aigv1b1.BackendSecurityPolicyTypeAzureCredentials:
-		if bsp.Spec.AzureCredentials.OIDCExchangeToken == nil {
-			return ""
-		}
+		creds := bsp.Spec.AzureCredentials
+		rotated = creds != nil && (creds.OIDCExchangeToken != nil || creds.ClientSecretRef != nil)
 	case aigv1b1.BackendSecurityPolicyTypeGCPCredentials:
-		if bsp.Spec.GCPCredentials.WorkloadIdentityFederationConfig == nil {
-			return ""
-		}
-	case aigv1b1.BackendSecurityPolicyTypeAPIKey,
-		aigv1b1.BackendSecurityPolicyTypeAzureAPIKey,
-		aigv1b1.BackendSecurityPolicyTypeAnthropicAPIKey:
-		return "" // APIKey does not require rotation.
+		creds := bsp.Spec.GCPCredentials
+		rotated = creds != nil && (creds.WorkloadIdentityFederationConfig != nil || creds.CredentialsFile != nil)
 	case aigv1b1.BackendSecurityPolicyTypeOpenAICredentials:
-		// The exchanged access token is always stored in a generated secret.
-	default:
-		panic("BUG: unsupported backend security policy type: " + string(bsp.Spec.Type))
+		rotated = true
+	}
+	if !rotated {
+		return ""
 	}
 	return rotators.GetBSPSecretName(bsp.Name)
 }

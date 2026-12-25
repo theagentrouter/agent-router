@@ -632,11 +632,10 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 				},
 			},
 		}))
-		_, err := kube.CoreV1().Secrets(backendNamespace).Create(t.Context(), &corev1.Secret{
+		require.NoError(t, fakeClient.Create(t.Context(), &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "api-key-secret", Namespace: backendNamespace},
 			Data:       map[string][]byte{apiKeyInSecret: []byte("supersecret")},
-		}, metav1.CreateOptions{})
-		require.NoError(t, err)
+		}))
 
 		if grant != nil {
 			require.NoError(t, fakeClient.Create(t.Context(), grant))
@@ -681,14 +680,13 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 		require.NoError(t, c.client.Get(t.Context(), client.ObjectKey{Namespace: backendNamespace, Name: "bsp"}, &bsp))
 		bsp.Spec.APIKey.SecretRef.Namespace = ptr.To[gwapiv1.Namespace](secretNamespace)
 		require.NoError(t, c.client.Update(t.Context(), &bsp))
-		_, err := kube.CoreV1().Secrets(secretNamespace).Create(t.Context(), &corev1.Secret{
+		require.NoError(t, c.client.Create(t.Context(), &corev1.Secret{
 			ObjectMeta: metav1.ObjectMeta{Name: "api-key-secret", Namespace: secretNamespace},
 			Data:       map[string][]byte{apiKeyInSecret: []byte("othersecret")},
-		}, metav1.CreateOptions{})
-		require.NoError(t, err)
+		}))
 
 		const someNamespace = "some-namespace"
-		_, err = c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
+		_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
 			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil)
 		require.NoError(t, err)
 
@@ -1449,8 +1447,7 @@ func TestGatewayController_bspToFilterAPIBackendAuth(t *testing.T) {
 			StringData: map[string]string{rotators.OpenAIAccessTokenKey: "thisisopenaicredentials"},
 		},
 	} {
-		_, err := kube.CoreV1().Secrets(namespace).Create(t.Context(), s, metav1.CreateOptions{})
-		require.NoError(t, err)
+		require.NoError(t, fakeClient.Create(t.Context(), s))
 	}
 
 	for _, tc := range []struct {
@@ -1544,11 +1541,10 @@ func TestGatewayController_bspToFilterAPIBackendAuth_ErrorCases(t *testing.T) {
 
 	ctx := context.Background()
 	namespace := "test-namespace"
-	_, err := kube.CoreV1().Secrets(namespace).Create(ctx, &corev1.Secret{
+	require.NoError(t, fakeClient.Create(ctx, &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "wrong-key-secret", Namespace: namespace},
 		Data:       map[string][]byte{"not-" + apiKeyInSecret: []byte("value")},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
+	}))
 
 	tests := []struct {
 		name          string
@@ -1737,22 +1733,29 @@ func TestGatewayController_bspToFilterAPIBackendAuth_CrossNamespaceSecret(t *tes
 		t.Run(st.name, func(t *testing.T) {
 			for _, tc := range cases {
 				t.Run(tc.name, func(t *testing.T) {
-					fakeClient := requireNewFakeClientWithIndexes(t)
-					kube := fake2.NewClientset()
-					c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+					inner, ok := requireNewFakeClientWithIndexes(t).(client.WithWatch)
+					require.True(t, ok)
+					var secretReads int
+					fakeClient := interceptor.NewClient(inner, interceptor.Funcs{
+						Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+							if _, isSecret := obj.(*corev1.Secret); isSecret {
+								secretReads++
+							}
+							return cl.Get(ctx, key, obj, opts...)
+						},
+					})
+					c := newTestGatewayController(fakeClient, fake2.NewClientset(), ctrl.Log, "envoy-gateway-system",
 						"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
 
 					for ns, value := range map[string]string{bspNamespace: "from-app", secretNamespace: "from-shared"} {
-						_, err := kube.CoreV1().Secrets(ns).Create(t.Context(), &corev1.Secret{
+						require.NoError(t, fakeClient.Create(t.Context(), &corev1.Secret{
 							ObjectMeta: metav1.ObjectMeta{Name: secretName, Namespace: ns},
 							StringData: map[string]string{st.dataKey: value},
-						}, metav1.CreateOptions{})
-						require.NoError(t, err)
+						}))
 					}
 					if tc.grant != nil {
 						require.NoError(t, fakeClient.Create(t.Context(), tc.grant.DeepCopy()))
 					}
-					kube.ClearActions()
 
 					bsp := &aigv1b1.BackendSecurityPolicy{
 						ObjectMeta: metav1.ObjectMeta{Name: "bsp", Namespace: bspNamespace},
@@ -1762,7 +1765,7 @@ func TestGatewayController_bspToFilterAPIBackendAuth_CrossNamespaceSecret(t *tes
 					if tc.expCred == "" {
 						require.ErrorContains(t, err, "is not permitted")
 						require.Nil(t, auth)
-						require.Empty(t, kube.Actions(), "no Secret may be read before the ReferenceGrant check passes")
+						require.Zero(t, secretReads, "no Secret may be read before the ReferenceGrant check passes")
 						return
 					}
 					require.NoError(t, err)
@@ -1970,11 +1973,10 @@ func TestGatewayController_bspToFilterAPIBackendAuth_WithOverride(t *testing.T) 
 			},
 		},
 	}))
-	_, err := kube.CoreV1().Secrets(namespace).Create(t.Context(), &corev1.Secret{
+	require.NoError(t, fakeClient.Create(t.Context(), &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{Name: "api-key-secret", Namespace: namespace},
 		StringData: map[string]string{apiKeyInSecret: "thisisapikey"},
-	}, metav1.CreateOptions{})
-	require.NoError(t, err)
+	}))
 
 	bsp := &aigv1b1.BackendSecurityPolicy{}
 	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Name: "bsp-with-override", Namespace: namespace}, bsp))
@@ -2126,16 +2128,17 @@ func TestGatewayController_GetSecretData_ErrorCases(t *testing.T) {
 // but silently strip auth from live traffic until something triggers another reconcile.
 func TestGatewayController_reconcileFilterConfigSecret_BailsOnContextCanceled(t *testing.T) {
 	const gwNamespace, configNamespace = "ns", "some-namespace"
-	fakeClient := requireNewFakeClientWithIndexes(t)
-	kube := fake2.NewClientset()
-	// Fail only the credential read. Failing every Secret Get would also break the config-bundle
-	// write and the reconcile would error regardless, which would make this test pass vacuously.
-	kube.PrependReactor("get", "secrets", func(a k8stesting.Action) (bool, runtime.Object, error) {
-		if get, ok := a.(k8stesting.GetAction); ok && get.GetName() == "api-key" {
-			return true, nil, context.Canceled
-		}
-		return false, nil, nil
+	inner, ok := requireNewFakeClientWithIndexes(t).(client.WithWatch)
+	require.True(t, ok)
+	fakeClient := interceptor.NewClient(inner, interceptor.Funcs{
+		Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+			if _, isSecret := obj.(*corev1.Secret); isSecret {
+				return context.Canceled
+			}
+			return cl.Get(ctx, key, obj, opts...)
+		},
 	})
+	kube := fake2.NewClientset()
 	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
 		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
 
