@@ -75,11 +75,14 @@ func NewGatewayController(
 		extProcBuilder:          newExtProcBuilder(options, extProcAsSideCar, logger),
 		referenceGrantValidator: newReferenceGrantValidator(client),
 		eventRecorder:           eventRecorder,
+		sessionProfiles:         options.MCPSessionProfiles,
 	}
 }
 
 // GatewayController implements reconcile.TypedReconciler for gwapiv1.Gateway.
 type GatewayController struct {
+	sessionReader         client.Reader
+	sessionProfiles       MCPSessionSources
 	client                client.Client
 	kube                  kubernetes.Interface
 	logger                logr.Logger
@@ -641,6 +644,22 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	ec.MCPConfig, effectiveMCPRoute = mcpConfig(mcpRoutes)
 	if ec.MCPConfig != nil {
 		ec.MCPConfig.SessionEncryption = c.mcpSessionEncryption()
+		key := client.ObjectKey{Namespace: gatewayNamespace, Name: gatewayName}
+		destinations, resolveErr := c.sessionProfiles.Resolve(ctx, c.sessionReader, key)
+		if src := c.sessionProfiles[key]; src != nil && len(destinations) == 0 {
+			src.retryBundle.Store(true)
+		}
+		if resolveErr != nil {
+			c.logger.Error(resolveErr, "Disabling unavailable MCP session bindings")
+		} else if applyErr := ApplySessionDestinations(ec.MCPConfig, mcpRoutes, destinations); applyErr != nil {
+			// The route cache may lag the API reader. Withdraw all bindings
+			// instead of retaining the previously published revisions.
+			c.logger.Error(applyErr, "Disabling stale MCP session bindings")
+			c.sessionProfiles[key].retryBundle.Store(true)
+			for i := range ec.MCPConfig.Routes {
+				ec.MCPConfig.Routes[i].SessionBindings = nil
+			}
+		}
 	}
 	hasEffectiveRoute = hasEffectiveRoute || effectiveMCPRoute
 	ec.FileIDEncryption = c.fileIDEncryption()
