@@ -554,14 +554,12 @@ func newMetadataForwardingServer(t *testing.T) (*Server, client.Client) {
 }
 
 // The declaration is the Gateway's, so it comes from the Gateways owning the snapshot.
-func Test_metadataForwardingNamespacesForGateways(t *testing.T) {
+func Test_metadataForwardingNamespaces(t *testing.T) {
 	s, _ := newMetadataForwardingServer(t)
 	// Resolve the namespaces of the snapshot of the routes, as PostTranslateModify does.
 	metadataForwardingNamespacesForSnapshot := func(t *testing.T, routes []*routev3.RouteConfiguration) []string {
 		t.Helper()
-		namespaces, err := s.metadataForwardingNamespacesForGateways(t.Context(), gatewaysInSnapshot(routes))
-		require.NoError(t, err)
-		return namespaces
+		return gatewayConfigsOf(t, s, gatewaysInSnapshot(routes)).metadataForwardingNamespaces()
 	}
 
 	t.Run("the snapshot's Gateway decides", func(t *testing.T) {
@@ -589,9 +587,26 @@ func Test_metadataForwardingNamespacesForGateways(t *testing.T) {
 	})
 
 	t.Run("no Gateway declares nothing", func(t *testing.T) {
-		got, err := s.metadataForwardingNamespacesForGateways(t.Context(), nil)
-		require.NoError(t, err)
-		require.Empty(t, got)
+		require.Empty(t, metadataForwardingNamespacesForSnapshot(t, nil))
+	})
+
+	// A Gateway of plain HTTPRoutes can keep the annotations of an AI config that was removed. That must
+	// not hold back the snapshot.
+	t.Run("a stamped Gateway whose GatewayConfig is gone declares nothing and does not fail", func(t *testing.T) {
+		s, c := newMetadataForwardingServer(t)
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.Gateway{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "stale-gateway",
+				Namespace: "ns",
+				Annotations: map[string]string{
+					gatewayConfigAnnotationKey:     "deleted-gwconfig",
+					gatewayConfigHashAnnotationKey: "0123456789abcdef",
+				},
+			},
+			Spec: gwapiv1.GatewaySpec{GatewayClassName: "eg"},
+		}))
+		require.Equal(t, []string{"envoy.filters.http.ext_authz"},
+			gatewayConfigsOf(t, s, gatewaysInSnapshot(snapshotOf("stale-gateway", "eg-gateway"))).metadataForwardingNamespaces())
 	})
 }
 
@@ -621,8 +636,7 @@ func Test_maybeModifyCluster_forwardsDeclaredMetadataNamespaces(t *testing.T) {
 
 	modify := func(t *testing.T, clusterName string, gatewayNames ...string) *extprocv3.ExternalProcessor {
 		t.Helper()
-		namespaces, err := s.metadataForwardingNamespacesForGateways(t.Context(), gatewaysInSnapshot(snapshotOf(gatewayNames...)))
-		require.NoError(t, err)
+		namespaces := gatewayConfigsOf(t, s, gatewaysInSnapshot(snapshotOf(gatewayNames...))).metadataForwardingNamespaces()
 		cluster := &clusterv3.Cluster{Name: clusterName}
 		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, namespaces))
 		return extProcFilterConfig(t, cluster)
