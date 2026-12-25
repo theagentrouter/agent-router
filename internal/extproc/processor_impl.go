@@ -227,10 +227,12 @@ type userFacingErrorDetail struct {
 //
 // The immediate response is delivered as an Envoy local reply, which travels back through the
 // response path. It records that on the parent so [upstreamProcessor.ProcessResponseBody] can
-// skip it, and ends the span here because the response path no longer will.
+// skip it, and ends the span here because the response path no longer will. The backend is
+// already selected, so the reply carries the same backend metadata as a dispatched request.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	resp.DynamicMetadata = u.backendDynamicMetadata()
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
@@ -510,7 +512,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 				},
 			},
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
+				u.backendDynamicMetadata(),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
@@ -520,7 +522,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	if bm := bodyMutation.GetBody(); bm != nil {
 		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
 	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
+	dm = mergeDynamicMetadata(dm, u.backendDynamicMetadata())
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
@@ -904,6 +906,11 @@ func buildContentLengthDynamicMetadataOnRequest(contentLength int) *structpb.Str
 		},
 	}
 	return metadata
+}
+
+// backendDynamicMetadata returns the backend metadata for the backend set by [upstreamProcessor.SetBackend].
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) backendDynamicMetadata() *structpb.Struct {
+	return buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault])
 }
 
 // buildBackendDynamicMetadata emits the backend resolved for this request by

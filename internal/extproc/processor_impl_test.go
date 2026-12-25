@@ -790,6 +790,7 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend(t *testing.T) {
 	require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: unsupported API schema: backend={some-schema v10.0  }"}}`,
 		string(immediateResp.ImmediateResponse.Body))
 	require.True(t, r.localReplyEmitted, "the gateway answered the request itself")
+	requireBackendDynamicMetadata(t, resp, "some-backend", "ai_gateway_llm")
 	mm.RequireRequestFailure(t)
 	require.Zero(t, mm.inputTokenCount)
 	require.Equal(t, 1, span.endedOnErrorCount)
@@ -933,6 +934,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 					metrics:        mm,
 					translator:     tr,
 					logger:         slog.Default(),
+					backendName:    "ns/backend/route/r/rule/0/ref/0",
 				}
 				resp, err := p.ProcessRequestHeaders(t.Context(), nil)
 				require.NoError(t, err, "Should not return error when returning immediate response")
@@ -942,6 +944,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				require.True(t, ok, "Response should be an immediate response")
 				require.Equal(t, typev3.StatusCode(422), immediateResp.ImmediateResponse.Status.Code)
 				require.JSONEq(t, `{"type":"error","error":{"type":"UnprocessableEntity","code":"422","message":"invalid request body: missing required field"}}`, string(immediateResp.ImmediateResponse.Body))
+				requireBackendDynamicMetadata(t, resp, "ns/backend/route/r/rule/0/ref/0", "some-model")
 
 				mm.RequireRequestFailure(t)
 				require.Zero(t, mm.inputTokenCount)
@@ -1047,6 +1050,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				// Handler returns ErrCredentialMissing — simulates fallbackToConfigured=false with absent source.
 				authHandler := &mockBackendAuthHandlerError{err: backendauth.ErrCredentialMissing}
 				p := &chatCompletionProcessorUpstreamFilter{
+					backendName: "ns/byok/route/r/rule/0/ref/0",
 					parent: &chatCompletionProcessorRouterFilter{
 						config:                 &filterapi.RuntimeConfig{},
 						logger:                 slog.Default(),
@@ -1068,6 +1072,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing
 				require.True(t, ok, "response should be an ImmediateResponse")
 				require.Equal(t, typev3.StatusCode(401), immediateResp.ImmediateResponse.Status.Code)
 				require.Contains(t, string(immediateResp.ImmediateResponse.Body), "missing upstream credential")
+				requireBackendDynamicMetadata(t, resp, "ns/byok/route/r/rule/0/ref/0", "some-model")
 				require.True(t, p.parent.localReplyEmitted)
 
 				// Envoy delivers the local reply back through the response path.
@@ -2790,6 +2795,15 @@ func Test_createUserFacingErrorResponse(t *testing.T) {
 			require.JSONEq(t, fmt.Sprintf(`{"type":"error","error":{"type":"BadRequest","code":"%d","message":"temperature \"bad\" at 20°C ☃"}}`, statusCode), string(imm.Body))
 		})
 	}
+}
+
+// requireBackendDynamicMetadata asserts that resp names the backend and the model sent to it.
+func requireBackendDynamicMetadata(t *testing.T, resp *extprocv3.ProcessingResponse, backendName, model string) {
+	t.Helper()
+	require.NotNil(t, resp.DynamicMetadata)
+	inner := resp.DynamicMetadata.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+	require.Equal(t, backendName, inner.Fields["backend_name"].GetStringValue())
+	require.Equal(t, model, inner.Fields["model_name_override"].GetStringValue())
 }
 
 func Test_upstreamProcessor_ProcessRequestHeaders_RequestHeadersRemover(t *testing.T) {
