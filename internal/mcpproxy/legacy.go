@@ -138,6 +138,11 @@ func (m *mcpRequestContext) serveGET(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid session ID: %v", err), sessionErrorStatus(err))
 		return
 	}
+	if s.legacyToModern {
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "subscriptions not supported for translated sessions", http.StatusMethodNotAllowed)
+		return
+	}
 	if m.l.Enabled(r.Context(), slog.LevelDebug) {
 		m.l.Debug("Received MCP GET request",
 			slog.String("mcp_session_id", sessionID),
@@ -226,6 +231,12 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 
 	switch msg := rawMsg.(type) {
 	case *jsonrpc.Response:
+		if s != nil && s.legacyToModern {
+			errType = metrics.MCPErrorUnsupportedResponse
+			err = errors.New("unexpected client response")
+			onLegacyErrorResponse(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		// For legacy path, we do require a Session ID. If it is not present, a 400 Bad Request response should be returned:
 		// https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management
 		if s == nil {
@@ -243,6 +254,22 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		}
 	case *jsonrpc.Request:
 		requestMethod = msg.Method
+		if s != nil && s.legacyToModern {
+			if !msg.ID.IsValid() {
+				// Translated sessions have no upstream notification channel.
+				m.perBackendMetricsRecorded = true
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			switch msg.Method {
+			case "ping", "tools/list", "tools/call":
+			default:
+				errType = metrics.MCPErrorUnsupportedMethod
+				err = errors.New("method unavailable on translated session")
+				onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Error(), msg.ID)
+				return
+			}
+		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
 			m.l.Debug("Decoded MCP request",
 				slog.Any("id", msg.ID), slog.String("method", msg.Method), slog.String("params", string(msg.Params)))
@@ -350,6 +377,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			}
 			result, err = m.handlePromptGetRequest(ctx, s, w, msg, params.(*mcp.GetPromptParams))
 		case "tools/call":
+			original := msg.Params
 			params = &mcp.CallToolParams{}
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
@@ -357,6 +385,10 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 				m.l.Error("Failed to unmarshal params", slog.String("method", msg.Method), slog.String("error", err.Error()))
 				onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
 				return
+			}
+			if s.legacyToModern {
+				// Keep extension fields and integer arguments intact across the SDK decode.
+				msg.Params = original
 			}
 			result, err = m.handleToolCallRequest(ctx, s, w, msg, params.(*mcp.CallToolParams), span, r)
 		case "tools/list":
@@ -488,7 +520,7 @@ func errorType(err error) metrics.MCPErrorType {
 func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.InitializeParams, route, subject string, span tracingapi.MCPSpan, startAt time.Time) error {
 	// Mark that per-backend metrics will be recorded to avoid duplicate recording in defer.
 	// This must be set early to handle any early returns that might occur.
-	// Note: mcp_request_duration and mcp_method_count are already recorded per-backend in initializeSession().
+	// Both the native and translated handshake record their own backend metrics.
 	m.perBackendMetricsRecorded = true
 
 	m.metrics.RecordClientCapabilities(ctx, p.Capabilities, p)
@@ -721,6 +753,12 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 
 	// Send the request to the MCP backend listener.
 	p.Name = toolName
+	if cse.modern {
+		if span != nil {
+			span.RecordRouteToBackend(backend.Name, "", false)
+		}
+		return result, m.translatedToolCall(ctx, w, s, backend, req, p, span)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("tool", p.Name), slog.Any("session", cse))
@@ -1572,6 +1610,9 @@ func sendToAllBackendsAndAggregateResponsesImpl[responseType any, paramsType mcp
 // This aggregates and returns the list of tools from all backends.
 func (m *mcpRequestContext) handleToolsListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListToolsParams, span tracingapi.MCPSpan) error {
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
+	if s.legacyToModern {
+		return m.translatedToolsList(ctx, w, s, req, p, span)
+	}
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeToolsList, span,
 		func(cse *compositeSessionEntry) bool { return cse.capabilities != nil && cse.capabilities.Tools != nil })
 }
@@ -1643,6 +1684,9 @@ func extractSubject(r *http.Request) string {
 // authenticated but is not the subject the session was created for), so it is reported as 401
 // rather than the generic 400 used for malformed/undecryptable session IDs.
 func sessionErrorStatus(err error) int {
+	if errors.Is(err, errSessionProtocolChanged) {
+		return http.StatusNotFound
+	}
 	if errors.Is(err, errSessionSubjectMismatch) {
 		return http.StatusUnauthorized
 	}
