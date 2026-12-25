@@ -165,6 +165,44 @@ Weighted routing across InferencePools requires Envoy Gateway v1.11.0 or later, 
 On an older Envoy Gateway, an HTTPRoute rule that references more than one InferencePool isn't split: every request it matches returns `500`. Other rules and routes on the Gateway aren't affected.
 :::
 
+## Endpoint Picker Failure Mode
+
+By default, requests to an InferencePool fail with `500` while its Endpoint Picker Provider (EPP) is unavailable. Set `failureMode: FailOpen` to keep serving them:
+
+```yaml
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: my-pool
+  namespace: default
+spec:
+  endpointPickerRef:
+    name: my-pool-epp
+    port:
+      number: 9002
+    failureMode: FailOpen
+  # ... other configuration ...
+```
+
+For a FailOpen pool, Agent Router:
+
+- Creates a headless Service named `<pool name>-epp-fallback` in the pool's namespace, with the pool's selector and target ports, so that Envoy knows the pool's Pods. A pool name that doesn't make a valid Service name gets a hashed name instead.
+- Sends each request to the Pod the endpoint picker chose. While the endpoint picker is unavailable, or when its choice isn't a Pod Envoy has resolved yet, Envoy picks a Pod of the pool with least-request load balancing.
+- Reports the Pod that served each request back to the endpoint picker, under the `x-gateway-destination-endpoint-served` key of the `envoy.lb` dynamic metadata namespace, including when Envoy didn't use the endpoint picker's choice.
+- Health-checks the endpoint picker over TCP every second.
+
+:::warning
+For a FailOpen pool, Envoy reads the endpoint picker's choice only from the `x-gateway-destination-endpoint` key of the `envoy.lb` dynamic metadata namespace, not from the `x-gateway-destination-endpoint` header: while the endpoint picker is bypassed, nothing would replace a header the client sent. Endpoint pickers that follow the [Endpoint Picker Protocol](https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/main/docs/proposals/004-endpoint-picker-protocol/README.md#destination-endpoint) set both. With an endpoint picker that sets only the header, requests still succeed, but its choices are ignored: Envoy picks a Pod with least-request load balancing, and no error is returned.
+:::
+
+Requests served without the endpoint picker succeed, but they aren't scheduled: prefix-cache and load-aware scheduling don't apply, and no error is returned. One failed health check is enough to bypass the endpoint picker until the next check succeeds. That keeps the window of failed requests after a real outage to about one second, at the cost of bypassing the endpoint picker for about a second when a single check is lost.
+
+:::warning
+If a Service named `<pool name>-epp-fallback` already exists and wasn't created by Agent Router, the pool is not accepted and its status says which Service is in the way. Envoy still resolves that name, so rename or delete the Service, or rename the pool.
+:::
+
+FailOpen covers an endpoint picker that Envoy can't connect to. In the default `duplex` processing body mode, Envoy hands the request body to the endpoint picker without keeping a copy, so it can't fail open once it has sent the body: if the endpoint picker accepts the connection and then fails, for example with a gRPC `Unavailable` error, the request still fails with `500`. Envoy doesn't apply the ext_proc message timeout in this mode either, so an endpoint picker that accepts connections but stops answering doesn't trigger FailOpen. With the `aigateway.envoyproxy.io/processing-body-mode: "buffered"` annotation, Envoy keeps the body and fails open in these cases too, after 300 seconds for an endpoint picker that stops answering. The annotation also applies to responses, though: Envoy buffers each response until it is complete, so a streamed response reaches the client all at once.
+
 ## Next Steps
 
 - Explore [AIGatewayRoute + InferencePool](./aigatewayroute-inferencepool.md) for advanced AI-specific features
