@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"path"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -33,12 +34,6 @@ const (
 	gcpMethodStreamGenerateContent = "streamGenerateContent"
 	gcpMethodCountTokens           = "countTokens"
 	gcpMethodRawPredict            = "rawPredict"
-
-	// gcpEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
-	gcpEndpointResourcePrefix = "endpoints/"
-	// gcpEndpointFeatureModel is the model name used to decide which request features to enable for an endpoint
-	// resource, since an endpoint ID does not say which model it serves.
-	gcpEndpointFeatureModel = "gemini-3-flash"
 )
 
 // dummyThoughtSignature is Google's documented compatibility escape for clients that cannot echo
@@ -230,7 +225,7 @@ func userMsgToGeminiParts(msg openai.ChatCompletionUserMessageParam, requestMode
 				}
 
 				// Handle media resolution for both data URI and regular URL cases
-				if content.OfImageURL.ImageURL.Detail != "" && mediaResolutionAvailable(requestModel) {
+				if content.OfImageURL.ImageURL.Detail != "" && MediaResolutionAvailable(requestModel) {
 					mediaResolution, err := mapDetailMediaResolution(content.OfImageURL.ImageURL.Detail)
 					if err != nil {
 						return nil, fmt.Errorf("%w: invalid detail", internalapi.ErrInvalidRequestBody)
@@ -311,8 +306,13 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 	var parts []*genai.Part
 	var thoughtSignature []byte // Collect signature from thinking content
 
+	content := msg.Content.Value
+	if single, ok := content.(openai.ChatCompletionAssistantMessageParamContent); ok {
+		content = []openai.ChatCompletionAssistantMessageParamContent{single}
+	}
+
 	// First pass: scan content to find thinking signature
-	if v, ok := msg.Content.Value.([]openai.ChatCompletionAssistantMessageParamContent); ok {
+	if v, ok := content.([]openai.ChatCompletionAssistantMessageParamContent); ok {
 		for _, contPart := range v {
 			if contPart.Type == openai.ChatCompletionAssistantMessageParamContentTypeThinking {
 				if contPart.Signature != nil && *contPart.Signature != "" {
@@ -374,7 +374,7 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 	}
 
 	// Handle content in the assistant message.
-	switch v := msg.Content.Value.(type) {
+	switch v := content.(type) {
 	case string:
 		if v != "" {
 			parts = append(parts, genai.NewPartFromText(v))
@@ -412,6 +412,11 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 		// No content provided, this is valid.
 	default:
 		return nil, nil, fmt.Errorf("%w: message 'content' must be a string or an array", internalapi.ErrInvalidRequestBody)
+	}
+
+	// Without tool calls, a signature no thought part carries goes back on the first part, where geminiCandidatesToOpenAIChoices read it.
+	if thoughtSignature != nil && len(msg.ToolCalls) == 0 && len(parts) > 0 && !slices.ContainsFunc(parts, func(p *genai.Part) bool { return p.ThoughtSignature != nil }) {
+		parts[0].ThoughtSignature = thoughtSignature
 	}
 
 	return parts, knownToolCalls, nil
@@ -633,10 +638,10 @@ func geminiMajorVersion(requestModel internalapi.RequestModel) int {
 	return v
 }
 
-// mediaResolutionAvailable checks if the model supports media resolution settings.
+// MediaResolutionAvailable checks if the model supports media resolution settings.
 // Gemini 3 and later models support this feature for controlling image/video quality.
 // https://ai.google.dev/gemini-api/docs/media-resolution
-func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
+func MediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
 	return geminiMajorVersion(requestModel) >= 3
 }
 
@@ -1125,7 +1130,7 @@ func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, 
 	if !isGCPEndpointResource(model) {
 		return buildGCPModelPathSuffix(gcpModelPublisherGoogle, model, gcpMethod, queryParams...)
 	}
-	endpointID := strings.TrimPrefix(model, gcpEndpointResourcePrefix)
+	endpointID := strings.TrimPrefix(model, internalapi.GCPEndpointResourcePrefix)
 	if endpointID == "" {
 		return "", fmt.Errorf("%w: missing endpoint ID in model %q", internalapi.ErrInvalidRequestBody, model)
 	}
@@ -1134,7 +1139,7 @@ func buildGCPGeminiPathSuffix(model internalapi.RequestModel, gcpMethod string, 
 	if err != nil {
 		return "", err
 	}
-	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", gcpEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
+	return withGCPQueryParams(fmt.Sprintf("%s%s:%s", internalapi.GCPEndpointResourcePrefix, endpointSegment, gcpMethod), queryParams), nil
 }
 
 func withGCPQueryParams(pathSuffix string, queryParams []string) string {
@@ -1154,13 +1159,5 @@ func gcpPathSegment(s string) (string, error) {
 }
 
 func isGCPEndpointResource(model internalapi.RequestModel) bool {
-	return strings.HasPrefix(model, gcpEndpointResourcePrefix)
-}
-
-// gcpFeatureModel returns the model name that decides which request features are enabled.
-func gcpFeatureModel(model internalapi.RequestModel) internalapi.RequestModel {
-	if isGCPEndpointResource(model) {
-		return gcpEndpointFeatureModel
-	}
-	return model
+	return strings.HasPrefix(model, internalapi.GCPEndpointResourcePrefix)
 }

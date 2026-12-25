@@ -118,7 +118,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) RequestBody(_ []byte, op
 	if err != nil {
 		return nil, nil, err
 	}
-	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, gcpFeatureModel(o.requestModel))
+	gcpReq, err := o.openAIMessageToGeminiMessage(openAIReq, internalapi.GCPFeatureModel(o.requestModel))
 	if err != nil {
 		return nil, nil, err
 	}
@@ -459,6 +459,10 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiCandidatesToOpenAI
 			o.streamedToolCall = true
 		}
 
+		if candidate.LogprobsResult != nil {
+			logprobs := geminiLogprobsToOpenAILogprobs(*candidate.LogprobsResult)
+			choice.Logprobs = &logprobs
+		}
 		choice.FinishReason = geminiFinishReasonToOpenAI(candidate.FinishReason, toolCalls)
 		// Newer Gemini models (e.g. gemini-3.5-flash, gemini-3.1-flash-lite) stream
 		// the terminal STOP on a separate chunk whose parts no longer contain the
@@ -585,7 +589,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) applyVendorSpecificField
 		if gcr.GenerationConfig == nil {
 			gcr.GenerationConfig = &genai.GenerationConfig{}
 		}
-		if vendorGenConfig.MediaResolution != "" && mediaResolutionAvailable(requestModel) {
+		if vendorGenConfig.MediaResolution != "" && MediaResolutionAvailable(requestModel) {
 			gcr.GenerationConfig.MediaResolution = vendorGenConfig.MediaResolution
 		}
 	}

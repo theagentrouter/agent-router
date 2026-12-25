@@ -281,6 +281,17 @@ func TestTranslateOpenAItoAnthropicTools(t *testing.T) {
 			},
 		},
 		{
+			name: "disable parallel tool calls without tool choice",
+			openAIReq: &openai.ChatCompletionRequest{
+				Tools:             openaiTestTool,
+				ParallelToolCalls: ptr.To(false),
+			},
+			expectedTools: anthropicTestTool,
+			expectedToolChoice: anthropic.ToolChoiceUnionParam{
+				OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: anthropic.Bool(true)},
+			},
+		},
+		{
 			name: "explicitly enable parallel tool calls",
 			openAIReq: &openai.ChatCompletionRequest{
 				Tools:             openaiTestTool,
@@ -2699,6 +2710,22 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 			wantBlocks: []string{"thinking:STREAMED:SIG", "redacted_thinking:OPAQUE", "tool_use"},
 		},
 		{
+			name: "thinking_blocks replayed ahead of array text content",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":[{"type":"text","text":"ANSWER"}],
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "text:ANSWER"},
+		},
+		{
+			name: "inline thinking content is not duplicated by thinking_blocks",
+			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
+				{"role":"user","content":"hi"},
+				{"role":"assistant","content":[{"type":"thinking","text":"THINK","signature":"SIG"},{"type":"text","text":"ANSWER"}],
+				 "thinking_blocks":[{"type":"thinking","thinking":"THINK","signature":"SIG"}]}]}`,
+			wantBlocks: []string{"thinking:THINK:SIG", "text:ANSWER"},
+		},
+		{
 			name: "unsigned thinking block is skipped",
 			reqJSON: `{"model":"claude-sonnet-5-5","max_tokens":100,"messages":[
 				{"role":"user","content":"hi"},
@@ -2735,4 +2762,23 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 			require.Equal(t, tc.wantBlocks, got)
 		})
 	}
+}
+
+func TestConvertContentPartsToAnthropicRefusesUnsupportedMediaAsInvalidRequest(t *testing.T) {
+	for name, part := range map[string]openai.ChatCompletionContentPartUserUnionParam{
+		"input audio": {OfInputAudio: &openai.ChatCompletionContentPartInputAudioParam{}},
+		"file":        {OfFile: &openai.ChatCompletionContentPartFileParam{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := convertContentPartsToAnthropic([]openai.ChatCompletionContentPartUserUnionParam{part})
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+		})
+	}
+}
+
+func TestOpenAIMessageToAnthropicMessageRoleAssistantRefusesCustomToolCall(t *testing.T) {
+	_, err := openAIMessageToAnthropicMessageRoleAssistant(&openai.ChatCompletionAssistantMessageParam{
+		ToolCalls: []openai.ChatCompletionMessageToolCallParam{{ID: ptr.To("call_1"), Type: "custom"}},
+	})
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 }

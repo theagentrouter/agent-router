@@ -95,6 +95,14 @@ spec:
             {{- if ne .Values.controller.logRequestHeaderAttributes nil }}
             - --logRequestHeaderAttributes={{ .Values.controller.logRequestHeaderAttributes }}
             {{- end }}
+            {{- with .Values.controller.fieldCoverage }}
+            {{- if ne . "off" }}
+            - --extProcFieldCoverage={{ . }}
+            {{- end }}
+            {{- end }}
+            {{- if .Values.controller.upstreamRequestSummary }}
+            - --extProcUpstreamRequestSummary=true
+            {{- end }}
             {{- $endpointPrefixes := list -}}
             {{- if hasKey .Values.endpointConfig "openai" -}}
               {{- $openai := .Values.endpointConfig.openai -}}

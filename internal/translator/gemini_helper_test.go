@@ -3568,7 +3568,7 @@ func TestGeminiVersionGates(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.model, func(t *testing.T) {
 			assert.Equal(t, tc.available, reasoningEffortAvailable(tc.model), "reasoningEffortAvailable")
-			assert.Equal(t, tc.available, mediaResolutionAvailable(tc.model), "mediaResolutionAvailable")
+			assert.Equal(t, tc.available, MediaResolutionAvailable(tc.model), "MediaResolutionAvailable")
 		})
 	}
 }
@@ -3640,11 +3640,49 @@ func TestBuildGCPGeminiPathSuffix(t *testing.T) {
 // TestGCPEndpointFeatureModel pins the request features enabled for an endpoint resource, so that tightening a
 // model-name check does not silently drop them again.
 func TestGCPEndpointFeatureModel(t *testing.T) {
-	require.Equal(t, "gemini-3.5-flash", gcpFeatureModel("gemini-3.5-flash"))
-	model := gcpFeatureModel("endpoints/1234567890")
-	require.Equal(t, gcpEndpointFeatureModel, model)
+	require.Equal(t, "gemini-3.5-flash", internalapi.GCPFeatureModel("gemini-3.5-flash"))
+	model := internalapi.GCPFeatureModel("endpoints/1234567890")
+	require.Equal(t, internalapi.GCPEndpointFeatureModel, model)
 	require.True(t, reasoningEffortAvailable(model))
-	require.True(t, mediaResolutionAvailable(model))
+	require.True(t, MediaResolutionAvailable(model))
 	require.True(t, isGeminiFlashModel(model))
 	require.True(t, supportsMediumThinkingLevel(model))
+}
+
+func TestAssistantMsgToGeminiParts_SingletonContentObject(t *testing.T) {
+	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
+		Role: openai.ChatMessageRoleAssistant,
+		Content: openai.StringOrAssistantRoleContentUnion{Value: openai.ChatCompletionAssistantMessageParamContent{
+			Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
+			Text: ptr.To("previous answer"),
+		}},
+	})
+	require.NoError(t, err)
+	require.Equal(t, []*genai.Part{genai.NewPartFromText("previous answer")}, parts)
+}
+
+func TestAssistantMsgToGeminiParts_TextlessInlineSignatureOnTextWithoutToolCalls(t *testing.T) {
+	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
+		Role: openai.ChatMessageRoleAssistant,
+		Content: openai.StringOrAssistantRoleContentUnion{Value: []openai.ChatCompletionAssistantMessageParamContent{
+			{Type: openai.ChatCompletionAssistantMessageParamContentTypeThinking, Signature: ptr.To("c2ln")},
+			{Type: openai.ChatCompletionAssistantMessageParamContentTypeText, Text: ptr.To("answer")},
+		}},
+	})
+	require.NoError(t, err)
+	want := genai.NewPartFromText("answer")
+	want.ThoughtSignature = []byte("sig")
+	require.Equal(t, []*genai.Part{want}, parts)
+}
+
+func TestAssistantMsgToGeminiParts_SidecarSignatureOnTextWithoutToolCalls(t *testing.T) {
+	parts, _, err := assistantMsgToGeminiParts(&openai.ChatCompletionAssistantMessageParam{
+		Role:           openai.ChatMessageRoleAssistant,
+		Content:        openai.StringOrAssistantRoleContentUnion{Value: "previous answer"},
+		ThinkingBlocks: []openai.ThinkingBlock{{Type: "thinking", Signature: "c2ln"}},
+	})
+	require.NoError(t, err)
+	want := genai.NewPartFromText("previous answer")
+	want.ThoughtSignature = []byte("sig")
+	require.Equal(t, []*genai.Part{want}, parts)
 }

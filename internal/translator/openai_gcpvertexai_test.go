@@ -1381,6 +1381,15 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_StreamingResponseBody(t *
 				require.Contains(t, bodyStr, `"choices":[]`)
 			},
 		},
+		{
+			name:          "logprobs are streamed",
+			gcpChunk:      `{"candidates":[{"content":{"parts":[{"text":"Hi"}],"role":"model"},"logprobsResult":{"chosenCandidates":[{"token":"Hi","logProbability":-0.25}],"topCandidates":[{"candidates":[{"token":"Hi","logProbability":-0.25},{"token":"Hey","logProbability":-1.5}]}]}}]}`,
+			expectedUsage: tokenUsageFrom(-1, -1, -1, -1, -1, -1),
+			assertBody: func(t *testing.T, bodyStr string) {
+				require.Contains(t, bodyStr, `"logprobs":{"content":[{"token":"Hi","logprob":-0.25`)
+				require.Contains(t, bodyStr, `"token":"Hey","logprob":-1.5`)
+			},
+		},
 	}
 
 	for _, tt := range tests {

@@ -52,6 +52,41 @@ func getChatCompletionResponseChunk(body []byte) []openai.ChatCompletionResponse
 	return chunks
 }
 
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoiceUsesOverride(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:      "chat",
+		Messages:   []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:      []openai.Tool{{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "f", Parameters: map[string]any{"type": "object"}}}},
+		ToolChoice: &openai.ChatCompletionToolChoiceUnion{Value: "f"},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("anthropic.claude-3-5-sonnet-20240620-v1:0").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_NamedToolChoiceWithOpaqueOverride(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:      "anthropic.claude-3-5-sonnet-20240620-v1:0",
+		Messages:   []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:      []openai.Tool{{Type: openai.ToolTypeFunction, Function: &openai.FunctionDefinition{Name: "f", Parameters: map[string]any{"type": "object"}}}},
+		ToolChoice: &openai.ChatCompletionToolChoiceUnion{Value: "f"},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("arn:aws:bedrock:us-east-1:123456789012:provisioned-model/abc").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.Equal(t, "f", gjson.GetBytes(body, "toolConfig.toolChoice.tool.name").String())
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_OmitsEmptyToolConfig(t *testing.T) {
+	req := &openai.ChatCompletionRequest{
+		Model:    "chat",
+		Messages: []openai.ChatCompletionMessageParamUnion{{OfUser: &openai.ChatCompletionUserMessageParam{Role: openai.ChatMessageRoleUser, Content: openai.StringOrUserRoleContentUnion{Value: "hi"}}}},
+		Tools:    []openai.Tool{{Type: openai.ToolTypeGoogleSearch}},
+	}
+	_, body, err := NewChatCompletionOpenAIToAWSBedrockTranslator("").RequestBody(nil, req, false)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(body, "toolConfig").Exists())
+}
+
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody(t *testing.T) {
 	tests := []struct {
 		name   string
@@ -1536,6 +1571,35 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinking
 				"tool_calls": [{"id": "call_clock_01", "function": {"arguments": "{\"timezone\":\"UTC\"}", "name": "get_time"}, "type": "function", "index": 0}]
 			}`,
 		},
+		{
+			name:    "top-level redacted thinking block is replayed",
+			request: textRequest,
+			want:    `{"role": "assistant", "content": [{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}}, {"text": "Hello!"}]}`,
+			assistant: `{"role": "assistant", "content": "Hello!",
+				"thinking_blocks": [{"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]
+			}`,
+		},
+		{
+			name:    "redacted thinking block replayed beside signed thinking in order",
+			request: textRequest,
+			want: `{"role": "assistant", "content": [
+				{"reasoningContent": {"reasoningText": {"text": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}}},
+				{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}},
+				{"text": "Hello!"}
+			]}`,
+			assistant: `{"role": "assistant", "content": "Hello!",
+				"thinking_blocks": [{"type": "thinking", "thinking": "synthetic reasoning for turn one", "signature": "sig_local_roundtrip_01"}, {"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]
+			}`,
+		},
+		{
+			name:    "redacted sidecar beside the same inline block is replayed once",
+			request: textRequest,
+			want:    `{"role": "assistant", "content": [{"reasoningContent": {"redactedContent": "UkVEQUNURUQ="}}, {"text": "Hello!"}]}`,
+			assistant: `{"role": "assistant", "content": [
+				{"type": "redacted_thinking", "redactedContent": "UkVEQUNURUQ="},
+				{"type": "text", "text": "Hello!"}
+			], "thinking_blocks": [{"type": "redacted_thinking", "data": "UkVEQUNURUQ="}]}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			raw := []byte(fmt.Sprintf(tc.request, tc.assistant))
@@ -1547,6 +1611,14 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RequestBody_SignedThinking
 			require.JSONEq(t, tc.want, gjson.GetBytes(body, "messages.1").Raw)
 		})
 	}
+}
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_RejectsNonBase64RedactedSidecar(t *testing.T) {
+	raw := []byte(`{"model":"claude","messages":[{"role":"user","content":"hi"},{"role":"assistant","content":"ok","thinking_blocks":[{"type":"redacted_thinking","data":"opaque!"}]},{"role":"user","content":"go"}]}`)
+	var req openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(raw, &req))
+	_, _, err := NewChatCompletionOpenAIToAWSBedrockTranslator("").RequestBody(raw, &req, false)
+	require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 }
 
 func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseHeaders(t *testing.T) {

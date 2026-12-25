@@ -246,6 +246,10 @@ func translateOpenAItoAnthropicTools(openAITools []openai.Tool, openAIToolChoice
 		if err != nil {
 			return
 		}
+		// Anthropic takes disable_parallel_tool_use only on a tool choice, and auto is its default.
+		if openAIToolChoice == nil && parallelToolCalls != nil && !*parallelToolCalls {
+			toolChoice = anthropic.ToolChoiceUnionParam{OfAuto: &anthropic.ToolChoiceAutoParam{DisableParallelToolUse: disableParallelToolUse}}
+		}
 
 	}
 	return
@@ -314,9 +318,9 @@ func convertContentPartsToAnthropic(parts []openai.ChatCompletionContentPartUser
 			resultContent = append(resultContent, block)
 
 		case contentPart.OfInputAudio != nil:
-			return nil, fmt.Errorf("input audio content not supported yet")
+			return nil, fmt.Errorf("%w: input audio content is not supported by Anthropic Messages", internalapi.ErrInvalidRequestBody)
 		case contentPart.OfFile != nil:
-			return nil, fmt.Errorf("file content not supported yet")
+			return nil, fmt.Errorf("%w: file content is not supported by Anthropic Messages", internalapi.ErrInvalidRequestBody)
 		}
 	}
 	return resultContent, nil
@@ -433,11 +437,11 @@ func processAssistantContent(contentBlocks []anthropic.ContentBlockParamUnion, c
 			case string:
 				contentBlocks = append(contentBlocks, anthropic.NewRedactedThinkingBlock(v))
 			default:
-				return nil, fmt.Errorf("unsupported RedactedContent type: %T, expected string", v)
+				return nil, fmt.Errorf("%w: unsupported RedactedContent type: %T, expected string", internalapi.ErrInvalidRequestBody, v)
 			}
 		}
 	default:
-		return nil, fmt.Errorf("content type not supported: %v", content.Type)
+		return nil, fmt.Errorf("%w: content type not supported: %v", internalapi.ErrInvalidRequestBody, content.Type)
 	}
 	return contentBlocks, nil
 }
@@ -494,11 +498,17 @@ func openAIMessageToAnthropicMessageRoleAssistant(openAiMessage *openai.ChatComp
 			contentBlocks = append(contentBlocks, anthropic.NewTextBlock(v))
 		}
 	case openai.ChatCompletionAssistantMessageParamContent:
+		if !hasInlineThinking([]openai.ChatCompletionAssistantMessageParamContent{content}) {
+			contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		}
 		contentBlocks, err = processAssistantContent(contentBlocks, content)
 		if err != nil {
 			return
 		}
 	case []openai.ChatCompletionAssistantMessageParamContent:
+		if !hasInlineThinking(content) {
+			contentBlocks = appendAssistantThinkingBlocks(contentBlocks, openAiMessage)
+		}
 		for _, item := range content {
 			contentBlocks, err = processAssistantContent(contentBlocks, item)
 			if err != nil {
@@ -512,6 +522,10 @@ func openAIMessageToAnthropicMessageRoleAssistant(openAiMessage *openai.ChatComp
 		toolCall := &openAiMessage.ToolCalls[i]
 		if toolCall.ID == nil {
 			err = fmt.Errorf("%w: tool_call at index %d is missing required field 'id'", internalapi.ErrInvalidRequestBody, i)
+			return
+		}
+		if toolCall.Type != "" && toolCall.Type != openai.ChatCompletionMessageToolCallTypeFunction {
+			err = fmt.Errorf("%w: tool_call at index %d has unsupported type %q", internalapi.ErrInvalidRequestBody, i, toolCall.Type)
 			return
 		}
 		var input map[string]any

@@ -208,6 +208,25 @@ func ValidateLogFormat(format string) error {
 }
 
 const (
+	// FieldCoverageOff does not check request fields against the backend translation. This is the default.
+	FieldCoverageOff = "off"
+	// FieldCoverageReport lists request fields the backend translation ignores in the ignored_fields dynamic metadata
+	// and the x-ai-eg-ignored-fields response header, and rejects fields the translation refuses with 400.
+	FieldCoverageReport = "report"
+	// FieldCoverageStrict is FieldCoverageReport that also rejects ignored content and output-contract fields with 400.
+	FieldCoverageStrict = "strict"
+)
+
+// ValidateFieldCoverage checks that mode is one of the supported field coverage modes.
+func ValidateFieldCoverage(mode string) error {
+	switch mode {
+	case FieldCoverageOff, FieldCoverageReport, FieldCoverageStrict:
+		return nil
+	}
+	return fmt.Errorf("invalid field coverage mode: %q, must be %q, %q or %q", mode, FieldCoverageOff, FieldCoverageReport, FieldCoverageStrict)
+}
+
+const (
 	// EndpointPickerHeaderKey is the header key used to specify the target backend endpoint.
 	// This is the default header name in the reference implementation:
 	// https://github.com/kubernetes-sigs/gateway-api-inference-extension/blob/2b5b337b45c3289e5f9367b2c19deef021722fcd/pkg/epp/server/runserver.go#L63
@@ -603,3 +622,18 @@ type ResponseModel = string
 // Aliased from aigv1b1.AIGatewayFilterMetadataNamespace to avoid making ExtProc directly depend
 // on the control plane API which is not a concern of ExtProc.
 const AIGatewayFilterMetadataNamespace = aigv1b1.AIGatewayFilterMetadataNamespace
+
+// GCPEndpointResourcePrefix marks a model as a Vertex AI endpoint resource, such as a tuned model deployed to an endpoint.
+const GCPEndpointResourcePrefix = "endpoints/"
+
+// GCPEndpointFeatureModel decides which request features to enable for an endpoint resource,
+// since an endpoint ID does not say which model it serves.
+const GCPEndpointFeatureModel = "gemini-3-flash"
+
+// GCPFeatureModel returns the model name that decides which Vertex AI request features are enabled.
+func GCPFeatureModel(model RequestModel) RequestModel {
+	if strings.HasPrefix(model, GCPEndpointResourcePrefix) {
+		return GCPEndpointFeatureModel
+	}
+	return model
+}
