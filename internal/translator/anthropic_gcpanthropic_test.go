@@ -748,16 +748,11 @@ data: {"type": "message_stop"}
 	assert.True(t, cacheCreationSet, "cache creation tokens should be set")
 	assert.Equal(t, uint32(1), cacheCreationTokens, "No cache creation tokens in this scenario")
 
-	_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(contentBlockStartChunk), false, nil)
-	require.NoError(t, err)
-	_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(contentBlockDeltaChunk), false, nil)
-	require.NoError(t, err)
-	_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(contentBlockStopChunk), false, nil)
-	require.NoError(t, err)
-	_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(messageDeltaChunk), false, nil)
-	require.NoError(t, err)
-	_, _, tokenUsage, _, err = translator.ResponseBody(nil, strings.NewReader(messageStopChunk), false, nil)
-	require.NoError(t, err)
+	for _, chunk := range []string{contentBlockStartChunk, contentBlockDeltaChunk, contentBlockStopChunk, messageDeltaChunk, messageStopChunk} {
+		_, _, u, _, err := translator.ResponseBody(nil, strings.NewReader(chunk), false, nil)
+		require.NoError(t, err)
+		tokenUsage.Override(u)
+	}
 
 	// Verify token usage - this should preserve input_tokens from message_start and get the output_tokens from message_delta
 	inputTokens, inputSet = tokenUsage.InputTokens()

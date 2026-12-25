@@ -279,7 +279,7 @@ func (a *anthropicToAWSAnthropicTranslator) ResponseBody(_ map[string]string, bo
 		// Recalculate total tokens before returning
 		a.updateTotalTokens()
 	}
-	return nil, newBody, a.streamingTokenUsage, cmp.Or(a.streamingResponseModel, a.requestModel), nil
+	return nil, newBody, a.usageChange.Next(a.streamingTokenUsage), cmp.Or(a.streamingResponseModel, a.requestModel), nil
 }
 
 func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonEventStreamEvent(out *[]byte, span tracingapi.MessageSpan) {

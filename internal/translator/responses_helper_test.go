@@ -332,7 +332,7 @@ func TestResponsesViaChatCompletion_AnthropicFormats(t *testing.T) {
 			{"supported schema", "claude-sonnet-4-6", "", `{"type":"json_schema","name":"answer","schema":{"type":"object"}}`, false},
 			{"supported override", "alias", "claude-sonnet-4-6", `{"type":"json_schema","name":"answer","schema":{"type":"object"}}`, false},
 			{"unsupported override", "claude-sonnet-4-6", "claude-3-sonnet", `{"type":"json_schema","name":"answer","schema":{"type":"object"}}`, true},
-			{"provider-specific model", "claude-opus-4-8", "", `{"type":"json_schema","name":"answer","schema":{"type":"object"}}`, provider == "aws"},
+			{"provider-specific model", "claude-mythos-5", "", `{"type":"json_schema","name":"answer","schema":{"type":"object"}}`, provider == "aws"},
 			{"plain text", "claude-3-sonnet", "", `{"type":"text"}`, false},
 		} {
 			t.Run(provider+"/"+tc.name, func(t *testing.T) {

@@ -894,10 +894,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-4-7 not supported on AWS",
+			name:      "claude-opus-4-7 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-4-7",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-4-8 supported on GCP",
@@ -906,10 +906,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-4-8 not supported on AWS",
+			name:      "claude-opus-4-8 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-4-8",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-fable-5 supported on GCP",
@@ -918,10 +918,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-fable-5 not supported on AWS",
+			name:      "claude-fable-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-fable-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-5 supported on GCP",
@@ -930,10 +930,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-5 not supported on AWS",
+			name:      "claude-opus-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-5-5 supported on GCP",
@@ -942,10 +942,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-5-5 not supported on AWS",
+			name:      "claude-opus-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-5-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-sonnet-5-5 supported on GCP",
@@ -954,10 +954,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-sonnet-5-5 not supported on AWS",
+			name:      "claude-sonnet-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-sonnet-5-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-haiku-5-5 supported on GCP",
@@ -966,10 +966,22 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-haiku-5-5 not supported on AWS",
+			name:      "claude-haiku-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-haiku-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-mythos-5 not on Converse or InvokeModel",
+			apiSchema: filterapi.APISchemaAWSBedrock,
+			model:     "claude-mythos-5",
 			expected:  false,
+		},
+		{
+			name:      "claude-mythos-5-1 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSBedrock,
+			model:     "claude-mythos-5-1",
+			expected:  true,
 		},
 		// Unsupported models on either backend.
 		{
@@ -1603,7 +1615,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			name:      "structured output rejected on AWS for GCP-only model",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
-				Model:               "claude-opus-4-8",
+				Model:               "claude-mythos-5",
 				MaxCompletionTokens: ptr.To(int64(1024)),
 				Messages: []openai.ChatCompletionMessageParamUnion{
 					{OfUser: &openai.ChatCompletionUserMessageParam{
