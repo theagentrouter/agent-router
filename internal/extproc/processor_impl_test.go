@@ -1243,6 +1243,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_BodyReplac
 			expForceRequestBodyMutation: false,
 		}
 		mm := &mockMetrics{}
+		auth := &mockBackendAuthHandler{}
 		p := &chatCompletionProcessorUpstreamFilter{
 			parent: &chatCompletionProcessorRouterFilter{
 				config:                 &filterapi.RuntimeConfig{},
@@ -1256,7 +1257,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_BodyReplac
 			requestHeaders: headers,
 			metrics:        mm,
 			translator:     mt,
-			handler:        &mockBackendAuthHandler{},
+			handler:        auth,
 			// No-config body mutator: HasMutations() returns false. This mirrors
 			// SetBackend's call to bodymutator.NewBodyMutator(nil, ...) when the
 			// route has no HTTPBodyMutation.
@@ -1271,6 +1272,7 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders_BodyReplac
 		require.Equal(t, extprocv3.CommonResponse_CONTINUE, commonRes.Status,
 			"must NOT issue CONTINUE_AND_REPLACE when nothing actually needs to mutate the body — that path silently replays the original body and clobbers earlier filters' mutations")
 		require.Nil(t, commonRes.BodyMutation, "no body mutation should ride on a CONTINUE response")
+		require.Equal(t, someBody, auth.body, "SigV4 hashes the payload, so the auth handler must get the body that CONTINUE forwards")
 
 		require.NotNil(t, commonRes.HeaderMutation)
 		require.Len(t, commonRes.HeaderMutation.SetHeaders, 2,

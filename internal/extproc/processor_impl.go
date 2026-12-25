@@ -467,8 +467,13 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 
 	var authHeaders []internalapi.Header
 	if h := u.handler; h != nil {
+		bodyToSign := bodyMutation.GetBody()
+		if !wantBodyReplace {
+			// CONTINUE forwards the original body, and SigV4 hashes the payload.
+			bodyToSign = u.parent.originalRequestBodyRaw
+		}
 		var hdrs []internalapi.Header
-		hdrs, err = h.Do(ctx, u.requestHeaders, bodyMutation.GetBody())
+		hdrs, err = h.Do(ctx, u.requestHeaders, bodyToSign)
 		if err != nil {
 			if errors.Is(err, backendauth.ErrCredentialMissing) {
 				return u.respondLocally(ctx, 401, "Unauthorized", "missing upstream credential"), nil
