@@ -30,6 +30,8 @@ type ModernOptions struct {
 	Port           int
 	WriteTimeout   time.Duration
 	DumbEchoServer bool
+	// Strict checks the wire contract of the single-round translation fixtures.
+	Strict bool
 }
 
 // jsonRPCRequest is a minimal JSON-RPC request envelope.
@@ -71,7 +73,7 @@ func NewModernServer(opts *ModernOptions) *http.Server {
 	if opts.DumbEchoServer {
 		handler = newModernDumbHandler()
 	} else {
-		handler = newModernFullHandler()
+		handler = newModernFullHandler(opts.Strict)
 	}
 
 	server := &http.Server{
@@ -139,7 +141,41 @@ func newModernDumbHandler() http.Handler {
 	})
 }
 
-func newModernFullHandler() http.Handler {
+// Check the upstream request independently of the gateway's validator.
+// The translation fixtures use unencoded ASCII names and URIs.
+func validModernRequest(r *http.Request, req *jsonRPCRequest) bool {
+	if req.JSONRPC != "2.0" || req.Method == "" || r.Header.Get(mcpMethodHeader) != req.Method ||
+		r.Header.Get(mcpProtocolVerHeader) != modernProtocolVersion || len(r.Header.Values("Mcp-Session-Id")) != 0 {
+		return false
+	}
+	var params struct {
+		Name string `json:"name"`
+		URI  string `json:"uri"`
+		Meta struct {
+			Version string `json:"io.modelcontextprotocol/protocolVersion"`
+			Client  struct {
+				Name    string `json:"name"`
+				Version string `json:"version"`
+			} `json:"io.modelcontextprotocol/clientInfo"`
+			Capabilities map[string]json.RawMessage `json:"io.modelcontextprotocol/clientCapabilities"`
+		} `json:"_meta"`
+	}
+	if json.Unmarshal(req.Params, &params) != nil || params.Meta.Version != modernProtocolVersion ||
+		params.Meta.Client.Name == "" || params.Meta.Client.Version == "" || params.Meta.Capabilities == nil {
+		return false
+	}
+	name := r.Header.Get(mcpNameHeader)
+	switch req.Method {
+	case "tools/call", "prompts/get":
+		return name != "" && name == params.Name
+	case "resources/read":
+		return name != "" && name == params.URI
+	default:
+		return name == ""
+	}
+}
+
+func newModernFullHandler(strict bool) http.Handler {
 	allTools := []modernToolDef{
 		{Name: ToolEcho.Tool.Name, Description: ToolEcho.Tool.Description, InputSchema: ToolEcho.Tool.InputSchema},
 		{Name: ToolSum.Tool.Name, Description: ToolSum.Tool.Description, InputSchema: ToolSum.Tool.InputSchema},
@@ -169,6 +205,10 @@ func newModernFullHandler() http.Handler {
 		var req jsonRPCRequest
 		if err := json.Unmarshal(body, &req); err != nil {
 			http.Error(w, "invalid json", http.StatusBadRequest)
+			return
+		}
+		if strict && !validModernRequest(r, &req) {
+			http.Error(w, "invalid modern request", http.StatusBadRequest)
 			return
 		}
 		method := r.Header.Get(mcpMethodHeader)
