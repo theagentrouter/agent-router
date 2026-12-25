@@ -75,11 +75,13 @@ func NewGatewayController(
 		extProcBuilder:          newExtProcBuilder(options, extProcAsSideCar, logger),
 		referenceGrantValidator: newReferenceGrantValidator(client),
 		eventRecorder:           eventRecorder,
+		sessionProfiles:         options.MCPSessionProfiles,
 	}
 }
 
 // GatewayController implements reconcile.TypedReconciler for gwapiv1.Gateway.
 type GatewayController struct {
+	sessionProfiles       MCPSessionProfiles
 	client                client.Client
 	kube                  kubernetes.Interface
 	logger                logr.Logger
@@ -641,6 +643,12 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	ec.MCPConfig, effectiveMCPRoute = mcpConfig(mcpRoutes)
 	if ec.MCPConfig != nil {
 		ec.MCPConfig.SessionEncryption = c.mcpSessionEncryption()
+		destinations, resolveErr := c.sessionProfiles.Resolve(ctx, c.client, client.ObjectKey{Namespace: gatewayNamespace, Name: gatewayName})
+		if resolveErr != nil {
+			c.logger.Error(resolveErr, "Disabling unavailable MCP session bindings")
+		} else if err = ApplySessionDestinations(ec.MCPConfig, mcpRoutes, destinations); err != nil {
+			return false, err
+		}
 	}
 	hasEffectiveRoute = hasEffectiveRoute || effectiveMCPRoute
 	ec.FileIDEncryption = c.fileIDEncryption()

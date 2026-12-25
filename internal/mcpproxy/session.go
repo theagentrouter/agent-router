@@ -50,6 +50,7 @@ type backendEvent struct {
 
 // session implements [Session].
 type session struct {
+	legacyToModern     bool
 	id                 secureClientToGatewaySessionID
 	route              string
 	reqCtx             *mcpRequestContext
@@ -546,6 +547,8 @@ type (
 
 	// compositeSessionEntry is used to track the session and last event ID for each backend in a composite session.
 	compositeSessionEntry struct {
+		// An empty upstream session ID is also valid on legacy backends.
+		modern       bool
 		backendName  string
 		sessionID    gatewayToMCPServerSessionID
 		lastEventID  string
@@ -806,7 +809,8 @@ func (c clientToGatewaySessionID) backendSessionIDs() (perBackendSessionIDs map[
 		}
 		var sessionID gatewayToMCPServerSessionID
 		sessionIDBase64 := fields[1]
-		if sessionIDBase64 != "" { // Some servers are stateless hence no (==empty) session ID.
+		modern := sessionIDBase64 == modernBackendMarker
+		if !modern && sessionIDBase64 != "" {
 			decoded, decodeErr := base64.StdEncoding.DecodeString(sessionIDBase64)
 			if decodeErr != nil {
 				return nil, "", "", fmt.Errorf("invalid session ID: failed to base64 decode session ID in part %q: %w", part, decodeErr)
@@ -823,6 +827,7 @@ func (c clientToGatewaySessionID) backendSessionIDs() (perBackendSessionIDs map[
 		}
 		perBackendSessionIDs[backendName] = &compositeSessionEntry{
 			backendName:  backendName,
+			modern:       modern,
 			sessionID:    sessionID,
 			capabilities: caps,
 		}
@@ -841,7 +846,11 @@ func clientToGatewaySessionIDFromEntries(subject string, entries []compositeSess
 	for _, entry := range entries {
 		_, _ = b.WriteString(entry.backendName)
 		_, _ = b.WriteString(":")
-		_, _ = b.WriteString(base64.StdEncoding.EncodeToString([]byte(entry.sessionID)))
+		if entry.modern {
+			_, _ = b.WriteString(modernBackendMarker)
+		} else {
+			_, _ = b.WriteString(base64.StdEncoding.EncodeToString([]byte(entry.sessionID)))
+		}
 		_, _ = b.WriteString(":")
 		_, _ = b.WriteString(encodeCapabilityFlags(entry.capabilities))
 		_, _ = b.WriteString(",")
