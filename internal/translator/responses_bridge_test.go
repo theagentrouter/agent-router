@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -299,6 +300,27 @@ func TestResponsesBridge_RequestControls(t *testing.T) {
 		require.NoError(t, json.Unmarshal([]byte(unsupported), &invalid))
 		_, requestErr := responsesRequestToChatCompletionRequest(&invalid, "model")
 		require.ErrorIs(t, requestErr, internalapi.ErrInvalidRequestBody)
+	}
+}
+
+func TestResponsesBridge_PreservesSchemaPropertyOrder(t *testing.T) {
+	schema := `{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"object","properties":{"yankee":{"type":"string"},"bravo":{"type":"string"}},"required":["yankee","bravo"],"additionalProperties":false},"mike":{"type":"string"},"charlie":{"type":"string"},"xray":{"type":"string"},"delta":{"type":"string"},"kilo":{"type":"string"},"echo":{"type":"string"}},"required":["zeta","alpha","mike","charlie","xray","delta","kilo","echo"],"additionalProperties":false}`
+	body := []byte(`{"model":"claude-sonnet-4-5","input":"Hello","text":{"format":{"type":"json_schema","name":"answer","strict":true,"schema":` + schema + `}}}`)
+	for name, inner := range map[string]func() OpenAIChatCompletionTranslator{
+		"GCPAnthropic": func() OpenAIChatCompletionTranslator {
+			return NewChatCompletionOpenAIToGCPAnthropicTranslator("vertex-2023-10-16", "")
+		},
+		"AWSAnthropic": func() OpenAIChatCompletionTranslator {
+			return NewChatCompletionOpenAIToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var request openai.ResponseRequest
+			require.NoError(t, json.Unmarshal(body, &request))
+			_, newBody, err := NewResponsesViaChatCompletionTranslator(inner()).RequestBody(body, &request, false)
+			require.NoError(t, err)
+			require.Equal(t, schema, gjson.GetBytes(newBody, "output_config.format.schema").Raw)
+		})
 	}
 }
 
