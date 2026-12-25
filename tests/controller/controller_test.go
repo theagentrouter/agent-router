@@ -34,10 +34,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	ctrlutil "sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
+	"sigs.k8s.io/controller-runtime/pkg/event"
+	"sigs.k8s.io/controller-runtime/pkg/handler"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
+	"sigs.k8s.io/controller-runtime/pkg/source"
 	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 	gwapiv1a2 "sigs.k8s.io/gateway-api/apis/v1alpha2"
+	gwapiv1b1 "sigs.k8s.io/gateway-api/apis/v1beta1"
 
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
@@ -966,4 +970,129 @@ func TestMCPRouteController_SecurityPolicyBeforeHTTPRoute(t *testing.T) {
 		var policy egv1a1.SecurityPolicy
 		require.True(t, apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKey{Name: internalapi.MCPGeneratedResourceCommonPrefix + route.Name, Namespace: "default"}, &policy)))
 	})
+}
+
+// TestReferenceGrantController_DeletedGrantHeldByAnotherFinalizer deletes a ReferenceGrant that another
+// finalizer keeps in place while the BackendSecurityPolicy event channel is full. The ReferenceGrant
+// controller's finalizer must stay until the policy was enqueued, and the policy must lose the grant's
+// access while the grant is still there.
+func TestReferenceGrantController_DeletedGrantHeldByAnotherFinalizer(t *testing.T) {
+	c, cfg, k := testsinternal.NewEnvTest(t)
+	mgr, err := ctrl.NewManager(cfg, ctrl.Options{Scheme: c.Scheme(), LeaderElection: false, Controller: config.Controller{SkipNameValidation: ptr.To(true)}})
+	require.NoError(t, err)
+	require.NoError(t, controller.ApplyIndexing(t.Context(), mgr.GetFieldIndexer().IndexField))
+
+	backendCh := internaltesting.NewControllerEventChan[*aigv1b1.AIServiceBackend]()
+	bspCh := make(chan event.GenericEvent, 100)
+	bspC := controller.NewBackendSecurityPolicyController(mgr.GetClient(), k, defaultLogger(), backendCh.Ch, nil, controller.DefaultPreRotationWindow)
+	require.NoError(t, controller.TypedControllerBuilderForCRD(mgr, &aigv1b1.BackendSecurityPolicy{}).
+		WatchesRawSource(source.Channel(bspCh, &handler.EnqueueRequestForObject{})).
+		Complete(bspC))
+	// The ReferenceGrant controller sends to its own channel, which the test forwards to the policy controller,
+	// so that the channel can be full when the deletion is reconciled.
+	grantBSPCh := make(chan event.GenericEvent, 1)
+	grantC := controller.NewReferenceGrantController(mgr.GetClient(), defaultLogger(),
+		make(chan event.GenericEvent, 100), grantBSPCh, nil)
+	require.NoError(t, controller.TypedControllerBuilderForCRD(mgr, &gwapiv1b1.ReferenceGrant{}).Complete(grantC))
+	go func() {
+		for {
+			select {
+			case <-t.Context().Done():
+				return
+			case <-backendCh.Ch:
+			}
+		}
+	}()
+
+	const bspNS, secretNS, otherFinalizer = "default", "shared", "example.com/other"
+	require.NoError(t, c.Create(t.Context(), &corev1.Namespace{ObjectMeta: metav1.ObjectMeta{Name: secretNS}}))
+	require.NoError(t, c.Create(t.Context(), &corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "some-secret", Namespace: secretNS},
+		StringData: map[string]string{"apiKey": "shared-value"},
+	}))
+	go func() { require.NoError(t, mgr.Start(t.Context())) }()
+	require.True(t, mgr.GetCache().WaitForCacheSync(t.Context()))
+
+	bsp := &aigv1b1.BackendSecurityPolicy{
+		ObjectMeta: metav1.ObjectMeta{Name: "bsp", Namespace: bspNS},
+		Spec: aigv1b1.BackendSecurityPolicySpec{
+			TargetRefs: []gwapiv1a2.LocalPolicyTargetReference{{Group: "aigateway.envoyproxy.io", Kind: "AIServiceBackend", Name: "backend"}},
+			Type:       aigv1b1.BackendSecurityPolicyTypeAPIKey,
+			APIKey: &aigv1b1.BackendSecurityPolicyAPIKey{SecretRef: &gwapiv1.SecretObjectReference{
+				Name: "some-secret", Namespace: ptr.To(gwapiv1.Namespace(secretNS)),
+			}},
+		},
+	}
+	require.NoError(t, c.Create(t.Context(), bsp))
+	hasCondition := func(condType, message string) func() bool {
+		return func() bool {
+			var current aigv1b1.BackendSecurityPolicy
+			if err := c.Get(t.Context(), client.ObjectKeyFromObject(bsp), &current); err != nil {
+				return false
+			}
+			return len(current.Status.Conditions) == 1 && current.Status.Conditions[0].Type == condType &&
+				strings.Contains(current.Status.Conditions[0].Message, message)
+		}
+	}
+	require.Eventually(t, hasCondition(aigv1b1.ConditionTypeNotAccepted, "is not permitted"), 30*time.Second, 200*time.Millisecond)
+
+	grant := &gwapiv1b1.ReferenceGrant{
+		ObjectMeta: metav1.ObjectMeta{Name: "allow-bsp", Namespace: secretNS, Finalizers: []string{otherFinalizer}},
+		Spec: gwapiv1b1.ReferenceGrantSpec{
+			From: []gwapiv1b1.ReferenceGrantFrom{{Group: "aigateway.envoyproxy.io", Kind: "BackendSecurityPolicy", Namespace: bspNS}},
+			To:   []gwapiv1b1.ReferenceGrantTo{{Group: "", Kind: "Secret", Name: ptr.To(gwapiv1b1.ObjectName("some-secret"))}},
+		},
+	}
+	require.NoError(t, c.Create(t.Context(), grant))
+	grantFinalizers := func() []string {
+		var current gwapiv1b1.ReferenceGrant
+		require.NoError(t, c.Get(t.Context(), client.ObjectKeyFromObject(grant), &current))
+		return current.Finalizers
+	}
+	// The new grant enqueues the policy once. Forwarding that event by hand leaves the channel empty, so the
+	// only event that can reach the policy after the deletion is the one the deletion sends.
+	select {
+	case ev := <-grantBSPCh:
+		require.Equal(t, client.ObjectKeyFromObject(bsp), client.ObjectKeyFromObject(ev.Object))
+		bspCh <- ev
+	case <-time.After(30 * time.Second):
+		t.Fatal("the new grant did not enqueue the policy")
+	}
+	require.Eventually(t, hasCondition(aigv1b1.ConditionTypeAccepted, ""), 30*time.Second, 200*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return slices.Contains(grantFinalizers(), "aigateway.envoyproxy.io/finalizer")
+	}, 30*time.Second, 200*time.Millisecond)
+
+	grantBSPCh <- event.GenericEvent{Object: &aigv1b1.BackendSecurityPolicy{ObjectMeta: metav1.ObjectMeta{Name: "filler", Namespace: "filler"}}}
+	require.NoError(t, c.Delete(t.Context(), grant.DeepCopy()))
+	require.Never(t, func() bool {
+		return !slices.Contains(grantFinalizers(), "aigateway.envoyproxy.io/finalizer")
+	}, 2*time.Second, 100*time.Millisecond, "the finalizer was released before the policy was enqueued")
+
+	go func() {
+		for {
+			select {
+			case <-t.Context().Done():
+				return
+			case ev := <-grantBSPCh:
+				bspCh <- ev
+			}
+		}
+	}()
+	require.Eventually(t, hasCondition(aigv1b1.ConditionTypeNotAccepted, "is not permitted"), 30*time.Second, 200*time.Millisecond)
+	require.Eventually(t, func() bool {
+		return slices.Equal(grantFinalizers(), []string{otherFinalizer})
+	}, 30*time.Second, 200*time.Millisecond, "the grant is still held by the other finalizer")
+
+	require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		var current gwapiv1b1.ReferenceGrant
+		if err := c.Get(t.Context(), client.ObjectKeyFromObject(grant), &current); err != nil {
+			return err
+		}
+		current.Finalizers = nil
+		return c.Update(t.Context(), &current)
+	}))
+	require.Eventually(t, func() bool {
+		return apierrors.IsNotFound(c.Get(t.Context(), client.ObjectKeyFromObject(grant), &gwapiv1b1.ReferenceGrant{}))
+	}, 30*time.Second, 200*time.Millisecond)
 }
