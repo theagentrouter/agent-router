@@ -26,7 +26,7 @@ const anthropicOutputFormatName = "structured_output"
 
 // buildOpenAIChatCompletionRequest converts an Anthropic MessagesRequest into an OpenAI ChatCompletionRequest.
 // It handles model override, system prompts, message conversion, tools, and tool choice.
-func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride) (*openai.ChatCompletionRequest, error) {
+func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelNameOverride internalapi.ModelNameOverride, thinkingPassthrough bool) (*openai.ChatCompletionRequest, error) {
 	model := cmp.Or(modelNameOverride, body.Model)
 	messages := anthropicMessagesToOpenAI(body)
 	tools := anthropicToolsToOpenAI(body.Tools)
@@ -53,11 +53,6 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 
 	if body.Stream {
 		req.StreamOptions = &openai.StreamOptions{IncludeUsage: true}
-	}
-
-	// Map Anthropic thinking config to OpenAI thinking config.
-	if body.Thinking != nil {
-		req.Thinking = anthropicThinkingToOpenAI(body.Thinking)
 	}
 
 	if body.OutputConfig != nil {
@@ -91,6 +86,14 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 				},
 			}
 		}
+	}
+
+	// Chat Completions has no thinking parameter and OpenAI rejects it, so map it to
+	// reasoning_effort unless output_config.effort already set it.
+	if thinkingPassthrough {
+		req.Thinking = anthropicThinkingToOpenAI(body.Thinking)
+	} else if req.ReasoningEffort == "" {
+		req.ReasoningEffort = anthropicThinkingToReasoningEffort(body.Thinking)
 	}
 
 	return req, nil
@@ -142,6 +145,24 @@ func anthropicThinkingToOpenAI(t *anthropic.Thinking) *openai.ThinkingUnion {
 		}}
 	default:
 		return nil
+	}
+}
+
+// anthropicThinkingToReasoningEffort buckets an "enabled" thinking budget into
+// reasoning_effort, with the same thresholds as Higress (higress-group/higress#3667).
+// Other types return "" so the model's default applies; "disabled" is not mapped
+// to "none" because some models reject it.
+func anthropicThinkingToReasoningEffort(t *anthropic.Thinking) openai.ReasoningEffort {
+	if t == nil || t.Enabled == nil {
+		return ""
+	}
+	switch budget := t.Enabled.BudgetTokens; {
+	case budget < 4096:
+		return openai.ReasoningEffortLow
+	case budget < 16384:
+		return openai.ReasoningEffortMedium
+	default:
+		return openai.ReasoningEffortHigh
 	}
 }
 

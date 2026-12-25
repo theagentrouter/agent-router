@@ -45,7 +45,8 @@ type anthropicToOpenAIV1ChatCompletionTranslator struct {
 	stream                bool
 	streamState           *openAIStreamToAnthropicState
 	// The path of the chat completions endpoint, prefixed with the OpenAI path prefix.
-	path string
+	path                string
+	thinkingPassthrough bool
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -62,7 +63,7 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 	a.requestModel = cmp.Or(a.modelNameOverride, body.Model)
 
 	// Convert Anthropic message request body to OpenAI format.
-	openAIReq, err := buildOpenAIChatCompletionRequest(body, a.modelNameOverride)
+	openAIReq, err := buildOpenAIChatCompletionRequest(body, a.modelNameOverride, a.thinkingPassthrough)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -93,6 +94,11 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 		{contentLengthHeaderName, strconv.Itoa(len(newBody))},
 	}
 	return
+}
+
+// SetThinkingPassthrough implements [ThinkingPassthroughSetter].
+func (a *anthropicToOpenAIV1ChatCompletionTranslator) SetThinkingPassthrough(passthrough bool) {
+	a.thinkingPassthrough = passthrough
 }
 
 // ResponseHeaders implements [AnthropicMessagesTranslator.ResponseHeaders].
