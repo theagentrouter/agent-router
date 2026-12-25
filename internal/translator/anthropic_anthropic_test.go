@@ -493,3 +493,66 @@ func TestRedactAnthropicBody_RefusalStopDetails(t *testing.T) {
 		})
 	}
 }
+
+func TestAnthropicToAnthropic_ResponseBody_cacheCreation1hInputTokens(t *testing.T) {
+	t.Run("non-streaming", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		const responseBody = `{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[{"type":"text","text":"Hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":300,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200},"output_tokens":16}}`
+
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		expected := tokenUsageFrom(309, 0, 300, 16, 325, -1)
+		expected.SetCacheCreation1hInputTokens(200)
+		require.Equal(t, expected, tokenUsage)
+	})
+
+	t.Run("streaming, on message_start", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		translator.(*anthropicToAnthropicTranslator).stream = true
+		const responseBody = `event: message_start
+data: {"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":300,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":300},"output_tokens":0}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":16}}
+
+event: message_stop
+data: {"type":"message_stop"}`
+
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		cacheCreation1h, ok := tokenUsage.CacheCreation1hInputTokens()
+		require.True(t, ok)
+		require.Equal(t, uint32(300), cacheCreation1h)
+		cacheCreation, _ := tokenUsage.CacheCreationInputTokens()
+		require.Equal(t, uint32(300), cacheCreation)
+	})
+
+	t.Run("streaming, on message_delta", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		translator.(*anthropicToAnthropicTranslator).stream = true
+		const responseBody = `event: message_start
+data: {"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"output_tokens":0}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"input_tokens":9,"output_tokens":5,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":120,"ephemeral_1h_input_tokens":180}}}
+
+event: message_stop
+data: {"type":"message_stop"}`
+
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		cacheCreation1h, ok := tokenUsage.CacheCreation1hInputTokens()
+		require.True(t, ok)
+		require.Equal(t, uint32(180), cacheCreation1h)
+	})
+
+	t.Run("no one-hour writes leaves it unset", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		const responseBody = `{"model":"claude-sonnet-4-5-20250929","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0},"output_tokens":16}}`
+
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		_, ok := tokenUsage.CacheCreation1hInputTokens()
+		require.False(t, ok)
+	})
+}

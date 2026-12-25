@@ -777,3 +777,63 @@ func TestAnthropicToAWSAnthropicTranslator_ResponseError(t *testing.T) {
 		require.ErrorContains(t, err, "failed to read error body")
 	})
 }
+
+// Bedrock's InvokeModel answers with Anthropic's own Messages body, so a one-hour cache write shows
+// as usage.cache_creation.ephemeral_1h_input_tokens, as it does on the Messages API.
+func TestAnthropicToAWSAnthropicTranslator_ResponseBody_cacheCreation1hInputTokens(t *testing.T) {
+	t.Run("non-streaming", func(t *testing.T) {
+		translator := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+		const responseBody = `{"model":"claude-sonnet-4-5-20250929","id":"msg_bdrk_x","type":"message","role":"assistant","content":[{"type":"text","text":"Hi"}],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":300,"cache_read_input_tokens":40,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200},"output_tokens":16}}`
+
+		_, _, tokenUsage, responseModel, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		expected := tokenUsageFrom(349, 40, 300, 16, 365, -1)
+		expected.SetCacheCreation1hInputTokens(200)
+		require.Equal(t, expected, tokenUsage)
+		require.Equal(t, "claude-sonnet-4-5-20250929", responseModel)
+	})
+
+	t.Run("streaming, in Bedrock's event stream", func(t *testing.T) {
+		chunks, err := wrapAnthropicSSEInEventStream(`event: message_start
+data: {"type":"message_start","message":{"model":"claude-sonnet-4-5-20250929","id":"msg_bdrk_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":300,"cache_read_input_tokens":40,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":200},"output_tokens":1}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hi"}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":16}}
+
+event: message_stop
+data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCount":9,"outputTokenCount":16,"invocationLatency":1798,"firstByteLatency":1507,"cacheReadInputTokenCount":40,"cacheWriteInputTokenCount":300}}
+
+`)
+		require.NoError(t, err)
+		translator := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+		translator.(*anthropicToAWSAnthropicTranslator).stream = true
+		var tokenUsage metrics.TokenUsage
+		for i := range chunks {
+			_, _, tokenUsage, _, err = translator.ResponseBody(nil, bytes.NewReader(chunks[i:i+1]), i == len(chunks)-1, nil)
+			require.NoError(t, err)
+		}
+
+		expected := tokenUsageFrom(349, 40, 300, 16, 365, -1)
+		expected.SetCacheCreation1hInputTokens(200)
+		require.Equal(t, expected, tokenUsage)
+	})
+
+	t.Run("no one-hour writes leaves it unset", func(t *testing.T) {
+		translator := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+		const responseBody = `{"model":"claude-sonnet-4-5-20250929","id":"msg_bdrk_x","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":9,"cache_creation_input_tokens":100,"cache_read_input_tokens":0,"cache_creation":{"ephemeral_5m_input_tokens":100,"ephemeral_1h_input_tokens":0},"output_tokens":16}}`
+
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		_, ok := tokenUsage.CacheCreation1hInputTokens()
+		require.False(t, ok)
+	})
+}

@@ -1322,6 +1322,43 @@ data: {"type":"message_stop"}
 	assert.Equal(t, uint32(2), cacheCreationTokens, "cache creation tokens should be from message_delta (2)")
 }
 
+func TestAnthropicStreamParserTokenUsage_MessageDeltaCacheCreation1h(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		messageStart string
+	}{
+		{
+			name:         "breakdown only in message_delta",
+			messageStart: `{"input_tokens":9,"output_tokens":0}`,
+		},
+		{
+			name:         "message_delta corrects message_start",
+			messageStart: `{"input_tokens":9,"cache_creation_input_tokens":100,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":100},"output_tokens":0}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			parser := newAnthropicStreamParser("test-model")
+			sseStream := `event: message_start
+data: {"type":"message_start","message":{"id":"msg_test","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":` + tc.messageStart + `}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":5,"cache_creation_input_tokens":300,"cache_creation":{"ephemeral_5m_input_tokens":120,"ephemeral_1h_input_tokens":180}}}
+
+event: message_stop
+data: {"type":"message_stop"}
+`
+			_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), true, nil)
+			require.NoError(t, err)
+			cacheCreation, ok := tokenUsage.CacheCreationInputTokens()
+			require.True(t, ok)
+			require.Equal(t, uint32(300), cacheCreation)
+			oneHour, ok := tokenUsage.CacheCreation1hInputTokens()
+			require.True(t, ok)
+			require.Equal(t, uint32(180), oneHour)
+		})
+	}
+}
+
 func TestAnthropicStreamParserTokenUsage_MessageDeltaInvalidJSON(t *testing.T) {
 	// Test that message_delta with invalid JSON in usage fields returns an error
 	parser := newAnthropicStreamParser("test-model")
