@@ -345,6 +345,9 @@ var errSessionSubjectMismatch = errors.New("session ID was issued for a differen
 // would be evaluated against unverified, caller-supplied claims.
 var errSessionRouteMismatch = errors.New("session ID was issued for a different route")
 
+// A previously issued session can outlive its route or one of its backends.
+var errSessionTargetRemoved = errors.New("session target no longer configured")
+
 // sessionFromID returns the session with the given ID, or error if not found or invalid.
 //
 // currentRoute is the MCPRoute the current request was routed through (the
@@ -371,6 +374,17 @@ func (m *mcpRequestContext) sessionFromID(id secureClientToGatewaySessionID, las
 	if subject != currentSubject {
 		return nil, errSessionSubjectMismatch
 	}
+	// Check every member before restoring event IDs or dispatching any
+	// request, including DELETE. A partial session requires a new handshake.
+	routeConfig := m.routes[route]
+	if routeConfig == nil {
+		return nil, errSessionTargetRemoved
+	}
+	for backend := range perBackendSessionIDs {
+		if _, ok := routeConfig.backends[backend]; !ok {
+			return nil, errSessionTargetRemoved
+		}
+	}
 	if len(lastEvent) != 0 {
 		decryptedEventID, err := sessionCrypto.Decrypt(string(lastEvent))
 		if err != nil {
@@ -386,12 +400,8 @@ func (m *mcpRequestContext) sessionFromID(id secureClientToGatewaySessionID, las
 	}
 
 	// Extract forward headers from the current request based on the route's forwardHeaders config.
-	var extraHeaders map[string]string
-	var perBackendHeaders map[filterapi.MCPBackendName]map[string]string
-	if routeConfig := m.routes[route]; routeConfig != nil {
-		extraHeaders = extractForwardHeaders(m.requestHeaders, routeConfig.forwardHeaders)
-		perBackendHeaders = m.extractPerBackendHeaders(routeConfig.backends)
-	}
+	extraHeaders := extractForwardHeaders(m.requestHeaders, routeConfig.forwardHeaders)
+	perBackendHeaders := m.extractPerBackendHeaders(routeConfig.backends)
 
 	return &session{id: id, route: route, reqCtx: m, perBackendSessions: perBackendSessionIDs, extraHeaders: extraHeaders, perBackendExtraHeaders: perBackendHeaders}, nil
 }

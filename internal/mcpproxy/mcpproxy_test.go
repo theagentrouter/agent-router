@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -470,13 +471,67 @@ func TestSessionFromID_ValidID(t *testing.T) {
 	proxy := newTestMCPProxy()
 
 	// Create a valid session ID.
-	sessionID := secureID(t, proxy, "@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
-	eventID := secureID(t, proxy, "@@backend1:"+base64.StdEncoding.EncodeToString([]byte("_1")))
-	session, err := proxy.sessionFromID(secureClientToGatewaySessionID(sessionID), secureClientToGatewayEventID(eventID), "", "")
+	sessionID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	eventID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("_1")))
+	session, err := proxy.sessionFromID(secureClientToGatewaySessionID(sessionID), secureClientToGatewayEventID(eventID), "test-route", "")
 
 	require.NoError(t, err)
 	require.NotNil(t, session)
 	require.Equal(t, secureClientToGatewaySessionID(sessionID), session.clientGatewaySessionID())
+}
+
+func TestSessionFromID_RemovedTargets(t *testing.T) {
+	var calls atomic.Int32
+	listener := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer listener.Close()
+	crypto := NewPBKDF2AesGcmSessionCrypto("test", 100)
+	p, mux, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, crypto, nil)
+	require.NoError(t, err)
+	load := func(routes ...filterapi.MCPRoute) {
+		t.Helper()
+		require.NoError(t, p.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{
+			BackendListenerAddr: listener.URL, Routes: routes,
+		}}))
+	}
+	r := filterapi.MCPRoute{Name: "r", Backends: []filterapi.MCPBackend{{Name: "a"}, {Name: "b"}}}
+	other := filterapi.MCPRoute{Name: "other", Backends: []filterapi.MCPBackend{{Name: "a"}}}
+	load(r, other)
+	token := func(entries ...compositeSessionEntry) string {
+		t.Helper()
+		id, encErr := crypto.Encrypt(string(clientToGatewaySessionIDFromEntries("", entries, "r")))
+		require.NoError(t, encErr)
+		return id
+	}
+	a := compositeSessionEntry{backendName: "a", sessionID: "first"}
+	b := compositeSessionEntry{backendName: "b", sessionID: "second"}
+	both, surviving := token(a, b), token(b)
+	request := func(method, id string) int {
+		req := httptest.NewRequestWithContext(t.Context(), method, "/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"tools/list"}`))
+		req.Header.Set(internalapi.MCPRouteHeader, "r")
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Accept", "application/json, text/event-stream")
+		req.Header.Set(sessionIDHeader, id)
+		w := httptest.NewRecorder()
+		mux.ServeHTTP(w, req)
+		return w.Code
+	}
+	checkRemoved := func() {
+		t.Helper()
+		for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodDelete} {
+			require.Equal(t, http.StatusNotFound, request(method, both), method)
+		}
+		require.Zero(t, calls.Load())
+	}
+	load(other)
+	checkRemoved()
+	r.Backends = r.Backends[1:]
+	load(other, r)
+	checkRemoved()
+	require.Equal(t, http.StatusOK, request(http.MethodDelete, surviving))
+	require.EqualValues(t, 1, calls.Load())
 }
 
 func TestSessionFromID_InvalidID(t *testing.T) {
@@ -493,6 +548,7 @@ func TestSessionFromID_InvalidID(t *testing.T) {
 func TestSessionFromID_SubjectMismatch(t *testing.T) {
 	proxy := newTestMCPProxy()
 
+	proxy.routes["route"] = proxy.routes["test-route"]
 	// Session ID was minted for "user-a".
 	sessionID := secureID(t, proxy, "route@user-a@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
 
