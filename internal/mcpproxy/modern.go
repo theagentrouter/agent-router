@@ -150,6 +150,30 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		}()
 	}
 
+	if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
+		switch req.Method {
+		case "tools/call", "tools/list", "server/discover":
+			if req.Method != "tools/call" {
+				// All batches of this catalog share one deadline, including
+				// time spent waiting for local session capacity.
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeoutCause(ctx, legacyCatalogTimeout, errSessionBudget)
+				defer cancel()
+			}
+			if !validLegacyToolParams(req.Params) {
+				errType = metrics.MCPErrorInvalidParam
+				err = errors.New("unsupported legacy tool parameters")
+				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, err.Error(), req.ID)
+				return
+			}
+		default:
+			errType = metrics.MCPErrorUnsupportedMethod
+			err = errors.New("unsupported method on legacy tools route")
+			onRequestError(w, http.StatusNotFound, errCodeMethodNotFound, err.Error(), req.ID)
+			return
+		}
+	}
+
 	// Dispatch based on method. Tracing spans are started only for supported
 	// methods, matching serveLegacyPOST: parseParamsAndMaybeStartSpan is called
 	// inside each case so unknown/removed methods never open a span.
@@ -207,11 +231,30 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		result, err = m.handleModernPromptsList(ctx, w, r, req, route, span)
 	case "tools/call":
 		p := &mcp.CallToolParams{}
+		// The tracing helper re-encodes params. Keep the original argument
+		// bytes alongside its injected metadata for the legacy adapter.
+		original := req.Params
 		span, err = parseParamsAndMaybeStartSpan(ctx, m, req, p, r.Header)
 		if err != nil {
 			errType = metrics.MCPErrorInvalidParam
 			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid params", req.ID)
 			return
+		}
+		if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
+			var raw mcp.CallToolParamsRaw
+			if err = json.Unmarshal(original, &raw); err != nil {
+				errType = metrics.MCPErrorInvalidParam
+				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid tool arguments", req.ID)
+				return
+			}
+			if !legacyArgumentsSafeForCEL(cfg.authorization, raw.Arguments, p.Arguments) {
+				errType = metrics.MCPErrorInvalidParam
+				err = errors.New("tool arguments exceed CEL numeric precision")
+				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, err.Error(), req.ID)
+				return
+			}
+			raw.Meta = p.Meta
+			req.Params, _ = json.Marshal(&raw)
 		}
 		params = p
 		result, err = m.handleModernToolsCall(ctx, w, r, req, route, span)
@@ -335,14 +378,24 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		instructions []backendInstructions
 		wg           sync.WaitGroup
 	)
+	var earliestExpiry time.Time
 	attempted, legacy := 0, 0
+	configured := false
+	launch := m.catalogLauncher(route, &wg)
+	var overloaded bool
 	for _, backend := range selectedBackends {
+		configured = configured || m.discovery.protocol(route, backend.Name) != ""
 		attempted++
-		wg.Go(func() {
+		launch(func() {
 			backendStartAt := time.Now()
 			result, err := m.discoverBackend(ctx, route, backend)
 			backendMetrics := m.metrics.WithBackend(backend.Name)
 			if err != nil {
+				if errors.Is(err, errSessionOverload) {
+					mu.Lock()
+					overloaded = true
+					mu.Unlock()
+				}
 				m.l.Warn("server/discover failed for backend",
 					slog.String("backend", backend.Name),
 					slog.String("error", err.Error()))
@@ -364,12 +417,21 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 			if span != nil {
 				span.RecordRouteToBackend(backend.Name, "", true)
 			}
+			if m.discovery.protocol(route, backend.Name) != "" && result.TTLMs > 0 {
+				expires := time.Now().Add(time.Duration(result.TTLMs) * time.Millisecond)
+				if earliestExpiry.IsZero() || expires.Before(earliestExpiry) {
+					earliestExpiry = expires
+				}
+			}
 			results = append(results, result)
 			instructions = append(instructions, backendInstructions{backendName: backend.Name, instructions: result.Instructions})
 			mu.Unlock()
 		})
 	}
 	wg.Wait()
+	if err := m.legacyCatalogError(ctx, route, overloaded); err != nil {
+		return rejectLegacySession(w, req.ID, err)
+	}
 	// -32022 tells the client to fall back to legacy initialize. That claim is
 	// only true when every backend we contacted answered as a legacy server.
 	// One legacy rejection plus a crash, a 5xx, or a modern-only error leaves
@@ -384,19 +446,36 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		return handlerResult{}, errors.New("failed to discover any backend")
 	}
 	merged := mergeDiscoverResults(m.l, results)
+	// Other backends may take longer than the remaining lifetime of a hit.
+	if !earliestExpiry.IsZero() {
+		merged.TTLMs = min(merged.TTLMs, max(0, int(time.Until(earliestExpiry).Milliseconds())))
+	}
+	// A failed probe must not cause clients to cache an incomplete
+	// catalog. Retain successful per-backend entries for the next attempt.
+	if configured && len(results) < attempted {
+		merged.TTLMs = 0
+		merged.CacheScope = "private"
+	}
 	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(results)), instructions)
 	writeJSONRPCResult(w, req.ID, merged)
 	return handlerResult{}, nil
 }
 
-// discoverBackend sends a server/discover request to a single backend.
-//
-// TODO: this used to consult a per-instance capabilityCache to avoid a
-// server/discover round-trip to every backend on every aggregated request. The
-// cache was removed until we have a multiplexing-aware caching strategy (see the
-// TODO on defaultTTLMs/defaultCacheScope in era.go), so every discover currently
-// hits the backend live.
+// discoverBackend runs only after backend selection. Keep the live path
+// unchanged unless the backend explicitly selects a discovery policy.
 func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*mcp.DiscoverResult, error) {
+	switch protocol := m.discovery.protocol(route, backend.Name); protocol {
+	case protocolVersion20250618, protocolVersion20251125:
+		if cfg := m.routes[route]; cfg != nil && cfg.legacyToolTargets != nil {
+			return m.discoverLegacyTools(ctx, route, backend)
+		}
+		return nil, errBackendNotModern
+	case discoveryAuto, protocolVersion20260728:
+		return m.probeBackend(ctx, route, backend, protocol)
+	case "":
+	default:
+		return nil, errDiscoveryFailed
+	}
 	id, _ := jsonrpc.MakeID(fmt.Sprintf("gw-discover-%s-%d", backend.Name, time.Now().UnixNano()))
 	req := &jsonrpc.Request{
 		ID:     id,
@@ -405,7 +484,7 @@ func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi
 	}
 
 	resultRaw, err := m.sendModernRequest(ctx, req, route, backend)
-	if isLegacyDiscoverRejection(err) {
+	if classifyDiscoveryFailure(err) == discoveryLegacyRejection {
 		return nil, fmt.Errorf("%w: server/discover rejected: %w", errBackendNotModern, err)
 	}
 	if err != nil {
@@ -420,34 +499,6 @@ func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi
 	return &result, nil
 }
 
-// isLegacyDiscoverRejection reports whether err shows the backend does not speak
-// 2026-07-28. Only a DiscoverResult or a modern-only error code proves it does;
-// pre-2026-07-28 servers answer a session-less request with 400/404/405, or
-// reject server/discover as an unknown method.
-//
-// This heuristic is only valid for the server/discover probe. A target call
-// (tools/call, prompts/get, and the rest) can legitimately return an ordinary
-// JSON-RPC 4xx such as -32601 or -32602, and that error must be forwarded.
-func isLegacyDiscoverRejection(err error) bool {
-	var bjErr *backendJSONRPCError
-	if errors.As(err, &bjErr) {
-		return !isModernProtocolErrorCode(jsonRPCErrorCode(bjErr.raw))
-	}
-	var statusErr *backendStatusError
-	if !errors.As(err, &statusErr) {
-		return false
-	}
-	switch statusErr.status {
-	case http.StatusBadRequest, http.StatusNotFound, http.StatusMethodNotAllowed:
-		var body struct {
-			Error json.RawMessage `json:"error"`
-		}
-		_ = json.Unmarshal(statusErr.body, &body)
-		return !isModernProtocolErrorCode(jsonRPCErrorCode(body.Error))
-	}
-	return false
-}
-
 // jsonRPCErrorCode returns the code of a raw JSON-RPC error object, or 0.
 func jsonRPCErrorCode(raw json.RawMessage) int64 {
 	var obj struct {
@@ -455,16 +506,6 @@ func jsonRPCErrorCode(raw json.RawMessage) int64 {
 	}
 	_ = json.Unmarshal(raw, &obj)
 	return obj.Code
-}
-
-// isModernProtocolErrorCode reports whether code is one of the errors only a
-// 2026-07-28 server emits.
-func isModernProtocolErrorCode(code int64) bool {
-	switch code {
-	case errCodeHeaderMismatch, errCodeMissingRequiredCapability, errCodeUnsupportedProtocolVersion:
-		return true
-	}
-	return false
 }
 
 // writeBackendNotModernError rejects server/discover when no backend on the
@@ -543,7 +584,17 @@ func (m *mcpRequestContext) handleModernToolsList(ctx context.Context, w http.Re
 		return handlerResult{}, err
 	}
 
-	responses, err := sendToAllModernBackendsAndAggregateResponses[mcp.ListToolsResult](ctx, m, req, route, selected, span)
+	var responses []broadCastResponse[mcp.ListToolsResult]
+	if m.routes[route].legacyToolTargets != nil {
+		responses, err = aggregateModernList(ctx, m, req, route, selected, span, func(backend filterapi.MCPBackend) (mcp.ListToolsResult, error) {
+			return m.listLegacyTools(ctx, route, backend, req)
+		})
+		if catalogErr := m.legacyCatalogError(ctx, route, errors.Is(err, errSessionOverload)); catalogErr != nil {
+			return rejectLegacySession(w, req.ID, catalogErr)
+		}
+	} else {
+		responses, err = sendToAllModernBackendsAndAggregateResponses[mcp.ListToolsResult](ctx, m, req, route, selected, span)
+	}
 	if err != nil {
 		onRequestError(w, http.StatusInternalServerError, -32603, "failed to list tools for all backends", req.ID)
 		return handlerResult{}, err
@@ -736,6 +787,13 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 			onRequestError(w, http.StatusForbidden, errCodeInvalidRequest, "access denied", req.ID)
 			return result, errors.New("authorization failed")
 		}
+	}
+
+	if routeConfig.legacyToolTargets != nil {
+		if span != nil {
+			span.RecordRouteToBackend(backend.Name, "", false)
+		}
+		return m.callLegacyTool(ctx, w, route, backend, req, upstreamName, result)
 	}
 
 	// Rewrite the params with the unprefixed name.
@@ -1349,7 +1407,7 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 				}
 				return handlerResult{}, nil
 			}
-			if m.forwardSubscriptionEvent(event, intent, fanout) {
+			if m.forwardSubscriptionEvent(route, event, intent, fanout) {
 				if fanout.mergedAckEmitted {
 					writeListenHeaders()
 					event.writeAndMaybeFlush(w)
@@ -1429,7 +1487,7 @@ func buildBackendListenParams(client *mcp.SubscriptionsListenParams, upstreamURI
 // is not forwarded. notifications/cancelled from a backend (server-initiated
 // teardown) is forwarded to the client.
 // Returns true when event.messages now holds something to write.
-func (m *mcpRequestContext) forwardSubscriptionEvent(event *sseEvent, intent subscriptionListenIntent, fanout *subscriptionFanout) bool {
+func (m *mcpRequestContext) forwardSubscriptionEvent(route filterapi.MCPRouteName, event *sseEvent, intent subscriptionListenIntent, fanout *subscriptionFanout) bool {
 	kept := event.messages[:0]
 	for _, msg := range event.messages {
 		switch v := msg.(type) {
@@ -1454,6 +1512,12 @@ func (m *mcpRequestContext) forwardSubscriptionEvent(event *sseEvent, intent sub
 			// Any notification means this backend accepted the listen, even
 			// when the client did not opt into that notification.
 			fanout.accept(event.backend)
+			if m.discovery != nil && !v.IsCall() {
+				switch v.Method {
+				case "notifications/tools/list_changed", "notifications/prompts/list_changed", "notifications/resources/list_changed":
+					m.discovery.invalidate(route, event.backend)
+				}
+			}
 			switch v.Method {
 			case "notifications/resources/updated":
 				rewritten, ok := rewriteUpdatedURI(json.RawMessage(v.Params), event.backend)
@@ -1893,6 +1957,20 @@ func (m *mcpRequestContext) authorizedModernBackends(route *mcpProxyConfigRoute,
 // (mergeToolsList, mergeResourceList, ...) and avoid drifting from the legacy
 // prefixing/filtering/authorization/caching-hint logic.
 func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m *mcpRequestContext, req *jsonrpc.Request, route filterapi.MCPRouteName, backends map[filterapi.MCPBackendName]filterapi.MCPBackend, span tracingapi.MCPSpan) ([]broadCastResponse[T], error) {
+	return aggregateModernList(ctx, m, req, route, backends, span, func(backend filterapi.MCPBackend) (T, error) {
+		var result T
+		resp, err := m.sendModernRequest(ctx, req, route, backend)
+		if err != nil {
+			return result, err
+		}
+		err = json.Unmarshal(resp, &result)
+		return result, err
+	})
+}
+
+// Keep fan-out, partial failure and metrics per backend even when the adapter
+// needs several pages to produce one complete list.
+func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *jsonrpc.Request, route filterapi.MCPRouteName, backends map[filterapi.MCPBackendName]filterapi.MCPBackend, span tracingapi.MCPSpan, fetch func(filterapi.MCPBackend) (T, error)) ([]broadCastResponse[T], error) {
 	if span != nil {
 		span.AddEvent(req.Method + " aggregation begin")
 	}
@@ -1908,28 +1986,25 @@ func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m 
 		responses = make([]broadCastResponse[T], 0, len(backends))
 		wg        sync.WaitGroup
 	)
+	launch := m.catalogLauncher(route, &wg)
+	var overloaded bool
 	for backendName, backend := range backends {
-		wg.Go(func() {
+		launch(func() {
 			backendStartAt := time.Now()
 			backendMetrics := m.metrics.WithBackend(backendName)
-			resp, err := m.sendModernRequest(ctx, req, route, backend)
+			result, err := fetch(backend)
 			if err != nil {
+				if errors.Is(err, errSessionOverload) {
+					mu.Lock()
+					overloaded = true
+					mu.Unlock()
+				}
 				m.l.Warn("modern list request failed for backend",
 					slog.String("method", req.Method),
 					slog.String("backend", backendName),
 					slog.String("error", err.Error()))
 				backendMetrics.RecordMethodErrorCount(ctx, req.Method, nil, metrics.MCPStatusError)
 				backendMetrics.RecordRequestErrorDuration(ctx, backendStartAt, errorType(err), nil)
-				return
-			}
-			var result T
-			if err := json.Unmarshal(resp, &result); err != nil {
-				m.l.Warn("failed to unmarshal modern list response from backend",
-					slog.String("method", req.Method),
-					slog.String("backend", backendName),
-					slog.String("error", err.Error()))
-				backendMetrics.RecordMethodErrorCount(ctx, req.Method, nil, metrics.MCPStatusError)
-				backendMetrics.RecordRequestErrorDuration(ctx, backendStartAt, metrics.MCPErrorInternal, nil)
 				return
 			}
 			backendMetrics.RecordMethodCount(ctx, req.Method, nil)
@@ -1943,6 +2018,9 @@ func sendToAllModernBackendsAndAggregateResponses[T any](ctx context.Context, m 
 		})
 	}
 	wg.Wait()
+	if overloaded {
+		return nil, errSessionOverload
+	}
 	if len(responses) == 0 {
 		m.l.Error(fmt.Sprintf("%s failed for all backends", req.Method), slog.String("route", route))
 		return nil, fmt.Errorf("%w: %s failed for all backends on route %s", errModernListNoBackends, req.Method, route)
@@ -2035,7 +2113,7 @@ func (m *mcpRequestContext) writeModernCallError(w http.ResponseWriter, req *jso
 	// Forward the backend's structured JSON-RPC error, including ordinary
 	// 4xx codes such as -32601 (method not found) and -32602 (invalid
 	// params). Whether a 4xx means the backend is legacy is decided only
-	// on the server/discover probe (isLegacyDiscoverRejection); rewriting
+	// on the server/discover probe (classifyDiscoveryFailure); rewriting
 	// a target-call error into -32022 hides the failure the backend reported.
 	var bjErr *backendJSONRPCError
 	if errors.As(err, &bjErr) {
@@ -2280,9 +2358,9 @@ func (m *mcpRequestContext) sendModernRequest(ctx context.Context, req *jsonrpc.
 	return reply.result, err
 }
 
-// doModernBackendRequest posts one JSON-RPC call to a modern backend and
-// returns the HTTP response. The caller closes the body.
-func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*http.Response, error) {
+// Build the common envelope once. Discovery partitions results using
+// the same forwarded headers that will actually reach the listener.
+func (m *mcpRequestContext) newModernBackendRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*http.Request, error) {
 	body, err := jsonrpc.EncodeMessage(req)
 	if err != nil {
 		return nil, fmt.Errorf("encode request: %w", err)
@@ -2308,6 +2386,26 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 	httpReq.Header.Set(mcpMethodHeader, req.Method)
 	httpReq.Header.Set(internalapi.MCPBackendHeader, backend.Name)
 	httpReq.Header.Set(internalapi.MCPRouteHeader, route)
+	return httpReq, nil
+}
+
+// doModernBackendRequest posts one JSON-RPC call to a modern backend and
+// returns the HTTP response. The caller closes the body.
+func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*http.Response, error) {
+	resp, err := m.sendModernHTTP(ctx, req, route, backend)
+	if (err != nil || resp.StatusCode >= http.StatusBadRequest) && m.discovery.protocol(route, backend.Name) != "" {
+		// Invalidate observations for the next discovery. Never retry a
+		// business method under another protocol.
+		m.discovery.invalidate(route, backend.Name)
+	}
+	return resp, err
+}
+
+func (m *mcpRequestContext) sendModernHTTP(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*http.Response, error) {
+	httpReq, err := m.newModernBackendRequest(ctx, req, route, backend)
+	if err != nil {
+		return nil, err
+	}
 
 	// Set Mcp-Name if applicable.
 	if name := extractNameForMethod(req.Method, json.RawMessage(req.Params)); name != "" {
@@ -2318,7 +2416,9 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 	// Backends validate Mcp-Param-* against x-mcp-header tool arguments
 	// (SEP-2243). The gateway rewrites only the tool name, never arguments, so
 	// the client's values still match the forwarded body.
-	if req.Method == "tools/call" {
+	if m.translatedHeaders != nil {
+		applyTranslatedHeaders(httpReq.Header, m.translatedHeaders)
+	} else if req.Method == "tools/call" {
 		for key, values := range m.requestHeaders {
 			if strings.HasPrefix(http.CanonicalHeaderKey(key), mcpParamHeaderPrefix) {
 				httpReq.Header[http.CanonicalHeaderKey(key)] = slices.Clone(values)
@@ -2326,7 +2426,16 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 		}
 	}
 
-	resp, err := m.client.Do(httpReq)
+	client := &m.client
+	if m.translatedHeaders != nil {
+		// A 307/308 would replay a POST with its body. Keep the shared client
+		// unmodified and do not let the transport recreate a translated call.
+		local := m.client
+		local.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		client = &local
+		httpReq.GetBody = nil
+	}
+	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
 	}
@@ -2363,13 +2472,22 @@ func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *json
 		return modernBackendReply{}, backendHTTPStatusError(resp)
 	}
 
-	respBody, err := io.ReadAll(resp.Body)
+	contentType := resp.Header.Get("Content-Type")
+	var body io.Reader = resp.Body
+	if m.translatedHeaders != nil {
+		reader := bufio.NewReader(body)
+		if strings.Contains(contentType, "text/event-stream") || bodyLooksLikeSSE(reader) {
+			result, readErr := readTranslatedSSE(req, reader, backend.Name)
+			return modernBackendReply{result: result}, readErr
+		}
+		body = reader
+	}
+	respBody, err := io.ReadAll(body)
 	if err != nil {
 		return modernBackendReply{}, fmt.Errorf("read response: %w", err)
 	}
 
 	// Determine response format: SSE or plain JSON.
-	contentType := resp.Header.Get("Content-Type")
 	if strings.Contains(contentType, "text/event-stream") || strings.HasPrefix(string(respBody), "event:") || strings.HasPrefix(string(respBody), "data:") {
 		return parseModernSSEReply(req, respBody, backend.Name)
 	}

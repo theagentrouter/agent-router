@@ -8,8 +8,11 @@ package mcpproxy
 import (
 	"io"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -17,6 +20,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 )
 
 func Test_toolSelector_Allows(t *testing.T) {
@@ -862,4 +866,89 @@ func TestLoadConfig_PrefixModeChangeTriggersNotification(t *testing.T) {
 	require.NoError(t, proxy.LoadConfig(t.Context(), changed))
 	wg.Wait()
 	require.Equal(t, map[string]string{"search": "backend1"}, proxy.routes["route1"].neverModeToolIndex)
+}
+
+func TestRemoveAndRestoreLastMCPRoute(t *testing.T) {
+	p, mux, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, NewPBKDF2AesGcmSessionCrypto("test", 100), nil)
+	require.NoError(t, err)
+	ctx := t.Context()
+	empty := &filterapi.Config{}
+	active := &filterapi.Config{MCPConfig: &filterapi.MCPConfig{Routes: []filterapi.MCPRoute{{Name: "test", Backends: []filterapi.MCPBackend{{Name: "b"}}}}}}
+	require.NoError(t, p.LoadConfig(ctx, empty))
+	require.Nil(t, p.forRequest().mcpProxyConfig)
+	require.NoError(t, p.LoadConfig(ctx, active))
+	pending := p.forRequest()
+	require.Contains(t, pending.routes, "test")
+	watch := p.toolChangeSignaler.Watch()
+	require.NoError(t, p.LoadConfig(ctx, empty))
+	select {
+	case <-watch:
+	default:
+		t.Fatal("last route removal did not signal watchers")
+	}
+	require.Nil(t, p.forRequest().mcpProxyConfig)
+	request := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", nil)
+	rr := httptest.NewRecorder()
+	mux.ServeHTTP(rr, request)
+	require.Equal(t, http.StatusServiceUnavailable, rr.Code)
+	require.Contains(t, pending.routes, "test")
+	require.NoError(t, p.LoadConfig(ctx, active))
+	require.Contains(t, p.forRequest().routes, "test")
+	require.NotSame(t, pending.mcpProxyConfig, p.forRequest().mcpProxyConfig)
+
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range 100 {
+			if err := p.LoadConfig(ctx, empty); err != nil {
+				t.Error(err)
+				return
+			}
+			if err := p.LoadConfig(ctx, active); err != nil {
+				t.Error(err)
+				return
+			}
+		}
+	})
+	for range 200 {
+		view := p.forRequest()
+		if view.mcpProxyConfig != nil {
+			require.Contains(t, view.routes, "test")
+		}
+	}
+	wg.Wait()
+}
+
+func TestClearedRoutesRejectStaleSessionDelete(t *testing.T) {
+	var calls atomic.Int32
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	defer backend.Close()
+	crypto := NewPBKDF2AesGcmSessionCrypto("test", 100)
+	id := clientToGatewaySessionIDFromEntries("", []compositeSessionEntry{{backendName: "b", sessionID: "old"}}, "test")
+	token, err := crypto.Encrypt(string(id))
+	require.NoError(t, err)
+	for _, tc := range []struct {
+		name string
+		cfg  *filterapi.MCPConfig
+		want int
+	}{
+		{"nil", nil, http.StatusServiceUnavailable},
+		{"no routes", &filterapi.MCPConfig{BackendListenerAddr: backend.URL, Routes: []filterapi.MCPRoute{}}, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, mux, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, crypto, nil)
+			require.NoError(t, err)
+			require.NoError(t, p.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: backend.URL, Routes: []filterapi.MCPRoute{{Name: "test", Backends: []filterapi.MCPBackend{{Name: "b"}}}}}}))
+			require.NoError(t, p.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: tc.cfg}))
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodDelete, "/mcp", nil)
+			req.Header.Set(internalapi.MCPRouteHeader, "test")
+			req.Header.Set(sessionIDHeader, token)
+			rr := httptest.NewRecorder()
+			mux.ServeHTTP(rr, req)
+			require.Zero(t, calls.Load())
+			require.Equal(t, tc.want, rr.Code)
+		})
+	}
 }
