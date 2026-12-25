@@ -34,7 +34,7 @@ func Test_main(t *testing.T) {
 		Logger: log.New(os.Stdout, "[testupstream] ", 0),
 	}
 
-	l, err := net.Listen("tcp", ":0") // nolint: gosec
+	l, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	go func() {
 		defer l.Close()
