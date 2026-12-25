@@ -11,6 +11,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -81,11 +82,17 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		switch msg.Role {
 		case anthropicschema.MessageRoleUser:
 			if isOnlyToolResult(msg) {
-				bedrockMsg := a.convertToolResultMessage(msg)
+				bedrockMsg, convErr := a.convertToolResultMessage(msg)
+				if convErr != nil {
+					return nil, nil, convErr
+				}
 				// Coalesce consecutive tool-result-only messages.
 				for i+1 < msgLen && isOnlyToolResult(&messages[i+1]) {
 					nextMsg := &messages[i+1]
-					nextBedrockMsg := a.convertToolResultMessage(nextMsg)
+					nextBedrockMsg, convErr := a.convertToolResultMessage(nextMsg)
+					if convErr != nil {
+						return nil, nil, convErr
+					}
 					bedrockMsg.Content = append(bedrockMsg.Content, nextBedrockMsg.Content...)
 					i++
 				}
@@ -105,6 +112,8 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 			return nil, nil, fmt.Errorf("%w: unexpected role: %s", internalapi.ErrInvalidRequestBody, msg.Role)
 		}
 	}
+
+	nameDocumentBlocks(bedrockReq.Messages)
 
 	// Convert system prompt.
 	if systemPrompt != nil {
@@ -289,10 +298,31 @@ func (a *anthropicToAWSBedrockTranslator) convertUserMessage(msg *anthropicschem
 			}
 			bedrockMsg.Content = append(bedrockMsg.Content, imgBlock)
 			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.Image.CacheControl)
+		case block.Document != nil:
+			doc, err := a.convertDocumentBlock(block.Document)
+			if err != nil {
+				return nil, err
+			}
+			if heading := documentHeading(block.Document); heading != "" {
+				bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{Text: &heading})
+			}
+			bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{Document: doc})
+			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.Document.CacheControl)
+		case block.SearchResult != nil:
+			return nil, errSearchResultUnsupported
 		case block.ToolResult != nil:
-			bedrockMsg.Content = append(bedrockMsg.Content, a.convertToolResultBlock(block.ToolResult))
+			toolResult, err := a.convertToolResultBlock(block.ToolResult)
+			if err != nil {
+				return nil, err
+			}
+			bedrockMsg.Content = append(bedrockMsg.Content, toolResult)
 			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.ToolResult.CacheControl)
 		}
+	}
+	// Converse rejects a message that has a document and no text block next to it.
+	if slices.ContainsFunc(bedrockMsg.Content, func(b *awsbedrock.ContentBlock) bool { return b.Document != nil }) &&
+		!slices.ContainsFunc(bedrockMsg.Content, func(b *awsbedrock.ContentBlock) bool { return b.Text != nil }) {
+		bedrockMsg.Content = append(bedrockMsg.Content, &awsbedrock.ContentBlock{Text: ptr.To("See the attached document.")})
 	}
 	return bedrockMsg, nil
 }
@@ -343,20 +373,24 @@ func (a *anthropicToAWSBedrockTranslator) convertAssistantMessage(msg *anthropic
 	return bedrockMsg
 }
 
-func (a *anthropicToAWSBedrockTranslator) convertToolResultMessage(msg *anthropicschema.MessageParam) *awsbedrock.Message {
+func (a *anthropicToAWSBedrockTranslator) convertToolResultMessage(msg *anthropicschema.MessageParam) (*awsbedrock.Message, error) {
 	bedrockMsg := &awsbedrock.Message{Role: awsbedrock.ConversationRoleUser}
 	bedrockMsg.Content = make([]*awsbedrock.ContentBlock, 0)
 	for i := range msg.Content.Array {
 		block := &msg.Content.Array[i]
 		if block.ToolResult != nil {
-			bedrockMsg.Content = append(bedrockMsg.Content, a.convertToolResultBlock(block.ToolResult))
+			toolResult, err := a.convertToolResultBlock(block.ToolResult)
+			if err != nil {
+				return nil, err
+			}
+			bedrockMsg.Content = append(bedrockMsg.Content, toolResult)
 			bedrockMsg.Content = appendCachePoint(bedrockMsg.Content, block.ToolResult.CacheControl)
 		}
 	}
-	return bedrockMsg
+	return bedrockMsg, nil
 }
 
-func (a *anthropicToAWSBedrockTranslator) convertToolResultBlock(tr *anthropicschema.ToolResultBlockParam) *awsbedrock.ContentBlock {
+func (a *anthropicToAWSBedrockTranslator) convertToolResultBlock(tr *anthropicschema.ToolResultBlockParam) (*awsbedrock.ContentBlock, error) {
 	toolResult := &awsbedrock.ToolResultBlock{
 		ToolUseID: ptr.To(tr.ToolUseID),
 	}
@@ -372,15 +406,93 @@ func (a *anthropicToAWSBedrockTranslator) convertToolResultBlock(tr *anthropicsc
 			toolResult.Content = make([]*awsbedrock.ToolResultContentBlock, 0, len(tr.Content.Array))
 			for i := range tr.Content.Array {
 				item := &tr.Content.Array[i]
-				if item.Text != nil {
+				switch {
+				case item.Text != nil:
 					toolResult.Content = append(toolResult.Content, &awsbedrock.ToolResultContentBlock{
 						Text: ptr.To(item.Text.Text),
 					})
+				case item.Image != nil:
+					imgBlock, err := a.convertImageBlock(item.Image)
+					if err != nil {
+						return nil, err
+					}
+					toolResult.Content = append(toolResult.Content, &awsbedrock.ToolResultContentBlock{Image: imgBlock.Image})
+				case item.Document != nil:
+					doc, err := a.convertDocumentBlock(item.Document)
+					if err != nil {
+						return nil, err
+					}
+					if heading := documentHeading(item.Document); heading != "" {
+						toolResult.Content = append(toolResult.Content, &awsbedrock.ToolResultContentBlock{Text: &heading})
+					}
+					toolResult.Content = append(toolResult.Content, &awsbedrock.ToolResultContentBlock{Document: doc})
+				case item.SearchResult != nil:
+					return nil, errSearchResultUnsupported
 				}
 			}
 		}
 	}
-	return &awsbedrock.ContentBlock{ToolResult: toolResult}
+	return &awsbedrock.ContentBlock{ToolResult: toolResult}, nil
+}
+
+var errSearchResultUnsupported = fmt.Errorf("%w: search_result content blocks are not supported", internalapi.ErrInvalidRequestBody)
+
+// convertDocumentBlock converts a document block. The name is left to [nameDocumentBlocks].
+func (a *anthropicToAWSBedrockTranslator) convertDocumentBlock(doc *anthropicschema.DocumentBlockParam) (*awsbedrock.DocumentBlock, error) {
+	// Response translation cannot carry Converse citations back to the client.
+	if c := doc.Citations; c != nil && ptr.Deref(c.Enabled, false) {
+		return nil, fmt.Errorf("%w: document citations are not supported", internalapi.ErrInvalidRequestBody)
+	}
+	block := &awsbedrock.DocumentBlock{}
+	switch {
+	case doc.Source.Base64PDF != nil:
+		decoded, err := base64.StdEncoding.DecodeString(doc.Source.Base64PDF.Data)
+		if err != nil {
+			return nil, fmt.Errorf("%w: failed to decode base64 document data: %w", internalapi.ErrInvalidRequestBody, err)
+		}
+		block.Format, block.Source.Bytes = "pdf", decoded
+	case doc.Source.PlainText != nil:
+		block.Format, block.Source.Bytes = "txt", []byte(doc.Source.PlainText.Data)
+	default:
+		return nil, fmt.Errorf("%w: only base64 PDF and plain text document sources are supported", internalapi.ErrInvalidRequestBody)
+	}
+	return block, nil
+}
+
+// documentHeading returns the title and context of a document as text, or "" when it has neither.
+// Converse shows the model the context field of a document only for citations, and the name is
+// restricted to a few characters, so neither can carry them.
+func documentHeading(doc *anthropicschema.DocumentBlockParam) string {
+	var lines []string
+	if doc.Title != "" {
+		lines = append(lines, "Document title: "+doc.Title)
+	}
+	if doc.Context != "" {
+		lines = append(lines, "Document context: "+doc.Context)
+	}
+	return strings.Join(lines, "\n")
+}
+
+// nameDocumentBlocks gives every document a name that is unique in the request. Names depend only on
+// position, so a growing conversation keeps the same prefix for prompt caching.
+func nameDocumentBlocks(messages []*awsbedrock.Message) {
+	n := 0
+	name := func(doc *awsbedrock.DocumentBlock) {
+		if doc != nil {
+			n++
+			doc.Name = "document-" + strconv.Itoa(n)
+		}
+	}
+	for _, msg := range messages {
+		for _, block := range msg.Content {
+			name(block.Document)
+			if block.ToolResult != nil {
+				for _, item := range block.ToolResult.Content {
+					name(item.Document)
+				}
+			}
+		}
+	}
 }
 
 func (a *anthropicToAWSBedrockTranslator) convertImageBlock(img *anthropicschema.ImageBlockParam) (*awsbedrock.ContentBlock, error) {
@@ -403,7 +515,7 @@ func (a *anthropicToAWSBedrockTranslator) convertImageBlock(img *anthropicschema
 	// Decode base64 data.
 	decoded, err := base64.StdEncoding.DecodeString(img.Source.Base64.Data)
 	if err != nil {
-		return nil, fmt.Errorf("failed to decode base64 image data: %w", err)
+		return nil, fmt.Errorf("%w: failed to decode base64 image data: %w", internalapi.ErrInvalidRequestBody, err)
 	}
 	return &awsbedrock.ContentBlock{
 		Image: &awsbedrock.ImageBlock{
