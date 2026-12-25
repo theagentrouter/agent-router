@@ -577,6 +577,17 @@ func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGat
 		return nil
 	}
 
+	// The gateway controller fails the filter config of the whole Gateway on a cost
+	// expression that does not compile, so reject it here, on this route's status.
+	// This runs after finalization so a route being deleted is never blocked by it.
+	for _, cost := range aiGatewayRoute.Spec.LLMRequestCosts {
+		if cost.Type == aigv1b1.LLMRequestCostTypeCEL {
+			if _, err := validateCELExpression(cost); err != nil {
+				return fmt.Errorf("llmRequestCosts %q: %w", cost.MetadataKey, err)
+			}
+		}
+	}
+
 	// Check if the static default HTTPRouteFilters exist per AIGatewayRoute.
 	filters := generateHTTPRouteFilters(aiGatewayRoute)
 	for _, base := range filters {
