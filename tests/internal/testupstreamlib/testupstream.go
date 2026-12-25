@@ -6,6 +6,9 @@
 package testupstreamlib
 
 const (
+	// PeerIPHeader requests the TCP peer IP from a server with ReportPeerIP enabled.
+	PeerIPHeader = "X-TestUpstream-Peer-IP"
+
 	// ResponseTypeKey is the key for the response type in the request.
 	// This can be either empty, "sse", or "aws-event-stream".
 	//	* If this is "sse", the response body is expected to be a Server-Sent Event stream.

@@ -36,8 +36,9 @@ func main() {
 	defer l.Close()
 
 	s := &testupstreamlib.Server{
-		ID:     os.Getenv("TESTUPSTREAM_ID"),
-		Logger: logger,
+		ID:           os.Getenv("TESTUPSTREAM_ID"),
+		Logger:       logger,
+		ReportPeerIP: os.Getenv("TESTUPSTREAM_REPORT_PEER_IP") == "true",
 	}
 	s.DoMain(context.Background(), l) // This is only for testing purposes, so context.Background() is fine.
 }
