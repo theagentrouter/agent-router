@@ -182,7 +182,7 @@ func TestEDSClusterWithSeveralBackends(t *testing.T) {
 				ClusterDiscoveryType: &clusterv3.Cluster_Type{Type: clusterv3.Cluster_EDS},
 				EdsClusterConfig:     &clusterv3.Cluster_EdsClusterConfig{ServiceName: clusterName},
 			}
-			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 			require.Empty(t, clusterBackendName(cluster),
 				"a cluster shared by several backends must not name one of them for all its endpoints")
 
@@ -324,7 +324,7 @@ func TestMaybeModifyCluster_nilLoadAssignmentSingleBackend(t *testing.T) {
 	} {
 		t.Run(tc.cluster, func(t *testing.T) {
 			cluster := &clusterv3.Cluster{Name: tc.cluster}
-			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 			require.Equal(t, tc.expected, clusterBackendName(cluster))
 		})
 	}
@@ -443,7 +443,7 @@ func TestStampLoadAssignment_localityMetadata(t *testing.T) {
 				regionLocality(rule, 1, "ns", "backend-aaa", 1, 1),
 			}},
 		}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 		eps = cluster.LoadAssignment.Endpoints
 		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "aaa-scale", "myroute", 2, 1), endpointBackendName(eps[0].LbEndpoints[0]))
 		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "aaa-default", "myroute", 2, 2), endpointBackendName(eps[1].LbEndpoints[0]))
@@ -556,7 +556,7 @@ func TestStampLoadAssignment_localityMetadata(t *testing.T) {
 				egLocality("ns", "backend-aaa", "", "10.0.0.1", 80),
 			}},
 		}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 		eps := cluster.LoadAssignment.Endpoints
 		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "bbb", "myroute", 0, 2), endpointBackendName(eps[0].LbEndpoints[0]))
 		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "aaa", "myroute", 0, 1), endpointBackendName(eps[1].LbEndpoints[0]))
@@ -617,7 +617,7 @@ func TestMaybeModifyCluster_nilLoadAssignmentDroppedBackendRef(t *testing.T) {
 	} {
 		t.Run(tc.cluster, func(t *testing.T) {
 			cluster := &clusterv3.Cluster{Name: tc.cluster}
-			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+			require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 			require.Equal(t, tc.expected, clusterBackendName(cluster))
 		})
 	}
@@ -631,7 +631,7 @@ func TestMaybeModifyCluster_nilLoadAssignmentDroppedBackendRef(t *testing.T) {
 				return cl.Get(ctx, key, obj, opts...)
 			},
 		}))
-		require.ErrorContains(t, failing.maybeModifyCluster(t.Context(), &clusterv3.Cluster{Name: "httproute/ns/myroute/rule/0"}, nil, nil), "boom")
+		require.ErrorContains(t, failing.maybeModifyCluster(t.Context(), &clusterv3.Cluster{Name: "httproute/ns/myroute/rule/0"}, nil, nil, nil), "boom")
 	})
 }
 
@@ -687,7 +687,7 @@ func TestStampLoadAssignment_rejectedCrossNamespaceBackendRef(t *testing.T) {
 
 	t.Run("nil LoadAssignment", func(t *testing.T) {
 		cluster := &clusterv3.Cluster{Name: rule}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 		require.Equal(t, aaa, clusterBackendName(cluster))
 	})
 
@@ -865,7 +865,7 @@ func TestStampLoadAssignment_perBackendCluster(t *testing.T) {
 
 	t.Run("nil LoadAssignment", func(t *testing.T) {
 		cluster := &clusterv3.Cluster{Name: "httproute/ns/myroute/rule/0/backend/0"}
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, nil, nil, nil))
 		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "aaa", "myroute", 0, 1), clusterBackendName(cluster))
 	})
 }

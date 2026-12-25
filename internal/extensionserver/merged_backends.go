@@ -246,15 +246,15 @@ func (s *Server) backendOfBackendRef(
 }
 
 // modifyMergedBackendCluster prepares an Envoy Gateway MergeBackends cluster that AIGatewayRoutes
-// send to. forwardProxyAddr is the forward proxy of the snapshot's Gateway, "" for none; see
-// forwardProxyAddrForSnapshot.
+// send to. proxy is the forward proxy of the snapshot's Gateway, nil for none; see
+// forwardProxyForSnapshot.
 //
 // Unlike a per-rule cluster, its endpoints get no backend name: they are shared by every route that
 // uses the Backend. The upstream external processor resolves the name from the route's index and the
 // Backend stamped here. They do get the upstream host, as on a per-rule cluster, since it depends only
 // on the endpoint and is the same for every route. The cluster is also wrapped in the forward proxy,
 // if any; see maybeWrapMergedClusterInForwardProxy.
-func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string, metadataForwardingNamespaces []string) error {
+func (s *Server) modifyMergedBackendCluster(ctx context.Context, cluster *clusterv3.Cluster, usage *mergedClusterUsage, proxy *forwardProxy, metadataForwardingNamespaces []string, proxyHosts forwardProxyHosts) error {
 	if cluster.Metadata == nil {
 		cluster.Metadata = &corev3.Metadata{}
 	}
@@ -276,13 +276,13 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *m
 			stampUpstreamHostMetadata(endpoint)
 		}
 	}
-	if err := s.maybeWrapMergedClusterInForwardProxy(cluster, usage, forwardProxyAddr); err != nil {
+	if err := s.maybeWrapMergedClusterInForwardProxy(ctx, cluster, usage, proxy, proxyHosts); err != nil {
 		return err
 	}
 	return s.insertUpstreamAIGatewayFilters(cluster, metadataForwardingNamespaces, true)
 }
 
-// maybeWrapMergedClusterInForwardProxy wraps an Envoy Gateway MergeBackends cluster in forwardProxyAddr,
+// maybeWrapMergedClusterInForwardProxy wraps an Envoy Gateway MergeBackends cluster in proxy,
 // the forward proxy of the snapshot's Gateway, as maybeModifyCluster does for a per-rule cluster.
 //
 // The proxy comes from the snapshot's Gateway, not from the AIGatewayRoutes on the cluster: an
@@ -295,17 +295,17 @@ func (s *Server) modifyMergedBackendCluster(cluster *clusterv3.Cluster, usage *m
 // logged: the forward proxy exists so that AI traffic always goes through it, while sending the other
 // route's traffic through it is the lesser problem, since the proxy already allows egress to that
 // backend.
-func (s *Server) maybeWrapMergedClusterInForwardProxy(cluster *clusterv3.Cluster, usage *mergedClusterUsage, forwardProxyAddr string) error {
-	if forwardProxyAddr == "" {
+func (s *Server) maybeWrapMergedClusterInForwardProxy(ctx context.Context, cluster *clusterv3.Cluster, usage *mergedClusterUsage, proxy *forwardProxy, proxyHosts forwardProxyHosts) error {
+	if proxy == nil {
 		return nil
 	}
 	if usage.sharedWithForeignRoute {
 		s.log.Info("WARNING: wrapping a merged cluster in the forward proxy also proxies the routes sharing it that AI Gateway does not own",
-			"cluster", cluster.Name, "proxy", forwardProxyAddr)
+			"cluster", cluster.Name, "proxy", proxy.addr)
 	}
-	proxyAddress, err := parseForwardProxyAddress(forwardProxyAddr)
+	proxyAddress, err := s.forwardProxyAddress(ctx, proxy, proxyHosts)
 	if err != nil {
-		return fmt.Errorf("invalid forward proxy address %q for cluster %s: %w", forwardProxyAddr, cluster.Name, err)
+		return err
 	}
 	return wrapClusterInForwardProxy(cluster, proxyAddress)
 }
