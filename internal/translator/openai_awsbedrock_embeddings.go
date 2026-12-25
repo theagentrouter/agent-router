@@ -172,7 +172,8 @@ func (o *openAIToAWSBedrockTranslatorV1Embedding) ResponseError(
 }
 
 func isJSON(contentType string) bool {
-	return strings.Contains(contentType, jsonContentType)
+	mediaType, _, _ := strings.Cut(contentType, ";")
+	return strings.EqualFold(strings.TrimSpace(mediaType), jsonContentType)
 }
 
 func buildHeaders(body []byte) []internalapi.Header {
