@@ -1,14 +1,14 @@
 name: PR Style Check
 
 on:
-  pull_request_target:
+  pull_request:
     types:
       - opened
+      - reopened
       - edited
       - synchronize
 
-permissions:
-  contents: read
+permissions: {}
 
 jobs:
   description:
@@ -53,6 +53,8 @@ jobs:
           fi
 
   title:
+    permissions:
+      pull-requests: read
     name: Title
     runs-on: ubuntu-latest
     if: ${{ github.event.pull_request.user.login != 'dependabot[bot]' }}
