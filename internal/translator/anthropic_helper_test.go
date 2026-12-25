@@ -2656,6 +2656,57 @@ func TestMessageToChatCompletion_Thinking(t *testing.T) {
 	}
 }
 
+func TestMessageToChatCompletion_TextBlocks(t *testing.T) {
+	tests := []struct {
+		name        string
+		content     string
+		stopReason  string
+		wantContent *string
+		wantRefusal *string
+	}{
+		{
+			name:        "text, tool_use, text",
+			content:     `{"type":"text","text":"Let me check. "},{"type":"tool_use","id":"t1","name":"f","input":{}},{"type":"text","text":"Calling f."}`,
+			stopReason:  "tool_use",
+			wantContent: ptr.To("Let me check. Calling f."),
+		},
+		{
+			name: "text after thinking and web search server tool result",
+			content: `{"type":"thinking","thinking":"I should search.","signature":"sig-1"},{"type":"text","text":"Let me search for that."},` +
+				`{"type":"server_tool_use","id":"srvtoolu_1","name":"web_search","input":{"query":"Paris weather"}},` +
+				`{"type":"web_search_tool_result","tool_use_id":"srvtoolu_1","content":[{"type":"web_search_result","url":"https://example.com","title":"Weather","encrypted_content":"x","page_age":"1 day"}]},` +
+				`{"type":"thinking","thinking":"The result says sunny.","signature":"sig-2"},{"type":"text","text":" It is sunny in Paris today."}`,
+			stopReason:  "end_turn",
+			wantContent: ptr.To("Let me search for that. It is sunny in Paris today."),
+		},
+		{
+			name:        "empty text block between text blocks",
+			content:     `{"type":"text","text":"A"},{"type":"text","text":""},{"type":"text","text":"B"}`,
+			stopReason:  "end_turn",
+			wantContent: ptr.To("AB"),
+		},
+		{
+			name:        "refusal without explanation moves all text to refusal",
+			content:     `{"type":"text","text":"Partial "},{"type":"text","text":"answer"}`,
+			stopReason:  "refusal",
+			wantRefusal: ptr.To("Partial answer"),
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg anthropic.Message
+			require.NoError(t, json.Unmarshal([]byte(`{"id":"m","type":"message","role":"assistant","model":"x","content":[`+tc.content+`],"stop_reason":"`+tc.stopReason+`","usage":{"input_tokens":1,"output_tokens":5}}`), &msg))
+
+			resp, _, err := messageToChatCompletion(&msg, "x")
+			require.NoError(t, err)
+			require.Len(t, resp.Choices, 1)
+			require.Equal(t, tc.wantContent, resp.Choices[0].Message.Content)
+			require.Equal(t, tc.wantRefusal, resp.Choices[0].Message.Refusal)
+		})
+	}
+}
+
 func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.T) {
 	tests := []struct {
 		name       string
