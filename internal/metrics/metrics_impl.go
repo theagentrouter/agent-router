@@ -20,6 +20,7 @@ import (
 // metricsImplFactory implements the Factory interface for creating metricsImpl instances.
 type metricsImplFactory struct {
 	metrics                       *genAI
+	usage                         *usageCounters    // nil unless enabled, see EnvMetricsSemConv.
 	requestHeaderAttributeMapping map[string]string // maps HTTP headers to metric attribute names.
 	operation                     string
 }
@@ -28,6 +29,7 @@ type metricsImplFactory struct {
 func (f *metricsImplFactory) NewMetrics() Metrics {
 	return &metricsImpl{
 		metrics:                       f.metrics,
+		usage:                         f.usage,
 		operation:                     f.operation,
 		originalModel:                 "unknown",
 		requestModel:                  "unknown",
@@ -43,6 +45,7 @@ func (f *metricsImplFactory) NewMetrics() Metrics {
 // This implements the Metrics interface.
 type metricsImpl struct {
 	metrics      *genAI
+	usage        *usageCounters // nil unless enabled, see EnvMetricsSemConv.
 	operation    string
 	requestStart time.Time
 	// originalModel is the model name extracted from the incoming request body before any virtualization applies.
@@ -192,6 +195,7 @@ func (b *metricsImpl) RecordTokenUsage(ctx context.Context, usage TokenUsage, re
 			metric.WithAttributes(attribute.Key(genaiAttributeTokenType).String(genaiTokenTypeReasoning)),
 		)
 	}
+	b.usage.add(ctx, &usage, attrs)
 }
 
 // GetTimeToFirstTokenMs implements [Metrics.GetTimeToFirstTokenMs].
