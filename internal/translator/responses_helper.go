@@ -497,6 +497,14 @@ func (c *chatCompletionStreamToResponsesConverter) processLine(line []byte) (out
 		}
 	}
 
+	// Some providers finish a no-argument tool call without sending an input delta.
+	if choice.FinishReason == openai.ChatCompletionChoicesFinishReasonToolCalls {
+		for _, call := range c.toolCalls {
+			if call.arguments.Len() == 0 {
+				call.arguments.WriteString("{}")
+			}
+		}
+	}
 	if choice.FinishReason != "" {
 		c.stopReason = choice.FinishReason
 		response := c.buildFinalResponse("completed", nil)
