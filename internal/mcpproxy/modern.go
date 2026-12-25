@@ -2315,7 +2315,7 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 
 	// Set Mcp-Name if applicable.
 	if name := extractNameForMethod(req.Method, json.RawMessage(req.Params)); name != "" {
-		httpReq.Header.Set(mcpNameHeader, name)
+		httpReq.Header.Set(mcpNameHeader, encodeTranslatedHeader(name))
 	} else if req.Method == "tools/call" {
 		return nil, fmt.Errorf("invalid tools/call params: missing required name")
 	}

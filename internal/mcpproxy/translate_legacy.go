@@ -6,13 +6,15 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
 	"io"
-	"maps"
+	"math"
 	"net/http"
 	"slices"
+	"strconv"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -41,6 +43,15 @@ func (m *mcpRequestContext) initializeModernBackend(ctx context.Context, route s
 	caps := &mcp.ServerCapabilities{}
 	if result.Capabilities.Tools != nil {
 		caps.Tools = &mcp.ToolCapabilities{}
+	}
+	if result.Capabilities.Resources != nil {
+		caps.Resources = &mcp.ResourceCapabilities{}
+	}
+	if result.Capabilities.Prompts != nil {
+		caps.Prompts = &mcp.PromptCapabilities{}
+	}
+	if result.Capabilities.Completions != nil {
+		caps.Completions = &mcp.CompletionCapabilities{}
 	}
 	return &initializeResult{result: &mcp.InitializeResult{
 		ProtocolVersion: protocolVersion20251125,
@@ -71,9 +82,57 @@ func readTranslatedSSE(req *jsonrpc.Request, body io.Reader, backend string) (js
 	}
 }
 
+// CEL must see the same identifiers as the backend. In particular, a
+// float64 would collapse adjacent integer IDs in extension fields.
+func translatedCELParams(raw []byte) (map[string]any, error) {
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.UseNumber()
+	var params map[string]any
+	if err := decoder.Decode(&params); err != nil {
+		return nil, err
+	}
+	_, err := normalizeCELNumbers(params)
+	return params, err
+}
+
+func normalizeCELNumbers(value any) (any, error) {
+	switch v := value.(type) {
+	case map[string]any:
+		for key, item := range v {
+			normalized, err := normalizeCELNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			v[key] = normalized
+		}
+	case []any:
+		for i, item := range v {
+			normalized, err := normalizeCELNumbers(item)
+			if err != nil {
+				return nil, err
+			}
+			v[i] = normalized
+		}
+	case fmt.Stringer:
+		raw := v.String()
+		if n, err := strconv.ParseInt(raw, 10, 64); err == nil {
+			return n, nil
+		}
+		if n, err := strconv.ParseUint(raw, 10, 64); err == nil {
+			return n, nil
+		}
+		f, err := strconv.ParseFloat(raw, 64)
+		if err != nil || math.Abs(f) >= 1<<53 {
+			return nil, errors.New("number outside CEL precision range")
+		}
+		return f, nil
+	}
+	return value, nil
+}
+
 // Keep raw argument and extension fields. The SDK's CallToolParams.Arguments
 // is an interface and a round trip through it can round large integer values.
-func modernizeToolRequest(req *jsonrpc.Request, p mcp.Params, toolName string) (*jsonrpc.Request, error) {
+func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params) (*jsonrpc.Request, error) {
 	params := make(map[string]json.RawMessage)
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil || params == nil {
@@ -83,15 +142,59 @@ func modernizeToolRequest(req *jsonrpc.Request, p mcp.Params, toolName string) (
 	if params["inputResponses"] != nil || params["requestState"] != nil || params["task"] != nil {
 		return nil, errors.New("multi-round and task parameters are not supported")
 	}
-	if toolName != "" {
-		value, err := json.Marshal(toolName)
+	// The adapter returns a complete list and never issues a client cursor.
+	switch req.Method {
+	case "tools/list", "prompts/list", "resources/list", "resources/templates/list":
+		if cursor, ok := params["cursor"]; ok {
+			var value string
+			if json.Unmarshal(cursor, &value) != nil || value != "" {
+				return nil, errors.New("unexpected client cursor")
+			}
+			delete(params, "cursor")
+		}
+	}
+	// Use the target resolved by the legacy handler after authorization.
+	switch target := p.(type) {
+	case *mcp.CallToolParams:
+		params["name"], _ = json.Marshal(target.Name)
+	case *mcp.ReadResourceParams:
+		params["uri"], _ = json.Marshal(target.URI)
+	case *mcp.GetPromptParams:
+		params["name"], _ = json.Marshal(target.Name)
+	case *mcp.CompleteParams:
+		var ref map[string]json.RawMessage
+		if err := json.Unmarshal(params["ref"], &ref); err != nil || ref == nil || target.Ref == nil {
+			return nil, errors.New("missing completion reference")
+		}
+		switch target.Ref.Type {
+		case "ref/prompt":
+			ref["name"], _ = json.Marshal(target.Ref.Name)
+		case "ref/resource":
+			ref["uri"], _ = json.Marshal(target.Ref.URI)
+		default:
+			return nil, errors.New("unsupported completion reference")
+		}
+		encoded, err := json.Marshal(ref)
 		if err != nil {
 			return nil, err
 		}
-		params["name"] = value
+		params["ref"] = encoded
 	}
+	// The SDK decodes numeric metadata through float64. Read the original
+	// tokens and overlay the string values injected by the trace propagator.
 	meta := make(map[string]any)
-	maps.Copy(meta, p.GetMeta())
+	if rawMeta, ok := params["_meta"]; ok {
+		decoder := json.NewDecoder(bytes.NewReader(rawMeta))
+		decoder.UseNumber()
+		if err := decoder.Decode(&meta); err != nil || meta == nil {
+			return nil, errors.New("expected object metadata")
+		}
+	}
+	for key, value := range p.GetMeta() {
+		if s, ok := value.(string); ok {
+			meta[key] = s
+		}
+	}
 	meta[metaProtocolVersion] = protocolVersion20260728
 	meta[metaClientInfo] = map[string]string{"name": "agent-router", "version": "1.0.0"}
 	meta[metaClientCapabilities] = struct{}{}
@@ -107,55 +210,81 @@ func modernizeToolRequest(req *jsonrpc.Request, p mcp.Params, toolName string) (
 	return &jsonrpc.Request{Method: req.Method, ID: req.ID, Params: encoded}, nil
 }
 
-func (m *mcpRequestContext) translatedToolsList(ctx context.Context, w http.ResponseWriter, s *session, req *jsonrpc.Request, p *mcp.ListToolsParams, span tracingapi.MCPSpan) error {
-	modern, err := modernizeToolRequest(req, p, "")
-	// The adapter returns one complete catalog and never issues a client
-	// cursor. A cursor from one backend cannot be sent to the others.
-	if p.Cursor != "" {
-		err = errors.New("unexpected cursor on translated tools/list")
+func supportsTranslatedMethod(caps *mcp.ServerCapabilities, method string) bool {
+	if caps == nil {
+		return false
 	}
+	switch method {
+	case "tools/list", "tools/call":
+		return caps.Tools != nil
+	case "resources/list", "resources/templates/list", "resources/read":
+		return caps.Resources != nil
+	case "prompts/list", "prompts/get":
+		return caps.Prompts != nil
+	case "completion/complete":
+		return caps.Completions != nil
+	default:
+		return false
+	}
+}
+
+func translatedList[T, Item any](ctx context.Context, m *mcpRequestContext, w http.ResponseWriter, s *session,
+	req *jsonrpc.Request, p mcp.Params, span tracingapi.MCPSpan, merge broadCastResponseMergeFn[T],
+	field string, items func(*T) *[]*Item,
+) error {
+	modern, err := modernizeLegacyRequest(req, p)
 	if err != nil {
-		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid tools/list parameters", req.ID)
+		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid "+req.Method+" parameters", req.ID)
 		return err
 	}
-	// Use the authorized, successfully discovered session subset. A backend
-	// added after initialize must not appear in an existing session.
+	// Only successfully discovered backends belong to the session. As in the
+	// legacy path, tools are authorized individually by mergeToolsList.
+	route := m.routes[s.route]
+	authorized := func(string) bool { return true }
+	if req.Method != "tools/list" {
+		authorized = m.authorizedBackendFilter(route, req.Method, p)
+	}
 	selected := make(map[string]filterapi.MCPBackend)
 	for name, entry := range s.perBackendSessions {
-		if b, ok := m.routes[s.route].backends[name]; ok && entry.capabilities != nil && entry.capabilities.Tools != nil {
+		if b, ok := route.backends[name]; ok && supportsTranslatedMethod(entry.capabilities, req.Method) && authorized(name) {
 			selected[name] = b
 		}
 	}
-	var replies []broadCastResponse[mcp.ListToolsResult]
+	var replies []broadCastResponse[T]
 	if len(selected) > 0 {
 		m.perBackendMetricsRecorded = true
-		replies, err = aggregateModernList(ctx, m, modern, s.route, selected, span, func(backend filterapi.MCPBackend) (mcp.ListToolsResult, error) {
-			var list mcp.ListToolsResult
-			pageErr := m.walkTranslatedTools(ctx, s.route, backend, modern.Params, func(tool *mcp.Tool) bool {
-				if _, schemaErr := toolHeaderBindings(tool.InputSchema); schemaErr != nil {
-					m.l.Warn("excluding tool with invalid x-mcp-header", "backend", backend.Name, "tool", tool.Name, "error", schemaErr)
-					return false
+		replies, err = aggregateModernList(ctx, m, modern, s.route, selected, span, func(backend filterapi.MCPBackend) (T, error) {
+			var list T
+			dst := items(&list)
+			pageErr := walkTranslatedItems(ctx, m, s.route, backend, req.Method, field, modern.Params, func(item *Item) bool {
+				if tool, ok := any(item).(*mcp.Tool); ok {
+					if _, schemaErr := toolHeaderBindings(tool.InputSchema); schemaErr != nil {
+						m.l.Warn("excluding tool with invalid x-mcp-header", "backend", backend.Name, "tool", tool.Name, "error", schemaErr)
+						return false
+					}
 				}
-				list.Tools = append(list.Tools, tool)
+				*dst = append(*dst, item)
 				return false
 			})
 			return list, pageErr
 		})
 		if err != nil {
-			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "tools/list failed", req.ID)
+			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), req.Method+" failed", req.ID)
 			return err
 		}
 	}
-	result := m.mergeToolsList(s, replies)
+	result := merge(s, replies)
 	if span != nil {
 		span.RecordListResult(result)
 	}
-	return writeTranslatedResult(w, s, req.ID, map[string]any{"tools": result.Tools})
+	return writeTranslatedResult(w, s, req.ID, map[string]any{field: *items(&result)})
 }
 
-// Pagination state and request IDs belong to one backend. Both catalog
-// aggregation and direct calls use the same bounds; a lookup stops at a match.
-func (m *mcpRequestContext) walkTranslatedTools(ctx context.Context, route string, backend filterapi.MCPBackend, params []byte, visit func(*mcp.Tool) bool) error {
+// Each backend has its own opaque cursor. Do not expose partially read
+// catalogs or send one backend's cursor to another.
+func walkTranslatedItems[Item any](ctx context.Context, m *mcpRequestContext, route string, backend filterapi.MCPBackend,
+	method, field string, params []byte, visit func(*Item) bool,
+) error {
 	const maxPages = 32
 	seen := make(map[string]bool)
 	var fields map[string]json.RawMessage
@@ -163,99 +292,212 @@ func (m *mcpRequestContext) walkTranslatedTools(ctx context.Context, route strin
 		return err
 	}
 	for range maxPages {
-		req := &jsonrpc.Request{ID: mustJSONRPCRequestID(), Method: "tools/list", Params: params}
+		req := &jsonrpc.Request{ID: mustJSONRPCRequestID(), Method: method, Params: params}
 		raw, err := m.sendModernRequest(ctx, req, route, backend)
 		if err != nil {
 			return err
 		}
-		var page mcp.ListToolsResult
-		if err = json.Unmarshal(raw, &page); err != nil {
-			return err
-		}
-		for _, tool := range page.Tools {
-			if tool != nil && visit(tool) {
-				return nil
-			}
-		}
-		if page.NextCursor == "" {
-			return nil
-		}
-		if seen[page.NextCursor] {
-			return errors.New("repeated tools/list cursor")
-		}
-		seen[page.NextCursor] = true
-		fields["cursor"], err = json.Marshal(page.NextCursor)
+		page, err := translatedResultFields(raw)
 		if err != nil {
 			return err
 		}
+		var entries []*Item
+		if err = json.Unmarshal(page[field], &entries); err != nil || entries == nil {
+			return fmt.Errorf("invalid %s result", method)
+		}
+		for _, item := range entries {
+			if item != nil && visit(item) {
+				return nil
+			}
+		}
+		next := page["nextCursor"]
+		if next == nil {
+			return nil
+		}
+		var cursor string
+		if err = json.Unmarshal(next, &cursor); err != nil {
+			return err
+		}
+		if cursor == "" {
+			return nil
+		}
+		if seen[cursor] {
+			return fmt.Errorf("repeated %s cursor", method)
+		}
+		seen[cursor] = true
+		fields["cursor"] = next
 		params, err = json.Marshal(fields)
 		if err != nil {
 			return err
 		}
 	}
-	return errors.New("tools/list page limit reached")
+	return fmt.Errorf("%s page limit reached", method)
 }
 
-func (m *mcpRequestContext) translatedToolCall(ctx context.Context, w http.ResponseWriter, s *session, backend filterapi.MCPBackend, req *jsonrpc.Request, p *mcp.CallToolParams, span tracingapi.MCPSpan) error {
-	entry := s.getCompositeSessionEntry(backend.Name)
-	if entry.capabilities == nil || entry.capabilities.Tools == nil {
-		onRequestError(w, http.StatusOK, errCodeMethodNotFound, "backend does not support tools", req.ID)
-		return errInvalidToolName
-	}
-	modern, err := modernizeToolRequest(req, p, p.Name)
-	if err != nil {
-		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid tools/call parameters", req.ID)
-		return err
-	}
-
-	headers, err := m.translatedParamHeaders(ctx, s.route, backend, modern, p.Name)
-	if err != nil {
-		var invalid *jsonrpc.Error
-		if errors.As(err, &invalid) && invalid.Code == jsonrpc.CodeInvalidParams {
-			onRequestError(w, http.StatusOK, errCodeInvalidParams, invalid.Message, req.ID)
-		} else {
-			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "could not resolve tool parameter headers", req.ID)
-		}
-		return err
-	}
-	m.translatedHeaders = headers
-	// Only this request can have side effects. Never replay a tool on an
-	// ambiguous failure, even if the backend appears to have changed era.
-	result, err := m.sendModernRequest(ctx, modern, s.route, backend)
-	if err != nil {
-		var rpcErr *backendJSONRPCError
-		if errors.As(err, &rpcErr) {
-			writeBackendJSONRPCError(w, req.ID, rpcErr.raw)
-		} else {
-			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "modern tool call failed", req.ID)
-		}
-		return err
-	}
+func translatedResultFields(result json.RawMessage) (map[string]json.RawMessage, error) {
 	var fields map[string]json.RawMessage
-	if err = json.Unmarshal(result, &fields); err != nil || fields == nil {
-		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "invalid tool result", req.ID)
-		return errors.New("invalid modern tool result")
+	if err := json.Unmarshal(result, &fields); err != nil || fields == nil {
+		return nil, errors.New("invalid modern result")
 	}
 	if kind, found := fields["resultType"]; found {
 		var value string
 		if json.Unmarshal(kind, &value) != nil || value != "complete" {
-			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "unsupported multi-round tool result", req.ID)
-			return fmt.Errorf("unsupported tool result type %q", value)
+			return nil, errors.New("unsupported multi-round result")
 		}
+	}
+	if fields["inputRequests"] != nil || fields["requestState"] != nil {
+		return nil, errors.New("unexpected multi-round fields")
 	}
 	delete(fields, "resultType")
 	delete(fields, "ttlMs")
 	delete(fields, "cacheScope")
-	raw, err := json.Marshal(fields)
+	return fields, nil
+}
+
+// SEP-2164 uses InvalidParams for missing resources. Only map an
+// unambiguous resource error, retaining other error data and extensions.
+func legacyReadError(raw json.RawMessage, uri, backend string) json.RawMessage {
+	const resourceNotFound = -32002
+	var rpc, data map[string]json.RawMessage
+	if json.Unmarshal(raw, &rpc) != nil || json.Unmarshal(rpc["data"], &data) != nil {
+		return raw
+	}
+	var reported string
+	if json.Unmarshal(data["uri"], &reported) != nil || reported != uri || uri == "" {
+		return raw
+	}
+	switch jsonRPCErrorCode(raw) {
+	case int64(jsonrpc.CodeInvalidParams):
+		var message string
+		if json.Unmarshal(rpc["message"], &message) != nil || message != "Resource not found" {
+			return raw
+		}
+		rpc["code"], _ = json.Marshal(resourceNotFound)
+	case resourceNotFound:
+		// Some dual-era backends already use the legacy error code.
+	default:
+		return raw
+	}
+	rewriteRawURIField(data, "uri", backend)
+	rpc["data"], _ = json.Marshal(data)
+	out, err := json.Marshal(rpc)
 	if err != nil {
-		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "cannot encode tool result", req.ID)
+		return raw
+	}
+	return out
+}
+
+// Check required fields before emitting a successful legacy response.
+// Keep the original JSON for forwarding so unknown fields survive validation.
+func validTranslatedResult(method string, fields map[string]json.RawMessage) bool {
+	switch method {
+	case "resources/read":
+		var contents []*struct {
+			URI      string  `json:"uri"`
+			MIMEType string  `json:"mimeType"`
+			Text     *string `json:"text"`
+			Blob     *[]byte `json:"blob"`
+		}
+		if json.Unmarshal(fields["contents"], &contents) != nil || contents == nil {
+			return false
+		}
+		for _, item := range contents {
+			if item == nil || item.URI == "" || (item.Text == nil) == (item.Blob == nil) {
+				return false
+			}
+		}
+	case "prompts/get":
+		var messages []*mcp.PromptMessage
+		if json.Unmarshal(fields["messages"], &messages) != nil || messages == nil {
+			return false
+		}
+		for _, msg := range messages {
+			if msg == nil || (msg.Role != "user" && msg.Role != "assistant") || msg.Content == nil {
+				return false
+			}
+		}
+	case "completion/complete":
+		var completion struct {
+			Values  []*string `json:"values"`
+			HasMore bool      `json:"hasMore"`
+			Total   int       `json:"total"`
+		}
+		return json.Unmarshal(fields["completion"], &completion) == nil &&
+			completion.Values != nil && !slices.Contains(completion.Values, nil)
+	}
+	return true
+}
+
+func (m *mcpRequestContext) translatedCall(ctx context.Context, w http.ResponseWriter, s *session, backend filterapi.MCPBackend, req *jsonrpc.Request, p mcp.Params, span tracingapi.MCPSpan) error {
+	entry := s.getCompositeSessionEntry(backend.Name)
+	if entry == nil || !supportsTranslatedMethod(entry.capabilities, req.Method) {
+		err := &jsonrpc.Error{Code: jsonrpc.CodeMethodNotFound, Message: "backend does not support " + req.Method}
+		onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Message, req.ID)
 		return err
 	}
-	if rewritten, ok := rewriteToolsCallResult(raw, backend.Name); ok {
-		raw = rewritten
+	modern, err := modernizeLegacyRequest(req, p)
+	if err != nil {
+		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid "+req.Method+" parameters", req.ID)
+		return err
+	}
+	if tool, ok := p.(*mcp.CallToolParams); ok {
+		headers, lookupErr := m.translatedParamHeaders(ctx, s.route, backend, modern, tool.Name)
+		if lookupErr != nil {
+			var invalid *jsonrpc.Error
+			if errors.As(lookupErr, &invalid) && invalid.Code == jsonrpc.CodeInvalidParams {
+				onRequestError(w, http.StatusOK, errCodeInvalidParams, invalid.Message, req.ID)
+			} else {
+				onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "could not resolve tool parameter headers", req.ID)
+			}
+			return lookupErr
+		}
+		m.translatedHeaders = headers
+	}
+	// Never replay a translated call on an ambiguous failure.
+	result, err := m.sendModernRequest(ctx, modern, s.route, backend)
+	if err != nil {
+		var rpcErr *backendJSONRPCError
+		if errors.As(err, &rpcErr) {
+			raw := rpcErr.raw
+			if read, ok := p.(*mcp.ReadResourceParams); ok {
+				raw = legacyReadError(raw, read.URI, backend.Name)
+			}
+			writeBackendJSONRPCError(w, req.ID, raw)
+		} else {
+			onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), req.Method+" failed", req.ID)
+		}
+		return err
+	}
+	fields, err := translatedResultFields(result)
+	if err != nil {
+		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), err.Error(), req.ID)
+		return err
+	}
+	if !validTranslatedResult(req.Method, fields) {
+		err = fmt.Errorf("invalid %s result", req.Method)
+		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), err.Error(), req.ID)
+		return err
+	}
+	if req.Method == "resources/read" {
+		rewriteResourcesReadContentsURIs(fields, backend.Name)
+	}
+	raw, err := json.Marshal(fields)
+	if err != nil {
+		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "cannot encode result", req.ID)
+		return err
+	}
+	switch req.Method {
+	case "tools/call":
+		if rewritten, ok := rewriteToolsCallResult(raw, backend.Name); ok {
+			raw = rewritten
+		}
+	case "prompts/get":
+		if rewritten, ok := rewritePromptsGetResult(raw, backend.Name); ok {
+			raw = rewritten
+		}
 	}
 	resp := &jsonrpc.Response{ID: req.ID, Result: raw}
-	if span != nil {
+	if span != nil && req.Method == "tools/call" {
 		recordToolCallResult(span, req, resp)
 	}
 	if err = writeTranslatedResult(w, s, req.ID, json.RawMessage(raw)); err != nil {

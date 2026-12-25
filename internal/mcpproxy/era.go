@@ -9,9 +9,12 @@
 package mcpproxy
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net/http"
 	"slices"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
@@ -182,6 +185,17 @@ type modernRequestMeta struct {
 	LogLevel           string          `json:"io.modelcontextprotocol/logLevel,omitempty"`
 }
 
+// SEP-2243 encodes non-ASCII names and literal sentinel-shaped names.
+// Decode exactly once. An invalid sentinel must never match as plain text.
+func matchesMCPName(header, name string) bool {
+	if !strings.HasPrefix(header, "=?base64?") || !strings.HasSuffix(header, "?=") {
+		return header == name
+	}
+	payload := strings.TrimSuffix(strings.TrimPrefix(header, "=?base64?"), "?=")
+	decoded, err := base64.StdEncoding.Strict().DecodeString(payload)
+	return err == nil && len(decoded) > 0 && utf8.Valid(decoded) && string(decoded) == name
+}
+
 // getRequestDetails gathers the header and body fields the era validators need
 // into a single value, reading each source once. The body may be a
 // jsonrpc.Request (a request or notification, both carrying a method) or a
@@ -329,7 +343,7 @@ func validateModernRequest(requestDetails *requestDetails) eraDetection {
 				HTTPStatus: http.StatusBadRequest,
 			}}
 		}
-		if requestDetails.headerName != bodyName {
+		if !matchesMCPName(requestDetails.headerName, bodyName) {
 			return eraDetection{err: &protocolError{
 				Code:       errCodeHeaderMismatch,
 				Message:    fmt.Sprintf("Header mismatch: %s header value %q does not match body value %q", mcpNameHeader, requestDetails.headerName, bodyName),
