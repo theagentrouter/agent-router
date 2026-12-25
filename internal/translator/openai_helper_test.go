@@ -747,6 +747,7 @@ func TestOpenAIFinishReasonToAnthropic(t *testing.T) {
 		{openai.ChatCompletionChoicesFinishReasonContentFilter, anthropic.StopReasonRefusal},
 		{openai.ChatCompletionChoicesFinishReasonPauseTurn, anthropic.StopReasonPauseTurn},
 		{openai.ChatCompletionChoicesFinishReasonContextWindowExceeded, anthropic.StopReasonModelContextWindowExceeded},
+		{openai.ChatCompletionChoicesFinishReasonSchemaEnforcementFailed, anthropic.StopReasonSchemaEnforcementFailed},
 		{"function_call", anthropic.StopReasonEndTurn},
 		{"", anthropic.StopReasonEndTurn},
 	}

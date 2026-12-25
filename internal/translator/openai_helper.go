@@ -600,6 +600,8 @@ func openAIFinishReasonToAnthropic(reason openai.ChatCompletionChoicesFinishReas
 		return anthropic.StopReasonPauseTurn
 	case openai.ChatCompletionChoicesFinishReasonContextWindowExceeded:
 		return anthropic.StopReasonModelContextWindowExceeded
+	case openai.ChatCompletionChoicesFinishReasonSchemaEnforcementFailed:
+		return anthropic.StopReasonSchemaEnforcementFailed
 	default:
 		return anthropic.StopReasonEndTurn
 	}

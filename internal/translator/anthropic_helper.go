@@ -98,6 +98,8 @@ func anthropicToOpenAIFinishReason(stopReason anthropic.StopReason) (openai.Chat
 		return openai.ChatCompletionChoicesFinishReasonContentFilter, nil
 	case anthropic.StopReason(anthropicschema.StopReasonModelContextWindowExceeded):
 		return openai.ChatCompletionChoicesFinishReasonContextWindowExceeded, nil
+	case anthropic.StopReason(anthropicschema.StopReasonSchemaEnforcementFailed): // Newer models could not finish a schema-conforming structured output or strict tool call.
+		return openai.ChatCompletionChoicesFinishReasonSchemaEnforcementFailed, nil
 	default:
 		return openai.ChatCompletionChoicesFinishReasonError, fmt.Errorf("received invalid stop reason %v", stopReason)
 	}
