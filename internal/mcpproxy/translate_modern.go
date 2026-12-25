@@ -316,7 +316,7 @@ func (l *upstreamLease) callLegacyOnce(ctx context.Context, a *sessionAccess, re
 		msg.ID = mustJSONRPCRequestID()
 	}
 	budget := int64(maxLegacyResponse)
-	reply, err := l.legacyExchange(ctx, a, msg, &budget, false)
+	reply, err := l.legacyExchange(ctx, a, msg, &budget, false, nil)
 	if err != nil || !req.IsCall() {
 		return reply, err
 	}
@@ -331,7 +331,7 @@ const maxLegacyResponse = 4 << 20
 
 // One terminal response per POST. Only list operations may advance a cursor.
 // On ambiguous failure the session is retired and the RPC is never replayed.
-func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, msg *jsonrpc.Request, budget *int64, next bool) (json.RawMessage, error) {
+func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, msg *jsonrpc.Request, budget *int64, next bool, catalog *catalogBudget) (json.RawMessage, error) {
 	body, err := jsonrpc.EncodeMessage(msg)
 	if err != nil {
 		return nil, errLegacyOperation
@@ -363,6 +363,9 @@ func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, ms
 		return nil, errLegacyOperation
 	}
 	reader := &io.LimitedReader{R: resp.Body, N: *budget + 1}
+	if catalog != nil {
+		reader.R = catalogBody{resp.Body, catalog}
+	}
 	reply, err := readLegacyResponse(msg, content, reader, func(id jsonrpc.ID) error {
 		// Use the same binding, credentials and remaining operation deadline.
 		// postAccepted updates its local handshake accounting. The lease

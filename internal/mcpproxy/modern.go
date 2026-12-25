@@ -2008,7 +2008,13 @@ func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *
 	var overloaded bool
 	var unsupported int
 	for backendName, backend := range backends {
+		if errors.Is(context.Cause(ctx), errCatalogLimit) {
+			break
+		}
 		launch(func() {
+			if errors.Is(context.Cause(ctx), errCatalogLimit) {
+				return
+			}
 			backendStartAt := time.Now()
 			backendMetrics := m.metrics.WithBackend(backendName)
 			result, err := fetch(backend)
@@ -2043,6 +2049,10 @@ func aggregateModernList[T any](ctx context.Context, m *mcpRequestContext, req *
 		})
 	}
 	wg.Wait()
+	// An exhausted shared allowance invalidates successful siblings too.
+	if errors.Is(context.Cause(ctx), errCatalogLimit) {
+		return nil, errCatalogLimit
+	}
 	if unsupported == len(backends) {
 		return nil, errLegacyUnsupported
 	}
@@ -2382,7 +2392,7 @@ type modernBackendReply struct {
 // Returns the raw result JSON. SSE progress and other non-terminal messages are
 // discarded here; single-target callers stream those events as they arrive.
 func (m *mcpRequestContext) sendModernRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (json.RawMessage, error) {
-	reply, err := m.exchangeModernRequest(ctx, req, route, backend)
+	reply, err := m.exchangeModernRequest(ctx, req, route, backend, nil)
 	return reply.result, err
 }
 
@@ -2490,10 +2500,13 @@ func backendHTTPStatusError(resp *http.Response) error {
 // messages that surround the terminal JSON-RPC response from that response's result.
 // The body is buffered: list and discover callers only need the terminal result.
 // Single-target calls use streamModernSSE so progress is not held until EOF.
-func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (modernBackendReply, error) {
+func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend, budget *catalogBudget) (modernBackendReply, error) {
 	resp, err := m.doModernBackendRequest(ctx, req, route, backend)
 	if err != nil {
 		return modernBackendReply{}, err
+	}
+	if budget != nil {
+		resp.Body = catalogBody{resp.Body, budget}
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {

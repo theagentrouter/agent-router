@@ -266,10 +266,12 @@ func translatedList[T, Item any](ctx context.Context, m *mcpRequestContext, w ht
 	var replies []broadCastResponse[T]
 	if len(selected) > 0 {
 		m.perBackendMetricsRecorded = true
-		replies, err = aggregateModernList(ctx, m, modern, s.route, selected, span, func(backend filterapi.MCPBackend) (T, error) {
+		listCtx, catalog := newCatalogBudget(ctx)
+		defer catalog.cancel(nil)
+		replies, err = aggregateModernList(listCtx, m, modern, s.route, selected, span, func(backend filterapi.MCPBackend) (T, error) {
 			var list T
 			dst := items(&list)
-			pageErr := walkTranslatedItems(ctx, m, s.route, backend, req.Method, field, modern.Params, func(item *Item) bool {
+			pageErr := walkTranslatedItems(listCtx, catalog, m, s.route, backend, req.Method, field, modern.Params, func(item *Item) bool {
 				if tool, ok := any(item).(*mcp.Tool); ok {
 					if _, schemaErr := toolHeaderBindings(tool.InputSchema); schemaErr != nil {
 						m.l.Warn("excluding tool with invalid x-mcp-header", "backend", backend.Name, "tool", tool.Name, "error", schemaErr)
@@ -295,7 +297,7 @@ func translatedList[T, Item any](ctx context.Context, m *mcpRequestContext, w ht
 
 // Each backend has its own opaque cursor. Do not expose partially read
 // catalogs or send one backend's cursor to another.
-func walkTranslatedItems[Item any](ctx context.Context, m *mcpRequestContext, route string, backend filterapi.MCPBackend,
+func walkTranslatedItems[Item any](ctx context.Context, catalog *catalogBudget, m *mcpRequestContext, route string, backend filterapi.MCPBackend,
 	method, field string, params []byte, visit func(*Item) bool,
 ) error {
 	const maxPages = 32
@@ -306,16 +308,20 @@ func walkTranslatedItems[Item any](ctx context.Context, m *mcpRequestContext, ro
 	}
 	for range maxPages {
 		req := &jsonrpc.Request{ID: mustJSONRPCRequestID(), Method: method, Params: params}
-		raw, err := m.sendModernRequest(ctx, req, route, backend)
+		reply, err := m.exchangeModernRequest(ctx, req, route, backend, catalog)
 		if err != nil {
 			return err
 		}
-		page, err := translatedResultFields(raw)
+		page, err := translatedResultFields(reply.result)
+		if err != nil {
+			return err
+		}
+		count, err := catalog.count(page[field])
 		if err != nil {
 			return err
 		}
 		var entries []*Item
-		if err = json.Unmarshal(page[field], &entries); err != nil || entries == nil {
+		if err = json.Unmarshal(page[field], &entries); err != nil || entries == nil || len(entries) != count {
 			return fmt.Errorf("invalid %s result", method)
 		}
 		for _, item := range entries {

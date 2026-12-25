@@ -43,13 +43,20 @@ func aggregateLegacyList[T, Item any](ctx context.Context, m *mcpRequestContext,
 			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid list parameters", req.ID)
 			return handlerResult{}, err
 		}
-		responses, err = aggregateModernList(ctx, m, req, route, selected, span, func(backend filterapi.MCPBackend) (T, error) {
+		listCtx, catalog := newCatalogBudget(ctx)
+		defer catalog.cancel(nil)
+		responses, err = aggregateModernList(listCtx, m, req, route, selected, span, func(backend filterapi.MCPBackend) (T, error) {
 			var list T
-			pageErr := readLegacyList(ctx, m, req.Method, route, backend, field, maps.Clone(params), items(&list))
+			pageErr := readLegacyList(listCtx, catalog, m, req.Method, route, backend, field, maps.Clone(params), items(&list))
 			return list, pageErr
 		})
 		if catalogErr := m.legacyCatalogError(ctx, route, errors.Is(err, errSessionOverload)); catalogErr != nil {
 			return rejectLegacySession(w, req.ID, catalogErr)
+		}
+		if errors.Is(err, errCatalogLimit) {
+			m.perBackendMetricsRecorded = false
+			onRequestError(w, http.StatusInternalServerError, -32603, "translated catalog limit exceeded", req.ID)
+			return handlerResult{}, err
 		}
 		if errors.Is(err, errLegacyUnsupported) {
 			// Unsupported backends are skipped during fan-out. If none can
@@ -90,7 +97,7 @@ func (m *mcpRequestContext) writeLegacyCatalog(ctx context.Context, w http.Respo
 	return handlerResult{}, nil
 }
 
-func readLegacyList[Item any](ctx context.Context, m *mcpRequestContext, method, route string,
+func readLegacyList[Item any](ctx context.Context, catalog *catalogBudget, m *mcpRequestContext, method, route string,
 	backend filterapi.MCPBackend, field string, params map[string]json.RawMessage, dst *[]*Item,
 ) error {
 	a, err := m.legacySessionAccess(route, backend)
@@ -113,7 +120,7 @@ func readLegacyList[Item any](ctx context.Context, m *mcpRequestContext, method,
 	for page := range 32 {
 		raw, _ := json.Marshal(params)
 		msg := &jsonrpc.Request{ID: mustJSONRPCRequestID(), Method: method, Params: raw}
-		response, err := l.legacyExchange(ctx, a, msg, &budget, page > 0)
+		response, err := l.legacyExchange(ctx, a, msg, &budget, page > 0, catalog)
 		if err != nil {
 			// A backend can advertise resources but omit templates. After
 			// the first page, any error means the catalog is incomplete.
@@ -127,16 +134,26 @@ func readLegacyList[Item any](ctx context.Context, m *mcpRequestContext, method,
 		var fields map[string]json.RawMessage
 		var batch []*Item
 		var cursor string
-		if json.Unmarshal(response, &fields) != nil ||
-			(fields["nextCursor"] != nil && json.Unmarshal(fields["nextCursor"], &cursor) != nil) || seen[cursor] {
+		if json.Unmarshal(response, &fields) != nil {
 			l.invalidate()
 			return errLegacyOperation
+		}
+		// Charge even a discarded page. A broken cursor invalidates this
+		// session, while a shared limit rejects the whole request.
+		count, countErr := catalog.count(fields[field])
+		invalidCursor := (fields["nextCursor"] != nil && json.Unmarshal(fields["nextCursor"], &cursor) != nil) || seen[cursor]
+		if invalidCursor || (countErr != nil && !errors.Is(countErr, errCatalogLimit)) {
+			l.invalidate()
+			return errLegacyOperation
+		}
+		if countErr != nil {
+			return countErr
 		}
 		// SDK metadata and schemas contain untyped JSON. Retain numeric
 		// tokens so distinct identifiers survive the merge.
 		decoder := json.NewDecoder(bytes.NewReader(fields[field]))
 		decoder.UseNumber()
-		if decoder.Decode(&batch) != nil || batch == nil {
+		if decoder.Decode(&batch) != nil || batch == nil || len(batch) != count {
 			l.invalidate()
 			return errLegacyOperation
 		}

@@ -127,7 +127,9 @@ func toolHeaderBindings(schema any) ([]translatedBinding, error) {
 // a caller's schema on the route or in the session token.
 func (m *mcpRequestContext) translatedParamHeaders(ctx context.Context, route string, backend filterapi.MCPBackend, call *jsonrpc.Request, name string) (http.Header, error) {
 	var tool *mcp.Tool
-	err := walkTranslatedItems(ctx, m, route, backend, "tools/list", "tools", discoverParams(), func(item *mcp.Tool) bool {
+	listCtx, catalog := newCatalogBudget(ctx)
+	defer catalog.cancel(nil)
+	err := walkTranslatedItems(listCtx, catalog, m, route, backend, "tools/list", "tools", discoverParams(), func(item *mcp.Tool) bool {
 		if item.Name != name {
 			return false
 		}
