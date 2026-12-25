@@ -105,7 +105,7 @@ func sessionCaller() sessionAccess {
 func testPool(t *testing.T, peer *sessionPeer, limits *sessionLimits) *upstreamSessionPool {
 	t.Helper()
 	p := newUpstreamSessionPool(limits, peer.bind)
-	p.publish(true)
+	p.publish(true, nil)
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 		defer cancel()
@@ -310,7 +310,7 @@ func TestUpstreamSessionRemoteBudget(t *testing.T) {
 				a.verified = false
 				for i := range 100 {
 					a.target.revision = fmt.Sprint(i)
-					p.publish(true)
+					p.publish(true, nil)
 					l, err := p.acquire(t.Context(), p.generation, &a)
 					switch {
 					case i >= 4:
@@ -586,7 +586,7 @@ func TestUpstreamSessionBoundedShutdown(t *testing.T) {
 		require.Equal(t, int32(1), peer.closed.Load())
 		require.Equal(t, 2, p.snapshot().debt)
 		require.Zero(t, p.snapshot().live)
-		_, err = p.acquire(t.Context(), p.publish(true), &a)
+		_, err = p.acquire(t.Context(), p.publish(true, nil), &a)
 		require.ErrorIs(t, err, errSessionStale)
 	})
 }
@@ -620,9 +620,9 @@ func TestUpstreamSessionBindingSkew(t *testing.T) {
 					peer.revision.Store("v2")
 					close(barrier)
 					require.ErrorIs(t, (<-pending).err, errSessionUnavailable)
-					p.publish(true)
+					p.publish(true, nil)
 				} else {
-					p.publish(true)
+					p.publish(true, nil)
 					_, err = p.acquire(t.Context(), p.generation, &next)
 					require.ErrorIs(t, err, errSessionUnavailable)
 					peer.revision.Store("v2")
@@ -733,7 +733,7 @@ func TestUpstreamSessionCleanupBudget(t *testing.T) {
 				if mode == "local refusal" {
 					peer.revision.Store(a.target.revision)
 				}
-				gen := p.publish(true)
+				gen := p.publish(true, nil)
 				synctest.Wait()
 				stats := p.snapshot()
 				require.Equal(t, 1, stats.debt)

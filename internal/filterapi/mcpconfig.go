@@ -99,9 +99,23 @@ type MCPRoute struct {
 	// ForwardHeaders specifies HTTP headers to extract from the incoming request and forward to backend MCP servers.
 	ForwardHeaders []string `json:"forwardHeaders,omitempty"`
 
+	// SessionBindings are issued only for backends with a verified shared
+	// session store, a hard aggregate quota and independent cleanup access.
+	// No consumer acquires a session merely because this map is present.
+	SessionBindings map[MCPBackendName]MCPSessionBinding `json:"sessionBindings,omitempty"`
+
 	// PrefixMode is the route-level fallback PrefixMode applied to backends that do not
 	// set their own per-backend PrefixMode. Defaults to Always if unset.
 	PrefixMode PrefixMode `json:"prefixMode,omitempty"`
+}
+
+// MCPSessionBinding identifies a revision on the private Envoy listener.
+// Only the control plane knows the destination and credential material.
+type MCPSessionBinding struct {
+	Version         int    `json:"version"`
+	Revision        string `json:"revision"`
+	Domain          string `json:"domain"`
+	RemoteTTLMillis int64  `json:"remoteTtlMillis"`
 }
 
 // MCPBackend is the MCP backend configuration.

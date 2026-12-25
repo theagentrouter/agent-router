@@ -42,7 +42,13 @@ func (p *upstreamSessionPool) request(ctx context.Context, key *sessionKey, a *s
 	if cleanup {
 		method = http.MethodDelete
 	}
-	endpoint, transport := p.bind(ctx, key.sessionTarget, cleanup)
+	var endpoint string
+	var transport http.RoundTripper
+	if p.bind != nil {
+		endpoint, transport = p.bind(ctx, key.sessionTarget, cleanup)
+	} else {
+		endpoint, transport = p.boundSessionTransport(key, cleanup)
+	}
 	if transport == nil || endpoint == "" {
 		return nil, nil, errSessionUnavailable
 	}
@@ -290,7 +296,11 @@ func (l *upstreamLease) prepare(ctx context.Context, a *sessionAccess, body []by
 	if key != e.key {
 		return nil, nil, errSessionDenied
 	}
-	op, cancel := context.WithCancel(ctx)
+	deadline := e.deadline
+	if !a.expires.IsZero() && a.expires.Before(deadline) {
+		deadline = a.expires
+	}
+	op, cancel := context.WithDeadline(ctx, deadline)
 	req, rt, err := p.request(op, &key, a, &e.session, body)
 	if err != nil {
 		cancel()

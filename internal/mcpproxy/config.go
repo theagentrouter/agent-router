@@ -47,7 +47,8 @@ type (
 		routes              map[filterapi.MCPRouteName]*mcpProxyConfigRoute // route name -> backends of that route.
 		// sessionCrypto is built from the session encryption config delivered in the filter config.
 		// It is nil when the filter config does not carry one.
-		sessionCrypto SessionCrypto
+		sessionCrypto  SessionCrypto
+		sessionTargets map[sessionTarget]struct{}
 	}
 
 	mcpProxyConfigRoute struct {
@@ -279,6 +280,11 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 	}
 
 	// Talk to the backend MCP listener on the local Envoy instance.
+	targets, err := compileSessionTargets(mcpConfig.Routes)
+	if err != nil {
+		return err
+	}
+	newConfig.sessionTargets = targets
 	newConfig.backendListenerAddr = mcpConfig.BackendListenerAddr
 	newConfig.sessionCrypto = sessionCryptoFromConfig(mcpConfig.SessionEncryption)
 
@@ -392,7 +398,11 @@ func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
 	p.configMu.Lock()
 	changed := !p.sameTools(next)
 	if p.sessions != nil {
-		p.generation = p.sessions.publish(next != nil && len(next.routes) > 0)
+		var targets map[sessionTarget]struct{}
+		if next != nil {
+			targets = next.sessionTargets
+		}
+		p.generation = p.sessions.publish(next != nil && len(next.routes) > 0, targets)
 	}
 	p.mcpProxyConfig = next
 	p.configMu.Unlock()

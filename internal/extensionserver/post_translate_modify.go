@@ -256,6 +256,11 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		return nil, fmt.Errorf("failed to inject quota rate limiting: %w", err)
 	}
 
+	// Add dedicated session resources last. They must never inherit the
+	// generic listener's routing, mutation or retry policies.
+	if err = s.addMCPSessionResources(ctx, req); err != nil {
+		return nil, fmt.Errorf("failed to bind MCP session targets: %w", err)
+	}
 	response := &egextension.PostTranslateModifyResponse{Clusters: req.Clusters, Secrets: req.Secrets, Listeners: req.Listeners, Routes: req.Routes}
 	return response, nil
 }
