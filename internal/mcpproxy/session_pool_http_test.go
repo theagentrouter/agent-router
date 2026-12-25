@@ -162,7 +162,7 @@ func TestUpstreamSessionHTTP(t *testing.T) {
 				}
 				return server.URL, server.Client().Transport
 			})
-			p.publish(true)
+			p.publish(true, nil)
 			a := sessionCaller()
 			for _, k := range []string{sessionIDHeader, lastEventIDHeader, mcpNameHeader, mcpMethodHeader, protocolVersionHeader, internalapi.MCPBackendHeader, internalapi.MCPRouteHeader, "Idempotency-Key"} {
 				a.headers.Set(k, "downstream")
