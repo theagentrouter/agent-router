@@ -131,6 +131,19 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
+	// A withdrawn translation must never fall through to modern forwarding.
+	// Reject notifications before installing the normal 202 response writer.
+	if cfg := m.routes[route]; cfg != nil && cfg.modernToLegacyUnavailable {
+		errType = metrics.MCPErrorInternal
+		err = errors.New("MCP protocol translation unavailable")
+		if req.ID.IsValid() {
+			onRequestError(w, http.StatusServiceUnavailable, -32603, err.Error(), req.ID)
+		} else {
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}
+		return
+	}
+
 	// The incoming request is the source of truth for backendSelector,
 	// forwardHeaders, and per-tool authorization. Tests that invoke handlers
 	// directly still set m.requestHeaders themselves.

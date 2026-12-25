@@ -52,12 +52,13 @@ type (
 	}
 
 	mcpProxyConfigRoute struct {
-		legacyToModern  bool
-		legacyTargets   map[filterapi.MCPBackendName]sessionTarget
-		backends        map[filterapi.MCPBackendName]filterapi.MCPBackend
-		toolSelectors   map[filterapi.MCPBackendName]*toolSelector
-		promptSelectors map[filterapi.MCPBackendName]*toolSelector
-		authorization   *compiledAuthorization
+		legacyToModern            bool
+		modernToLegacyUnavailable bool
+		legacyTargets             map[filterapi.MCPBackendName]sessionTarget
+		backends                  map[filterapi.MCPBackendName]filterapi.MCPBackend
+		toolSelectors             map[filterapi.MCPBackendName]*toolSelector
+		promptSelectors           map[filterapi.MCPBackendName]*toolSelector
+		authorization             *compiledAuthorization
 		// backendSelector reuses the same compiledAuthorization machinery as authorization
 		// above, but is evaluated once per candidate backend in newSession() instead of
 		// per JSON-RPC method call.
@@ -272,13 +273,19 @@ func (t *toolSelector) allows(tool string) bool {
 
 // LoadConfig implements [extproc.ConfigReceiver.LoadConfig] which will be called
 // when the configuration is updated on the file system.
-func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) error {
+func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (loadErr error) {
 	newConfig := &mcpProxyConfig{}
 	mcpConfig := config.MCPConfig
 	if mcpConfig == nil {
 		p.publishConfig(nil)
 		return nil
 	}
+
+	defer func() {
+		if loadErr != nil {
+			p.withdrawChangedTranslations(mcpConfig.Routes)
+		}
+	}()
 
 	// Talk to the backend MCP listener on the local Envoy instance.
 	targets, err := compileSessionTargets(mcpConfig.Routes)
@@ -306,15 +313,16 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		}
 
 		r := &mcpProxyConfigRoute{
-			legacyToModern:  route.LegacyToModern,
-			backends:        make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
-			toolSelectors:   make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
-			promptSelectors: make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
-			authorization:   compiledAuth,
-			backendSelector: compiledBackendSel,
-			prm:             route.ProtectedResourceMetadata,
-			forwardHeaders:  route.ForwardHeaders,
-			routePrefixMode: route.PrefixMode,
+			legacyToModern:            route.LegacyToModern,
+			modernToLegacyUnavailable: route.ModernToLegacyUnavailable,
+			backends:                  make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
+			toolSelectors:             make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
+			promptSelectors:           make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
+			authorization:             compiledAuth,
+			backendSelector:           compiledBackendSel,
+			prm:                       route.ProtectedResourceMetadata,
+			forwardHeaders:            route.ForwardHeaders,
+			routePrefixMode:           route.PrefixMode,
 		}
 		for _, backend := range route.Backends {
 			r.backends[backend.Name] = backend
@@ -334,6 +342,9 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 			}
 		}
 
+		if route.ModernToLegacyUnavailable && (route.ModernToLegacy || route.LegacyToModern || len(route.SessionBindings) != 0) {
+			return fmt.Errorf("invalid unavailable translation on route %s", route.Name)
+		}
 		if route.ModernToLegacy {
 			if route.LegacyToModern || len(route.Backends) == 0 {
 				return fmt.Errorf("invalid modernToLegacy route %s", route.Name)
@@ -428,6 +439,74 @@ func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
 	if changed {
 		p.toolChangeSignaler.Signal()
 	}
+}
+
+// A rejected update cannot grant access, but it can withdraw approval.
+// Keep the last good snapshot for native traffic and unchanged routes.
+// Publish only on a transition so retries cannot keep retiring sessions.
+func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
+	if p.mcpProxyConfig == nil || len(p.sessionTargets) == 0 {
+		return
+	}
+
+	candidates := make(map[string]*filterapi.MCPRoute, len(routes))
+	for i := range routes {
+		r := &routes[i]
+		if _, duplicate := candidates[r.Name]; duplicate {
+			candidates[r.Name] = nil
+		} else {
+			candidates[r.Name] = r
+		}
+	}
+
+	var next *mcpProxyConfig
+	for name, active := range p.routes {
+		if active.legacyTargets == nil || p.sameTranslation(candidates[name], active.legacyTargets) {
+			continue
+		}
+		if next == nil {
+			snapshot := *p.mcpProxyConfig
+			snapshot.routes = maps.Clone(p.routes)
+			snapshot.sessionTargets = maps.Clone(p.sessionTargets)
+			next = &snapshot
+		}
+		for _, target := range active.legacyTargets {
+			delete(next.sessionTargets, target)
+		}
+		blocked := *active
+		blocked.legacyTargets = nil
+		blocked.modernToLegacyUnavailable = true
+		next.routes[name] = &blocked
+	}
+	if next != nil {
+		if p.sessions != nil {
+			p.sessions.withdraw(next.sessionTargets)
+		}
+		p.mcpProxyConfig = next
+	}
+}
+
+func (m *mcpProxyConfig) sameTranslation(r *filterapi.MCPRoute, active map[string]sessionTarget) bool {
+	if r == nil || !r.ModernToLegacy || r.LegacyToModern || r.ModernToLegacyUnavailable ||
+		len(r.Backends) != len(active) || len(r.SessionBindings) != len(active) {
+		return false
+	}
+	seen := make(map[string]bool, len(active))
+	for i := range r.Backends {
+		name := r.Backends[i].Name
+		target, ok := active[name]
+		if !ok || seen[name] || r.DiscoveryProtocols[name] != m.discovery.protocol(r.Name, name) {
+			return false
+		}
+		seen[name] = true
+		b := r.SessionBindings[name]
+		if b.Version != 1 || b.Revision != target.revision || b.Domain != target.domain || b.RemoteTTLMillis != target.remoteTTL.Milliseconds() {
+			return false
+		}
+	}
+	return true
 }
 
 // forRequest pins the routing table, listener and encryption settings to

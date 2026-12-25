@@ -64,6 +64,7 @@ type MCPSessionDestination struct {
 	Binding                                      filterapi.MCPSessionBinding
 	routeUID                                     types.UID
 	routeGeneration                              int64
+	requiredBackends                             int
 	credentials                                  *corev1.Secret
 }
 
@@ -93,7 +94,35 @@ func resolveSessionRefs(ctx context.Context, reader client.Reader, gw *gwapiv1.G
 		seen[k] = true
 		out = append(out, *d)
 	}
-	return out, nil
+	return completeSessionDestinations(out)
+}
+
+// Filter before computing the Gateway stamp so the filter and xDS publish
+// the same set. Each destination names a verified, distinct route backend.
+func completeSessionDestinations(destinations []MCPSessionDestination) ([]MCPSessionDestination, error) {
+	type approval struct {
+		uid        types.UID
+		generation int64
+		count      int
+	}
+	approved := make(map[string]approval)
+	for i := range destinations {
+		d := &destinations[i]
+		a := approved[d.Route]
+		if a.count > 0 && (a.uid != d.routeUID || a.generation != d.routeGeneration) {
+			return nil, errors.New("MCP session route changed during resolution")
+		}
+		approved[d.Route] = approval{d.routeUID, d.routeGeneration, a.count + 1}
+	}
+	kept := destinations[:0]
+	for i := range destinations {
+		d := &destinations[i]
+		if d.requiredBackends == 0 || approved[d.Route].count == d.requiredBackends {
+			kept = append(kept, *d)
+		}
+	}
+	clear(destinations[len(kept):])
+	return kept, nil
 }
 
 func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gwapiv1.Gateway, ref MCPSessionRef) (*MCPSessionDestination, error) {
@@ -149,6 +178,9 @@ func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gw
 		Route: NamespacedNameKey(route.Namespace, route.Name), Backend: service.Name, Path: "/mcp", ServerSPKI: c.ServerSPKI,
 		ServerName: service.Name + "." + service.Namespace + ".svc", credentials: &secret, routeUID: route.UID, routeGeneration: route.Generation,
 		Binding: filterapi.MCPSessionBinding{Version: 1, Revision: string(ref.UID), Domain: c.Domain, RemoteTTLMillis: c.RemoteTTLMillis},
+	}
+	if route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationModernToLegacy {
+		d.requiredBackends = len(route.Spec.BackendRefs)
 	}
 	for i := range route.Spec.BackendRefs {
 		b := &route.Spec.BackendRefs[i]
@@ -213,4 +245,29 @@ func ApplySessionDestinations(config *filterapi.MCPConfig, routes []aigv1b1.MCPR
 		}
 	}
 	return nil
+}
+
+// enableBoundTranslations runs after projection, including on withdrawal.
+// Publish an unavailable route without any old or partial session targets
+// so the proxy can retire its previous generation while serving other routes.
+func enableBoundTranslations(config *filterapi.MCPConfig) {
+	for i := range config.Routes {
+		r := &config.Routes[i]
+		if !r.ModernToLegacyUnavailable {
+			continue
+		}
+		ready := len(r.Backends) > 0 && len(r.Backends) == len(r.SessionBindings)
+		for _, b := range r.Backends {
+			if _, ok := r.SessionBindings[b.Name]; !ok {
+				ready = false
+				break
+			}
+		}
+		if !ready {
+			r.SessionBindings = nil
+			continue
+		}
+		r.ModernToLegacyUnavailable = false
+		r.ModernToLegacy = true
+	}
 }

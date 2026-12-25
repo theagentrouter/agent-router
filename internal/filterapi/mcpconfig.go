@@ -74,6 +74,10 @@ type MCPRoute struct {
 	// session-bound routes. It is mutually exclusive with LegacyToModern.
 	ModernToLegacy bool `json:"modernToLegacy,omitempty"`
 
+	// ModernToLegacyUnavailable rejects modern requests until the controller
+	// can publish all bindings. This state carries no session targets.
+	ModernToLegacyUnavailable bool `json:"modernToLegacyUnavailable,omitempty"`
+
 	// Name is the fully qualified identifier of a MCPRoute.
 	// This name is set in [internalapi.MCPRouteHeader] header to identify the route.
 	Name MCPRouteName `json:"name"`
