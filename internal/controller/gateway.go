@@ -75,11 +75,14 @@ func NewGatewayController(
 		extProcBuilder:          newExtProcBuilder(options, extProcAsSideCar, logger),
 		referenceGrantValidator: newReferenceGrantValidator(client),
 		eventRecorder:           eventRecorder,
+		sessionProfiles:         options.MCPSessionProfiles,
 	}
 }
 
 // GatewayController implements reconcile.TypedReconciler for gwapiv1.Gateway.
 type GatewayController struct {
+	sessionReader         client.Reader
+	sessionProfiles       MCPSessionSources
 	client                client.Client
 	kube                  kubernetes.Interface
 	logger                logr.Logger
@@ -641,6 +644,23 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	ec.MCPConfig, effectiveMCPRoute = mcpConfig(mcpRoutes)
 	if ec.MCPConfig != nil {
 		ec.MCPConfig.SessionEncryption = c.mcpSessionEncryption()
+		key := client.ObjectKey{Namespace: gatewayNamespace, Name: gatewayName}
+		destinations, resolveErr := c.sessionProfiles.Resolve(ctx, c.sessionReader, key)
+		if src := c.sessionProfiles[key]; src != nil && len(destinations) == 0 {
+			src.retryBundle.Store(true)
+		}
+		if resolveErr != nil {
+			c.logger.Error(resolveErr, "Disabling unavailable MCP session bindings")
+		} else if applyErr := ApplySessionDestinations(ec.MCPConfig, mcpRoutes, destinations); applyErr != nil {
+			// The route cache may lag the API reader. Withdraw all bindings
+			// instead of retaining the previously published revisions.
+			c.logger.Error(applyErr, "Disabling stale MCP session bindings")
+			c.sessionProfiles[key].retryBundle.Store(true)
+			for i := range ec.MCPConfig.Routes {
+				ec.MCPConfig.Routes[i].SessionBindings = nil
+			}
+		}
+		enableBoundTranslations(ec.MCPConfig)
 	}
 	hasEffectiveRoute = hasEffectiveRoute || effectiveMCPRoute
 	ec.FileIDEncryption = c.fileIDEncryption()
@@ -676,7 +696,21 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 			Name:     NamespacedNameKey(route.Namespace, route.Name),
 			Backends: []filterapi.MCPBackend{},
 		}
-		for _, b := range route.Spec.BackendRefs {
+		switch route.Spec.ProtocolTranslation {
+		case aigv1b1.MCPProtocolTranslationLegacyToModern:
+			mcpRoute.LegacyToModern = true
+		case aigv1b1.MCPProtocolTranslationModernToLegacy:
+			// Start unavailable even if the operator has not configured profiles.
+			mcpRoute.ModernToLegacyUnavailable = true
+		}
+		if mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable {
+			mcpRoute.DiscoveryProtocols = make(map[string]string, len(route.Spec.BackendRefs))
+		}
+		for j := range route.Spec.BackendRefs {
+			b := &route.Spec.BackendRefs[j]
+			if mcpRoute.DiscoveryProtocols != nil {
+				mcpRoute.DiscoveryProtocols[string(b.Name)] = b.ProtocolVersion
+			}
 			mcpBackend := filterapi.MCPBackend{
 				// MCPRoute doesn't support cross-namespace backend reference so just use the name.
 				Name: filterapi.MCPBackendName(b.Name),
@@ -781,6 +815,18 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 				}
 
 				mcpRoute.Authorization.Rules = append(mcpRoute.Authorization.Rules, mcpRule)
+			}
+		}
+		if route.Spec.TranslationCallbacks && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable) {
+			mcpRoute.TranslationCallbacks = true
+			mcpRoute.CallbackRoute = mcpCallbackRouteHeaderValue(route)
+			// OAuth can verify the caller without a separate authorization
+			// policy. Preserve the implicit allow in that case, and keep
+			// explicit rules (including default deny) unchanged.
+			if mcpRoute.Authorization == nil {
+				mcpRoute.Authorization = &filterapi.MCPRouteAuthorization{
+					VerifiedJWT: true, DefaultAction: filterapi.AuthorizationActionAllow,
+				}
 			}
 		}
 		// BackendSelector reuses the same filterapi.MCPRouteAuthorization struct and CEL
