@@ -952,3 +952,43 @@ func TestClearedRoutesRejectStaleSessionDelete(t *testing.T) {
 		})
 	}
 }
+
+func TestTranslationCallbacksConfig(t *testing.T) {
+	proxy, _, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, nil, nil)
+	require.NoError(t, err)
+	t.Cleanup(proxy.BeginSessionShutdown)
+	cfg := legacyToolConfig()
+	r := &cfg.MCPConfig.Routes[0]
+	load := func() error { return proxy.LoadConfig(t.Context(), cfg) }
+	require.NoError(t, load())
+	require.False(t, proxy.routes[r.Name].legacyCallbacks)
+	r.TranslationCallbacks = true
+	require.NoError(t, load())
+	require.True(t, proxy.routes[r.Name].legacyCallbacks)
+	require.False(t, proxy.routes[r.Name].modernCallbacks)
+	r.Authorization.VerifiedJWT = false
+	require.ErrorContains(t, load(), "verified JWT")
+	require.False(t, proxy.routes[r.Name].legacyCallbacks)
+	require.True(t, proxy.routes[r.Name].modernToLegacyUnavailable)
+	r.Authorization.VerifiedJWT = true
+	r.SessionBindings = nil
+	r.ModernToLegacy = false
+	r.ModernToLegacyUnavailable = true
+	require.NoError(t, load())
+	require.False(t, proxy.routes[r.Name].legacyCallbacks)
+	r.ModernToLegacyUnavailable = false
+	require.ErrorContains(t, load(), "translation direction")
+	r.LegacyToModern = true
+	require.ErrorContains(t, load(), "modern backend version")
+	r.DiscoveryProtocols["b"] = protocolVersion20260728
+	require.ErrorContains(t, load(), "revision-specific")
+	r.CallbackRoute = "other@123"
+	require.ErrorContains(t, load(), "revision-specific")
+	r.CallbackRoute = r.Name + "@123"
+	require.NoError(t, load())
+	require.True(t, proxy.routes[r.Name].modernCallbacks)
+	require.False(t, proxy.routes[r.Name].legacyCallbacks)
+	r.Authorization = nil
+	require.ErrorContains(t, load(), "verified JWT")
+	require.False(t, proxy.routes[r.Name].modernCallbacks)
+}

@@ -70,7 +70,15 @@ type MCPRoute struct {
 	// backends. The default leaves both same-era paths unchanged.
 	LegacyToModern bool `json:"legacyToModern,omitempty"`
 
-	// ModernToLegacy enables single-round requests on explicitly legacy,
+	// TranslationCallbacks opts the selected translation direction into
+	// interactive requests for callers with a verified JWT.
+	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
+
+	// CallbackRoute is the revision-specific MCPRouteHeader value for
+	// interactive calls to modern backends, including every retry.
+	CallbackRoute string `json:"callbackRoute,omitempty"`
+
+	// ModernToLegacy enables requests on explicitly legacy,
 	// session-bound routes. It is mutually exclusive with LegacyToModern.
 	ModernToLegacy bool `json:"modernToLegacy,omitempty"`
 

@@ -37,6 +37,9 @@ type mcpRequestContext struct {
 	// Non-nil only when the gateway originates modern requests for a legacy
 	// client. Never use the caller's Mcp-Param-* as translation input.
 	translatedHeaders http.Header
+	// Pin interactive catalog lookups, initial calls and retries to the
+	// exact backend listener revision selected by this request.
+	callbackRoute string
 	// Original, client-facing parameters for CEL on translated requests. The
 	// SDK structs used for routing can drop extensions, including nested ones.
 	translatedClientParams map[string]any

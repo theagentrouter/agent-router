@@ -5347,3 +5347,37 @@ func TestMCPProtocolTranslation(t *testing.T) {
 		}
 	}
 }
+
+func TestTranslationCallbacksProjection(t *testing.T) {
+	for _, direction := range []aigv1b1.MCPProtocolTranslation{
+		aigv1b1.MCPProtocolTranslationLegacyToModern,
+		aigv1b1.MCPProtocolTranslationModernToLegacy,
+	} {
+		t.Run(string(direction), func(t *testing.T) {
+			route := aigv1b1.MCPRoute{Spec: aigv1b1.MCPRouteSpec{ProtocolTranslation: direction}}
+			project := func() filterapi.MCPRoute {
+				cfg, ok := mcpConfig([]aigv1b1.MCPRoute{route})
+				require.True(t, ok)
+				return cfg.Routes[0]
+			}
+			route.Spec.TranslationCallbacks = true
+			require.False(t, project().TranslationCallbacks)
+			route.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{
+				OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"},
+			}
+			active := project()
+			require.True(t, active.TranslationCallbacks)
+			require.True(t, active.Authorization.VerifiedJWT)
+			require.Equal(t, filterapi.AuthorizationActionAllow, active.Authorization.DefaultAction)
+			route.Spec.SecurityPolicy.Authorization = &aigv1b1.MCPRouteAuthorization{}
+			require.Equal(t, filterapi.AuthorizationActionDeny, project().Authorization.DefaultAction)
+			route.Spec.TranslationCallbacks = false
+			route.Spec.SecurityPolicy.Authorization = nil
+			require.False(t, project().TranslationCallbacks)
+			require.Nil(t, project().Authorization)
+			route.Spec.TranslationCallbacks = true
+			route.Spec.ProtocolTranslation = ""
+			require.False(t, project().TranslationCallbacks)
+		})
+	}
+}

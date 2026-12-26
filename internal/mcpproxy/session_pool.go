@@ -257,11 +257,14 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 // Called under configMu with a subset of the last accepted targets.
 // Fence old requests on affected routes without retiring healthy sessions.
 // Only a successful publication can clear a withdrawal.
-func (p *upstreamSessionPool) withdraw(remaining map[sessionTarget]struct{}) {
+func (p *upstreamSessionPool) withdraw(remaining map[sessionTarget]struct{}, routes ...string) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if p.withdrawn == nil {
 		p.withdrawn = make(map[filterapi.MCPRouteName]bool)
+	}
+	for _, route := range routes {
+		p.withdrawn[route] = true
 	}
 	for t := range p.targets {
 		if _, ok := remaining[t]; !ok {

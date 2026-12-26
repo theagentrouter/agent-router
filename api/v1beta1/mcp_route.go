@@ -80,6 +80,7 @@ const (
 // MCPRouteSpec details the MCPRoute configuration.
 //
 // +kubebuilder:validation:XValidation:rule="!(has(self.backendSelector) && self.backendSelector.rules.exists(r, has(r.cel) && r.cel.contains('auth.jwt')) && !(has(self.securityPolicy) && has(self.securityPolicy.oauth)))",message="securityPolicy.oauth must be configured when a backendSelector rule's cel expression references request.auth.jwt"
+// +kubebuilder:validation:XValidation:rule="!has(self.translationCallbacks) || !self.translationCallbacks || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))",message="translationCallbacks requires protocolTranslation and securityPolicy.oauth"
 // +kubebuilder:validation:XValidation:rule="has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))",message="backend protocolVersion requires protocolTranslation"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'LegacyToModern' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion == '2026-07-28')",message="LegacyToModern requires protocolVersion 2026-07-28 on every backend"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'ModernToLegacy' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion in ['2025-06-18', '2025-11-25'])",message="ModernToLegacy requires protocolVersion 2025-06-18 or 2025-11-25 on every backend"
@@ -124,13 +125,22 @@ type MCPRouteSpec struct {
 	// +kubebuilder:validation:MaxItems=16
 	Hostnames []gwapiv1.Hostname `json:"hostnames,omitempty"`
 
-	// ProtocolTranslation enables single-round MCP translation. Omit to disable.
+	// ProtocolTranslation enables MCP translation. Omit to disable.
 	// LegacyToModern requires successful server/discover on modern backends.
 	// ModernToLegacy requires an operator-approved session binding for every
 	// backend. Modern requests receive HTTP 503 while any binding is missing.
 	//
 	// +optional
 	ProtocolTranslation MCPProtocolTranslation `json:"protocolTranslation,omitempty"`
+
+	// TranslationCallbacks enables roots, form elicitation and basic sampling
+	// across protocol versions. The default is single-round translation.
+	// Requires protocolTranslation and securityPolicy.oauth. The verified
+	// token must include iss, tid, sub and exp. Route all requests for an
+	// interaction to the same gateway replica.
+	//
+	// +optional
+	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
 
 	// BackendRefs is a list of backend references to the MCP servers.
 	// These MCP servers will be aggregated and exposed as a single MCP endpoint to the clients.

@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -118,16 +119,28 @@ spec:
 
 func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 	const (
-		modern  = "protocolTranslation: ModernToLegacy"
-		legacy  = "protocolTranslation: LegacyToModern"
-		service = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
-		peer    = "{name: c, kind: Service, group: '', namespace: team, port: 80, protocolVersion: '2025-06-18'}"
+		oauth     = "\n  securityPolicy: {oauth: {issuer: 'https://id.example.org', protectedResourceMetadata: {}}}"
+		callbacks = "\n  translationCallbacks: true"
+		modern    = "protocolTranslation: ModernToLegacy"
+		legacy    = "protocolTranslation: LegacyToModern"
+		service   = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
+		peer      = "{name: c, kind: Service, group: '', namespace: team, port: 80, protocolVersion: '2025-06-18'}"
 	)
 	for _, version := range []string{"v1alpha1", "v1beta1"} {
 		for _, tc := range []struct{ name, option, refs, wantErr string }{
 			{"omitted", "", "{name: b, kind: Backend}", ""},
 			{"legacy client", legacy, "{name: b, protocolVersion: '2026-07-28'}", ""},
 			{"mixed legacy services", modern, service + ", " + peer, ""},
+			{"interactive modern", modern + callbacks + oauth, service, ""},
+			{"interactive legacy", legacy + callbacks + oauth, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"callbacks disabled", "translationCallbacks: false", "{name: b}", ""},
+			{"callbacks without translation", callbacks + oauth, "{name: b}", "requires protocolTranslation"},
+			{"callbacks without OAuth", modern + callbacks, service, "securityPolicy.oauth"},
+			{"empty issuer", modern + callbacks + "\n  securityPolicy: {oauth: {}}", service, "with an issuer"},
+			{"missing metadata", modern + callbacks + strings.Replace(oauth, ", protectedResourceMetadata: {}", "", 1), service, "protectedResourceMetadata"},
+			{"null metadata", modern + callbacks + strings.Replace(oauth, "{}", "null", 1), service, "protectedResourceMetadata"},
+			{"invalid metadata", modern + callbacks + strings.Replace(oauth, "{}", "[]", 1), service, "protectedResourceMetadata"},
+			{"invalid callbacks", modern + "\n  translationCallbacks: 'true'" + oauth, service, "must be a boolean"},
 			{"typo", "protocolTranslation: ModernToLegcy", service, "unsupported protocolTranslation"},
 			{"empty direction", "protocolTranslation: ''", service, "unsupported protocolTranslation"},
 			{"wrong type", "protocolTranslation: true", service, "unsupported protocolTranslation"},
@@ -168,6 +181,7 @@ spec:
 				require.NoError(t, err)
 				require.Len(t, routes, 1)
 				require.Equal(t, "r", routes[0].Name)
+				require.Equal(t, strings.HasPrefix(tc.name, "interactive "), routes[0].Spec.TranslationCallbacks)
 			})
 		}
 	}

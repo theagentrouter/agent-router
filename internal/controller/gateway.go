@@ -817,6 +817,18 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 				mcpRoute.Authorization.Rules = append(mcpRoute.Authorization.Rules, mcpRule)
 			}
 		}
+		if route.Spec.TranslationCallbacks && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable) {
+			mcpRoute.TranslationCallbacks = true
+			mcpRoute.CallbackRoute = mcpCallbackRouteHeaderValue(route)
+			// OAuth can verify the caller without a separate authorization
+			// policy. Preserve the implicit allow in that case, and keep
+			// explicit rules (including default deny) unchanged.
+			if mcpRoute.Authorization == nil {
+				mcpRoute.Authorization = &filterapi.MCPRouteAuthorization{
+					VerifiedJWT: true, DefaultAction: filterapi.AuthorizationActionAllow,
+				}
+			}
+		}
 		// BackendSelector reuses the same filterapi.MCPRouteAuthorization struct and CEL
 		// engine as Authorization above, evaluated once per candidate backend before a
 		// session is opened. Source/Target aren't set here since MCPBackendSelectorRule

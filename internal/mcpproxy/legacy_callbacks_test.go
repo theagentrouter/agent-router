@@ -27,9 +27,9 @@ import (
 
 func callbackGateway(t *testing.T, bind sessionBinding) (*ProxyConfig, http.Handler) {
 	t.Helper()
-	p, h := modernToolGateway(t, legacyToolConfig(), bind)
-	p.routes["r"].legacyCallbacks = true
-	return p, h
+	cfg := legacyToolConfig()
+	cfg.MCPConfig.Routes[0].TranslationCallbacks = true
+	return modernToolGateway(t, cfg, bind)
 }
 
 func TestLegacyCallbackSDK(t *testing.T) {

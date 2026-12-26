@@ -2295,7 +2295,12 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables single-round MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+/><ApiField
+  name="translationCallbacks"
+  type="boolean"
+  required="false"
+  description="TranslationCallbacks enables roots, form elicitation and basic sampling<br />across protocol versions. The default is single-round translation.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Route all requests for an<br />interaction to the same gateway replica."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutebackendref) array"
@@ -5304,7 +5309,12 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables single-round MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+/><ApiField
+  name="translationCallbacks"
+  type="boolean"
+  required="false"
+  description="TranslationCallbacks enables roots, form elicitation and basic sampling<br />across protocol versions. The default is single-round translation.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Route all requests for an<br />interaction to the same gateway replica."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcproutebackendref) array"
