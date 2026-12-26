@@ -477,6 +477,7 @@ func (m *mcpRequestContext) translatedCall(ctx context.Context, w http.ResponseW
 			stop := context.AfterFunc(op.ctx, cancel)
 			defer stop()
 			profile = entry.clientCallbacks
+			m.callbackRoute = m.routes[s.route].callbackRoute
 		}
 	}
 	modern, err := modernizeLegacyRequest(req, p, profile.callbackCapabilities)

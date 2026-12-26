@@ -261,11 +261,21 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	alpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationLegacyToModern
 	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
 	alpha.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
+	alpha.Spec.TranslationCallbacks = true
+	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
+	alpha.Spec.SecurityPolicy = &aigv1a1.MCPRouteSecurityPolicy{OAuth: &aigv1a1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
 	require.NoError(t, c.Create(ctx, &alpha))
 	var beta aigv1b1.MCPRoute
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(&alpha), &beta))
 	require.Equal(t, aigv1b1.MCPProtocolTranslationLegacyToModern, beta.Spec.ProtocolTranslation)
 	require.Equal(t, "2026-07-28", beta.Spec.BackendRefs[0].ProtocolVersion)
+	require.True(t, beta.Spec.TranslationCallbacks)
+	noDirection := beta.DeepCopy()
+	noDirection.Spec.ProtocolTranslation = ""
+	noDirection.Spec.BackendRefs[0].ProtocolVersion = ""
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, noDirection, client.DryRunAll)))
+	beta.Spec.TranslationCallbacks = false
+	beta.Spec.SecurityPolicy = nil
 
 	for _, tc := range []struct {
 		direction aigv1b1.MCPProtocolTranslation

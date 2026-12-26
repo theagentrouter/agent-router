@@ -7,6 +7,7 @@ package mcpproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -17,6 +18,7 @@ import (
 	"sync"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
@@ -52,7 +54,11 @@ type (
 	}
 
 	mcpProxyConfigRoute struct {
-		// Internal only until both interactive transports have an opt-in API.
+		// Digest of the approved route, independent of map order and
+		// any later changes to the caller's configuration.
+		callbackDigest [sha256.Size]byte
+		callbackRoute  string
+		// Only the configured translation direction can receive callbacks.
 		legacyCallbacks           bool
 		modernCallbacks           bool
 		legacyToModern            bool
@@ -345,6 +351,32 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 			}
 		}
 
+		if route.TranslationCallbacks {
+			if route.Authorization == nil || !route.Authorization.VerifiedJWT ||
+				(!route.LegacyToModern && !route.ModernToLegacy && !route.ModernToLegacyUnavailable) || len(route.Backends) == 0 {
+				return fmt.Errorf("translationCallbacks requires a translation direction and verified JWT on route %s", route.Name)
+			}
+			if route.LegacyToModern {
+				for name := range r.backends {
+					if route.DiscoveryProtocols[name] != protocolVersion20260728 {
+						return fmt.Errorf("translationCallbacks requires a modern backend version for %s on %s", name, route.Name)
+					}
+				}
+				if revision, ok := strings.CutPrefix(route.CallbackRoute, route.Name+"@"); !ok || revision == "" {
+					return fmt.Errorf("translationCallbacks requires a revision-specific callback route for %s", route.Name)
+				}
+				r.callbackRoute = route.CallbackRoute
+			}
+			r.legacyCallbacks = route.ModernToLegacy
+			r.modernCallbacks = route.LegacyToModern
+			if r.legacyCallbacks || r.modernCallbacks {
+				digest, digestErr := callbackRouteDigest(route)
+				if digestErr != nil {
+					return digestErr
+				}
+				r.callbackDigest = digest
+			}
+		}
 		if route.ModernToLegacyUnavailable && (route.ModernToLegacy || route.LegacyToModern || len(route.SessionBindings) != 0) {
 			return fmt.Errorf("invalid unavailable translation on route %s", route.Name)
 		}
@@ -444,29 +476,52 @@ func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
 	}
 }
 
+func callbackRouteDigest(route *filterapi.MCPRoute) ([sha256.Size]byte, error) {
+	data, err := json.MarshalSorted(route)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(data), nil
+}
+
 // A rejected update cannot grant access, but it can withdraw approval.
 // Keep the last good snapshot for native traffic and unchanged routes.
 // Publish only on a transition so retries cannot keep retiring sessions.
 func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
-	p.configMu.Lock()
-	defer p.configMu.Unlock()
-	if p.mcpProxyConfig == nil || len(p.sessionTargets) == 0 {
-		return
-	}
-
+	// Prepare digests without blocking requests on configMu. A duplicate
+	// or unencodable candidate cannot preserve the existing approval.
 	candidates := make(map[string]*filterapi.MCPRoute, len(routes))
+	digests := make(map[string][sha256.Size]byte)
 	for i := range routes {
 		r := &routes[i]
 		if _, duplicate := candidates[r.Name]; duplicate {
 			candidates[r.Name] = nil
-		} else {
-			candidates[r.Name] = r
+			continue
+		}
+		candidates[r.Name] = r
+		if r.TranslationCallbacks {
+			digest, err := callbackRouteDigest(r)
+			if err != nil {
+				candidates[r.Name] = nil
+				continue
+			}
+			digests[r.Name] = digest
 		}
 	}
 
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
+	if p.mcpProxyConfig == nil {
+		return
+	}
+
 	var next *mcpProxyConfig
+	var withdrawn []string
 	for name, active := range p.routes {
-		if active.legacyTargets == nil || p.sameTranslation(candidates[name], active.legacyTargets) {
+		candidate := candidates[name]
+		digest, ok := digests[name]
+		changed := (active.modernCallbacks || active.legacyCallbacks) && (candidate == nil || !ok || digest != active.callbackDigest)
+		if !changed && (active.legacyTargets == nil || p.sameTranslation(candidate, active.legacyTargets)) {
 			continue
 		}
 		if next == nil {
@@ -479,13 +534,18 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 			delete(next.sessionTargets, target)
 		}
 		blocked := *active
+		// Modern backends have no session targets to remove. Fence
+		// their in-flight exchanges by route as well.
+		withdrawn = append(withdrawn, name)
+		blocked.legacyCallbacks, blocked.modernCallbacks = false, false
+		blocked.callbackRoute = ""
 		blocked.legacyTargets = nil
-		blocked.modernToLegacyUnavailable = true
+		blocked.modernToLegacyUnavailable = active.legacyTargets != nil
 		next.routes[name] = &blocked
 	}
 	if next != nil {
 		if p.sessions != nil {
-			p.sessions.withdraw(next.sessionTargets)
+			p.sessions.withdraw(next.sessionTargets, withdrawn...)
 		}
 		p.mcpProxyConfig = next
 	}

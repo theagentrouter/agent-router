@@ -211,6 +211,21 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 	spec, _ := obj.Object["spec"].(map[string]any)
 	direction, optedIn := spec["protocolTranslation"]
+	if value, present := spec["translationCallbacks"]; present {
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, errors.New("translationCallbacks must be a boolean")
+		}
+		policy, _ := spec["securityPolicy"].(map[string]any)
+		oauth, _ := policy["oauth"].(map[string]any)
+		issuer, _ := oauth["issuer"].(string)
+		if enabled && (!optedIn || issuer == "") {
+			return nil, errors.New("translationCallbacks requires protocolTranslation and securityPolicy.oauth with an issuer")
+		}
+		if metadata, ok := oauth["protectedResourceMetadata"].(map[string]any); enabled && (!ok || metadata == nil) {
+			return nil, errors.New("translationCallbacks requires securityPolicy.oauth.protectedResourceMetadata to be an object")
+		}
+	}
 	refs, _ := spec["backendRefs"].([]any)
 	if optedIn {
 		switch direction {
