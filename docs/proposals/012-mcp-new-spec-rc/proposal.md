@@ -645,7 +645,7 @@ Phase 2 — Cross-Era Translation (Cells 3 and 4)
 | P2.6 | `**_meta`/header injection for legacy clients (Cell 4) — inject modern headers/`_meta` on upstream calls from legacy client sessions                                                                   | #F1                  | `session.go`                           |
 | P2.7 | **MRTR → legacy SSE translator** (Cell 4) — convert modern `InputRequiredResult` to server-to-client requests on client SSE stream; convert client responses to MRTR retry upstream                    | #A3, #F1             | `translate.go`                         |
 | P2.8 | **Legacy GET → upstream** `subscriptions/listen` (Cell 4) — open upstream `subscriptions/listen`, merge into legacy client GET stream                                                                  | #A2, #F1             | `session.go`                           |
-| P2.9 | **Translation fidelity limits** — document unsupported edge cases: cancellation across eras, timeout propagation, progress token mismatches                                                            | #F1                  | docs                                   |
+| P2.9 | **Translation fidelity limits** — document unsupported edge cases: cancellation across eras, timeout propagation, progress token mismatches                                                            | #F1                  | [Limits](translation-limits.md)        |
 
 Phase 3 — Cacheable Results, Deterministic Ordering, Minor Spec Items
 
