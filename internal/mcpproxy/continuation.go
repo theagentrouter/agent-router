@@ -21,8 +21,8 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
-// Internal ceilings for interactive translation. No handler advertises or
-// accepts cross-era callbacks yet. The pool allocates nothing until begin.
+// Internal ceilings for interactive translation in either direction.
+// Allocate the registries only on routes with callbacks enabled.
 const (
 	maxContinuations       = 128
 	maxCallerContinuations = 4
@@ -41,6 +41,7 @@ var errContinuation = errors.New("invalid or expired MCP continuation")
 // Construct this from a request snapshot after selection and authorization,
 // again for every retry or callback. A state handle alone grants no access.
 type continuationCaller struct {
+	policy        *callbackPolicy
 	pool          *upstreamSessionPool
 	key           sessionKey
 	clientSession [sha256.Size]byte
@@ -181,6 +182,10 @@ type continuation struct {
 }
 
 func (c *continuationCaller) begin(call continuationCall, lease *upstreamLease) (*continuation, error) {
+	return c.beginExchange(call, lease, nil)
+}
+
+func (c *continuationCaller) beginExchange(call continuationCall, lease *upstreamLease, exchangeDone <-chan struct{}) (*continuation, error) {
 	p := c.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -192,7 +197,6 @@ func (c *continuationCaller) begin(call continuationCall, lease *upstreamLease) 
 	if c.expires.Before(deadline) {
 		deadline = c.expires
 	}
-	var exchangeDone <-chan struct{}
 	if c.clientSession == ([sha256.Size]byte{}) {
 		if lease == nil || lease.pool != p || lease.entry.owner != lease || lease.entry.key != c.key ||
 			!lease.dispatched || lease.entry.retired || lease.continuation != nil || !now.Before(lease.entry.deadline) {
@@ -324,6 +328,7 @@ func (op *continuation) activeLocked() bool {
 type pendingInput struct {
 	round *inputRound
 	key   string // Empty for a modern retry supplying a complete input map.
+	check func(json.RawMessage) bool
 }
 
 type inputRound struct {
@@ -344,6 +349,10 @@ func (op *continuation) ask(keys []string) (*inputRound, error) {
 }
 
 func (op *continuation) askChecked(keys []string, check func(json.RawMessage) bool) (*inputRound, error) {
+	return op.registerRound(keys, check, nil)
+}
+
+func (op *continuation) registerRound(keys []string, check func(json.RawMessage) bool, checks map[string]func(json.RawMessage) bool) (*inputRound, error) {
 	p := op.owner.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -365,7 +374,7 @@ func (op *continuation) askChecked(keys []string, check func(json.RawMessage) bo
 		for key := range r.answers {
 			id := rand.Text()
 			r.callbacks[key] = id
-			p.inputs[id] = pendingInput{round: r, key: key}
+			p.inputs[id] = pendingInput{round: r, key: key, check: checks[key]}
 		}
 	}
 	op.rounds++
@@ -424,7 +433,7 @@ func (c *continuationCaller) resume(ctx context.Context, state string, call cont
 	return op, nil
 }
 
-func (c *continuationCaller) answer(id string, answer json.RawMessage) error {
+func (c *continuationCaller) answer(ctx context.Context, id string, answer json.RawMessage, failed bool) error {
 	p := c.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -432,7 +441,14 @@ func (c *continuationCaller) answer(id string, answer json.RawMessage) error {
 	if err != nil || slot.key == "" {
 		return errContinuation
 	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	r := slot.round
+	if failed {
+		r.op.stopLocked(errContinuation)
+		return nil
+	}
 	// Do not strand later callbacks with too little room for a result.
 	// Reject before consuming the ID so a smaller answer can still arrive.
 	remaining := 0

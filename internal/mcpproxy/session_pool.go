@@ -165,6 +165,7 @@ type upstreamSessionPool struct {
 	generation                 uint64
 	enabled, stopped, sweeping bool
 	operations                 map[*continuation]struct{}
+	legacyCalls                map[legacyCallID]struct{}
 	inputs                     map[string]pendingInput
 	live                       map[*pooledSession]struct{}
 	shared                     map[sessionKey]*pooledSession

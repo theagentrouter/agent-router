@@ -260,7 +260,7 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	m.serveLegacyPOST(w, r, rawMsg, startAt)
+	m.serveLegacyPOST(w, r, rawMsg, body, startAt)
 }
 
 // recordPOSTCompletion logs completion, records metrics, and closes the tracing

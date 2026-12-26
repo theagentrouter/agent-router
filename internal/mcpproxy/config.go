@@ -54,6 +54,7 @@ type (
 	mcpProxyConfigRoute struct {
 		// Internal only until both interactive transports have an opt-in API.
 		legacyCallbacks           bool
+		modernCallbacks           bool
 		legacyToModern            bool
 		modernToLegacyUnavailable bool
 		legacyTargets             map[filterapi.MCPBackendName]sessionTarget

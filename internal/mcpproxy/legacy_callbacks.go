@@ -25,7 +25,7 @@ import (
 // elicitation, context sharing or sampling tools through this adapter.
 type callbackCapabilities struct{ roots, form, sampling bool }
 
-func (c callbackCapabilities) profile(version string) string {
+func (c callbackCapabilities) fields(version string) string {
 	var fields []string
 	if c.roots {
 		fields = append(fields, `"roots":{}`)
@@ -40,18 +40,23 @@ func (c callbackCapabilities) profile(version string) string {
 	if c.sampling {
 		fields = append(fields, `"sampling":{}`)
 	}
+	return "{" + strings.Join(fields, ",") + "}"
+}
+
+func (c callbackCapabilities) profile(version string) string {
 	base := legacyClientProfile
 	if version == protocolVersion20250618 {
 		base = strings.Replace(base, protocolVersion20251125, version, 1)
 	}
-	return strings.Replace(base, `"capabilities":{}`, `"capabilities":{`+strings.Join(fields, ",")+"}", 1)
+	return strings.Replace(base, `"capabilities":{}`, `"capabilities":`+c.fields(version), 1)
 }
 
 // Carry the exact request ID through existing error writers as well as
 // success responses. SDK-decoded int64 IDs can already be rounded.
 type callbackWriter struct {
 	http.ResponseWriter
-	id json.RawMessage
+	id   json.RawMessage
+	call continuationCall
 }
 
 func responseID(w http.ResponseWriter, id jsonrpc.ID) any {
@@ -59,6 +64,22 @@ func responseID(w http.ResponseWriter, id jsonrpc.ID) any {
 		return cw.id
 	}
 	return id.Raw()
+}
+
+func parseCallbackCapabilities(raw json.RawMessage) (callbackCapabilities, error) {
+	var caps struct {
+		Roots       *mcp.RootCapabilities        `json:"roots"`
+		Elicitation *mcp.ElicitationCapabilities `json:"elicitation"`
+		Sampling    *mcp.SamplingCapabilities    `json:"sampling"`
+	}
+	if json.Unmarshal(raw, &caps) != nil {
+		return callbackCapabilities{}, errContinuation
+	}
+	return callbackCapabilities{
+		roots:    caps.Roots != nil,
+		form:     caps.Elicitation != nil && (caps.Elicitation.Form != nil || caps.Elicitation.URL == nil),
+		sampling: caps.Sampling != nil,
+	}, nil
 }
 
 type callbackRequest struct {
@@ -100,17 +121,14 @@ func (wire *continuationEnvelope) callbackRequest(req *jsonrpc.Request) (*callba
 		return nil, errContinuation
 	}
 	meta, err := parseModernMeta(json.RawMessage(req.Params))
-	var caps struct {
-		Roots       *mcp.RootCapabilities        `json:"roots"`
-		Elicitation *mcp.ElicitationCapabilities `json:"elicitation"`
-		Sampling    *mcp.SamplingCapabilities    `json:"sampling"`
-	}
-	if err != nil || json.Unmarshal(meta.ClientCapabilities, &caps) != nil {
+	if err != nil {
 		return nil, errContinuation
 	}
-	c := &callbackRequest{call: call, caps: callbackCapabilities{
-		roots: caps.Roots != nil, form: caps.Elicitation != nil && (caps.Elicitation.Form != nil || caps.Elicitation.URL == nil), sampling: caps.Sampling != nil,
-	}}
+	caps, err := parseCallbackCapabilities(meta.ClientCapabilities)
+	if err != nil {
+		return nil, err
+	}
+	c := &callbackRequest{call: call, caps: caps}
 	state, answers := wire.Params["requestState"], wire.Params["inputResponses"]
 	if state == nil && answers == nil {
 		if c.caps == (callbackCapabilities{}) {

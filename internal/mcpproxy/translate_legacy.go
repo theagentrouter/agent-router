@@ -137,7 +137,7 @@ func normalizeCELNumbers(value any) (any, error) {
 
 // Keep raw argument and extension fields. The SDK's CallToolParams.Arguments
 // is an interface and a round trip through it can round large integer values.
-func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params) (*jsonrpc.Request, error) {
+func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params, caps callbackCapabilities) (*jsonrpc.Request, error) {
 	params := make(map[string]json.RawMessage)
 	if len(req.Params) > 0 {
 		if err := json.Unmarshal(req.Params, &params); err != nil || params == nil {
@@ -178,7 +178,7 @@ func modernizeLegacyRequest(req *jsonrpc.Request, p mcp.Params) (*jsonrpc.Reques
 	}
 	meta[metaProtocolVersion] = protocolVersion20260728
 	meta[metaClientInfo] = map[string]string{"name": "agent-router", "version": "1.0.0"}
-	meta[metaClientCapabilities] = struct{}{}
+	meta[metaClientCapabilities] = json.RawMessage(caps.fields(protocolVersion20260728))
 	raw, err := json.Marshal(meta)
 	if err != nil {
 		return nil, err
@@ -245,7 +245,7 @@ func translatedList[T, Item any](ctx context.Context, m *mcpRequestContext, w ht
 	req *jsonrpc.Request, p mcp.Params, span tracingapi.MCPSpan, merge broadCastResponseMergeFn[T],
 	field string, items func(*T) *[]*Item,
 ) error {
-	modern, err := modernizeLegacyRequest(req, p)
+	modern, err := modernizeLegacyRequest(req, p, callbackCapabilities{})
 	if err != nil {
 		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid "+req.Method+" parameters", req.ID)
 		return err
@@ -448,7 +448,38 @@ func (m *mcpRequestContext) translatedCall(ctx context.Context, w http.ResponseW
 		onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Message, req.ID)
 		return err
 	}
-	modern, err := modernizeLegacyRequest(req, p)
+	var profile callbackProfile
+	var op *continuation
+	cw, _ := w.(*callbackWriter)
+	if cw != nil && entry.clientCallbacks != (callbackProfile{}) {
+		release, err := m.sessions.reserveLegacyCall(s.id, cw.call)
+		if err != nil {
+			onRequestError(w, http.StatusOK, errCodeInvalidParams, "cannot reserve request ID", req.ID)
+			return err
+		}
+		defer release()
+		if caller, accessErr := m.callbackCaller(s, backend); accessErr == nil && acceptsCallbacks(m.requestHeaders) {
+			caller.policy = &callbackPolicy{method: req.Method, params: m.translatedClientParams}
+			if tool, ok := p.(*mcp.CallToolParams); ok {
+				caller.policy.tool = tool.Name
+			}
+			// Even tools/list can block on the network. Register the operation
+			// before that first hop so cancellation also fences tools/call.
+			op, err = caller.beginExchange(cw.call, nil, ctx.Done())
+			if err != nil {
+				onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "cannot start translated call", req.ID)
+				return err
+			}
+			defer op.finish(nil)
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+			stop := context.AfterFunc(op.ctx, cancel)
+			defer stop()
+			profile = entry.clientCallbacks
+		}
+	}
+	modern, err := modernizeLegacyRequest(req, p, profile.callbackCapabilities)
 	if err != nil {
 		onRequestError(w, http.StatusOK, errCodeInvalidParams, "invalid "+req.Method+" parameters", req.ID)
 		return err
@@ -467,7 +498,12 @@ func (m *mcpRequestContext) translatedCall(ctx context.Context, w http.ResponseW
 		m.translatedHeaders = headers
 	}
 	// Never replay a translated call on an ambiguous failure.
-	result, err := m.sendModernRequest(ctx, modern, s.route, backend)
+	var result json.RawMessage
+	if op == nil {
+		result, err = m.sendModernRequest(ctx, modern, s.route, backend)
+	} else {
+		result, err = m.runModernCallbacks(ctx, cw, s, backend, modern, op, profile)
+	}
 	if err != nil {
 		var rpcErr *backendJSONRPCError
 		if errors.As(err, &rpcErr) {
@@ -523,7 +559,7 @@ func (m *mcpRequestContext) translatedCall(ctx context.Context, w http.ResponseW
 }
 
 func writeTranslatedResult(w http.ResponseWriter, s *session, id jsonrpc.ID, result any) error {
-	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id.Raw(), "result": result})
+	payload, err := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": responseID(w, id), "result": result})
 	if err != nil {
 		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "cannot encode translated result", id)
 		return err

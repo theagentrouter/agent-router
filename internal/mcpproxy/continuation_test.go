@@ -91,7 +91,7 @@ func TestContinuationRetry(t *testing.T) {
 	require.Empty(t, r.callbacks)
 	_, err = op.ask([]string{"three"})
 	require.ErrorIs(t, err, errContinuation)
-	require.ErrorIs(t, c.answer(r.state, []byte(`{}`)), errContinuation)
+	require.ErrorIs(t, c.answer(t.Context(), r.state, []byte(`{}`), false), errContinuation)
 	answers := map[string]json.RawMessage{"one": []byte(`{"roots":[]}`), "two": []byte(`{"action":"decline"}`)}
 	retry := testCall(t, "1") // Numeric 1 and string "1" are distinct.
 	for _, invalid := range []map[string]json.RawMessage{
@@ -168,21 +168,21 @@ func TestContinuationCallbacks(t *testing.T) {
 		_, err = c.resume(t.Context(), prompt, first, nil)
 		require.ErrorIs(t, err, errContinuation)
 		data := []byte(`{"action":"cancel"}`)
-		require.NoError(t, c.answer(prompt, data))
+		require.NoError(t, c.answer(t.Context(), prompt, data, false))
 		data[0] = '!'
-		require.ErrorIs(t, c.answer(prompt, data), errContinuation)
-		require.ErrorIs(t, c.answer(read, make([]byte, maxRoundBytes)), errContinuation)
+		require.ErrorIs(t, c.answer(t.Context(), prompt, data, false), errContinuation)
+		require.ErrorIs(t, c.answer(t.Context(), read, make([]byte, maxRoundBytes), false), errContinuation)
 		select {
 		case <-r.ready:
 			t.Fatal("partial round delivered")
 		default:
 		}
-		require.NoError(t, c.answer(read, []byte(`{"roots":[]}`)))
+		require.NoError(t, c.answer(t.Context(), read, []byte(`{"roots":[]}`), false))
 		got, waitErr := r.wait(t.Context())
 		require.NoError(t, waitErr)
 		require.JSONEq(t, `{"action":"cancel"}`, string(got["prompt"]))
 		require.JSONEq(t, `{"roots":[]}`, string(got["read"]))
-		require.ErrorIs(t, c.answer(read, data), errContinuation)
+		require.ErrorIs(t, c.answer(t.Context(), read, data, false), errContinuation)
 		require.Equal(t, i+1, op.rounds)
 	}
 	_, err = op.ask([]string{"retry"})
@@ -229,12 +229,12 @@ func TestContinuationIsolation(t *testing.T) {
 		other := a
 		other.headers = a.headers.Clone()
 		change(&other)
-		require.ErrorIs(t, continuationClient(t, p, &other, "session").answer(id, reply), errContinuation)
+		require.ErrorIs(t, continuationClient(t, p, &other, "session").answer(t.Context(), id, reply, false), errContinuation)
 	}
-	require.ErrorIs(t, continuationClient(t, p, &a, "other").answer(id, reply), errContinuation)
+	require.ErrorIs(t, continuationClient(t, p, &a, "other").answer(t.Context(), id, reply, false), errContinuation)
 	replica := testPool(t, &sessionPeer{}, defaultSessionLimits())
-	require.ErrorIs(t, continuationClient(t, replica, &a, "session").answer(id, reply), errContinuation)
-	require.NoError(t, continuationClient(t, p, &a, "session").answer(id, reply))
+	require.ErrorIs(t, continuationClient(t, replica, &a, "session").answer(t.Context(), id, reply, false), errContinuation)
+	require.NoError(t, continuationClient(t, p, &a, "session").answer(t.Context(), id, reply, false))
 	_, err = r.wait(t.Context())
 	require.NoError(t, err)
 }
@@ -340,7 +340,7 @@ func TestContinuationExpiry(t *testing.T) {
 		time.Sleep(time.Second)
 		synctest.Wait()
 		require.ErrorIs(t, context.Cause(op.ctx), context.DeadlineExceeded)
-		require.ErrorIs(t, c.answer(r.callbacks["one"], []byte(`{}`)), errContinuation)
+		require.ErrorIs(t, c.answer(t.Context(), r.callbacks["one"], []byte(`{}`), false), errContinuation)
 		require.Empty(t, p.operations)
 		require.Empty(t, p.inputs)
 		_, err = c.begin(testCall(t, "two"), nil)
@@ -353,7 +353,7 @@ func TestContinuationExpiry(t *testing.T) {
 		r, err = op.ask([]string{"late"})
 		require.NoError(t, err)
 		time.Sleep(continuationLifetime - time.Second)
-		require.NoError(t, c.answer(r.callbacks["late"], []byte(`{}`)))
+		require.NoError(t, c.answer(t.Context(), r.callbacks["late"], []byte(`{}`), false))
 		_, err = r.wait(t.Context())
 		require.NoError(t, err)
 		r, err = op.ask([]string{"last"})
@@ -486,7 +486,7 @@ func TestContinuationQueuedAnswer(t *testing.T) {
 	require.NoError(t, err)
 	r, err := op.ask([]string{"roots"})
 	require.NoError(t, err)
-	require.NoError(t, c.answer(r.callbacks["roots"], []byte(`{"roots":[]}`)))
+	require.NoError(t, c.answer(t.Context(), r.callbacks["roots"], []byte(`{"roots":[]}`), false))
 	// Revocation must also discard an answer already queued for delivery.
 	p.publish(true, nil)
 	data, err := r.wait(t.Context())
@@ -556,7 +556,7 @@ func TestContinuationConcurrentCallbacks(t *testing.T) {
 	replies := make(chan error, 2*len(keys))
 	for _, id := range r.callbacks {
 		for range 2 {
-			wg.Go(func() { replies <- c.answer(id, []byte(`{"roots":[]}`)) })
+			wg.Go(func() { replies <- c.answer(t.Context(), id, []byte(`{"roots":[]}`), false) })
 		}
 	}
 	waitCtx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
@@ -655,16 +655,16 @@ func TestContinuationRoundBudget(t *testing.T) {
 		return []byte(prefix + strings.Repeat("a", n-len(prefix)-len(suffix)) + suffix)
 	}
 	for _, size := range []int{maxRoundBytes, maxRoundBytes - 1, maxRoundBytes - 4, maxRoundBytes - 2*callbackReserveBytes + 1} {
-		require.ErrorIs(t, c.answer(r.callbacks["a"], answer(size)), errContinuation)
+		require.ErrorIs(t, c.answer(t.Context(), r.callbacks["a"], answer(size), false), errContinuation)
 	}
 	require.Zero(t, r.size)
 	require.Len(t, p.inputs, 3)
 	roots := []byte(`{"roots":[]}`)
-	require.NoError(t, c.answer(r.callbacks["b"], roots))
+	require.NoError(t, c.answer(t.Context(), r.callbacks["b"], roots, false))
 	available := maxRoundBytes - len(roots) - callbackReserveBytes
-	require.ErrorIs(t, c.answer(r.callbacks["a"], answer(available+1)), errContinuation)
-	require.NoError(t, c.answer(r.callbacks["a"], answer(available)))
-	require.NoError(t, c.answer(r.callbacks["c"], answer(callbackReserveBytes)))
+	require.ErrorIs(t, c.answer(t.Context(), r.callbacks["a"], answer(available+1), false), errContinuation)
+	require.NoError(t, c.answer(t.Context(), r.callbacks["a"], answer(available), false))
+	require.NoError(t, c.answer(t.Context(), r.callbacks["c"], answer(callbackReserveBytes), false))
 	got, err := r.wait(t.Context())
 	require.NoError(t, err)
 	require.Len(t, got, 3)
