@@ -165,6 +165,7 @@ type upstreamSessionPool struct {
 	generation                 uint64
 	enabled, stopped, sweeping bool
 	operations                 map[*continuation]struct{}
+	subscriptions              map[*translatedSubscription]*pooledSession
 	legacyCalls                map[legacyCallID]struct{}
 	inputs                     map[string]pendingInput
 	live                       map[*pooledSession]struct{}
@@ -223,6 +224,7 @@ type upstreamLease struct {
 	exchangeDone     <-chan struct{}
 	exchangeDeadline time.Time
 	continuation     *continuation
+	subscription     *translatedSubscription
 	finish           func()
 }
 
@@ -245,6 +247,7 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 	defer p.mu.Unlock()
 	p.generation++
 	p.cancelContinuationsLocked(nil)
+	p.cancelSubscriptionsLocked(nil)
 	p.withdrawn = nil
 	p.enabled = enabled
 	p.targets = targets
@@ -273,6 +276,7 @@ func (p *upstreamSessionPool) withdraw(remaining map[sessionTarget]struct{}, rou
 	}
 	p.targets = remaining
 	p.cancelContinuationsLocked(p.withdrawn)
+	p.cancelSubscriptionsLocked(p.withdrawn)
 	for e := range p.live {
 		if p.withdrawn[e.key.route] {
 			p.retire(e)
@@ -342,7 +346,7 @@ func (p *upstreamSessionPool) acquireWithBackoff(ctx context.Context, generation
 		}
 		if e == nil {
 			if p.admit(&key, now) {
-				return p.open(ctx, &key, a, now)
+				return p.open(ctx, &key, a, now, nil)
 			}
 			if delay == 0 {
 				p.stats.overloaded++
@@ -434,7 +438,9 @@ func (p *upstreamSessionPool) wait(ctx context.Context, a *sessionAccess, key *s
 	return p.lease(e), nil
 }
 
-func (p *upstreamSessionPool) open(ctx context.Context, key *sessionKey, a *sessionAccess, now time.Time) (*upstreamLease, error) {
+// Called with mu held. A dedicated stream still counts against all pool
+// limits but cannot share its session with a second stream or a normal RPC.
+func (p *upstreamSessionPool) open(ctx context.Context, key *sessionKey, a *sessionAccess, now time.Time, stream *translatedSubscription) (*upstreamLease, error) {
 	// Preparing or releasing a lease does not prove an upstream refresh.
 	deadline := now.Add(min(p.limits.lifetime, key.remoteTTL))
 	if !a.expires.IsZero() && a.expires.Before(deadline) {
@@ -449,7 +455,11 @@ func (p *upstreamSessionPool) open(ctx context.Context, key *sessionKey, a *sess
 	handshake, cancel := context.WithDeadline(ctx, handshakeDeadline)
 	e := &pooledSession{key: *key, opening: cancel, deadline: deadline}
 	p.live[e] = struct{}{}
-	if a.reusable() {
+	if stream != nil {
+		// Count the stream and its dedicated session once, even while
+		// initialize runs without the pool lock.
+		p.subscriptions[stream] = e
+	} else if a.reusable() {
 		p.shared[*key] = e
 	}
 	p.stats.opening++
@@ -484,11 +494,13 @@ func (p *upstreamSessionPool) open(ctx context.Context, key *sessionKey, a *sess
 		return nil, err
 	}
 	p.stats.opened++
-	if session.id == "" {
+	if session.id == "" && p.shared[*key] == e {
 		delete(p.shared, *key)
 		e.wakeAll()
 	}
-	return p.lease(e), nil
+	l := p.lease(e)
+	l.subscription = stream
+	return l, nil
 }
 
 func (p *upstreamSessionPool) lease(e *pooledSession) *upstreamLease {
@@ -507,6 +519,20 @@ func (l *upstreamLease) invalidate() {
 	}
 }
 
+// Invalidate readers before dropping ownership. They still hold their
+// admission slots until the handler finishes unwinding and calls release.
+func (l *upstreamLease) stopDependentsLocked() {
+	if l.continuation != nil {
+		l.continuation.stopLocked(errSessionStale)
+	}
+	if s := l.subscription; s != nil {
+		if s.check() == nil {
+			s.cancel(errSessionStale)
+		}
+		l.subscription = nil
+	}
+}
+
 func (l *upstreamLease) release() {
 	p, e := l.pool, l.entry
 	p.mu.Lock()
@@ -514,9 +540,7 @@ func (l *upstreamLease) release() {
 	if e.owner != l {
 		return
 	}
-	if l.continuation != nil {
-		l.continuation.stopLocked(errSessionStale)
-	}
+	l.stopDependentsLocked()
 	if l.finish != nil {
 		l.finish()
 		l.finish = nil
@@ -639,8 +663,8 @@ func (p *upstreamSessionPool) sweep() {
 func (p *upstreamSessionPool) retire(e *pooledSession) {
 	if !e.retired {
 		e.retired = true
-		if e.owner != nil && e.owner.continuation != nil {
-			e.owner.continuation.stopLocked(errSessionStale)
+		if e.owner != nil {
+			e.owner.stopDependentsLocked()
 		}
 		if p.shared[e.key] == e {
 			delete(p.shared, e.key)
@@ -698,7 +722,13 @@ func (p *upstreamSessionPool) dispose(e *pooledSession) {
 	}
 	delete(p.live, e)
 	p.stats.closing--
-	if p.stopped && len(p.live) == 0 {
+	p.checkDrainedLocked()
+}
+
+// A modern backend stream has no pooled session. Its handler must also
+// finish before shutdown reports that the pool has drained.
+func (p *upstreamSessionPool) checkDrainedLocked() {
+	if p.stopped && len(p.live) == 0 && len(p.subscriptions) == 0 {
 		close(p.drained)
 	}
 }
@@ -717,10 +747,9 @@ func (c *ProxyConfig) BeginSessionShutdown() {
 	}
 	p.stopped = true
 	p.cancelContinuationsLocked(nil)
+	p.cancelSubscriptionsLocked(nil)
 	close(p.stop)
-	if len(p.live) == 0 {
-		close(p.drained)
-	}
+	p.checkDrainedLocked()
 	for e := range p.live {
 		p.retire(e)
 	}
@@ -748,6 +777,11 @@ func (c *ProxyConfig) ShutdownSessions(ctx context.Context) error {
 	case <-ctx.Done():
 		p.mu.Lock()
 		p.stats.unfinished = len(p.live)
+		for _, e := range p.subscriptions {
+			if _, live := p.live[e]; !live {
+				p.stats.unfinished++
+			}
+		}
 		p.mu.Unlock()
 		return ctx.Err()
 	}
