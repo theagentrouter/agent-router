@@ -613,10 +613,17 @@ func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.
 	s, err := m.newSession(ctx, p, route, subject, span, startAt)
 	if err != nil {
 		m.l.Error("failed to create new session", slog.String("error", err.Error()))
-		if errors.Is(err, errNoMatchingBackendSelector) {
+		switch {
+		case errors.Is(err, errSessionStale):
+			m.perBackendMetricsRecorded = false
+			onLegacyErrorResponse(w, http.StatusServiceUnavailable, "MCP route changed during discovery")
+		case errors.Is(err, errAutoDiscovery):
+			m.perBackendMetricsRecorded = false
+			onLegacyErrorResponse(w, http.StatusBadGateway, err.Error())
+		case errors.Is(err, errNoMatchingBackendSelector):
 			// This is an authorization decision, not a system failure.
 			onLegacyErrorResponse(w, http.StatusForbidden, "access denied")
-		} else {
+		default:
 			onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("failed to create new session: %v", err))
 		}
 		return err

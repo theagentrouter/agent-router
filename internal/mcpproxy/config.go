@@ -64,6 +64,7 @@ type (
 		modernListen              bool
 		legacyCallbacks           bool
 		modernCallbacks           bool
+		autoTranslation           bool
 		legacyToModern            bool
 		modernToLegacyUnavailable bool
 		legacyTargets             map[filterapi.MCPBackendName]sessionTarget
@@ -325,6 +326,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 		}
 
 		r := &mcpProxyConfigRoute{
+			autoTranslation:           route.AutoTranslation,
 			legacyToModern:            route.LegacyToModern,
 			modernToLegacyUnavailable: route.ModernToLegacyUnavailable,
 			backends:                  make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
@@ -393,7 +395,18 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 		if route.ModernToLegacyUnavailable && (route.ModernToLegacy || route.LegacyToModern || len(route.SessionBindings) != 0) {
 			return fmt.Errorf("invalid unavailable translation on route %s", route.Name)
 		}
-		if route.ModernToLegacy {
+		if route.AutoTranslation {
+			if route.LegacyToModern || route.ModernToLegacy || route.ModernToLegacyUnavailable ||
+				route.TranslationCallbacks || route.TranslationSubscriptions || len(r.backends) == 0 || len(r.backends) != len(route.Backends) {
+				return fmt.Errorf("invalid autoTranslation on route %s", route.Name)
+			}
+			for name := range r.backends {
+				if name == "" || route.DiscoveryProtocols[name] != discoveryAuto {
+					return fmt.Errorf("autoTranslation requires automatic discovery on every backend of %s", route.Name)
+				}
+			}
+		}
+		if route.ModernToLegacy || (route.AutoTranslation && len(route.SessionBindings) != 0) {
 			if route.LegacyToModern || len(route.Backends) == 0 {
 				return fmt.Errorf("invalid modernToLegacy route %s", route.Name)
 			}
@@ -405,8 +418,8 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 			}
 			for name := range r.backends {
 				version := route.DiscoveryProtocols[name]
-				if _, ok := r.legacyTargets[name]; !ok || (version != protocolVersion20250618 && version != protocolVersion20251125) {
-					return fmt.Errorf("modernToLegacy needs a session binding and legacy protocol for %s on %s", name, route.Name)
+				if _, ok := r.legacyTargets[name]; !ok || (!route.AutoTranslation && version != protocolVersion20250618 && version != protocolVersion20251125) {
+					return fmt.Errorf("translation needs a session binding and compatible protocol for %s on %s", name, route.Name)
 				}
 			}
 		}
@@ -566,7 +579,8 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 }
 
 func (m *mcpProxyConfig) sameTranslation(r *filterapi.MCPRoute, active map[string]sessionTarget) bool {
-	if r == nil || !r.ModernToLegacy || r.LegacyToModern || r.ModernToLegacyUnavailable ||
+	if r == nil || r.AutoTranslation == r.ModernToLegacy || r.LegacyToModern || r.ModernToLegacyUnavailable ||
+		r.AutoTranslation != m.routes[r.Name].autoTranslation ||
 		len(r.Backends) != len(active) || len(r.SessionBindings) != len(active) {
 		return false
 	}

@@ -211,25 +211,31 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 	check("new-service-revision", string(fourth.UID))
 	// An additional, partially approved route must not contribute a
 	// destination or invalidate the stamp for the fully approved route.
-	partial := route.DeepCopy()
-	partial.ObjectMeta = meta("partial")
-	second := partial.Spec.BackendRefs[0]
-	second.Name = "missing"
-	partial.Spec.BackendRefs = append(partial.Spec.BackendRefs, second)
-	require.NoError(t, c.Create(ctx, partial))
-	contract.Route, contract.RouteUID, contract.RouteGeneration = partial.Name, partial.UID, partial.Generation
-	firstOnly := makeRevision("partial-first")
-	approval.Data["revisions"] = append(append(ref(fourth), '\n'), ref(firstOnly)...)
-	require.NoError(t, c.Update(ctx, approval))
-	for _, resolve := range []func(context.Context, client.Reader, client.ObjectKey) ([]MCPSessionDestination, error){
-		sources.Resolve, standby.ResolveForTranslation,
-	} {
-		resolved, err = resolve(ctx, c, key)
-		require.NoError(t, err)
-		require.Len(t, resolved, 1)
-		require.Equal(t, string(fourth.UID), resolved[0].Binding.Revision)
+	for _, name := range []string{"partial", "partial-auto"} {
+		partial := route.DeepCopy()
+		partial.ObjectMeta = meta(name)
+		if name == "partial-auto" {
+			partial.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+			partial.Spec.BackendRefs[0].ProtocolVersion = ""
+		}
+		second := partial.Spec.BackendRefs[0]
+		second.Name = "missing"
+		partial.Spec.BackendRefs = append(partial.Spec.BackendRefs, second)
+		require.NoError(t, c.Create(ctx, partial))
+		contract.Route, contract.RouteUID, contract.RouteGeneration = partial.Name, partial.UID, partial.Generation
+		firstOnly := makeRevision(name + "-first")
+		approval.Data["revisions"] = append(append(ref(fourth), '\n'), ref(firstOnly)...)
+		require.NoError(t, c.Update(ctx, approval))
+		for _, resolve := range []func(context.Context, client.Reader, client.ObjectKey) ([]MCPSessionDestination, error){
+			sources.Resolve, standby.ResolveForTranslation,
+		} {
+			resolved, err = resolve(ctx, c, key)
+			require.NoError(t, err)
+			require.Len(t, resolved, 1)
+			require.Equal(t, string(fourth.UID), resolved[0].Binding.Revision)
+		}
+		t.Log(name, "partial approvals suppressed in both projections, unrelated binding preserved")
 	}
-	t.Log("partial approvals suppressed in both projections, unrelated binding preserved")
 	require.NoError(t, c.Delete(ctx, approval))
 	replacement := &corev1.Secret{ObjectMeta: meta("approval"), Type: approvalType, Data: approval.Data}
 	require.NoError(t, c.Create(ctx, replacement))
@@ -258,6 +264,15 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	require.Equal(t, aigv1a1.MCPProtocolTranslationModernToLegacy, alpha.Spec.ProtocolTranslation)
 	require.Equal(t, "2025-11-25", alpha.Spec.BackendRefs[0].ProtocolVersion)
 	alpha.ObjectMeta = metav1.ObjectMeta{Namespace: key.Namespace, Name: "other"}
+	autoAlpha := alpha.DeepCopy()
+	autoAlpha.Name = "automatic"
+	autoAlpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationAuto
+	autoAlpha.Spec.BackendRefs[0].ProtocolVersion = ""
+	require.NoError(t, c.Create(ctx, autoAlpha))
+	var autoBeta aigv1b1.MCPRoute
+	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(autoAlpha), &autoBeta))
+	require.Equal(t, aigv1b1.MCPProtocolTranslationAuto, autoBeta.Spec.ProtocolTranslation)
+	require.Empty(t, autoBeta.Spec.BackendRefs[0].ProtocolVersion)
 	alpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationLegacyToModern
 	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
 	alpha.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
@@ -275,6 +290,17 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	require.Equal(t, "2026-07-28", beta.Spec.BackendRefs[0].ProtocolVersion)
 	require.True(t, beta.Spec.TranslationCallbacks)
 	require.True(t, beta.Spec.TranslationSubscriptions)
+	auto := beta.DeepCopy()
+	auto.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	auto.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto.Spec.TranslationSubscriptions = false
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
+	auto.Spec.TranslationCallbacks, auto.Spec.TranslationSubscriptions = false, true
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
+	auto.Spec.TranslationSubscriptions = false
+	require.NoError(t, c.Update(ctx, auto, client.DryRunAll))
+	auto.Spec.BackendRefs[0].Port = nil
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
 	noDirection := beta.DeepCopy()
 	noDirection.Spec.ProtocolTranslation = ""
 	noDirection.Spec.BackendRefs[0].ProtocolVersion = ""
@@ -290,7 +316,10 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	}{
 		{"", "", true},
 		{"", "2025-06-18", false},
+		{"Auto", "", true},
 		{"Auto", "2025-11-25", false},
+		{"Auto", "2026-07-28", false},
+		{"Unknown", "", false},
 		{"ModernToLegacy", "", false},
 		{"ModernToLegacy", "2024-11-05", false},
 		{"ModernToLegacy", "2026-07-28", false},

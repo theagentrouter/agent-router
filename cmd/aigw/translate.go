@@ -220,6 +220,9 @@ func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s must be a boolean", option)
 		}
+		if enabled && direction == string(aigv1b1.MCPProtocolTranslationAuto) {
+			return nil, fmt.Errorf("%s requires an explicit translation direction", option)
+		}
 		policy, _ := spec["securityPolicy"].(map[string]any)
 		oauth, _ := policy["oauth"].(map[string]any)
 		issuer, _ := oauth["issuer"].(string)
@@ -233,9 +236,9 @@ func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 	refs, _ := spec["backendRefs"].([]any)
 	if optedIn {
 		switch direction {
-		case string(aigv1b1.MCPProtocolTranslationLegacyToModern), string(aigv1b1.MCPProtocolTranslationModernToLegacy):
+		case string(aigv1b1.MCPProtocolTranslationLegacyToModern), string(aigv1b1.MCPProtocolTranslationModernToLegacy), string(aigv1b1.MCPProtocolTranslationAuto):
 		default:
-			return nil, errors.New("unsupported protocolTranslation, expected LegacyToModern or ModernToLegacy")
+			return nil, errors.New("unsupported protocolTranslation, expected LegacyToModern, ModernToLegacy or Auto")
 		}
 		if len(refs) == 0 {
 			return nil, errors.New("protocolTranslation requires backendRefs")
@@ -262,14 +265,18 @@ func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 			}
 			continue
 		}
-		if version != "2025-06-18" && version != "2025-11-25" {
+		if direction == string(aigv1b1.MCPProtocolTranslationAuto) {
+			if set {
+				return nil, fmt.Errorf("backend %q: omit protocolVersion for Auto", name)
+			}
+		} else if version != "2025-06-18" && version != "2025-11-25" {
 			return nil, fmt.Errorf("backend %q: ModernToLegacy requires protocolVersion 2025-06-18 or 2025-11-25", name)
 		}
 		group, kind, ns := backend["group"], backend["kind"], backend["namespace"]
 		port, _ := backend["port"].(int64)
 		if (group != nil && group != "") || (kind != nil && kind != "Service") || (ns != nil && ns != obj.GetNamespace()) ||
 			port < 1 || port > 65535 || backend["securityPolicy"] != nil {
-			return nil, fmt.Errorf("backend %q: ModernToLegacy requires a local Service with an explicit port and no backend securityPolicy", name)
+			return nil, fmt.Errorf("backend %q: %s requires a local Service with an explicit port and no backend securityPolicy", name, direction)
 		}
 	}
 	var route aigv1b1.MCPRoute
