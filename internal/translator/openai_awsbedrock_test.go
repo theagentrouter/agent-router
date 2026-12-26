@@ -1588,6 +1588,7 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_Streaming_ResponseBody(t *
 				require.Equal(t, uint32(75), outputTokens)
 			}
 		}
+		require.True(t, bytes.HasSuffix(results, []byte("\n\ndata: [DONE]\n\n")), "stream must end with a complete [DONE] event")
 
 		// normalize Created and ID
 		openaiChunks := getChatCompletionResponseChunk(results)
