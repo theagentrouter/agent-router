@@ -40,15 +40,27 @@ var errContinuation = errors.New("invalid or expired MCP continuation")
 
 // Construct this from a request snapshot after selection and authorization,
 // again for every retry or callback. A state handle alone grants no access.
-type continuationCaller struct {
-	policy        *callbackPolicy
+type translationOwner struct {
 	pool          *upstreamSessionPool
 	key           sessionKey
 	clientSession [sha256.Size]byte
 	expires       time.Time
 }
 
+type continuationCaller struct {
+	translationOwner
+	policy *callbackPolicy
+}
+
 func (c *ProxyConfig) continuationCaller(a *sessionAccess, legacyID string) (*continuationCaller, error) {
+	owner, err := c.translationOwner(a, legacyID)
+	if err != nil {
+		return nil, err
+	}
+	return &continuationCaller{translationOwner: *owner}, nil
+}
+
+func (c *ProxyConfig) translationOwner(a *sessionAccess, legacyID string) (*translationOwner, error) {
 	if c.sessions == nil || c.mcpProxyConfig == nil || a == nil || !a.reusable() || !a.valid(time.Now()) || a.expires.IsZero() {
 		return nil, errSessionDenied
 	}
@@ -61,7 +73,7 @@ func (c *ProxyConfig) continuationCaller(a *sessionAccess, legacyID string) (*co
 		return nil, errSessionDenied
 	}
 
-	caller := &continuationCaller{pool: c.sessions, expires: a.expires}
+	caller := &translationOwner{pool: c.sessions, expires: a.expires}
 	var err error
 	if route.legacyToModern {
 		// Use the authenticated legacy session, never the modern backend's
