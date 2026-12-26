@@ -144,16 +144,19 @@ type legacyCallID struct {
 }
 
 func (p *upstreamSessionPool) reserveLegacyCall(session secureClientToGatewaySessionID, call continuationCall) (func(), error) {
-	key := legacyCallID{sha256.Sum256([]byte(session)), call.id}
+	return p.reserveLegacyID(legacyCallID{sha256.Sum256([]byte(session)), call.id}, nil)
+}
+
+func (p *upstreamSessionPool) reserveLegacyID(key legacyCallID, pending *pendingListen) (func(), error) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if _, ok := p.legacyCalls[key]; ok || len(p.legacyCalls) >= maxContinuations {
 		return nil, errContinuation
 	}
 	if p.legacyCalls == nil {
-		p.legacyCalls = make(map[legacyCallID]struct{})
+		p.legacyCalls = make(map[legacyCallID]*pendingListen)
 	}
-	p.legacyCalls[key] = struct{}{}
+	p.legacyCalls[key] = pending
 	return func() {
 		p.mu.Lock()
 		delete(p.legacyCalls, key)

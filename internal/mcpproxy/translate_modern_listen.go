@@ -244,7 +244,10 @@ func (g *legacyListenGroup) write(w http.ResponseWriter, ack *mcp.NotificationSu
 			return err
 		}
 	}
-	data, err = encodeJSONRPCResultWithID(g.id, json.RawMessage(`{"resultType":"complete"}`))
+	data, err = encodeJSONRPCResultWithID(g.id, map[string]any{
+		"resultType": "complete",
+		"_meta":      mcp.Meta{mcp.MetaKeySubscriptionID: g.id},
+	})
 	if err != nil {
 		return err
 	}

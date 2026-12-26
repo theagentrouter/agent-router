@@ -282,13 +282,19 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		requestMethod = msg.Method
 		if s != nil && s.legacyToModern {
 			if !msg.ID.IsValid() {
-				if msg.Method == "notifications/cancelled" && m.routes[s.route].modernCallbacks {
+				cfg := m.routes[s.route]
+				if msg.Method == "notifications/cancelled" && (cfg.modernCallbacks || cfg.modernListen) {
 					var cancel struct {
 						ID json.RawMessage `json:"requestId"`
 					}
 					if json.Unmarshal(msg.Params, &cancel) == nil {
 						if id, idErr := exactRPCID(cancel.ID); idErr == nil {
-							m.cancelCallbacks(s, id)
+							if cfg.modernListen && len(r.Header.Values(sessionIDHeader)) == 1 {
+								m.cancelPendingListen(s, id)
+							}
+							if cfg.modernCallbacks {
+								m.cancelCallbacks(s, id)
+							}
 						}
 					}
 				}
@@ -308,10 +314,14 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 				}
 				var wire continuationEnvelope
 				if json.Unmarshal(body, &wire) != nil || wire.Method != msg.Method || wire.Params == nil {
+					errType = metrics.MCPErrorInvalidParam
+					err = errSubscriptionEvent
 					onErrorResponse(w, http.StatusBadRequest, "invalid subscription")
 					return
 				}
 				if _, idErr := exactRPCID(wire.ID); idErr != nil {
+					errType = metrics.MCPErrorInvalidJSONRPC
+					err = idErr
 					onErrorResponse(w, http.StatusBadRequest, "invalid subscription ID")
 					return
 				}

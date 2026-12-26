@@ -205,7 +205,7 @@ func TestTranslatedListenFanout(t *testing.T) {
 	require.NotContains(t, body, "resourcesListChanged")
 	require.Equal(t, 1, strings.Count(body, "notifications/tools/list_changed"))
 	require.Equal(t, 2, strings.Count(body, "notifications/resources/updated"))
-	require.Equal(t, 4, strings.Count(body, `"io.modelcontextprotocol/subscriptionId":"client"`))
+	require.Equal(t, 5, strings.Count(body, `"io.modelcontextprotocol/subscriptionId":"client"`))
 	require.Contains(t, body, `"uri":"b+file:///a"`)
 	require.Contains(t, body, `"uri":"ui://c/b"`)
 	frames := strings.Split(strings.TrimSpace(body), "\n\n")
@@ -213,6 +213,7 @@ func TestTranslatedListenFanout(t *testing.T) {
 	require.Contains(t, frames[0], "notifications/subscriptions/acknowledged")
 	require.Contains(t, frames[0], `"resourceSubscriptions":["b+file:///a","ui://c/b"]`)
 	require.Contains(t, frames[4], `"id":"client"`)
+	require.Contains(t, frames[4], `"io.modelcontextprotocol/subscriptionId":"client"`)
 	require.Contains(t, frames[4], `"resultType":"complete"`)
 }
 

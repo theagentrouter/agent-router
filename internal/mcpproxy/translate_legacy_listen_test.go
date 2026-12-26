@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -444,6 +445,142 @@ func TestLegacyListenInvalidEvent(t *testing.T) {
 			_, err := events.next(1024)
 			require.ErrorIs(t, err, io.EOF)
 			checkStreamCount(t, cfg, 0)
+		})
+	}
+}
+
+func TestLegacyListenUnexpectedURIEnd(t *testing.T) {
+	ended := make(chan struct{})
+	backend := modernListenBackend(t, func(w http.ResponseWriter, r *http.Request, _ string, wire modernListenWire) {
+		if len(wire.Params.Notifications.ResourceSubscriptions) == 0 {
+			wire.ack(w, `{"toolsListChanged":true}`)
+			<-r.Context().Done()
+			return
+		}
+		wire.ack(w, `{"resourceSubscriptions":["ui://page"]}`)
+		select {
+		case <-ended:
+		case <-r.Context().Done():
+			return
+		}
+		wire.complete(w)
+	})
+	route := modernCallbackRoute()
+	cfg, h := legacyListenGateway(t, backend, &route)
+	c := newLegacyListenClient(t, h, protocolVersion20251125)
+	_, events := c.get(t)
+	require.Contains(t, c.post(t, legacySubscribe), `"result":{}`)
+	close(ended)
+	checkStreamCount(t, cfg, 0)
+	_, err := events.next(1024)
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestLegacyListenPendingCancel(t *testing.T) {
+	started := make(chan struct{})
+	backend := modernListenBackend(t, func(w http.ResponseWriter, r *http.Request, _ string, wire modernListenWire) {
+		if len(wire.Params.Notifications.ResourceSubscriptions) == 0 {
+			wire.ack(w, `{"toolsListChanged":true}`)
+		} else {
+			close(started)
+		}
+		<-r.Context().Done()
+	})
+	route := modernCallbackRoute()
+	cfg, h := legacyListenGateway(t, backend, &route)
+	c := newLegacyListenClient(t, h, protocolVersion20251125)
+	_, _ = c.get(t)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/mcp", strings.NewReader(legacySubscribe))
+	req.Header.Set(sessionIDHeader, c.sid)
+	req.Header.Set("X-Backend-Auth", "caller")
+	req.Header.Set("Content-Type", "application/json")
+	done := make(chan struct{})
+	go func() { defer close(done); h.ServeHTTP(httptest.NewRecorder(), req) }()
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("did not start")
+	}
+	const notification = `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":9007199254740993}}`
+	// Neither a string ID, a rounded neighbour nor other credentials can
+	// cancel the pending request.
+	for _, requestID := range []string{`"9007199254740993"`, "9007199254740992"} {
+		require.Equal(t, http.StatusAccepted, c.status(t, http.MethodPost, strings.Replace(notification, "9007199254740993", requestID, 1)))
+	}
+	require.Equal(t, http.StatusAccepted, c.status(t, http.MethodPost, notification, func(r *http.Request) { r.Header.Set("X-Backend-Auth", "other") }))
+	cfg.sessions.mu.Lock()
+	for _, pending := range cfg.sessions.legacyCalls {
+		assert.NotNil(t, pending)
+	}
+	assert.Len(t, cfg.sessions.legacyCalls, 1)
+	cfg.sessions.mu.Unlock()
+	require.Equal(t, http.StatusAccepted, c.status(t, http.MethodPost, notification))
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("pending subscription still active after cancel")
+	}
+	checkStreamCount(t, cfg, 1)
+}
+
+func TestLegacyListenBadParamsMetric(t *testing.T) {
+	route := modernCallbackRoute()
+	_, backend := modernListenSDKServer(t)
+	srv := httptest.NewServer(backend)
+	defer srv.Close()
+	rec := &translatedTestMetrics{}
+	cfg, mux, err := NewMCPProxy(slog.Default(), rec, noopTracer, NewPBKDF2AesGcmSessionCrypto("shared", 100), nil)
+	require.NoError(t, err)
+	defer cfg.BeginSessionShutdown()
+	require.NoError(t, cfg.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: srv.URL, Routes: []filterapi.MCPRoute{route}}}))
+	cfg.routes["route"].modernListen = true
+	c := newLegacyListenClient(t, mux, protocolVersion20251125)
+	assert.Equal(t, http.StatusBadRequest, testTranslationRequest(t, mux, http.MethodPost, c.sid, `{"jsonrpc":"2.0","id":22,"method":"resources/subscribe"}`).Code)
+	require.Equal(t, int32(1), rec.rejected.Load())
+}
+
+func TestLegacyListenChainedCompletion(t *testing.T) {
+	g := legacyListenGroup{ctx: t.Context(), id: []byte(`"bound"`)}
+	w := httptest.NewRecorder()
+	require.NoError(t, g.write(w, &mcp.NotificationSubscriptions{}, nil, 0))
+	b := modernListener{id: "bound", stream: &translatedSubscription{ctx: t.Context(), deadline: time.Now().Add(time.Minute)}, events: newSessionEvents(w.Body)}
+	_, err := b.next()
+	require.NoError(t, err)
+	_, err = b.next()
+	require.ErrorIs(t, err, io.EOF)
+}
+
+func TestLegacyListenResourceOnly(t *testing.T) {
+	for _, n := range []int{1, maxPrincipalStreams} {
+		route := modernCallbackRoute()
+		if n == 1 {
+			expr := `request.mcp.method=="subscriptions/listen" && (!("resourceSubscriptions" in request.mcp.params.notifications) || request.mcp.params.notifications.resourceSubscriptions[0] != "ui://b/page")`
+			route.Authorization.Rules = []filterapi.MCPRouteAuthorizationRule{{Action: filterapi.AuthorizationActionDeny, CEL: &expr}}
+		} else {
+			for _, name := range []string{"c", "d", "e"} {
+				route.Backends = append(route.Backends, filterapi.MCPBackend{Name: name})
+				route.DiscoveryProtocols[name] = protocolVersion20260728
+			}
+		}
+		t.Run(route.Backends[n-1].Name, func(t *testing.T) {
+			backend := modernListenBackend(t, func(w http.ResponseWriter, r *http.Request, _ string, wire modernListenWire) {
+				if len(wire.Params.Notifications.ResourceSubscriptions) == 0 {
+					assert.NotEqual(t, 1, n, "a denied list must not be sent")
+					wire.ack(w, `{}`)
+				} else {
+					wire.ack(w, `{"resourceSubscriptions":["ui://page"]}`)
+				}
+				<-r.Context().Done()
+			})
+			_, h := legacyListenGateway(t, backend, &route)
+			c := newLegacyListenClient(t, h, protocolVersion20251125)
+			_, _ = c.get(t)
+			if n == 1 {
+				require.Equal(t, http.StatusForbidden, c.status(t, http.MethodPost, strings.Replace(legacySubscribe, "ui://b/page", "ui://b/private", 1)))
+			}
+			require.Contains(t, c.post(t, legacySubscribe), `"result":{}`)
 		})
 	}
 }
