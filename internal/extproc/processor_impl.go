@@ -112,12 +112,13 @@ type (
 		// ImmediateResponse. Envoy sends that local reply back through the response path,
 		// where it would otherwise be handled as if it came from the upstream.
 		localReplyEmitted bool
-		// endSpanOnLocalReply ends the span for a local reply that Envoy can still replace with another attempt. It
-		// runs once the reply comes back through the response path, and is nil for any other reply.
-		endSpanOnLocalReply func()
-		stream              bool
-		debugLogEnabled     bool
-		enableRedaction     bool
+		// finishLocalReply records the completion and ends the span for a local reply that Envoy can still replace
+		// with another attempt. It runs once the reply comes back through the response path, and is nil for any other
+		// reply.
+		finishLocalReply func(context.Context)
+		stream           bool
+		debugLogEnabled  bool
+		enableRedaction  bool
 	}
 	// upstreamProcessor implements [Processor] for the upstream filter for the standard LLM endpoints.
 	//
@@ -173,6 +174,8 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 	reqHeader map[string]string, metrics metrics.Metrics,
 	logger *slog.Logger,
 ) *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT] {
+	// The backend lookup comes before ProcessRequestHeaders, which starts the metrics again, and it can end the request.
+	metrics.StartRequest(reqHeader)
 	return &upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]{
 		requestHeaders: reqHeader,
 		metrics:        metrics,
@@ -228,6 +231,10 @@ func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
 
 // ProcessResponseHeaders implements [Processor.ProcessResponseHeaders].
 func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessResponseHeaders(ctx context.Context, headerMap *corev3.HeaderMap) (*extprocv3.ProcessingResponse, error) {
+	if finish := r.finishLocalReply; finish != nil {
+		r.finishLocalReply = nil
+		finish(ctx)
+	}
 	// If the request failed to route and/or immediate response was returned before the upstream filter was set,
 	// r.upstreamFilter can be nil.
 	if r.upstreamFilter != nil { // See the comment on the "upstreamFilter" field.
@@ -282,30 +289,29 @@ type userFacingErrorDetail struct {
 // skip it, and ends the span here because the response path no longer will.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
-	u.recordLocalReply(ctx)
+	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
 	}
 	return resp
 }
 
-// recordLocalReply records that the gateway answers the request itself: it records the completion and marks the
-// reply as local on the parent.
-func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) recordLocalReply(ctx context.Context) {
-	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
-	u.parent.localReplyEmitted = true
-}
-
-// localReply implements [localReplier]. When an earlier attempt of the request set a backend, the response path
-// still goes through that attempt's upstream filter, so the reply is recorded there and passed through unchanged.
-// The span ends there too, since Envoy can still send another attempt.
-func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) localReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse) {
-	if r.upstreamFilter == nil {
-		return
+// localReply implements [localReplier]. The reply is passed through the response path unchanged, although that path
+// can still go through the upstream filter of an earlier attempt. Envoy can also send another attempt instead, so the
+// completion is recorded and the span ends only once the reply is there, with the metrics of the attempt it answers.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) localReply(attempt Processor, statusCode int, resp *extprocv3.ProcessingResponse) {
+	u, ok := attempt.(*upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT])
+	if !ok {
+		panic(fmt.Sprintf("BUG: expected attempt to be of type *upstreamProcessor[%T], got %T", u, attempt))
 	}
-	r.upstreamFilter.recordLocalReply(ctx)
-	if r.span != nil {
-		r.endSpanOnLocalReply = func() { r.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody()) }
+	u.setMetricsModels(r.originalModel)
+	r.localReplyEmitted = true
+	r.finishLocalReply = func(ctx context.Context) {
+		u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+		if r.span != nil {
+			r.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
+		}
 	}
 }
 
@@ -434,6 +440,14 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 	return u.parent.upstreamFilterCount > 1
 }
 
+// setMetricsModels sets the models that the request's metrics are recorded for.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) setMetricsModels(originalModel internalapi.OriginalModel) {
+	// Set the original model from the request body before any overrides
+	u.metrics.SetOriginalModel(originalModel)
+	// Set the request model for metrics from the original model or override if applied.
+	u.metrics.SetRequestModel(cmp.Or(u.requestHeaders[internalapi.ModelNameHeaderKeyDefault], originalModel))
+}
+
 // ProcessRequestHeaders implements [Processor.ProcessRequestHeaders].
 //
 // At the upstream filter, we already have the original request body at request headers phase.
@@ -449,11 +463,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 
 	// Start tracking metrics for this request.
 	u.metrics.StartRequest(u.requestHeaders)
-	// Set the original model from the request body before any overrides
-	u.metrics.SetOriginalModel(u.parent.originalModel)
-	// Set the request model for metrics from the original model or override if applied.
-	reqModel := cmp.Or(u.requestHeaders[internalapi.ModelNameHeaderKeyDefault], u.parent.originalModel)
-	u.metrics.SetRequestModel(reqModel)
+	u.setMetricsModels(u.parent.originalModel)
 
 	if u.unsupportedBackendErr != nil {
 		return u.respondLocally(ctx, 422, "UnprocessableEntity", u.unsupportedBackendErr.Error()), nil
@@ -605,10 +615,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// See the same check in ProcessResponseBody: the headers of a local reply are ours as well,
 	// so they are passed through untouched.
 	if u.parent.localReplyEmitted {
-		if end := u.parent.endSpanOnLocalReply; end != nil {
-			u.parent.endSpanOnLocalReply = nil
-			end()
-		}
 		return &extprocv3.ProcessingResponse{
 			Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 				ResponseHeaders: &extprocv3.HeadersResponse{},
@@ -861,7 +867,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	rp.upstreamFilterCount++
 	// Envoy sent another attempt, so a local reply to an earlier one did not become the response to the request.
 	rp.localReplyEmitted = false
-	rp.endSpanOnLocalReply = nil
+	rp.finishLocalReply = nil
 	u.metrics.SetBackend(backend.Backend)
 	// Some semantic conventions record the provider, which is only known now
 	// that routing has resolved a backend.

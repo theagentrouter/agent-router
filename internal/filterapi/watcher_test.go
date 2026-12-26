@@ -186,11 +186,13 @@ func writeReloadBundle(t *testing.T, dir, backend string, mtime time.Time) {
 		Parts:    []ConfigBundlePart{{Name: "part-000", Path: "parts/000"}},
 	})
 	require.NoError(t, err)
-	index := filepath.Join(dir, ConfigBundleIndexFileName)
-	require.NoError(t, os.WriteFile(index, idx, 0o600))
-	for _, f := range []string{part, index} {
+	// The index goes into place only once both files have mtime, so that a watcher never sees it with another one.
+	staged := filepath.Join(dir, "parts", ConfigBundleIndexFileName)
+	require.NoError(t, os.WriteFile(staged, idx, 0o600))
+	for _, f := range []string{part, staged} {
 		require.NoError(t, os.Chtimes(f, mtime, mtime))
 	}
+	require.NoError(t, os.Rename(staged, filepath.Join(dir, ConfigBundleIndexFileName)))
 }
 
 // startReloadWatcher starts a watcher on a bundle with backend "first". It ticks once an hour, so in these tests

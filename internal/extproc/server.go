@@ -72,10 +72,10 @@ type runtimeConfigUser interface {
 	useRuntimeConfig(*filterapi.RuntimeConfig) error
 }
 
-// localReplier is implemented by router processors. The gateway can answer a retry itself, after the request's
-// earlier attempt set a backend, and the router's response path must then pass that answer through.
+// localReplier is implemented by router processors. The gateway can answer an attempt itself, also after an earlier
+// attempt of the request set a backend, and the router's response path must then pass that answer through.
 type localReplier interface {
-	localReply(ctx context.Context, statusCode int, resp *extprocv3.ProcessingResponse)
+	localReply(attempt Processor, statusCode int, resp *extprocv3.ProcessingResponse)
 }
 
 // Server implements the external processor server.
@@ -335,7 +335,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 						s.logger.Warn("responding 503 to a request for a backend that is not in the loaded config",
 							slog.String("error", err.Error()))
 						reply := unknownBackendResponse()
-						s.recordLocalReply(ctx, internalReqID, http.StatusServiceUnavailable, reply)
+						s.recordLocalReply(p, internalReqID, http.StatusServiceUnavailable, reply)
 						_ = stream.Send(reply)
 						return status.Error(codes.Unavailable, err.Error())
 					}
@@ -563,14 +563,14 @@ func (s *Server) loadedBackend(name string) (*filterapi.RuntimeConfig, *filterap
 	return cfg, b, ok
 }
 
-// recordLocalReply tells the request's router processor that the gateway answers the request with resp, so that a
+// recordLocalReply tells the request's router processor that the gateway answers attempt with resp, so that a
 // retry's answer is not translated as the response of the backend an earlier attempt went to.
-func (s *Server) recordLocalReply(ctx context.Context, internalReqID string, statusCode int, resp *extprocv3.ProcessingResponse) {
+func (s *Server) recordLocalReply(attempt Processor, internalReqID string, statusCode int, resp *extprocv3.ProcessingResponse) {
 	s.routerProcessorsPerReqIDMutex.RLock()
 	routerProcessor := s.routerProcessorsPerReqID[internalReqID]
 	s.routerProcessorsPerReqIDMutex.RUnlock()
 	if replier, ok := routerProcessor.(localReplier); ok {
-		replier.localReply(ctx, statusCode, resp)
+		replier.localReply(attempt, statusCode, resp)
 	}
 }
 

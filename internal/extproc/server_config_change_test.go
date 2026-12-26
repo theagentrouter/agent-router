@@ -28,6 +28,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
@@ -128,11 +129,13 @@ func writeConfigChangeTestConfig(t *testing.T, dir string, mtime time.Time, cfg 
 		Parts:    []filterapi.ConfigBundlePart{{Name: "part-000", Path: "parts/000"}},
 	})
 	require.NoError(t, err)
-	index := filepath.Join(dir, filterapi.ConfigBundleIndexFileName)
-	require.NoError(t, os.WriteFile(index, idx, 0o600))
-	for _, f := range []string{part, index} {
+	// The index goes into place only once both files have mtime, so that a watcher never sees it with another one.
+	staged := filepath.Join(dir, "parts", filterapi.ConfigBundleIndexFileName)
+	require.NoError(t, os.WriteFile(staged, idx, 0o600))
+	for _, f := range []string{part, staged} {
 		require.NoError(t, os.Chtimes(f, mtime, mtime))
 	}
+	require.NoError(t, os.Rename(staged, filepath.Join(dir, filterapi.ConfigBundleIndexFileName)))
 }
 
 // newConfigChangeTestServer starts a server that loads its config from a bundle in dir with the ext-proc's own
@@ -257,14 +260,25 @@ func configChangeTestAttempt(ctx context.Context, s *Server, backend string) ([]
 	return stream.sent, err
 }
 
-// newBedrockRetryTest starts a server with configChangeTestBedrockConfig in dir and sends it a request whose first
-// attempt goes to the Bedrock backend. It returns the server and the request's router processor.
-func newBedrockRetryTest(t *testing.T, dir string) (*Server, Processor) {
+// attemptMetricsFactory implements [metrics.Factory] and keeps the metrics of each attempt, in order.
+type attemptMetricsFactory struct{ attempts []*mockMetrics }
+
+// NewMetrics implements [metrics.Factory.NewMetrics].
+func (f *attemptMetricsFactory) NewMetrics() metrics.Metrics {
+	m := &mockMetrics{}
+	f.attempts = append(f.attempts, m)
+	return m
+}
+
+// newBedrockTest starts a server with configChangeTestBedrockConfig in dir and sends it a request up to the point where
+// Envoy picks a backend. It returns the server, the request's router processor, its span and the metrics of its attempts.
+func newBedrockTest(t *testing.T, dir string) (*Server, Processor, *mockChatCompletionSpan, *attemptMetricsFactory) {
 	t.Helper()
 	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
 	s, err := NewServer(logger, false)
 	require.NoError(t, err)
-	s.Register(configChangeTestPath, NewFactory(&mockMetricsFactory{}, tracingapi.NoopChatCompletionTracer{},
+	attempts := &attemptMetricsFactory{}
+	s.Register(configChangeTestPath, NewFactory(attempts, tracingapi.NoopChatCompletionTracer{},
 		endpointspec.ChatCompletionsEndpointSpec{}))
 	writeConfigChangeTestConfig(t, dir, time.Now(), configChangeTestBedrockConfig)
 	require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), dir, s, logger, time.Hour))
@@ -276,39 +290,63 @@ func newBedrockRetryTest(t *testing.T, dir string) (*Server, Processor) {
 	})
 	require.NoError(t, err)
 	s.routerProcessorsPerReqID["req-1"] = router
-	_, err = configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
-	require.NoError(t, err)
-	return s, router
-}
-
-// A retry of a request whose first attempt went to an AWS Bedrock backend goes to a backend that neither the loaded
-// config nor the bundle on disk has. The router's response path still uses the first attempt's upstream filter,
-// which must pass the gateway's 503 through instead of translating it as a Bedrock error.
-// The span ends with the 503 once the reply reaches the response path.
-func TestServer_retryForBackendNotInConfigAfterBedrock(t *testing.T) {
-	s, router := newBedrockRetryTest(t, t.TempDir())
 	span := &mockChatCompletionSpan{}
 	router.(*chatCompletionProcessorRouterFilter).span = span
-	sent, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend1)
-	require.Equal(t, codes.Unavailable, status.Code(err))
-	require.Len(t, sent, 1)
-	reply := sent[0].GetImmediateResponse().GetBody()
-	require.NotEmpty(t, reply)
-	require.Zero(t, span.endedOnErrorCount, "Envoy can still send another attempt")
+	return s, router, span, attempts
+}
 
-	_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
-		{Key: ":status", Value: "503"}, {Key: "content-type", Value: "application/json"},
-	}})
-	require.NoError(t, err)
-	resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: reply, EndOfStream: true})
-	require.NoError(t, err)
-	require.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation(), "the 503 must reach the client as the gateway wrote it")
-	require.Equal(t, mockChatCompletionSpan{endedOnErrorCount: 1, errorStatusCode: 503, errorBody: reply}, *span)
+// Envoy sends a request to a backend that neither the loaded config nor the bundle on disk has, on the first attempt or
+// on a retry after an attempt that went to an AWS Bedrock backend. On the retry, the router's response path still uses
+// the first attempt's upstream filter, which must pass the gateway's 503 through instead of translating it as a Bedrock
+// error. The completion is recorded for the attempt that failed, and the span ends, once the reply reaches the response
+// path.
+func TestServer_replyForBackendNotInConfig(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		earlier []string
+	}{
+		{name: "first attempt"},
+		{name: "retry after bedrock", earlier: []string{configChangeTestBackend0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s, router, span, recorded := newBedrockTest(t, t.TempDir())
+			for _, backend := range tc.earlier {
+				_, err := configChangeTestAttempt(t.Context(), s, backend)
+				require.NoError(t, err)
+			}
+			sent, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend1)
+			require.Equal(t, codes.Unavailable, status.Code(err))
+			require.Len(t, sent, 1)
+			reply := sent[0].GetImmediateResponse().GetBody()
+			require.NotEmpty(t, reply)
+			require.Equal(t, mockChatCompletionSpan{}, *span, "Envoy can still send another attempt")
+			require.Len(t, recorded.attempts, len(tc.earlier)+1)
+			for _, m := range recorded.attempts {
+				m.RequireRequestNotCompleted(t)
+			}
+
+			_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+				{Key: ":status", Value: "503"}, {Key: "content-type", Value: "application/json"},
+			}})
+			require.NoError(t, err)
+			resp, err := router.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: reply, EndOfStream: true})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetResponseBody().GetResponse().GetBodyMutation(), "the 503 must reach the client as the gateway wrote it")
+			require.Equal(t, mockChatCompletionSpan{endedOnErrorCount: 1, errorStatusCode: 503, errorBody: reply}, *span)
+			failed := recorded.attempts[len(tc.earlier)]
+			failed.RequireRequestFailure(t)
+			failed.RequireSelectedModel(t, "some-model", "some-model", "")
+			require.False(t, failed.requestStart.IsZero())
+			for _, m := range recorded.attempts[:len(tc.earlier)] {
+				m.RequireRequestNotCompleted(t)
+			}
+		})
+	}
 }
 
 // The first and the last attempt of a request go to an AWS Bedrock backend, and the one between them to a backend that is
-// not in the loaded config. The response to the last attempt comes from Bedrock, so it is translated and priced and ends
-// the span, whatever became of the attempt before it.
+// not in the loaded config. The response to the last attempt comes from Bedrock, so it is translated and priced, ends the
+// span and is the only completion, whatever became of the attempt before it.
 func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 	for _, tc := range []struct {
 		name string
@@ -329,9 +367,9 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
-			s, router := newBedrockRetryTest(t, dir)
-			span := &mockChatCompletionSpan{}
-			router.(*chatCompletionProcessorRouterFilter).span = span
+			s, router, span, recorded := newBedrockTest(t, dir)
+			_, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
+			require.NoError(t, err)
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			reload := s.reloadConfig
@@ -345,7 +383,7 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 			})
 			retrySent, retryErr := configChangeTestAttempt(ctx, s, configChangeTestBackend1)
 
-			_, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
+			_, err = configChangeTestAttempt(t.Context(), s, configChangeTestBackend0)
 			require.NoError(t, err)
 			_, err = router.ProcessResponseHeaders(t.Context(), &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
 				{Key: ":status", Value: "200"}, {Key: "content-type", Value: "application/json"},
@@ -360,6 +398,11 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 			require.Equal(t, "hello", gjson.GetBytes(body, "choices.0.message.content").String(), "body mutation: %q", body)
 			require.Equal(t, 7.0, configChangeTestTokens(t, resp.GetDynamicMetadata()))
 			require.Equal(t, mockChatCompletionSpan{endedCount: 1}, *span)
+			require.Len(t, recorded.attempts, 3)
+			for _, m := range recorded.attempts[:2] {
+				m.RequireRequestNotCompleted(t)
+			}
+			recorded.attempts[2].RequireRequestSuccess(t)
 
 			if tc.canceled {
 				require.ErrorIs(t, retryErr, context.Canceled)
