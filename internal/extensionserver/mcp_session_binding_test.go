@@ -74,3 +74,38 @@ func TestInlineSessionClustersIsolated(t *testing.T) {
 	filter.Name, filter.ConfigType = wellknown.HTTPConnectionManager, nil
 	require.False(t, inlineSessionClustersIsolated(listeners))
 }
+
+func TestBoundListenRoute(t *testing.T) {
+	d := &controller.MCPSessionDestination{Route: "team/route", Backend: "backend", Path: "/mcp", ServerName: "example.org"}
+	d.Binding.Revision = "revision"
+	d.AllowListen = false
+	require.Len(t, boundSessionRoutes(d, "call-cluster", false), 1)
+	d.AllowListen = true
+	cleanup := boundSessionRoutes(d, "cleanup-cluster", true)
+	require.Len(t, cleanup, 1)
+	require.Equal(t, "DELETE", cleanup[0].GetMatch().GetHeaders()[0].GetStringMatch().GetExact())
+	require.Nil(t, cleanup[0].GetRoute().GetIdleTimeout())
+	routes := boundSessionRoutes(d, "call-cluster", false)
+	require.Len(t, routes, 2)
+	require.Equal(t, "POST", routes[0].GetMatch().GetHeaders()[0].GetStringMatch().GetExact())
+	require.Nil(t, routes[0].GetRoute().GetTimeout())
+	require.Nil(t, routes[0].GetRoute().GetIdleTimeout())
+	r := routes[1]
+	require.NotNil(t, r.GetRoute().GetIdleTimeout())
+	require.Zero(t, r.GetRoute().GetIdleTimeout().AsDuration())
+	require.Equal(t, "call-cluster", r.GetRoute().GetCluster())
+	require.Equal(t, "/mcp", r.GetRoute().GetPrefixRewrite())
+	require.Nil(t, r.GetRoute().GetRetryPolicy())
+	require.NotNil(t, r.GetRoute().GetTimeout())
+	require.Zero(t, r.GetRoute().GetTimeout().AsDuration())
+	headers := map[string]string{}
+	for _, h := range r.GetMatch().GetHeaders() {
+		headers[h.Name] = h.GetStringMatch().GetExact()
+	}
+	require.Equal(t, map[string]string{
+		":method": "GET", ":path": "/", internalapi.MCPRouteHeader: d.Route, internalapi.MCPBackendHeader: d.Backend,
+		internalapi.MCPSessionRevisionHeader: d.Binding.Revision, internalapi.MCPSessionPurposeHeader: internalapi.MCPSessionListen,
+	}, headers)
+	require.Contains(t, r.RequestHeadersToRemove, internalapi.MCPSessionPurposeHeader)
+	require.NotContains(t, r.RequestHeadersToRemove, "authorization")
+}
