@@ -83,6 +83,13 @@ const (
 	MCPBackendSubsetMetadataKey = "mcp_backend_subset"
 	// MCPBackendListenerPort is the port for the MCP backend listener.
 	MCPBackendListenerPort = 10088
+	// Bound legacy sessions must never fall through to name-only routing.
+	MCPSessionListenerPort   = 10089
+	MCPSessionRevisionHeader = EnvoyAIGatewayHeaderPrefix + "mcp-revision"
+	MCPSessionPurposeHeader  = EnvoyAIGatewayHeaderPrefix + "mcp-purpose"
+	MCPSessionCall           = "call"
+	MCPSessionListen         = "listen"
+	MCPSessionCleanup        = "cleanup"
 	// MCPProxyPort is the port where the MCP proxy listens.
 	MCPProxyPort = 9856
 	// MCPGeneratedResourceCommonPrefix is the common prefix for all MCP-related generated resources.
