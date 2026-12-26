@@ -65,9 +65,27 @@ type MCPRouteList struct {
 	Items           []MCPRoute `json:"items"`
 }
 
+// MCPProtocolTranslation selects which client protocol to translate to the backend protocol.
+//
+// +kubebuilder:validation:Enum=LegacyToModern;ModernToLegacy
+type MCPProtocolTranslation string
+
+const (
+	// MCPProtocolTranslationLegacyToModern adapts legacy sessions to stateless backends.
+	MCPProtocolTranslationLegacyToModern MCPProtocolTranslation = "LegacyToModern"
+	// MCPProtocolTranslationModernToLegacy adapts stateless requests to approved legacy sessions.
+	MCPProtocolTranslationModernToLegacy MCPProtocolTranslation = "ModernToLegacy"
+)
+
 // MCPRouteSpec details the MCPRoute configuration.
 //
 // +kubebuilder:validation:XValidation:rule="!(has(self.backendSelector) && self.backendSelector.rules.exists(r, has(r.cel) && r.cel.contains('auth.jwt')) && !(has(self.securityPolicy) && has(self.securityPolicy.oauth)))",message="securityPolicy.oauth must be configured when a backendSelector rule's cel expression references request.auth.jwt"
+// +kubebuilder:validation:XValidation:rule="!has(self.translationCallbacks) || !self.translationCallbacks || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))",message="translationCallbacks requires protocolTranslation and securityPolicy.oauth"
+// +kubebuilder:validation:XValidation:rule="!has(self.translationSubscriptions) || !self.translationSubscriptions || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))",message="translationSubscriptions requires protocolTranslation and securityPolicy.oauth"
+// +kubebuilder:validation:XValidation:rule="has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))",message="backend protocolVersion requires protocolTranslation"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'LegacyToModern' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion == '2026-07-28')",message="LegacyToModern requires protocolVersion 2026-07-28 on every backend"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'ModernToLegacy' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion in ['2025-06-18', '2025-11-25'])",message="ModernToLegacy requires protocolVersion 2025-06-18 or 2025-11-25 on every backend"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'ModernToLegacy' || self.backendRefs.all(b, size(b.group) == 0 && b.kind == 'Service' && has(b.port) && !has(b.securityPolicy))",message="ModernToLegacy requires Services with explicit ports and no backend securityPolicy"
 type MCPRouteSpec struct {
 	// ParentRefs are the names of the Gateway resources this MCPRoute is being attached to.
 	// Cross namespace references are not supported. In other words, the Gateway resources must be in the
@@ -107,6 +125,32 @@ type MCPRouteSpec struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	Hostnames []gwapiv1.Hostname `json:"hostnames,omitempty"`
+
+	// ProtocolTranslation enables MCP translation. Omit to disable.
+	// LegacyToModern requires successful server/discover on modern backends.
+	// ModernToLegacy requires an operator-approved session binding for every
+	// backend. Modern requests receive HTTP 503 while any binding is missing.
+	//
+	// +optional
+	ProtocolTranslation MCPProtocolTranslation `json:"protocolTranslation,omitempty"`
+
+	// TranslationCallbacks enables roots, form elicitation and basic sampling
+	// across protocol versions. The default is single-round translation.
+	// Requires protocolTranslation and securityPolicy.oauth. The verified
+	// token must include iss, tid, sub and exp. Route all requests for an
+	// interaction to the same gateway replica.
+	//
+	// +optional
+	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
+
+	// TranslationSubscriptions enables cross-version notification streams.
+	// Requires protocolTranslation and securityPolicy.oauth. The verified
+	// token must include iss, tid, sub and exp. Legacy clients must open a
+	// GET before subscribing and use the same gateway replica throughout.
+	// Defaults to false and is independent of translationCallbacks.
+	//
+	// +optional
+	TranslationSubscriptions bool `json:"translationSubscriptions,omitempty"`
 
 	// BackendRefs is a list of backend references to the MCP servers.
 	// These MCP servers will be aggregated and exposed as a single MCP endpoint to the clients.
@@ -183,6 +227,13 @@ type MCPRouteBackendTrafficPolicy struct {
 // TODO: move to a standalone MCPBackend CRD to avoid k8s object size limit.
 type MCPRouteBackendRef struct {
 	gwapiv1.BackendObjectReference `json:",inline"`
+
+	// ProtocolVersion is the backend MCP version for protocol translation.
+	// Set it on every backend when protocolTranslation is set. Otherwise omit it.
+	//
+	// +kubebuilder:validation:Enum="2025-06-18";"2025-11-25";"2026-07-28"
+	// +optional
+	ProtocolVersion string `json:"protocolVersion,omitempty"`
 
 	// Path is the HTTP endpoint path of the backend MCP server.
 	// If not specified, the default is "/mcp".

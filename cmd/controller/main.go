@@ -75,6 +75,7 @@ type flags struct {
 	filterConfigBundleMaxSlots int
 	// maxRecvMsgSize is the maximum message size in bytes that the gRPC extension server can receive.
 	maxRecvMsgSize                         int
+	mcpSessionProfiles                     controller.MCPSessionSources
 	mcpSessionEncryptionSeed               string
 	mcpFallbackSessionEncryptionSeed       string
 	mcpSessionEncryptionIterations         int
@@ -331,6 +332,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		controller.DefaultPreRotationWindow,
 		"How long before expiry to rotate short-lived BackendSecurityPolicy credentials.",
 	)
+	var sessionSources []string
+	fs.Func("mcpSessionProfile", "Repeatable gateway-ns/gateway=admin-ns/approvals@uid. Requires extension server mutual TLS.", func(value string) error {
+		sessionSources = append(sessionSources, value)
+		return nil
+	})
 	mcpSessionEncryptionSeed := fs.String("mcpSessionEncryptionSeed", "default-insecure-seed",
 		"Seed used to derive the MCP session encryption key. This should be changed and set to a secure value. "+
 			"Prefer the "+mcpSessionEncryptionSeedEnvVar+" environment variable to keep it out of the process command line.")
@@ -474,6 +480,14 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		}
 	}
 
+	namespaces := parseWatchNamespaces(*watchNamespaces)
+	profiles, profileErr := controller.ParseMCPSessionSources(sessionSources, namespaces)
+	if profileErr != nil {
+		return nil, profileErr
+	}
+	if len(profiles) > 0 && *extensionServerTLSClientCAFile == "" {
+		return nil, errors.New("mcpSessionProfile requires extension server mutual TLS")
+	}
 	if *mcpSessionEncryptionIterations <= 0 {
 		return nil, fmt.Errorf("mcp session encryption iterations must be positive: %d", *mcpSessionEncryptionIterations)
 	}
@@ -525,7 +539,8 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		extProcMaxRecvMsgSize:                  *extProcMaxRecvMsgSize,
 		filterConfigBundleMaxSlots:             *filterConfigBundleMaxSlots,
 		maxRecvMsgSize:                         *maxRecvMsgSize,
-		watchNamespaces:                        parseWatchNamespaces(*watchNamespaces),
+		watchNamespaces:                        namespaces,
+		mcpSessionProfiles:                     profiles,
 		cacheSyncTimeout:                       *cacheSyncTimeout,
 		credentialPreRotationWindow:            *credentialPreRotationWindow,
 		mcpSessionEncryptionSeed:               *mcpSessionEncryptionSeed,
@@ -631,6 +646,7 @@ func main() {
 		setupLog.Error(err, "failed to create extension server")
 		os.Exit(1)
 	}
+	extSrv.MCPSessionProfiles = parsedFlags.mcpSessionProfiles
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
 	if err = mgr.Add(extensionServerRunnable{server: s, listener: lis}); err != nil {
@@ -681,6 +697,7 @@ func main() {
 		ExtProcImagePullSecrets:                parsedFlags.extProcImagePullSecrets,
 		ExtProcMaxRecvMsgSize:                  parsedFlags.extProcMaxRecvMsgSize,
 		FilterConfigBundleMaxSlots:             parsedFlags.filterConfigBundleMaxSlots,
+		MCPSessionProfiles:                     parsedFlags.mcpSessionProfiles,
 		MCPSessionEncryptionSeed:               parsedFlags.mcpSessionEncryptionSeed,
 		MCPSessionEncryptionIterations:         parsedFlags.mcpSessionEncryptionIterations,
 		MCPFallbackSessionEncryptionSeed:       parsedFlags.mcpFallbackSessionEncryptionSeed,

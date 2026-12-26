@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"os"
+	"strings"
 	"testing"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -113,6 +114,85 @@ spec:
 			}
 			require.ElementsMatch(t, tc.want, got)
 		})
+	}
+}
+
+func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
+	const (
+		oauth         = "\n  securityPolicy: {oauth: {issuer: 'https://id.example.org', protectedResourceMetadata: {}}}"
+		callbacks     = "\n  translationCallbacks: true"
+		subscriptions = "\n  translationSubscriptions: true"
+		modern        = "protocolTranslation: ModernToLegacy"
+		legacy        = "protocolTranslation: LegacyToModern"
+		service       = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
+		peer          = "{name: c, kind: Service, group: '', namespace: team, port: 80, protocolVersion: '2025-06-18'}"
+	)
+	for _, version := range []string{"v1alpha1", "v1beta1"} {
+		for _, tc := range []struct{ name, option, refs, wantErr string }{
+			{"omitted", "", "{name: b, kind: Backend}", ""},
+			{"legacy client", legacy, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"mixed legacy services", modern, service + ", " + peer, ""},
+			{"interactive modern", modern + callbacks + oauth, service, ""},
+			{"subscriptions modern", modern + subscriptions + oauth, service, ""},
+			{"subscriptions legacy", legacy + subscriptions + oauth, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"subscriptions disabled", "translationSubscriptions: false", "{name: b}", ""},
+			{"subscriptions need direction", subscriptions + oauth, "{name: b}", "requires protocolTranslation"},
+			{"subscriptions need OAuth", modern + subscriptions, service, "securityPolicy.oauth"},
+			{"subscriptions metadata", modern + subscriptions + strings.Replace(oauth, "{}", "null", 1), service, "protectedResourceMetadata"},
+			{"subscriptions boolean", modern + "\n  translationSubscriptions: 'true'" + oauth, service, "must be a boolean"},
+			{"interactive legacy", legacy + callbacks + oauth, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"callbacks disabled", "translationCallbacks: false", "{name: b}", ""},
+			{"callbacks without translation", callbacks + oauth, "{name: b}", "requires protocolTranslation"},
+			{"callbacks without OAuth", modern + callbacks, service, "securityPolicy.oauth"},
+			{"empty issuer", modern + callbacks + "\n  securityPolicy: {oauth: {}}", service, "with an issuer"},
+			{"missing metadata", modern + callbacks + strings.Replace(oauth, ", protectedResourceMetadata: {}", "", 1), service, "protectedResourceMetadata"},
+			{"null metadata", modern + callbacks + strings.Replace(oauth, "{}", "null", 1), service, "protectedResourceMetadata"},
+			{"invalid metadata", modern + callbacks + strings.Replace(oauth, "{}", "[]", 1), service, "protectedResourceMetadata"},
+			{"invalid callbacks", modern + "\n  translationCallbacks: 'true'" + oauth, service, "must be a boolean"},
+			{"typo", "protocolTranslation: ModernToLegcy", service, "unsupported protocolTranslation"},
+			{"empty direction", "protocolTranslation: ''", service, "unsupported protocolTranslation"},
+			{"wrong type", "protocolTranslation: true", service, "unsupported protocolTranslation"},
+			{"no direction", "", service, `backend "b": protocolVersion requires`},
+			{"empty version", "", "{name: b, protocolVersion: ''}", "requires protocolTranslation"},
+			{"no backends", legacy, "", "requires backendRefs"},
+			{"duplicate", modern, service + ", " + service, "duplicate backend"},
+			{"missing version", legacy, "{name: b}", `backend "b": LegacyToModern requires`},
+			{"wrong modern version", legacy, service, "requires protocolVersion 2026-07-28"},
+			{"auto", legacy, "{name: b, protocolVersion: auto}", "requires protocolVersion 2026-07-28"},
+			{"missing second pin", modern, service + ", {name: c, port: 80}", `backend "c": ModernToLegacy requires protocolVersion`},
+			{"wrong legacy version", modern, "{name: b, port: 80, protocolVersion: '2026-07-28'}", "requires protocolVersion 2025-06-18"},
+			{"no port", modern, "{name: b, protocolVersion: '2025-11-25'}", "explicit port"},
+			{"zero port", modern, "{name: b, port: 0, protocolVersion: '2025-11-25'}", "explicit port"},
+			{"overflow port", modern, "{name: b, port: 4294967376, protocolVersion: '2025-11-25'}", "explicit port"},
+			{"bad port", modern, "{name: b, port: 65536, protocolVersion: '2025-11-25'}", "explicit port"},
+			{"kind", modern, "{name: b, kind: Backend, port: 443, protocolVersion: '2025-11-25'}", "local Service"},
+			{"group", modern, "{name: b, group: other, port: 443, protocolVersion: '2025-11-25'}", "local Service"},
+			{"namespace", modern, "{name: b, namespace: other, port: 443, protocolVersion: '2025-11-25'}", "local Service"},
+			{"security", modern, "{name: b, securityPolicy: {}, port: 443, protocolVersion: '2025-11-25'}", "no backend securityPolicy"},
+		} {
+			t.Run(version+"/"+tc.name, func(t *testing.T) {
+				input := fmt.Sprintf(`apiVersion: aigateway.envoyproxy.io/%s
+kind: MCPRoute
+metadata: {name: r, namespace: team}
+spec:
+  parentRefs: [{name: gw}]
+  %s
+  backendRefs: [%s]
+`, version, tc.option, tc.refs)
+				_, routes, _, _, _, _, _, _, _, _, err := collectObjects(input, io.Discard, slog.New(slog.DiscardHandler))
+				if tc.wantErr != "" {
+					require.ErrorContains(t, err, "MCPRoute/team/r")
+					require.ErrorContains(t, err, tc.wantErr)
+					require.Empty(t, routes)
+					return
+				}
+				require.NoError(t, err)
+				require.Len(t, routes, 1)
+				require.Equal(t, "r", routes[0].Name)
+				require.Equal(t, strings.HasPrefix(tc.name, "interactive "), routes[0].Spec.TranslationCallbacks)
+				require.Equal(t, strings.Contains(tc.option, subscriptions), routes[0].Spec.TranslationSubscriptions)
+			})
+		}
 	}
 }
 

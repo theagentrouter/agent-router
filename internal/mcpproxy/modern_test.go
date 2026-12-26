@@ -1166,37 +1166,6 @@ func requireBackendNotModernResponse(t *testing.T, rr *httptest.ResponseRecorder
 	require.Equal(t, protocolVersion20260728, envelope.Error.Data.Requested)
 }
 
-func TestIsLegacyDiscoverRejection(t *testing.T) {
-	tests := []struct {
-		name   string
-		err    error
-		legacy bool
-	}{
-		{name: "legacy 400 plain text", err: &backendStatusError{status: http.StatusBadRequest, body: []byte("Bad Request: missing session ID")}, legacy: true},
-		{name: "legacy 404", err: &backendStatusError{status: http.StatusNotFound, body: []byte("session not found")}, legacy: true},
-		{name: "legacy 405", err: &backendStatusError{status: http.StatusMethodNotAllowed}, legacy: true},
-		{
-			name:   "legacy 400 JSON-RPC error with null id",
-			err:    &backendStatusError{status: http.StatusBadRequest, body: []byte(`{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Bad Request: Server not initialized"}}`)},
-			legacy: true,
-		},
-		{
-			name: "modern 400 with modern-only error code",
-			err:  &backendStatusError{status: http.StatusBadRequest, body: []byte(`{"jsonrpc":"2.0","id":"1","error":{"code":-32020,"message":"Header mismatch"}}`)},
-		},
-		{name: "server error is not an era signal", err: &backendStatusError{status: http.StatusBadGateway, body: []byte("upstream boom")}},
-		{name: "method not found means legacy", err: &backendJSONRPCError{raw: json.RawMessage(`{"code":-32601,"message":"nope"}`)}, legacy: true},
-		{name: "modern-only JSON-RPC error proves modern", err: &backendJSONRPCError{raw: json.RawMessage(`{"code":-32021,"message":"nope"}`)}},
-		{name: "transport error is not an era signal", err: errors.New("request failed: connection refused")},
-		{name: "no error", err: nil},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			require.Equal(t, tt.legacy, isLegacyDiscoverRejection(tt.err))
-		})
-	}
-}
-
 func TestHandleServerDiscover_LegacyBackendSkipped(t *testing.T) {
 	respFn := func(_, _ string) any {
 		return mcp.DiscoverResult{SupportedVersions: []string{protocolVersion20260728}, Capabilities: &mcp.ServerCapabilities{}}

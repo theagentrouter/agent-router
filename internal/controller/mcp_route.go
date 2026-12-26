@@ -7,6 +7,7 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"slices"
@@ -883,16 +884,27 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 		},
 	})
 
-	return gwapiv1.HTTPRouteRule{
-		Matches: []gwapiv1.HTTPRouteMatch{
-			{
-				Path: &gwapiv1.HTTPPathMatch{Type: ptr.To(gwapiv1.PathMatchPathPrefix), Value: ptr.To("/")},
-				Headers: []gwapiv1.HTTPHeaderMatch{
-					{Name: internalapi.MCPBackendHeader, Value: string(ref.Name)},
-					{Name: internalapi.MCPRouteHeader, Value: mcpRouteHeaderValue(mcpRoute)},
-				},
+	match := func(route string) gwapiv1.HTTPRouteMatch {
+		return gwapiv1.HTTPRouteMatch{
+			Path: &gwapiv1.HTTPPathMatch{Type: ptr.To(gwapiv1.PathMatchPathPrefix), Value: ptr.To("/")},
+			Headers: []gwapiv1.HTTPHeaderMatch{
+				{Name: internalapi.MCPBackendHeader, Value: string(ref.Name)},
+				{Name: internalapi.MCPRouteHeader, Value: route},
 			},
-		},
+		}
+	}
+	matches := []gwapiv1.HTTPRouteMatch{match(mcpRouteHeaderValue(mcpRoute))}
+	if callbackRoute := mcpCallbackRouteHeaderValue(mcpRoute); callbackRoute != "" {
+		matches = append(matches, match(callbackRoute))
+	}
+	if subscriptionRoute := mcpSubscriptionRouteHeaderValue(mcpRoute); subscriptionRoute != "" {
+		subscription := match(subscriptionRoute)
+		subscription.Method = ptr.To(gwapiv1.HTTPMethodPost)
+		subscription.Headers = append(subscription.Headers, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"})
+		matches = append(matches, subscription)
+	}
+	return gwapiv1.HTTPRouteRule{
+		Matches: matches,
 		Filters: filters,
 		BackendRefs: []gwapiv1.HTTPBackendRef{{
 			BackendRef: gwapiv1.BackendRef{
@@ -910,6 +922,39 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 			BackendRequest: ptr.To(gwapiv1.Duration("30m")),
 		},
 	}, nil
+}
+
+// The filter snapshot and backend listener update independently. Give an
+// interactive request a distinct exact match so that it cannot fall through
+// to the native route when either side has moved to a different revision.
+func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
+	if !route.Spec.TranslationCallbacks {
+		return ""
+	}
+	return mcpRevisionHeaderValue(route, "")
+}
+
+func mcpSubscriptionRouteHeaderValue(route *aigv1b1.MCPRoute) string {
+	if !route.Spec.TranslationSubscriptions {
+		return ""
+	}
+	return mcpRevisionHeaderValue(route, "listen-")
+}
+
+func mcpRevisionHeaderValue(route *aigv1b1.MCPRoute, purpose string) string {
+	if route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationLegacyToModern ||
+		route.Spec.SecurityPolicy == nil || route.Spec.SecurityPolicy.OAuth == nil {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%q %d", route.UID, route.Generation)
+	// Locally translated manifests may have no UID or generation.
+	for i := range route.Spec.BackendRefs {
+		b := &route.Spec.BackendRefs[i]
+		fmt.Fprintf(h, " %q %q %q %q %d %q", ptr.Deref(b.Group, ""), ptr.Deref(b.Kind, "Service"),
+			ptr.Deref(b.Namespace, gwapiv1.Namespace(route.Namespace)), b.Name, ptr.Deref(b.Port, 0), ptr.Deref(b.Path, defaultMCPPath))
+	}
+	return fmt.Sprintf("%s@%s%x", mcpRouteHeaderValue(route), purpose, h.Sum(nil))
 }
 
 func mcpRouteHeaderValue(mcpRoute *aigv1b1.MCPRoute) string {
@@ -1120,7 +1165,8 @@ func validatePerBackendPrefixMode(mcpRoute *aigv1b1.MCPRoute) error {
 
 	seenTools := make(map[string]string)   // tool name → first backend name that claimed it
 	seenPrompts := make(map[string]string) // prompt name → first backend name that claimed it
-	for _, ref := range mcpRoute.Spec.BackendRefs {
+	for i := range mcpRoute.Spec.BackendRefs {
+		ref := &mcpRoute.Spec.BackendRefs[i]
 		effectiveMode := routeMode
 		if ref.PrefixMode != nil {
 			effectiveMode = *ref.PrefixMode
