@@ -5717,6 +5717,12 @@ spec:
                   across protocol versions. The default is single-round translation.
                   Requires protocolTranslation and securityPolicy.oauth.
                 type: boolean
+              translationSubscriptions:
+                description: |-
+                  TranslationSubscriptions enables cross-version notification streams.
+                  Requires protocolTranslation and securityPolicy.oauth. The verified
+                  token must include iss, tid, sub and exp.
+                type: boolean
             required:
             - backendRefs
             - parentRefs
@@ -5729,6 +5735,9 @@ spec:
                 && has(self.securityPolicy.oauth)))'
             - message: translationCallbacks requires protocolTranslation and securityPolicy.oauth
               rule: '!has(self.translationCallbacks) || !self.translationCallbacks
+                || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
+            - message: translationSubscriptions requires protocolTranslation and securityPolicy.oauth
+              rule: '!has(self.translationSubscriptions) || !self.translationSubscriptions
                 || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
             - message: backend protocolVersion requires protocolTranslation
               rule: has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))
@@ -11580,6 +11589,12 @@ spec:
                   across protocol versions. The default is single-round translation.
                   Requires protocolTranslation and securityPolicy.oauth.
                 type: boolean
+              translationSubscriptions:
+                description: |-
+                  TranslationSubscriptions enables cross-version notification streams.
+                  Requires protocolTranslation and securityPolicy.oauth. The verified
+                  token must include iss, tid, sub and exp.
+                type: boolean
             required:
             - backendRefs
             - parentRefs
@@ -11592,6 +11607,9 @@ spec:
                 && has(self.securityPolicy.oauth)))'
             - message: translationCallbacks requires protocolTranslation and securityPolicy.oauth
               rule: '!has(self.translationCallbacks) || !self.translationCallbacks
+                || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
+            - message: translationSubscriptions requires protocolTranslation and securityPolicy.oauth
+              rule: '!has(self.translationSubscriptions) || !self.translationSubscriptions
                 || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
             - message: backend protocolVersion requires protocolTranslation
               rule: has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))

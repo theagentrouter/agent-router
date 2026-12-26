@@ -55,16 +55,16 @@ func (c *ProxyConfig) subscriptionOwner(a *sessionAccess, legacyID string) (*tra
 		return nil, err
 	}
 	r := c.routes[owner.key.route]
-	if r.callbackDigest == ([sha256.Size]byte{}) || a.callbacks != (callbackCapabilities{}) {
+	if (!r.legacyListen && !r.modernListen) || r.callbackDigest == ([sha256.Size]byte{}) || a.callbacks != (callbackCapabilities{}) {
 		return nil, errSessionDenied
 	}
 	if r.legacyToModern {
-		if r.callbackRoute == "" {
+		if r.subscriptionRoute == "" {
 			return nil, errSessionUnavailable
 		}
 		// Preserve the exact listener match for this stream. Never resolve
 		// a backend by name again after a route change.
-		owner.key.revision = r.callbackRoute
+		owner.key.revision = r.subscriptionRoute
 	} else if a.protocol == "" || a.protocol != c.discovery.protocol(a.target.route, a.target.backend) {
 		return nil, errSessionUnavailable
 	}
@@ -117,24 +117,39 @@ func (c *ProxyConfig) reserveSubscription(ctx context.Context, a *sessionAccess,
 	p := owner.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	now := time.Now()
-	if err = ctx.Err(); err != nil {
-		return nil, err
-	}
-	if !p.current(&owner.key) || !now.Before(owner.expires) {
-		return nil, errSessionStale
-	}
-	if !p.subscriptionCapacity(&owner.key, parked) {
-		return nil, errSessionOverload
-	}
-	deadline := owner.expires
-	if legacyID == "" {
+	var now time.Time
+	for delay := 5 * time.Millisecond; ; delay *= 2 {
+		now = time.Now()
+		if err = ctx.Err(); err != nil {
+			return nil, err
+		}
+		if !p.current(&owner.key) || !now.Before(owner.expires) {
+			return nil, errSessionStale
+		}
+		if !p.subscriptionCapacity(&owner.key, parked) {
+			return nil, errSessionOverload
+		}
+		if legacyID != "" {
+			break
+		}
 		if _, ok := p.targets[owner.key.sessionTarget]; !ok {
 			return nil, errSessionUnavailable
 		}
-		if !p.admit(&owner.key, now) {
+		if p.admit(&owner.key, now) {
+			break
+		}
+		// A wide catalog may have filled the pool with idle sessions.
+		// Let asynchronous eviction finish, using the bounded waiter
+		// queue. Only retry local admission, never initialize or GET.
+		if delay > 100*time.Millisecond {
 			return nil, errSessionOverload
 		}
+		if _, err = p.wait(ctx, a, &owner.key, nil, delay); err != nil {
+			return nil, err
+		}
+	}
+	deadline := owner.expires
+	if legacyID == "" {
 		if cutoff := now.Add(min(p.limits.lifetime, owner.key.remoteTTL)); cutoff.Before(deadline) {
 			deadline = cutoff
 		}

@@ -14,6 +14,7 @@ import (
 	"slices"
 
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
@@ -25,25 +26,23 @@ func (b *legacyListener) open(m *mcpRequestContext, g *legacyListenGroup) error 
 	if err != nil {
 		return err
 	}
-	caps := s.lease.capabilities()
-	f := &b.filter
-	f.ToolsListChanged = f.ToolsListChanged && caps.Tools != nil && caps.Tools.ListChanged
-	f.PromptsListChanged = f.PromptsListChanged && caps.Prompts != nil && caps.Prompts.ListChanged
-	f.ResourcesListChanged = f.ResourcesListChanged && caps.Resources != nil && caps.Resources.ListChanged
-	if caps.Resources == nil || !caps.Resources.Subscribe {
-		f.ResourceSubscriptions = nil
+	// A sessionless backend cannot correlate a GET. Ignore it for list
+	// fan-out, but fail setup if the client explicitly targeted its URI.
+	if s.lease.entry.session.id == "" {
+		defer s.release()
+		if len(b.filter.ResourceSubscriptions) != 0 {
+			return errSessionUnavailable
+		}
+		return s.check()
 	}
-	if !f.ToolsListChanged && !f.PromptsListChanged && !f.ResourcesListChanged && len(f.ResourceSubscriptions) == 0 {
+	f := &b.filter
+	narrowLegacyNotifications(f, s.lease.capabilities())
+	if !wantsLists(f) && len(f.ResourceSubscriptions) == 0 {
 		defer s.release()
 		return s.check()
 	}
 	b.stream = s
 	b.stop = context.AfterFunc(s.ctx, func() { g.cancel(context.Cause(s.ctx)) })
-	// Without a session ID the standalone GET cannot be correlated
-	// with this client's initialize and resources/subscribe requests.
-	if s.lease.entry.session.id == "" {
-		return errSessionUnavailable
-	}
 	body, err := b.get()
 	if err != nil {
 		return err
@@ -69,6 +68,15 @@ func (b *legacyListener) open(m *mcpRequestContext, g *legacyListenGroup) error 
 		}
 	}
 	return s.check()
+}
+
+func narrowLegacyNotifications(f *mcp.NotificationSubscriptions, caps *mcp.ServerCapabilities) {
+	f.ToolsListChanged = f.ToolsListChanged && caps.Tools != nil && caps.Tools.ListChanged
+	f.PromptsListChanged = f.PromptsListChanged && caps.Prompts != nil && caps.Prompts.ListChanged
+	f.ResourcesListChanged = f.ResourcesListChanged && caps.Resources != nil && caps.Resources.ListChanged
+	if caps.Resources == nil || !caps.Resources.Subscribe {
+		f.ResourceSubscriptions = nil
+	}
 }
 
 func (b *legacyListener) get() (io.ReadCloser, error) {

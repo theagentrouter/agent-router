@@ -211,19 +211,23 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 	spec, _ := obj.Object["spec"].(map[string]any)
 	direction, optedIn := spec["protocolTranslation"]
-	if value, present := spec["translationCallbacks"]; present {
+	for _, option := range []string{"translationCallbacks", "translationSubscriptions"} {
+		value, present := spec[option]
+		if !present {
+			continue
+		}
 		enabled, ok := value.(bool)
 		if !ok {
-			return nil, errors.New("translationCallbacks must be a boolean")
+			return nil, fmt.Errorf("%s must be a boolean", option)
 		}
 		policy, _ := spec["securityPolicy"].(map[string]any)
 		oauth, _ := policy["oauth"].(map[string]any)
 		issuer, _ := oauth["issuer"].(string)
 		if enabled && (!optedIn || issuer == "") {
-			return nil, errors.New("translationCallbacks requires protocolTranslation and securityPolicy.oauth with an issuer")
+			return nil, fmt.Errorf("%s requires protocolTranslation and securityPolicy.oauth with an issuer", option)
 		}
 		if metadata, ok := oauth["protectedResourceMetadata"].(map[string]any); enabled && (!ok || metadata == nil) {
-			return nil, errors.New("translationCallbacks requires securityPolicy.oauth.protectedResourceMetadata to be an object")
+			return nil, fmt.Errorf("%s requires securityPolicy.oauth.protectedResourceMetadata to be an object", option)
 		}
 	}
 	refs, _ := spec["backendRefs"].([]any)

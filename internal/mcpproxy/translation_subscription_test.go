@@ -21,12 +21,11 @@ import (
 )
 
 // Load both directions through the real revision and identity projection.
-// There is no public route option for starting a translated subscription.
 func subscriptionFixture(t *testing.T, peer *sessionPeer) (*ProxyConfig, *filterapi.Config, sessionAccess, sessionAccess) {
 	t.Helper()
 	config := legacyToolConfig()
-	config.MCPConfig.Routes[0].TranslationCallbacks = true
-	config.MCPConfig.Routes = append(config.MCPConfig.Routes, modernCallbackRoute())
+	config.MCPConfig.Routes[0].TranslationSubscriptions = true
+	config.MCPConfig.Routes = append(config.MCPConfig.Routes, modernSubscriptionRoute())
 	cfg, _ := modernToolGateway(t, config, peer.bind)
 	legacy := subscriptionAccess("r")
 	legacy.target = cfg.routes["r"].legacyTargets["b"]
@@ -90,8 +89,8 @@ func TestTranslatedSubscriptionAdmission(t *testing.T) {
 	_, err = c.openSubscription(ctx, &legacy, "")
 	require.ErrorIs(t, err, context.Canceled)
 	for i := range config.MCPConfig.Routes {
-		config.MCPConfig.Routes[i].TranslationCallbacks = false
-		config.MCPConfig.Routes[i].CallbackRoute = ""
+		config.MCPConfig.Routes[i].TranslationSubscriptions = false
+		config.MCPConfig.Routes[i].SubscriptionRoute = ""
 	}
 	require.NoError(t, cfg.LoadConfig(t.Context(), config))
 	_, err = cfg.forRequest().openSubscription(t.Context(), &modern, "session")
@@ -153,7 +152,7 @@ func TestTranslatedSubscriptionIsolation(t *testing.T) {
 	sibling := openTestSubscription(t, c, &b, "one")
 	require.NoError(t, sibling.enqueue([]byte("sibling")))
 	require.Nil(t, first.lease)
-	require.Equal(t, "route@revision-a", first.owner.key.revision)
+	require.Equal(t, "route@listen-revision-a", first.owner.key.revision)
 	require.Zero(t, peer.initialize.Load())
 	require.NoError(t, first.enqueue([]byte("private")))
 	for _, change := range []func(*sessionAccess){
@@ -260,9 +259,9 @@ func TestTranslatedSubscriptionLimits(t *testing.T) {
 	cfg, config, _, _ := subscriptionFixture(t, &sessionPeer{})
 	config.MCPConfig.Routes = nil
 	for i := 0; i <= maxTranslatedStreams/maxRouteStreams; i++ {
-		r := modernCallbackRoute()
+		r := modernSubscriptionRoute()
 		r.Name = fmt.Sprintf("route-%d", i)
-		r.CallbackRoute = r.Name + "@one"
+		r.SubscriptionRoute = r.Name + "@listen-one"
 		config.MCPConfig.Routes = append(config.MCPConfig.Routes, r)
 	}
 	require.NoError(t, cfg.LoadConfig(t.Context(), config))
@@ -395,7 +394,7 @@ func TestTranslatedSubscriptionRevocation(t *testing.T) {
 		require.NoError(t, err)
 		require.NoError(t, s.enqueue([]byte("two")))
 	}
-	config.MCPConfig.Routes[1].CallbackRoute = "route@revision-b"
+	config.MCPConfig.Routes[1].SubscriptionRoute = "route@listen-revision-b"
 	require.Error(t, cfg.LoadConfig(t.Context(), config))
 	_, err := c.openSubscription(t.Context(), &modern, "session")
 	require.ErrorIs(t, err, errSessionStale)
@@ -411,7 +410,7 @@ func TestTranslatedSubscriptionRevocation(t *testing.T) {
 	config.MCPConfig.Routes = config.MCPConfig.Routes[1:2]
 	require.NoError(t, cfg.LoadConfig(t.Context(), config))
 	next := openTestSubscription(t, cfg.forRequest(), &modern, "session")
-	require.Equal(t, "route@revision-b", next.owner.key.revision)
+	require.Equal(t, "route@listen-revision-b", next.owner.key.revision)
 	require.ErrorIs(t, two.enqueue([]byte("old")), errSessionStale)
 	require.NoError(t, cfg.LoadConfig(t.Context(), config))
 	require.ErrorIs(t, next.check(), errSessionStale)

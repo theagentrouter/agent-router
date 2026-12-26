@@ -2087,3 +2087,86 @@ func TestTranslationCallbacksBackendMatch(t *testing.T) {
 	route.Spec.TranslationCallbacks = false
 	project()
 }
+
+func TestTranslationSubscriptionsProjection(t *testing.T) {
+	c := NewMCPRouteController(requireNewFakeClientWithIndexesForMCP(t), fakekube.NewClientset(), ctrl.Log, internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+	r := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "listen"}}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	r.Spec.TranslationSubscriptions = true
+	r.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8081))}, ProtocolVersion: "2026-07-28"}}
+	project := func() string {
+		cfg, ok := mcpConfig([]aigv1b1.MCPRoute{r})
+		require.True(t, ok)
+		active := &cfg.Routes[0]
+		rule, err := c.mcpBackendRefToHTTPRouteRule(t.Context(), &r, &r.Spec.BackendRefs[0])
+		require.NoError(t, err)
+		want := 1
+		if r.Spec.TranslationCallbacks {
+			want++
+			require.NotEmpty(t, active.CallbackRoute)
+		}
+		if r.Spec.SecurityPolicy == nil || !r.Spec.TranslationSubscriptions {
+			require.False(t, active.TranslationSubscriptions)
+			require.Empty(t, active.SubscriptionRoute)
+			require.Len(t, rule.Matches, want)
+			return ""
+		}
+		require.True(t, active.Authorization.VerifiedJWT)
+		require.True(t, active.TranslationSubscriptions)
+		require.Equal(t, r.Spec.TranslationCallbacks, active.TranslationCallbacks)
+		require.NotEqual(t, active.CallbackRoute, active.SubscriptionRoute)
+		require.Len(t, rule.Matches, want+1)
+		listen := rule.Matches[want]
+		require.Equal(t, gwapiv1.HTTPMethodPost, *listen.Method)
+		require.Equal(t, active.SubscriptionRoute, listen.Headers[1].Value)
+		require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"}, listen.Headers[2])
+		return active.SubscriptionRoute
+	}
+	project()
+	r.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	first := project()
+	require.NotEmpty(t, first)
+	r.Spec.TranslationCallbacks = true
+	require.Equal(t, first, project())
+	r.Spec.BackendRefs[0].Path = ptr.To("/replacement")
+	require.NotEqual(t, first, project())
+	r.Spec.TranslationSubscriptions = false
+	project()
+}
+
+func TestTranslationSubscriptionApproval(t *testing.T) {
+	r := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "listen", UID: "route", Generation: 3}}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationModernToLegacy
+	r.Spec.TranslationSubscriptions = true
+	r.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	r.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8443))}, ProtocolVersion: "2025-11-25"}}
+	routes := []aigv1b1.MCPRoute{r}
+	cfg, ok := mcpConfig(routes)
+	require.True(t, ok)
+	active := &cfg.Routes[0]
+	require.True(t, active.TranslationSubscriptions)
+	require.True(t, active.ModernToLegacyUnavailable)
+	require.False(t, active.TranslationCallbacks)
+	require.Empty(t, active.SubscriptionRoute)
+	dest := []MCPSessionDestination{{Route: active.Name, Backend: "svc", routeUID: r.UID, routeGeneration: r.Generation}}
+	require.ErrorContains(t, ApplySessionDestinations(cfg, routes, dest), "missing MCP subscription approval")
+	enableBoundTranslations(cfg)
+	require.False(t, active.ModernToLegacy)
+	require.Empty(t, active.SessionBindings)
+	// A current binding on a reverse translation needs no legacy GET.
+	// Rejecting it would withdraw all bindings on this gateway.
+	reverse := r.DeepCopy()
+	reverse.Name, reverse.UID = "modern", "other"
+	reverse.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	reverse.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
+	routes = append(routes, *reverse)
+	cfg, ok = mcpConfig(routes)
+	require.True(t, ok)
+	active = &cfg.Routes[0]
+	dest[0].AllowListen = true
+	dest = append(dest, MCPSessionDestination{Route: cfg.Routes[1].Name, Backend: "svc", routeUID: reverse.UID, routeGeneration: reverse.Generation})
+	require.NoError(t, ApplySessionDestinations(cfg, routes, dest))
+	enableBoundTranslations(cfg)
+	require.True(t, active.ModernToLegacy)
+	require.False(t, active.ModernToLegacyUnavailable)
+}

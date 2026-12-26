@@ -897,6 +897,12 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 	if callbackRoute := mcpCallbackRouteHeaderValue(mcpRoute); callbackRoute != "" {
 		matches = append(matches, match(callbackRoute))
 	}
+	if subscriptionRoute := mcpSubscriptionRouteHeaderValue(mcpRoute); subscriptionRoute != "" {
+		subscription := match(subscriptionRoute)
+		subscription.Method = ptr.To(gwapiv1.HTTPMethodPost)
+		subscription.Headers = append(subscription.Headers, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"})
+		matches = append(matches, subscription)
+	}
 	return gwapiv1.HTTPRouteRule{
 		Matches: matches,
 		Filters: filters,
@@ -922,7 +928,21 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 // interactive request a distinct exact match so that it cannot fall through
 // to the native route when either side has moved to a different revision.
 func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
-	if !route.Spec.TranslationCallbacks || route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationLegacyToModern ||
+	if !route.Spec.TranslationCallbacks {
+		return ""
+	}
+	return mcpRevisionHeaderValue(route, "")
+}
+
+func mcpSubscriptionRouteHeaderValue(route *aigv1b1.MCPRoute) string {
+	if !route.Spec.TranslationSubscriptions {
+		return ""
+	}
+	return mcpRevisionHeaderValue(route, "listen-")
+}
+
+func mcpRevisionHeaderValue(route *aigv1b1.MCPRoute, purpose string) string {
+	if route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationLegacyToModern ||
 		route.Spec.SecurityPolicy == nil || route.Spec.SecurityPolicy.OAuth == nil {
 		return ""
 	}
@@ -934,7 +954,7 @@ func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
 		fmt.Fprintf(h, " %q %q %q %q %d %q", ptr.Deref(b.Group, ""), ptr.Deref(b.Kind, "Service"),
 			ptr.Deref(b.Namespace, gwapiv1.Namespace(route.Namespace)), b.Name, ptr.Deref(b.Port, 0), ptr.Deref(b.Path, defaultMCPPath))
 	}
-	return fmt.Sprintf("%s@%x", mcpRouteHeaderValue(route), h.Sum(nil))
+	return fmt.Sprintf("%s@%s%x", mcpRouteHeaderValue(route), purpose, h.Sum(nil))
 }
 
 func mcpRouteHeaderValue(mcpRoute *aigv1b1.MCPRoute) string {

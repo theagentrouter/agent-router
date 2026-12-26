@@ -110,23 +110,30 @@ func (s *Server) resolveMCPMainHTTPRoutes(ctx context.Context, routeConfigs []*r
 	}
 
 	mainRoutes := sets.New[client.ObjectKey]()
+	streams := make(map[client.ObjectKey]aigv1b1.MCPProtocolTranslation)
 	for key := range candidates {
-		if s.isMCPMainHTTPRoute(ctx, key) {
+		if route := s.resolveMCPMainHTTPRoute(ctx, key); route != nil {
 			mainRoutes.Insert(key)
+			policy := route.Spec.SecurityPolicy
+			if route.Spec.TranslationSubscriptions && policy != nil && policy.OAuth != nil {
+				streams[key] = route.Spec.ProtocolTranslation
+			}
 		}
+	}
+	if len(streams) > 0 {
+		addSubscriptionRoutes(routeConfigs, streams)
 	}
 	return mainRoutes
 }
 
-// isMCPMainHTTPRoute reports whether the HTTPRoute is the main HTTPRoute the MCPRoute controller
-// generated for the MCPRoute.
+// resolveMCPMainHTTPRoute returns the verified owner of a generated main HTTPRoute.
 //
 // A failed lookup leaves that route out rather than failing the whole snapshot, so that a route a tenant
 // named cannot block the translation. Envoy Gateway does not retry it, so the error log says so.
-func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) bool {
+func (s *Server) resolveMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) *aigv1b1.MCPRoute {
 	mcpRouteName := strings.TrimPrefix(key.Name, internalapi.MCPMainHTTPRoutePrefix)
 	if mcpRouteName == "" {
-		return false
+		return nil
 	}
 	mcpRouteKey := client.ObjectKey{Namespace: key.Namespace, Name: mcpRouteName}
 	var httpRoute gwapiv1.HTTPRoute
@@ -134,28 +141,34 @@ func (s *Server) isMCPMainHTTPRoute(ctx context.Context, key client.ObjectKey) b
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key)
 		}
-		return false
+		return nil
 	}
 	owner := metav1.GetControllerOf(&httpRoute)
 	if !isMCPRouteControllerRef(owner) || owner.Name != mcpRouteName {
 		s.log.V(1).Info("HTTPRoute with the main MCP HTTPRoute name prefix has no controller reference to the MCPRoute it is named after; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName)
-		return false
+		return nil
 	}
 	var mcpRoute aigv1b1.MCPRoute
 	if err := s.getWithAPIReaderFallback(ctx, mcpRouteKey, &mcpRoute, createdRecently(&httpRoute)); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the MCPRoute that the HTTPRoute with the main MCP HTTPRoute name prefix is named after; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", key, "mcpRoute", mcpRouteName)
 		}
-		return false
+		return nil
 	}
-	if mcpRoute.UID != owner.UID &&
-		(!createdRecently(&httpRoute, &mcpRoute) || !s.isControlledByMCPRouteFromAPIReader(ctx, key, mcpRouteKey)) {
+	if mcpRoute.UID != owner.UID {
+		if createdRecently(&httpRoute, &mcpRoute) {
+			// Use the same object for ownership and subscription policy. A
+			// recreated route can have a different translation direction.
+			if current := s.controlledMCPRouteFromAPIReader(ctx, key, mcpRouteKey); current != nil {
+				return current
+			}
+		}
 		s.log.V(1).Info("MCPRoute UID does not match the controller reference of the HTTPRoute with the main MCP HTTPRoute name prefix; treating it as not managed by the MCPRoute controller",
 			"httproute", key, "mcpRoute", mcpRouteName, "ownerUID", owner.UID, "mcpRouteUID", mcpRoute.UID)
-		return false
+		return nil
 	}
-	return true
+	return &mcpRoute
 }
 
 // getWithAPIReaderFallback gets the object from the cache, and if fallback is set, from the API server
@@ -185,29 +198,32 @@ func createdRecently(objs ...client.Object) bool {
 	return false
 }
 
-// isControlledByMCPRouteFromAPIReader reads the HTTPRoute and the MCPRoute from the API server and reports
-// whether the MCPRoute controls the HTTPRoute. A UID mismatch in the cache can be the cache lagging
+// controlledMCPRouteFromAPIReader reads the HTTPRoute and the MCPRoute from the API server and returns
+// the verified owner. A UID mismatch in the cache can be the cache lagging
 // behind on either object, such as right after the MCPRoute was recreated.
-func (s *Server) isControlledByMCPRouteFromAPIReader(ctx context.Context, httpRouteKey, mcpRouteKey client.ObjectKey) bool {
+func (s *Server) controlledMCPRouteFromAPIReader(ctx context.Context, httpRouteKey, mcpRouteKey client.ObjectKey) *aigv1b1.MCPRoute {
 	if s.apiReader == nil {
-		return false
+		return nil
 	}
 	var httpRoute gwapiv1.HTTPRoute
 	if err := s.apiReader.Get(ctx, httpRouteKey, &httpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the HTTPRoute with the main MCP HTTPRoute name prefix from the API server; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", httpRouteKey)
 		}
-		return false
+		return nil
 	}
 	var mcpRoute aigv1b1.MCPRoute
 	if err := s.apiReader.Get(ctx, mcpRouteKey, &mcpRoute); err != nil {
 		if !apierrors.IsNotFound(err) {
 			s.log.Error(err, "failed to get the MCPRoute from the API server; requests to the route do not reach the MCP proxy until Envoy Gateway translates again", "httproute", httpRouteKey, "mcpRoute", mcpRouteKey.Name)
 		}
-		return false
+		return nil
 	}
 	owner := metav1.GetControllerOf(&httpRoute)
-	return isMCPRouteControllerRef(owner) && owner.Name == mcpRouteKey.Name && owner.UID == mcpRoute.UID
+	if !isMCPRouteControllerRef(owner) || owner.Name != mcpRouteKey.Name || owner.UID != mcpRoute.UID {
+		return nil
+	}
+	return &mcpRoute
 }
 
 func isMCPRouteControllerRef(owner *metav1.OwnerReference) bool {
@@ -503,6 +519,12 @@ func (s *Server) createRoutesForBackendListener(routes []*routev3.RouteConfigura
 					}
 					if routeAction := route.GetRoute(); routeAction != nil {
 						if _, ok := routeAction.ClusterSpecifier.(*routev3.RouteAction_Cluster); ok {
+							if isModernSubscriptionRoute(copiedRoute.GetMatch()) {
+								action := copiedRoute.GetRoute()
+								action.Timeout = durationpb.New(0)
+								action.IdleTimeout = durationpb.New(0)
+								action.RetryPolicy = nil
+							}
 							backendListenerRoutes = append(backendListenerRoutes, copiedRoute)
 							continue
 						}
@@ -663,4 +685,61 @@ func (s *Server) isMCPBackendHTTPFilter(filter *httpconnectionmanagerv3.HttpFilt
 	}
 
 	return false
+}
+
+// Keep the authenticated rule-0 identity, filters and match predicates. Only
+// the stream gets a longer request lifetime. Retain the downstream idle
+// timeout: the proxy sends keep-alives after the bounded handshake.
+func addSubscriptionRoutes(configs []*routev3.RouteConfiguration, streams map[client.ObjectKey]aigv1b1.MCPProtocolTranslation) {
+	match := func(name, value string) *routev3.HeaderMatcher {
+		return &routev3.HeaderMatcher{Name: name, HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: sessionExact(value)}}
+	}
+	for _, cfg := range configs {
+		for _, vh := range cfg.GetVirtualHosts() {
+			var routes []*routev3.Route
+			for _, route := range vh.GetRoutes() {
+				key, index, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
+				if ok && index == 0 && route.GetRoute() != nil && route.GetMatch() != nil {
+					var headers []*routev3.HeaderMatcher
+					switch streams[key] {
+					case aigv1b1.MCPProtocolTranslationLegacyToModern:
+						headers = []*routev3.HeaderMatcher{match(":method", http.MethodGet)}
+					case aigv1b1.MCPProtocolTranslationModernToLegacy:
+						headers = []*routev3.HeaderMatcher{match(":method", http.MethodPost), match("mcp-method", "subscriptions/listen")}
+					}
+					if len(headers) > 0 {
+						stream := proto.CloneOf(route)
+						stream.Match.Headers = append(stream.Match.Headers, headers...)
+						stream.GetRoute().Timeout = durationpb.New(0)
+						stream.GetRoute().RetryPolicy = nil
+						routes = append(routes, stream)
+					}
+				}
+				routes = append(routes, route)
+			}
+			vh.Routes = routes
+		}
+	}
+}
+
+// The controller generates a dedicated POST match for a modern upstream.
+// Never remove timeouts from ordinary calls or the callback revision.
+func isModernSubscriptionRoute(match *routev3.RouteMatch) bool {
+	var revision, method, post bool
+	for _, h := range match.GetHeaders() {
+		if h.GetInvertMatch() {
+			continue
+		}
+		value := h.GetStringMatch().GetExact()
+		switch {
+		case strings.EqualFold(h.Name, internalapi.MCPRouteHeader):
+			prefix, digest, ok := strings.Cut(value, "@listen-")
+			revision = ok && prefix != "" && len(digest) == 64
+		case strings.EqualFold(h.Name, "mcp-method"):
+			method = value == "subscriptions/listen"
+		case h.Name == ":method":
+			post = value == http.MethodPost
+		}
+	}
+	return revision && method && post
 }

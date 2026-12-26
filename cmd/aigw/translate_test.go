@@ -119,12 +119,13 @@ spec:
 
 func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 	const (
-		oauth     = "\n  securityPolicy: {oauth: {issuer: 'https://id.example.org', protectedResourceMetadata: {}}}"
-		callbacks = "\n  translationCallbacks: true"
-		modern    = "protocolTranslation: ModernToLegacy"
-		legacy    = "protocolTranslation: LegacyToModern"
-		service   = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
-		peer      = "{name: c, kind: Service, group: '', namespace: team, port: 80, protocolVersion: '2025-06-18'}"
+		oauth         = "\n  securityPolicy: {oauth: {issuer: 'https://id.example.org', protectedResourceMetadata: {}}}"
+		callbacks     = "\n  translationCallbacks: true"
+		subscriptions = "\n  translationSubscriptions: true"
+		modern        = "protocolTranslation: ModernToLegacy"
+		legacy        = "protocolTranslation: LegacyToModern"
+		service       = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
+		peer          = "{name: c, kind: Service, group: '', namespace: team, port: 80, protocolVersion: '2025-06-18'}"
 	)
 	for _, version := range []string{"v1alpha1", "v1beta1"} {
 		for _, tc := range []struct{ name, option, refs, wantErr string }{
@@ -132,6 +133,13 @@ func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 			{"legacy client", legacy, "{name: b, protocolVersion: '2026-07-28'}", ""},
 			{"mixed legacy services", modern, service + ", " + peer, ""},
 			{"interactive modern", modern + callbacks + oauth, service, ""},
+			{"subscriptions modern", modern + subscriptions + oauth, service, ""},
+			{"subscriptions legacy", legacy + subscriptions + oauth, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"subscriptions disabled", "translationSubscriptions: false", "{name: b}", ""},
+			{"subscriptions need direction", subscriptions + oauth, "{name: b}", "requires protocolTranslation"},
+			{"subscriptions need OAuth", modern + subscriptions, service, "securityPolicy.oauth"},
+			{"subscriptions metadata", modern + subscriptions + strings.Replace(oauth, "{}", "null", 1), service, "protectedResourceMetadata"},
+			{"subscriptions boolean", modern + "\n  translationSubscriptions: 'true'" + oauth, service, "must be a boolean"},
 			{"interactive legacy", legacy + callbacks + oauth, "{name: b, protocolVersion: '2026-07-28'}", ""},
 			{"callbacks disabled", "translationCallbacks: false", "{name: b}", ""},
 			{"callbacks without translation", callbacks + oauth, "{name: b}", "requires protocolTranslation"},
@@ -182,6 +190,7 @@ spec:
 				require.Len(t, routes, 1)
 				require.Equal(t, "r", routes[0].Name)
 				require.Equal(t, strings.HasPrefix(tc.name, "interactive "), routes[0].Spec.TranslationCallbacks)
+				require.Equal(t, strings.Contains(tc.option, subscriptions), routes[0].Spec.TranslationSubscriptions)
 			})
 		}
 	}
