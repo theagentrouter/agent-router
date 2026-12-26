@@ -4,7 +4,7 @@ Session bindings are disabled by default. They prepare a dedicated loopback list
 
 ## Select translation on an MCPRoute
 
-Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit `spec.protocolTranslation`, `spec.backendRefs[].protocolVersion` and `spec.translationCallbacks` to keep the existing same-era behavior.
+Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit `spec.protocolTranslation`, `spec.backendRefs[].protocolVersion`, `spec.translationCallbacks` and `spec.translationSubscriptions` to keep the existing same-era behavior.
 
 For legacy clients using a modern backend, configure the following route. The proxy requires a successful `server/discover` advertising `2026-07-28` and capabilities before creating a translated session. This direction does not require operator session bindings.
 
@@ -44,13 +44,13 @@ spec:
       protocolVersion: "2025-11-25"
 ```
 
-Both directions cover single-round tools, resources, prompts and completion. Interactive callbacks require a separate opt-in. Translation does not support subscriptions. Same-era clients retain the native path. With `ModernToLegacy`, the proxy rejects modern requests with HTTP 503 when the filter snapshot lacks any required binding. Notifications receive no JSON-RPC body. Publishing that state retires existing sessions. A stale dependency can withdraw approvals across the enrolled Gateway. The filter and xDS updates arrive independently. A missing listener or mismatched revision can cause a handshake failure (HTTP 500) while the filter still has a binding. Wait for both updates before routing traffic.
+Both directions cover single-round tools, resources, prompts and completion. [Interactive calls](#enable-interactive-calls) and [subscriptions](#enable-subscriptions) each require a separate opt-in. See [translation limits](translation-limits.md) for the supported methods, cancellation behavior and timeouts. Same-era clients retain the native path. With `ModernToLegacy`, the proxy rejects modern requests with HTTP 503 when the filter snapshot lacks any required binding. Notifications receive no JSON-RPC body. Publishing that state retires existing sessions. A stale dependency can withdraw approvals across the enrolled Gateway. The filter and xDS updates arrive independently. A missing listener or mismatched revision can cause a handshake failure (HTTP 500) while the filter still has a binding. Wait for both updates before routing traffic.
 
 Removing even one approval from a `ModernToLegacy` route withdraws the dedicated clusters for every backend on that route. If the proxy rejects a filter update because another route is invalid, it still disables translations with missing or changed bindings or protocol versions. The proxy retires sessions on the affected routes. Unchanged routes keep their previous configuration and sessions. Fix the invalid configuration and reload the complete set of approvals to restore service.
 
 `aigw run` and `aigw translate` validate the direction and backend versions for both API versions before reconciliation. For `ModernToLegacy`, use Services in the route namespace with explicit ports and no backend `securityPolicy`. Validating a route locally grants no session approval.
 
-Before rolling back to older binaries, drain translated traffic, disable `spec.translationCallbacks`, follow the withdrawal procedure below and remove the translation direction and backend versions together.
+Before rolling back to older binaries, drain translated traffic, disable both optional features, follow the withdrawal procedure below and remove the translation direction and backend versions together.
 
 ## Enable interactive calls
 
@@ -65,6 +65,31 @@ Route every request in an interaction to the same gateway replica. Pending calls
 A call permits up to ten rounds. A modern backend can request up to eight inputs per round. Each intermediate result and each round of answers is limited to 64 KiB. A legacy backend sends one question per round, with a 64 KiB limit per callback event. If a configuration update fails validation, the proxy withdraws callbacks on changed or removed routes. Restoring the route cannot revive a pending exchange.
 
 For `LegacyToModern`, the proxy and Envoy match interactive requests against the same route revision. Changing the route generation, replacing the route or changing a backend port or path invalidates the previous match. An interactive call can fail while the listener and proxy receive different revisions. Wait for both updates before starting another call.
+
+## Enable subscriptions
+
+Set `spec.translationSubscriptions: true` on a translated route with `spec.securityPolicy.oauth`. This works independently of `spec.translationCallbacks`. Both default to false.
+
+For example, merge the following patch into the `modern-tools` route above to enable subscriptions only. Replace the issuer and public route URL with your own values. This example uses the issuer's metadata to discover its signing keys.
+
+```yaml
+spec:
+  translationSubscriptions: true
+  securityPolicy:
+    oauth:
+      issuer: https://auth.example.com
+      audiences:
+        - https://gateway.example.com/modern
+      protectedResourceMetadata:
+        resource: https://gateway.example.com/modern
+```
+
+Use verified tokens with nonempty `iss`, `tid` and `sub` and an unexpired `exp`. Check the stored route and wait for the proxy and Envoy to receive the same revision.
+
+- For `LegacyToModern`, initialize a new client session. Open a GET with `Accept: text/event-stream` and the returned `Mcp-Session-Id`. Wait for success before sending `resources/subscribe` on the same session and replica. Use the URI returned by `resources/list`.
+- For `ModernToLegacy`, [approve fresh revisions](#prepare-a-revision) for every backend at the new route generation. The controller derives GET permission from the approved route generation and the enabled subscription setting. The proxy uses the call identity for the backend GET. Run `server/discover`, then send `subscriptions/listen` and check the acknowledged filter before relying on updates.
+
+To disable subscriptions, drain streams and remove `spec.translationSubscriptions` or set it to false. Keep `spec.translationCallbacks` if interactive calls are still needed. Renew approvals after any `ModernToLegacy` generation change. Rediscover or reinitialize and verify that the translated endpoint no longer advertises subscriptions.
 
 ## Trust boundary
 
