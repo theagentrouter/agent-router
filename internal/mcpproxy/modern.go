@@ -148,6 +148,12 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 	// forwardHeaders, and per-tool authorization. Tests that invoke handlers
 	// directly still set m.requestHeaders themselves.
 	m.requestHeaders = r.Header
+	if cfg := m.routes[route]; cfg != nil && cfg.autoTranslation && autoBackendMethod(req.Method) {
+		if err = m.prepareAutoDispatch(ctx, w, route, req); err != nil {
+			errType = metrics.MCPErrorInternal
+			return
+		}
+	}
 
 	// A JSON-RPC notification is defined by the absent id, not by a
 	// notifications/* method name. validateModernRequest lets these through
@@ -163,7 +169,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		}()
 	}
 
-	if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
+	if cfg := m.routes[route]; m.translatesToLegacy(cfg) {
 		if cfg.legacyListen && req.Method == "subscriptions/listen" && req.IsCall() {
 			m.perBackendMetricsRecorded = true
 			p := &mcp.SubscriptionsListenParams{}
@@ -278,7 +284,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid params", req.ID)
 			return
 		}
-		if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
+		if cfg := m.routes[route]; m.translatesToLegacy(cfg) {
 			var raw mcp.CallToolParamsRaw
 			if err = json.Unmarshal(original, &raw); err != nil {
 				errType = metrics.MCPErrorInvalidParam
@@ -365,6 +371,10 @@ func (m *mcpRequestContext) resolveModernRouteBackends(w http.ResponseWriter, ro
 	if !ok {
 		onRequestError(w, http.StatusNotFound, errCodeInvalidParams, "route not found", id)
 		return nil, nil, fmt.Errorf("%w: %s", errBackendNotFound, route)
+	}
+
+	if m.auto != nil {
+		return routeConfig, m.auto.selected, nil
 	}
 
 	// 1. extract route level forward headers
@@ -495,7 +505,7 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 		merged.CacheScope = "private"
 	}
 	merged.Instructions = mergeBackendInstructions(aggregatingInstructionsPreamble(len(results)), instructions)
-	if m.routes[route].legacyTargets != nil {
+	if m.translatesToLegacy(m.routes[route]) {
 		merged.ResultType = "complete"
 		return m.writeLegacyCatalog(ctx, w, route, req.ID, merged)
 	}
@@ -506,9 +516,15 @@ func (m *mcpRequestContext) handleServerDiscover(ctx context.Context, w http.Res
 // discoverBackend runs only after backend selection. Keep the live path
 // unchanged unless the backend explicitly selects a discovery policy.
 func (m *mcpRequestContext) discoverBackend(ctx context.Context, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*mcp.DiscoverResult, error) {
+	if m.auto != nil {
+		if m.auto.modern {
+			return m.auto.discoveries[backend.Name].result()
+		}
+		return m.discoverLegacy(ctx, route, backend)
+	}
 	switch protocol := m.discovery.protocol(route, backend.Name); protocol {
 	case protocolVersion20250618, protocolVersion20251125:
-		if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
+		if cfg := m.routes[route]; m.translatesToLegacy(cfg) {
 			return m.discoverLegacy(ctx, route, backend)
 		}
 		return nil, errBackendNotModern
@@ -626,7 +642,7 @@ func (m *mcpRequestContext) handleModernToolsList(ctx context.Context, w http.Re
 		return handlerResult{}, err
 	}
 
-	if m.routes[route].legacyTargets != nil {
+	if m.translatesToLegacy(m.routes[route]) {
 		return aggregateLegacyList(ctx, m, w, req, route, selected, span, m.mergeToolsList, "tools",
 			func(r *mcp.ListToolsResult) *[]*mcp.Tool { return &r.Tools })
 	}
@@ -658,7 +674,7 @@ func (m *mcpRequestContext) handleModernResourcesList(ctx context.Context, w htt
 	}
 
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListResourcesParams{})
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergeResourceList, "resources",
 			func(r *mcp.ListResourcesResult) *[]*mcp.Resource { return &r.Resources })
 	}
@@ -694,7 +710,7 @@ func (m *mcpRequestContext) handleModernResourceTemplatesList(ctx context.Contex
 		return handlerResult{}, err
 	}
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListResourceTemplatesParams{})
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergeResourcesTemplateList, "resourceTemplates",
 			func(r *mcp.ListResourceTemplatesResult) *[]*mcp.ResourceTemplate { return &r.ResourceTemplates })
 	}
@@ -732,7 +748,7 @@ func (m *mcpRequestContext) handleModernPromptsList(ctx context.Context, w http.
 	}
 
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.ListPromptsParams{})
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return aggregateLegacyList(ctx, m, w, req, route, authorized, span, m.mergePromptsList, "prompts",
 			func(r *mcp.ListPromptsResult) *[]*mcp.Prompt { return &r.Prompts })
 	}
@@ -838,7 +854,7 @@ func (m *mcpRequestContext) handleModernToolsCall(ctx context.Context, w http.Re
 	}
 
 	params.Name = upstreamName
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
 	}
 	rewrittenParams, err := json.Marshal(params)
@@ -889,7 +905,7 @@ func (m *mcpRequestContext) handleModernResourcesRead(ctx context.Context, w htt
 	}
 
 	params.URI = upstreamURI
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
 	}
 	rewrittenParams, err := json.Marshal(params)
@@ -1001,7 +1017,7 @@ func (m *mcpRequestContext) handleModernPromptsGet(ctx context.Context, w http.R
 	}
 
 	params.Name = upstreamName
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
 	}
 	rewrittenParams, err := json.Marshal(params)
@@ -1085,7 +1101,7 @@ func (m *mcpRequestContext) handleModernComplete(ctx context.Context, w http.Res
 		return result, errAuthorizationDenied
 	}
 
-	if routeConfig.legacyTargets != nil {
+	if m.translatesToLegacy(routeConfig) {
 		return m.callLegacy(ctx, w, route, backend, req, &params, result, span)
 	}
 	rewrittenParams, err := json.Marshal(&params)
@@ -2121,7 +2137,8 @@ func (m *mcpRequestContext) sendModernRequestAndProxy(
 	result handlerResult,
 	span tracingapi.MCPSpan,
 	rewrite modernResultRewriter,
-) (handlerResult, error) {
+) (out handlerResult, callErr error) {
+	defer func() { m.invalidateProtocolRejection(route, backend.Name, callErr) }()
 	if span != nil {
 		span.RecordRouteToBackend(backend.Name, "", false)
 	}
@@ -2419,6 +2436,18 @@ func (m *mcpRequestContext) sendModernRequest(ctx context.Context, req *jsonrpc.
 	return reply.result, err
 }
 
+// HTTP 200 may carry a protocol-version error in JSON or a terminal
+// SSE event. Re-probe on the next request without replaying this one.
+func (m *mcpRequestContext) invalidateProtocolRejection(route, backend string, err error) {
+	if err == nil || m.discovery.protocol(route, backend) == "" {
+		return
+	}
+	var rpcErr *backendJSONRPCError
+	if errors.As(err, &rpcErr) && rpcErr.status == 0 && jsonRPCErrorCode(rpcErr.raw) == errCodeUnsupportedProtocolVersion {
+		m.discovery.invalidate(route, backend)
+	}
+}
+
 // Build the common envelope once. Discovery partitions results using
 // the same forwarded headers that will actually reach the listener.
 func (m *mcpRequestContext) newModernBackendRequest(ctx context.Context, req *jsonrpc.Request, route filterapi.MCPRouteName, backend filterapi.MCPBackend) (*http.Request, error) {
@@ -2499,6 +2528,9 @@ func (m *mcpRequestContext) sendModernHTTP(ctx context.Context, req *jsonrpc.Req
 		client = &local
 		httpReq.GetBody = nil
 	}
+	if m.auto != nil && !m.autoRouteCurrent(route) {
+		return nil, errSessionStale
+	}
 	resp, err := client.Do(httpReq)
 	if err != nil {
 		return nil, fmt.Errorf("request failed: %w", err)
@@ -2553,7 +2585,9 @@ func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *json
 
 	// Determine response format: SSE or plain JSON.
 	if strings.Contains(contentType, "text/event-stream") || strings.HasPrefix(string(respBody), "event:") || strings.HasPrefix(string(respBody), "data:") {
-		return parseModernSSEReply(req, respBody, backend.Name)
+		reply, parseErr := parseModernSSEReply(req, respBody, backend.Name)
+		m.invalidateProtocolRejection(route, backend.Name, parseErr)
+		return reply, parseErr
 	}
 
 	// Parse JSON-RPC response. Use map to avoid jsonrpc.ID unmarshal issues with sonic.
@@ -2562,6 +2596,7 @@ func (m *mcpRequestContext) exchangeModernRequest(ctx context.Context, req *json
 		return modernBackendReply{}, fmt.Errorf("parse response: %w (body: %.200s)", err, string(respBody))
 	}
 	if err := validateModernJSONRPCResponse(req, rpcResp); err != nil {
+		m.invalidateProtocolRejection(route, backend.Name, err)
 		return modernBackendReply{}, err
 	}
 	return modernBackendReply{result: rpcResp["result"]}, nil

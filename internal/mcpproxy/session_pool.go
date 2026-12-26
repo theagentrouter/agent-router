@@ -124,6 +124,9 @@ func (p *upstreamSessionPool) callerKey(generation uint64, a *sessionAccess) (se
 	}
 	field(a.policy)
 	field(a.claims)
+	// An unconstrained handshake and a November-only handshake can send
+	// the same profile but accept different negotiated versions.
+	field(a.protocol)
 	field(a.clientProfile())
 	for _, k := range slices.Sorted(maps.Keys(a.headers)) {
 		field(k)

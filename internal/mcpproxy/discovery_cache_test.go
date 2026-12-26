@@ -176,6 +176,9 @@ func TestBackendDiscoveryErrors(t *testing.T) {
 	}{
 		{"missing session", 400, "not initialized", true},
 		{"legacy rejection", 400, `{"jsonrpc":"2.0","id":null,"error":{"code":-32000,"message":"Server not initialized"}}`, true},
+		{"missing error ID", 400, `{"jsonrpc":"2.0","error":{"code":-32601,"message":"unknown"}}`, false},
+		{"wrong error ID", 400, `{"jsonrpc":"2.0","id":123,"error":{"code":-32601,"message":"unknown"}}`, false},
+		{"matching error ID", 400, `{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"unknown"}}`, true},
 		{"internal error", 200, `{"jsonrpc":"2.0","id":ID,"error":{"code":-32603,"message":"failed"}}`, false},
 		{"application error", 400, `{"error":{"code":-32603}}`, false},
 		{"partial", 200, `{"jsonrpc":"2.0","id":ID,"result":{"resultType":"input_required","capabilities":{},"supportedVersions":["2026-07-28"]}}`, false},
@@ -194,6 +197,7 @@ func TestBackendDiscoveryErrors(t *testing.T) {
 		{"invalid", 200, "bad JSON", false},
 		{"wrong ID", 200, `{"jsonrpc":"2.0","id":"bad","result":{}}`, false},
 		{"missing capabilities", 200, `{"jsonrpc":"2.0","id":ID,"result":{"supportedVersions":["2026-07-28"]}}`, false},
+		{"legacy only", 200, `{"jsonrpc":"2.0","id":ID,"result":{"resultType":"complete","capabilities":{},"supportedVersions":["2025-11-25"]}}`, false},
 		{"wrong version", 200, `{"jsonrpc":"2.0","id":ID,"result":{"capabilities":{},"supportedVersions":["2025-11-25"]}}`, false},
 		{"unknown method", 200, `{"jsonrpc":"2.0","id":ID,"error":{"code":-32601,"message":"unknown"}}`, true},
 		{"modern error", 200, `{"jsonrpc":"2.0","id":ID,"error":{"code":-32022,"message":"unknown"}}`, false},
@@ -215,7 +219,7 @@ func TestBackendDiscoveryErrors(t *testing.T) {
 					_, err := discoverOne(t.Context(), discoveryClient(p))
 					require.Error(t, err)
 					switch tc.name {
-					case "modern error", "version", "wrong version", "modern headers", "missing capability":
+					case "modern error", "version", "wrong version", "legacy only", "modern headers", "missing capability":
 						require.ErrorIs(t, err, errDiscoveryModern)
 					}
 					require.Equal(t, tc.legacy && mode == discoveryAuto, errors.Is(err, errBackendNotModern))

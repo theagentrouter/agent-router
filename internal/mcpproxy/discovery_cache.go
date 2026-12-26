@@ -6,6 +6,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/rand"
@@ -134,7 +135,10 @@ func (m *mcpRequestContext) probeBackend(ctx context.Context, route string, back
 	setMCPMetadataHeader(req, internalapi.MCPMetadataHeaderRequestID, fmt.Sprint(rpc.ID.Raw()))
 	req.GetBody = nil
 	load := func() (*mcp.DiscoverResult, bool, error) {
-		return m.fetchDiscovery(req, rpc, protocol)
+		if cfg := m.routes[route]; cfg != nil && cfg.autoTranslation && !m.autoRouteCurrent(route) {
+			return nil, false, errSessionStale
+		}
+		return fetchDiscovery(m.client, req, rpc, protocol)
 	}
 	c := m.discovery
 	if c == nil || m.client.Jar != nil {
@@ -292,8 +296,7 @@ func (c *discoveryCache) invalidate(route, backend string) {
 
 // Discovery is the only probe. It cannot allocate a legacy session or
 // trigger a business request. Do not follow redirects with forwarded headers.
-func (m *mcpRequestContext) fetchDiscovery(req *http.Request, rpc *jsonrpc.Request, protocol string) (*mcp.DiscoverResult, bool, error) {
-	client := m.client
+func fetchDiscovery(client http.Client, req *http.Request, rpc *jsonrpc.Request, protocol string) (*mcp.DiscoverResult, bool, error) {
 	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 	resp, err := client.Do(req)
 	if err != nil {
@@ -314,10 +317,27 @@ func (m *mcpRequestContext) fetchDiscovery(req *http.Request, rpc *jsonrpc.Reque
 		return nil, false, errDiscoveryFailed
 	}
 	if resp.StatusCode != http.StatusOK {
-		var reply struct {
-			Error json.RawMessage `json:"error"`
-		}
-		if json.Unmarshal(raw, &reply) == nil && len(reply.Error) != 0 {
+		// Plain HTTP rejections and pre-initialization errors with a
+		// null ID are common on legacy servers. A structured response
+		// with a different ID cannot authorize a fallback.
+		raw = bytes.TrimSpace(raw)
+		if len(raw) > 0 && (raw[0] == '{' || raw[0] == '[') {
+			var reply struct {
+				Version json.RawMessage `json:"jsonrpc"`
+				ID      json.RawMessage `json:"id"`
+				Result  json.RawMessage `json:"result"`
+				Error   json.RawMessage `json:"error"`
+			}
+			if json.Unmarshal(raw, &reply) != nil || len(reply.Error) == 0 || len(reply.Result) != 0 ||
+				(len(reply.Version) > 0 && (string(reply.Version) != `"2.0"` || len(reply.ID) == 0)) {
+				return nil, false, errDiscoveryFailed
+			}
+			if len(reply.ID) > 0 && string(reply.ID) != "null" {
+				var id string
+				if json.Unmarshal(reply.ID, &id) != nil || id != rpc.ID.Raw() {
+					return nil, false, errDiscoveryFailed
+				}
+			}
 			e := &backendJSONRPCError{status: resp.StatusCode, raw: reply.Error}
 			return nil, false, discoveryFailure(protocol, e)
 		}
@@ -345,6 +365,9 @@ func decodeDiscovery(msg jsonrpc.Message, rpc *jsonrpc.Request, protocol string,
 		return nil, false, errDiscoveryFailed
 	}
 	if !slices.Contains(result.SupportedVersions, protocolVersion20260728) {
+		if protocol == discoveryAuto && result.ResultType == "complete" {
+			return nil, false, legacyDiscoveryError(result.SupportedVersions)
+		}
 		return nil, false, errDiscoveryModern
 	}
 	share := len(headers.Values("Cache-Control")) == 0 && len(headers.Values("Set-Cookie")) == 0 &&
