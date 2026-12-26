@@ -66,12 +66,38 @@ const (
 
 // MCPRoute is the route configuration for routing to each MCP backend based on the tool name.
 type MCPRoute struct {
+	// LegacyToModern adapts legacy clients to a route of 2026-07-28
+	// backends. The default leaves both same-era paths unchanged.
+	LegacyToModern bool `json:"legacyToModern,omitempty"`
+
+	// TranslationCallbacks opts the selected translation direction into
+	// interactive requests for callers with a verified JWT.
+	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
+
+	// CallbackRoute is the revision-specific MCPRouteHeader value for
+	// interactive calls to modern backends, including every retry.
+	CallbackRoute string `json:"callbackRoute,omitempty"`
+
+	// ModernToLegacy enables requests on explicitly legacy,
+	// session-bound routes. It is mutually exclusive with LegacyToModern.
+	ModernToLegacy bool `json:"modernToLegacy,omitempty"`
+
+	// ModernToLegacyUnavailable rejects modern requests until the controller
+	// can publish all bindings. This state carries no session targets.
+	ModernToLegacyUnavailable bool `json:"modernToLegacyUnavailable,omitempty"`
+
 	// Name is the fully qualified identifier of a MCPRoute.
 	// This name is set in [internalapi.MCPRouteHeader] header to identify the route.
 	Name MCPRouteName `json:"name"`
 
 	// Backends is the list of backends that this route can route to.
 	Backends []MCPBackend `json:"backends"`
+
+	// DiscoveryProtocols optionally selects a server/discover policy per
+	// backend name. Omitted entries retain live discovery. "auto" enables
+	// cached detection, 2025-06-18 and 2025-11-25 skip the probe, and
+	// 2026-07-28 requires a modern response. This does not enable translation.
+	DiscoveryProtocols map[MCPBackendName]string `json:"discoveryProtocols,omitempty"`
 
 	// Authorization is the authorization configuration for this route.
 	Authorization *MCPRouteAuthorization `json:"authorization,omitempty"`
@@ -89,9 +115,23 @@ type MCPRoute struct {
 	// ForwardHeaders specifies HTTP headers to extract from the incoming request and forward to backend MCP servers.
 	ForwardHeaders []string `json:"forwardHeaders,omitempty"`
 
+	// SessionBindings are issued only for backends with a verified shared
+	// session store, a hard aggregate quota and independent cleanup access.
+	// No consumer acquires a session merely because this map is present.
+	SessionBindings map[MCPBackendName]MCPSessionBinding `json:"sessionBindings,omitempty"`
+
 	// PrefixMode is the route-level fallback PrefixMode applied to backends that do not
 	// set their own per-backend PrefixMode. Defaults to Always if unset.
 	PrefixMode PrefixMode `json:"prefixMode,omitempty"`
+}
+
+// MCPSessionBinding identifies a revision on the private Envoy listener.
+// Only the control plane knows the destination and credential material.
+type MCPSessionBinding struct {
+	Version         int    `json:"version"`
+	Revision        string `json:"revision"`
+	Domain          string `json:"domain"`
+	RemoteTTLMillis int64  `json:"remoteTtlMillis"`
 }
 
 // MCPBackend is the MCP backend configuration.

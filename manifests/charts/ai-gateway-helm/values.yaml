@@ -286,6 +286,10 @@ controller:
     #       operator: In
     #       values: ["prod","staging"]
 
+  # Optional operator approvals for MCP session bindings. Requires extension server mutual TLS.
+  # Each entry has the form gateway-ns/gateway=admin-ns/approvals@uid.
+  mcpSessionProfiles: []
+
   # The gRPC extension server (port 1063) that Envoy Gateway calls. It serves plaintext gRPC unless TLS is enabled.
   extensionServer:
     tls:

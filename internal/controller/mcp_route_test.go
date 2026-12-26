@@ -2036,3 +2036,54 @@ func TestSecurityPolicyEnforces(t *testing.T) {
 	edited.OAuth.ClaimToHeaders = []egv1a1.ClaimToHeader{{Claim: "tenant", Header: "x-tenant"}}
 	require.False(t, securityPolicyEnforces(stamped, edited, hr))
 }
+
+func TestTranslationCallbacksBackendMatch(t *testing.T) {
+	c := NewMCPRouteController(requireNewFakeClientWithIndexesForMCP(t), fakekube.NewClientset(), ctrl.Log, internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+	route := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "modern"}}
+	route.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	route.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	route.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{
+		BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8081))},
+		ProtocolVersion:        "2026-07-28",
+	}}
+	project := func() string {
+		cfg, ok := mcpConfig([]aigv1b1.MCPRoute{route})
+		require.True(t, ok)
+		name := cfg.Routes[0].CallbackRoute
+		rule, err := c.mcpBackendRefToHTTPRouteRule(t.Context(), &route, &route.Spec.BackendRefs[0])
+		require.NoError(t, err)
+		var matches []string
+		for _, match := range rule.Matches {
+			require.Len(t, match.Headers, 2)
+			require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: internalapi.MCPBackendHeader, Value: "svc"}, match.Headers[0])
+			require.Equal(t, internalapi.MCPRouteHeader, string(match.Headers[1].Name))
+			require.Nil(t, match.Headers[1].Type) // Exact by default.
+			matches = append(matches, match.Headers[1].Value)
+		}
+		if route.Spec.TranslationCallbacks {
+			require.NotEmpty(t, name)
+			require.Equal(t, []string{"default/modern", name}, matches)
+		} else {
+			require.Empty(t, name)
+			require.Equal(t, []string{"default/modern"}, matches)
+		}
+		return name
+	}
+	project()
+	route.Spec.TranslationCallbacks = true
+	first := project()
+	require.Equal(t, first, project())
+	route.Spec.BackendRefs[0].Port = ptr.To(gwapiv1.PortNumber(8082))
+	second := project()
+	require.NotEqual(t, first, second)
+	route.Spec.BackendRefs[0].Path = ptr.To("/other")
+	third := project()
+	require.NotEqual(t, second, third)
+	route.Generation++
+	fourth := project()
+	require.NotEqual(t, third, fourth)
+	route.UID = "replacement"
+	require.NotEqual(t, fourth, project())
+	route.Spec.TranslationCallbacks = false
+	project()
+}
