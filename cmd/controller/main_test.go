@@ -625,3 +625,22 @@ func TestSetupCache(t *testing.T) {
 		}, c.DefaultNamespaces)
 	})
 }
+
+func TestMCPSessionProfileFlags(t *testing.T) {
+	const source = "--mcpSessionProfile=team/gateway=ops/approved@00000000-0000-4000-8000-000000000001"
+	disabled, err := parseAndValidateFlags(nil)
+	require.NoError(t, err)
+	require.Nil(t, disabled.mcpSessionProfiles)
+	_, err = parseAndValidateFlags([]string{source})
+	require.ErrorContains(t, err, "mutual TLS")
+	args := []string{source, "--extensionServerTLSCertFile=cert", "--extensionServerTLSKeyFile=key"}
+	_, err = parseAndValidateFlags(args)
+	require.ErrorContains(t, err, "mutual TLS")
+	args = append(args, "--extensionServerTLSClientCAFile=ca")
+	_, err = parseAndValidateFlags(append(args, "--watchNamespaces=team"))
+	require.ErrorContains(t, err, "out-of-scope")
+	f, err := parseAndValidateFlags(append(args, "--watchNamespaces=team,ops",
+		"--mcpSessionProfile=team/other=ops/second@00000000-0000-4000-8000-000000000002"))
+	require.NoError(t, err)
+	require.Len(t, f.mcpSessionProfiles, 2)
+}
