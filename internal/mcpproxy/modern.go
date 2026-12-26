@@ -164,6 +164,26 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 	}
 
 	if cfg := m.routes[route]; cfg != nil && cfg.legacyTargets != nil {
+		if cfg.legacyListen && req.Method == "subscriptions/listen" && req.IsCall() {
+			m.perBackendMetricsRecorded = true
+			p := &mcp.SubscriptionsListenParams{}
+			params = p
+			// Keep the original filter and extension fields for authorization.
+			traced := *req
+			span, err = parseParamsAndMaybeStartSpan(ctx, m, &traced, p, r.Header)
+			if err == nil && cfg.authorization.hasCEL() {
+				m.translatedClientParams, err = translatedCELParams(req.Params)
+			}
+			if err != nil || !validLegacyParams(req.Params) || p.Notifications == nil {
+				errType = metrics.MCPErrorInvalidParam
+				err = errors.New("invalid subscription parameters")
+				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, err.Error(), req.ID)
+				return
+			}
+			err = m.listenLegacy(ctx, w, r, req, route, p)
+			errType = errorType(err)
+			return
+		}
 		switch req.Method {
 		case "server/discover", "tools/list", "tools/call":
 		case "resources/list", "resources/templates/list", "prompts/list",

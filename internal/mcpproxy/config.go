@@ -59,6 +59,9 @@ type (
 		callbackDigest [sha256.Size]byte
 		callbackRoute  string
 		// Only the configured translation direction can receive callbacks.
+		// The listen adapter is internal until route and listener opt-in
+		// are projected together. Callbacks alone never enable it.
+		legacyListen              bool
 		legacyCallbacks           bool
 		modernCallbacks           bool
 		legacyToModern            bool

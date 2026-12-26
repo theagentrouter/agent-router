@@ -196,7 +196,7 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	wire := m.callbackEnvelope(r, rawMsg, body)
+	wire := m.translatedEnvelope(r, rawMsg, body)
 	if wire != nil {
 		if _, idErr := exactRPCID(wire.ID); idErr == nil {
 			w = &callbackWriter{ResponseWriter: w, id: wire.ID}
@@ -248,7 +248,7 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		if wire != nil {
+		if wire != nil && req.Method != "subscriptions/listen" {
 			m.callback, err = wire.callbackRequest(req)
 			if err != nil {
 				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid interactive request", req.ID)
