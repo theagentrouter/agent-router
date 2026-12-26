@@ -52,6 +52,7 @@ type sessionBinding func(ctx context.Context, target sessionTarget, cleanup bool
 // Supplied only after backend selection and authorization. Never retain
 // this request, its headers or the caller's context in an idle session.
 type sessionAccess struct {
+	callbacks                               callbackCapabilities
 	protocol                                string
 	target                                  sessionTarget
 	authorized, verified                    bool

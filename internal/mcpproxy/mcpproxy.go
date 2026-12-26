@@ -43,6 +43,7 @@ type mcpRequestContext struct {
 	// Keep extension fields that would be lost when tracing re-encodes the
 	// SDK params. Each legacy backend receives a separate, unprefixed copy.
 	legacyCatalogParams []byte
+	callback            *callbackRequest
 	*ProxyConfig
 	metrics                   metrics.MCPMetrics
 	requestHeaders            http.Header
