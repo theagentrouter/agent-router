@@ -7,6 +7,7 @@ package mcpproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"io"
 	"net/http"
@@ -140,10 +141,16 @@ func (g *modernGET) start(m *mcpRequestContext, s *session) error {
 			PromptsListChanged:   caps.Prompts != nil && allowed("prompts/list", &mcp.ListPromptsParams{}),
 			ResourcesListChanged: caps.Resources != nil && allowed("resources/list", &mcp.ListResourcesParams{}),
 		}
-		if (!wantsLists(&filter) && caps.Resources == nil) || !allowed("subscriptions/listen", &mcp.SubscriptionsListenParams{Notifications: &filter}) {
-			continue
+		// A URI-specific policy can deny the list filter while allowing a
+		// later subscription. Only reserve a local registration when the
+		// HTTP GET itself is allowed. No URI is authorized at this stage.
+		if !wantsLists(&filter) || !allowed("subscriptions/listen", &mcp.SubscriptionsListenParams{Notifications: &filter}) {
+			if caps.Resources == nil || !allowed("", nil) {
+				continue
+			}
+			filter = mcp.NotificationSubscriptions{}
 		}
-		stream, err := m.openSubscription(g.ctx, a, string(s.id))
+		stream, err := m.reserveSubscription(g.ctx, a, string(s.id), !wantsLists(&filter))
 		if err != nil {
 			return err
 		}
@@ -230,6 +237,11 @@ func (g *modernGET) read(m *mcpRequestContext, b *modernListener, resources bool
 		} else {
 			resp.Body.Close()
 			b.events = nil
+			if resources {
+				if err = s.park(); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	select {
@@ -281,7 +293,9 @@ func (g *modernGET) deliver(w http.ResponseWriter, e modernEvent) error {
 			interest.reply <- errSessionUnavailable
 			return nil
 		}
-		if interest.removed || errors.Is(e.err, io.EOF) {
+		// Legacy GET has no per-URI end marker. Let the client reconnect
+		// if a backend ends a resource subscription it still expects.
+		if interest.removed || (interest.uri == "" && errors.Is(e.err, io.EOF)) {
 			return nil
 		}
 		return e.err
@@ -341,18 +355,39 @@ func (m *mcpRequestContext) changeModernSubscription(ctx context.Context, w http
 		onRequestError(w, http.StatusOK, int(jsonrpc.CodeInternalError), "no matching notification stream", req.ID)
 		return errSessionUnavailable
 	}
-	c := &resourceChange{ctx: ctx, access: a, full: full, uri: uri, subscribe: req.Method == "resources/subscribe", reply: make(chan error, 1)}
+	changeCtx := ctx
+	if req.Method == "resources/subscribe" {
+		cw, ok := w.(*callbackWriter)
+		if !ok {
+			return errSubscriptionEvent
+		}
+		id, idErr := exactRPCID(cw.id)
+		if idErr != nil {
+			return idErr
+		}
+		var cancel context.CancelFunc
+		changeCtx, cancel = context.WithCancel(ctx)
+		defer cancel()
+		key := legacyCallID{owner.clientSession, sha256.Sum256(id)}
+		release, reserveErr := owner.pool.reserveLegacyID(key, &pendingListen{owner.key, cancel})
+		if reserveErr != nil {
+			onRequestError(w, http.StatusOK, errCodeInvalidParams, "cannot reserve subscription ID", req.ID)
+			return reserveErr
+		}
+		defer release()
+	}
+	c := &resourceChange{ctx: changeCtx, access: a, full: full, uri: uri, subscribe: req.Method == "resources/subscribe", reply: make(chan error, 1)}
 	select {
 	case g.changes <- c:
 		select {
 		case err = <-c.reply:
 		case <-ctx.Done():
-			return ctx.Err()
+			err = ctx.Err()
 		case <-g.ctx.Done():
 			err = errSessionUnavailable
 		}
-	case <-ctx.Done():
-		return ctx.Err()
+	case <-changeCtx.Done():
+		err = changeCtx.Err()
 	case <-g.ctx.Done():
 		err = errSessionUnavailable
 	}
@@ -377,6 +412,7 @@ func (o *translationOwner) activeGET() *modernGET {
 
 func (g *modernGET) change(m *mcpRequestContext, s *session, c *resourceChange) {
 	if c.ctx.Err() != nil {
+		c.reply <- c.ctx.Err()
 		return
 	}
 	var anchor *translatedSubscription
@@ -421,7 +457,34 @@ func (g *modernGET) change(m *mcpRequestContext, s *session, c *resourceChange) 
 	stream.get = g
 	m.sessions.mu.Unlock()
 	b := &modernListener{stream: stream, filter: mcp.NotificationSubscriptions{ResourceSubscriptions: []string{c.uri}}}
-	stop := context.AfterFunc(c.ctx, func() { stream.cancel(context.Canceled) })
+	stopCancel := context.AfterFunc(c.ctx, func() { stream.cancel(context.Canceled) })
+	stop := func() bool { return stopCancel() && c.ctx.Err() == nil }
 	g.active[b] = &modernInterest{uri: c.full, reply: c.reply, stop: stop}
 	g.launch(m, b, false)
+}
+
+// Share the legacy request ID namespace with callbacks. Cancellation must
+// recheck the caller and cannot target a replacement using the same ID.
+type pendingListen struct {
+	key    sessionKey
+	cancel context.CancelFunc
+}
+
+func (m *mcpRequestContext) cancelPendingListen(s *session, id []byte) {
+	key := legacyCallID{sha256.Sum256([]byte(s.id)), sha256.Sum256(id)}
+	p := m.sessions
+	p.mu.Lock()
+	pending := p.legacyCalls[key]
+	p.mu.Unlock()
+	if pending == nil {
+		return
+	}
+	a, err := m.translatedBackendAccess(s, pending.key.backend)
+	if err != nil {
+		return
+	}
+	owner, err := m.subscriptionOwner(a, string(s.id))
+	if err == nil && owner.key == pending.key {
+		pending.cancel()
+	}
 }
