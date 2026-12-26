@@ -325,7 +325,7 @@ func (l *upstreamLease) prepareOperation(ctx context.Context, a *sessionAccess, 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	now := time.Now()
-	if !p.current(&key) || e.owner != l || l.dispatched != nextPage || e.retired || ctx.Err() != nil || !a.valid(now) || p.expired(e, now) {
+	if !p.current(&key) || e.owner != l || l.dispatched != nextPage || l.continuation != nil || e.retired || ctx.Err() != nil || !a.valid(now) || p.expired(e, now) {
 		cancel()
 		return nil, nil, errSessionStale
 	}
@@ -334,6 +334,8 @@ func (l *upstreamLease) prepareOperation(ctx context.Context, a *sessionAccess, 
 	}
 	stop := context.AfterFunc(p.work, cancel)
 	l.finish = func() { stop(); cancel() }
+	l.exchangeDone = op.Done()
+	l.exchangeDeadline, _ = op.Deadline()
 	l.dispatched = true
 	return req, rt, nil
 }

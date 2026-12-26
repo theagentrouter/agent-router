@@ -83,6 +83,12 @@ func (p *upstreamSessionPool) partition(generation uint64, a *sessionAccess) (se
 		len(t.route)+len(t.backend)+len(t.domain)+len(t.revision) > 2048 {
 		return sessionKey{}, errSessionUnavailable
 	}
+	return p.callerKey(generation, a)
+}
+
+// Share the caller partition with continuations in either direction.
+// Modern upstreams have no legacy session binding to validate.
+func (p *upstreamSessionPool) callerKey(generation uint64, a *sessionAccess) (sessionKey, error) {
 	// Charge for framing too. Empty keys and repeated empty header values
 	// must not bypass the size limit or alias adjacent fields.
 	size := len(a.issuer) + len(a.tenant) + len(a.subject) + len(a.policy) + len(a.claims)
@@ -108,7 +114,7 @@ func (p *upstreamSessionPool) partition(generation uint64, a *sessionAccess) (se
 		h.Write(n[:])
 		h.Write([]byte(v))
 	}
-	key := sessionKey{generation: generation, sessionTarget: t}
+	key := sessionKey{generation: generation, sessionTarget: a.target}
 	field(a.issuer)
 	field(a.tenant)
 	field(a.subject)
@@ -157,6 +163,8 @@ type upstreamSessionPool struct {
 	mu                         sync.Mutex
 	generation                 uint64
 	enabled, stopped, sweeping bool
+	operations                 map[*continuation]struct{}
+	inputs                     map[string]pendingInput
 	live                       map[*pooledSession]struct{}
 	shared                     map[sessionKey]*pooledSession
 	waitingByKey               map[sessionKey]int
@@ -209,7 +217,11 @@ type upstreamLease struct {
 	pool       *upstreamSessionPool
 	entry      *pooledSession
 	dispatched bool
-	finish     func()
+	// Track the active exchange without retaining HTTP context values.
+	exchangeDone     <-chan struct{}
+	exchangeDeadline time.Time
+	continuation     *continuation
+	finish           func()
 }
 
 func newUpstreamSessionPool(limits *sessionLimits, bind sessionBinding) *upstreamSessionPool {
@@ -230,6 +242,7 @@ func (p *upstreamSessionPool) publish(enabled bool, targets map[sessionTarget]st
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	p.generation++
+	p.cancelContinuationsLocked(nil)
 	p.withdrawn = nil
 	p.enabled = enabled
 	p.targets = targets
@@ -254,6 +267,7 @@ func (p *upstreamSessionPool) withdraw(remaining map[sessionTarget]struct{}) {
 		}
 	}
 	p.targets = remaining
+	p.cancelContinuationsLocked(p.withdrawn)
 	for e := range p.live {
 		if p.withdrawn[e.key.route] {
 			p.retire(e)
@@ -495,6 +509,9 @@ func (l *upstreamLease) release() {
 	if e.owner != l {
 		return
 	}
+	if l.continuation != nil {
+		l.continuation.stopLocked(errSessionStale)
+	}
 	if l.finish != nil {
 		l.finish()
 		l.finish = nil
@@ -617,6 +634,9 @@ func (p *upstreamSessionPool) sweep() {
 func (p *upstreamSessionPool) retire(e *pooledSession) {
 	if !e.retired {
 		e.retired = true
+		if e.owner != nil && e.owner.continuation != nil {
+			e.owner.continuation.stopLocked(errSessionStale)
+		}
 		if p.shared[e.key] == e {
 			delete(p.shared, e.key)
 		}
@@ -691,6 +711,7 @@ func (c *ProxyConfig) BeginSessionShutdown() {
 		return
 	}
 	p.stopped = true
+	p.cancelContinuationsLocked(nil)
 	close(p.stop)
 	if len(p.live) == 0 {
 		close(p.drained)
