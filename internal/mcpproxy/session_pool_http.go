@@ -30,6 +30,9 @@ import (
 const legacyClientProfile = `{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"agent-router","version":"1"}}`
 
 func (a *sessionAccess) clientProfile() string {
+	if a.callbacks != (callbackCapabilities{}) {
+		return a.callbacks.profile(a.protocol)
+	}
 	if a.protocol == protocolVersion20250618 {
 		return strings.Replace(legacyClientProfile, protocolVersion20251125, protocolVersion20250618, 1)
 	}
@@ -102,6 +105,10 @@ func (p *upstreamSessionPool) handshakePost(ctx context.Context, key *sessionKey
 	if err != nil {
 		return nil, errSessionHandshake
 	}
+	return p.sessionPost(ctx, key, a, s, body)
+}
+
+func (p *upstreamSessionPool) sessionPost(ctx context.Context, key *sessionKey, a *sessionAccess, s *legacySession, body []byte) (*http.Response, error) {
 	req, rt, err := p.request(ctx, key, a, s, body)
 	if err != nil {
 		return nil, err
@@ -158,6 +165,10 @@ func (p *upstreamSessionPool) postAccepted(ctx context.Context, key *sessionKey,
 	if err != nil {
 		return err
 	}
+	return checkSessionAck(ack)
+}
+
+func checkSessionAck(ack *http.Response) error {
 	defer ack.Body.Close()
 	switch ack.StatusCode {
 	case http.StatusAccepted:
@@ -235,6 +246,17 @@ func (p *upstreamSessionPool) readLegacySession(ctx context.Context, resp *http.
 // several data fields. EOF does not dispatch a partial event. Read from
 // the byte-limited body and stop at the response without waiting for EOF.
 func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Message, error) {
+	return readSessionSSE(body, func(req *jsonrpc.Request, _ []byte) error {
+		if req.Method != "ping" {
+			return errSessionHandshake
+		}
+		return pong(req.ID)
+	})
+}
+
+// Handle requests before reusing the event buffer. Callbacks need the wire
+// ID because the SDK rounds numeric IDs through float64.
+func readSessionSSE(body io.Reader, handle func(*jsonrpc.Request, []byte) error) (jsonrpc.Message, error) {
 	const maxEvents = 64
 	r := bufio.NewReader(body)
 	var line, data []byte
@@ -271,7 +293,8 @@ func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Mess
 			data = data[:0]
 			continue
 		}
-		msg, ok := tryDecodeJSONRPCMessage(data)
+		event := data
+		msg, ok := tryDecodeJSONRPCMessage(event)
 		data = data[:0]
 		if !ok {
 			return nil, errSessionHandshake
@@ -283,10 +306,7 @@ func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Mess
 			if !m.IsCall() {
 				continue
 			}
-			if m.Method != "ping" {
-				return nil, errSessionHandshake
-			}
-			if err := pong(m.ID); err != nil {
+			if err := handle(m, event); err != nil {
 				return nil, err
 			}
 		}

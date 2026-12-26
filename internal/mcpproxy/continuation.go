@@ -90,16 +90,25 @@ type continuationCall struct {
 	operation, id [sha256.Size]byte
 }
 
+type continuationEnvelope struct {
+	Version string                     `json:"jsonrpc"`
+	ID      json.RawMessage            `json:"id"`
+	Method  string                     `json:"method"`
+	Params  map[string]json.RawMessage `json:"params"`
+}
+
 // Use the original envelope: the SDK decodes numeric IDs via float64.
 // Re-encoding an SDK request here would collapse distinct integer IDs.
 func newContinuationCall(body []byte) (continuationCall, error) {
-	var req struct {
-		Version string                     `json:"jsonrpc"`
-		ID      json.RawMessage            `json:"id"`
-		Method  string                     `json:"method"`
-		Params  map[string]json.RawMessage `json:"params"`
+	var req continuationEnvelope
+	if json.Unmarshal(body, &req) != nil {
+		return continuationCall{}, errContinuation
 	}
-	if json.Unmarshal(body, &req) != nil || req.Version != "2.0" || len(req.ID) == 0 || req.Params == nil {
+	return req.fingerprint()
+}
+
+func (req *continuationEnvelope) fingerprint() (continuationCall, error) {
+	if req.Version != "2.0" || len(req.ID) == 0 || req.Params == nil {
 		return continuationCall{}, errContinuation
 	}
 	switch req.Method {
@@ -108,8 +117,6 @@ func newContinuationCall(body []byte) (continuationCall, error) {
 		return continuationCall{}, errContinuation
 	}
 	params := req.Params
-	delete(params, "requestState")
-	delete(params, "inputResponses")
 	h := sha256.New()
 	field := func(data []byte) {
 		var size [8]byte
@@ -119,33 +126,48 @@ func newContinuationCall(body []byte) (continuationCall, error) {
 	}
 	field([]byte(req.Method))
 	for _, key := range slices.Sorted(maps.Keys(params)) {
+		if key == "requestState" || key == "inputResponses" {
+			continue
+		}
 		field([]byte(key))
 		field(params[key])
 	}
-	// Preserve the type, but normalize string escapes and negative zero.
-	var id []byte
-	if req.ID[0] == '"' {
-		var text string
-		if json.Unmarshal(req.ID, &text) != nil {
-			return continuationCall{}, errContinuation
-		}
-		id = strconv.AppendQuote(nil, text)
-	} else {
-		n, err := strconv.ParseInt(string(req.ID), 10, 64)
-		if err != nil {
-			return continuationCall{}, errContinuation
-		}
-		id = strconv.AppendInt(nil, n, 10)
+	id, err := exactRPCID(req.ID)
+	if err != nil {
+		return continuationCall{}, err
 	}
 	call := continuationCall{id: sha256.Sum256(id)}
 	h.Sum(call.operation[:0])
 	return call, nil
 }
 
+// Preserve the type, but normalize string escapes and negative zero.
+func exactRPCID(raw json.RawMessage) ([]byte, error) {
+	if len(raw) == 0 {
+		return nil, errContinuation
+	}
+	var id []byte
+	if raw[0] == '"' {
+		var text string
+		if json.Unmarshal(raw, &text) != nil {
+			return nil, errContinuation
+		}
+		id = strconv.AppendQuote(nil, text)
+	} else {
+		n, err := strconv.ParseInt(string(raw), 10, 64)
+		if err != nil {
+			return nil, errContinuation
+		}
+		id = strconv.AppendInt(nil, n, 10)
+	}
+	return id, nil
+}
+
 // One operation may span multiple HTTP requests. Its owner keeps the
 // upstream exchange and releases its lease. The registry stores neither
 // HTTP contexts nor the upstream's requestState. All transitions use pool.mu.
 type continuation struct {
+	replies      chan callbackReply
 	owner        continuationCaller
 	call         continuationCall
 	lease        *upstreamLease
@@ -305,24 +327,30 @@ type pendingInput struct {
 }
 
 type inputRound struct {
-	op        *continuation
-	state     string
-	callbacks map[string]string // upstream input key to legacy JSON-RPC ID
-	answers   map[string]json.RawMessage
-	size      int
-	ready     chan struct{}
+	// Immutable once registered. Validate outside the shared pool lock.
+	checkAnswer func(json.RawMessage) bool
+	op          *continuation
+	state       string
+	callbacks   map[string]string // upstream input key to legacy JSON-RPC ID
+	answers     map[string]json.RawMessage
+	size        int
+	ready       chan struct{}
 }
 
 // Modern callers get one requestState per round. Legacy callers get one
 // independent JSON-RPC ID per callback and may reply in any order.
 func (op *continuation) ask(keys []string) (*inputRound, error) {
+	return op.askChecked(keys, nil)
+}
+
+func (op *continuation) askChecked(keys []string, check func(json.RawMessage) bool) (*inputRound, error) {
 	p := op.owner.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if !op.activeLocked() || op.pending != nil || len(keys) == 0 || len(keys) > maxRoundInputs || op.rounds >= maxContinuationRounds {
 		return nil, errContinuation
 	}
-	r := &inputRound{op: op, answers: make(map[string]json.RawMessage, len(keys)), ready: make(chan struct{})}
+	r := &inputRound{op: op, checkAnswer: check, answers: make(map[string]json.RawMessage, len(keys)), ready: make(chan struct{})}
 	for _, key := range keys {
 		if _, exists := r.answers[key]; exists || len(key) == 0 || len(key) > 256 {
 			return nil, errContinuation
@@ -361,7 +389,7 @@ func (c *continuationCaller) lookupLocked(token string) (pendingInput, error) {
 
 // The adapter validates each answer against its negotiated callback type
 // before handoff. Validate the whole batch before consuming the state.
-func (c *continuationCaller) resume(state string, call continuationCall, answers map[string]json.RawMessage) (*continuation, error) {
+func (c *continuationCaller) resume(ctx context.Context, state string, call continuationCall, answers map[string]json.RawMessage) (*continuation, error) {
 	p := c.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -381,6 +409,11 @@ func (c *continuationCaller) resume(state string, call continuationCall, answers
 			return nil, errContinuation
 		}
 		total += len(answer)
+	}
+	// A canceled HTTP retry must not consume another request's chance
+	// to resume. Check at the commit point while holding the pool lock.
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	for key := range r.answers {
 		r.answers[key] = bytes.Clone(answers[key])

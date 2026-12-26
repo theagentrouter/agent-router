@@ -101,16 +101,16 @@ func TestContinuationRetry(t *testing.T) {
 		{"one": answers["one"], "two": nil},
 		{"one": answers["one"], "two": make([]byte, maxRoundBytes)},
 	} {
-		_, err = c.resume(r.state, retry, invalid)
+		_, err = c.resume(t.Context(), r.state, retry, invalid)
 		require.ErrorIs(t, err, errContinuation)
 	}
 	for _, wrong := range []continuationCall{first, {id: retry.id}} {
-		_, err = c.resume(r.state, wrong, answers)
+		_, err = c.resume(t.Context(), r.state, wrong, answers)
 		require.ErrorIs(t, err, errContinuation)
 	}
-	_, err = c.resume(r.state+"x", retry, answers)
+	_, err = c.resume(t.Context(), r.state+"x", retry, answers)
 	require.ErrorIs(t, err, errContinuation)
-	match, err := c.resume(r.state, retry, answers)
+	match, err := c.resume(t.Context(), r.state, retry, answers)
 	require.NoError(t, err)
 	require.Same(t, op, match)
 	answers["one"][0] = '!'
@@ -123,13 +123,13 @@ func TestContinuationRetry(t *testing.T) {
 	require.NoError(t, err)
 	require.NotEqual(t, r.state, second.state)
 	for _, prior := range []continuationCall{first, retry} {
-		_, err = c.resume(second.state, prior, got)
+		_, err = c.resume(t.Context(), second.state, prior, got)
 		require.ErrorIs(t, err, errContinuation)
 	}
 	last := testCall(t, "last")
-	_, err = c.resume(r.state, last, got)
+	_, err = c.resume(t.Context(), r.state, last, got)
 	require.ErrorIs(t, err, errContinuation)
-	_, err = c.resume(second.state, last, got)
+	_, err = c.resume(t.Context(), second.state, last, got)
 	require.NoError(t, err)
 	_, err = second.wait(t.Context())
 	require.NoError(t, err)
@@ -165,7 +165,7 @@ func TestContinuationCallbacks(t *testing.T) {
 		require.Empty(t, r.state)
 		read, prompt := r.callbacks["read"], r.callbacks["prompt"]
 		require.NotEqual(t, read, prompt)
-		_, err = c.resume(prompt, first, nil)
+		_, err = c.resume(t.Context(), prompt, first, nil)
 		require.ErrorIs(t, err, errContinuation)
 		data := []byte(`{"action":"cancel"}`)
 		require.NoError(t, c.answer(prompt, data))
@@ -257,7 +257,7 @@ func TestContinuationSingleUse(t *testing.T) {
 	} {
 		other := a
 		change(&other)
-		_, err = continuationClient(t, p, &other, "").resume(r.state, retry, answers)
+		_, err = continuationClient(t, p, &other, "").resume(t.Context(), r.state, retry, answers)
 		require.ErrorIs(t, err, errContinuation)
 	}
 	const attempts = 32
@@ -269,7 +269,7 @@ func TestContinuationSingleUse(t *testing.T) {
 		attempt := testCall(t, fmt.Sprintf("retry-%d", i))
 		wg.Go(func() {
 			<-start
-			_, resumeErr := c.resume(r.state, attempt, answers)
+			_, resumeErr := c.resume(t.Context(), r.state, attempt, answers)
 			accepted <- resumeErr
 		})
 	}
@@ -286,7 +286,7 @@ func TestContinuationSingleUse(t *testing.T) {
 	}
 	require.Equal(t, 1, successes)
 	require.NotContains(t, p.inputs, r.state)
-	_, err = c.resume(r.state, retry, answers)
+	_, err = c.resume(t.Context(), r.state, retry, answers)
 	require.ErrorIs(t, err, errContinuation)
 	got, err := r.wait(t.Context())
 	require.NoError(t, err)
@@ -415,9 +415,9 @@ func TestContinuationIntegerIDs(t *testing.T) {
 	r, err := op.ask([]string{"roots"})
 	require.NoError(t, err)
 	answers := map[string]json.RawMessage{"roots": []byte(`{"roots":[]}`)}
-	_, err = c.resume(r.state, testCall(t, first), answers)
+	_, err = c.resume(t.Context(), r.state, testCall(t, first), answers)
 	require.ErrorIs(t, err, errContinuation)
-	_, err = c.resume(r.state, testCall(t, first+1), answers)
+	_, err = c.resume(t.Context(), r.state, testCall(t, first+1), answers)
 	require.NoError(t, err)
 	_, err = r.wait(t.Context())
 	require.NoError(t, err)
@@ -469,7 +469,7 @@ func TestContinuationStops(t *testing.T) {
 				require.ErrorIs(t, err, want)
 				require.Error(t, req.Context().Err())
 				require.True(t, l.entry.retired)
-				_, err = c.resume(r.state, testCall(t, "late"), map[string]json.RawMessage{"answer": []byte(`{}`)})
+				_, err = c.resume(t.Context(), r.state, testCall(t, "late"), map[string]json.RawMessage{"answer": []byte(`{}`)})
 				require.ErrorIs(t, err, errContinuation)
 				require.Empty(t, p.operations)
 				require.Empty(t, p.inputs)
@@ -526,11 +526,11 @@ func TestContinuationSelectiveWithdrawal(t *testing.T) {
 	p.withdraw(map[sessionTarget]struct{}{b.target: {}})
 	retry := testCall(t, "next")
 	answers := map[string]json.RawMessage{"roots": []byte(`{"roots":[]}`)}
-	_, err := old.resume(withdrawn.state, retry, answers)
+	_, err := old.resume(t.Context(), withdrawn.state, retry, answers)
 	require.ErrorIs(t, err, errContinuation)
 	_, err = withdrawn.wait(t.Context())
 	require.ErrorIs(t, err, errSessionStale)
-	active, err := current.resume(kept.state, retry, answers)
+	active, err := current.resume(t.Context(), kept.state, retry, answers)
 	require.NoError(t, err)
 	got, err := kept.wait(t.Context())
 	require.NoError(t, err)
@@ -606,7 +606,7 @@ func TestContinuationExchangeCancellation(t *testing.T) {
 				require.NoError(t, err)
 				answers := map[string]json.RawMessage{"key": []byte(`{"roots":[]}`)}
 				if phase == "queued" {
-					_, err = c.resume(r.state, testCall(t, "second"), answers)
+					_, err = c.resume(t.Context(), r.state, testCall(t, "second"), answers)
 					require.NoError(t, err)
 				}
 				want := context.Canceled
@@ -626,7 +626,7 @@ func TestContinuationExchangeCancellation(t *testing.T) {
 				// the parent deadline fires at the same instant.
 				require.Error(t, req.Context().Err())
 				if phase == "pending" {
-					_, err = c.resume(r.state, testCall(t, "second"), answers)
+					_, err = c.resume(t.Context(), r.state, testCall(t, "second"), answers)
 					require.ErrorIs(t, err, errContinuation)
 				}
 				got, err := r.wait(op.ctx)

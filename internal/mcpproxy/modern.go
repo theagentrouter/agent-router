@@ -2788,14 +2788,18 @@ func writeJSONRPCResult(w http.ResponseWriter, id jsonrpc.ID, result any) {
 }
 
 func writeRawJSONRPCResult(w http.ResponseWriter, id jsonrpc.ID, result json.RawMessage) {
-	encoded, _ := encodeJSONRPCResult(id, ensureResultType(result))
+	encoded, _ := encodeJSONRPCResultWithID(responseID(w, id), ensureResultType(result))
 	writeEncodedJSONRPCResult(w, encoded)
 }
 
 func encodeJSONRPCResult(id jsonrpc.ID, result any) ([]byte, error) {
+	return encodeJSONRPCResultWithID(id.Raw(), result)
+}
+
+func encodeJSONRPCResultWithID(id, result any) ([]byte, error) {
 	return json.Marshal(map[string]any{
 		"jsonrpc": "2.0",
-		"id":      id.Raw(),
+		"id":      id,
 		"result":  result,
 	})
 }
@@ -2926,7 +2930,7 @@ func writeBackendJSONRPCError(w http.ResponseWriter, id jsonrpc.ID, raw json.Raw
 func writeBackendJSONRPCErrorWithStatus(w http.ResponseWriter, id jsonrpc.ID, raw json.RawMessage, status int) {
 	resp := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      id.Raw(),
+		"id":      responseID(w, id),
 		"error":   raw,
 	}
 	encoded, _ := json.Marshal(resp)

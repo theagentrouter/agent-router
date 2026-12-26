@@ -44,6 +44,10 @@ func legacyArgumentsSafeForCEL(policy *compiledAuthorization, raw []byte, args a
 	if len(raw) == 0 || !policy.hasCEL() {
 		return true
 	}
+	return exactLegacyNumbers(raw, args)
+}
+
+func exactLegacyNumbers(raw []byte, args any) bool {
 	var exact any
 	d := json.NewDecoder(bytes.NewReader(raw))
 	d.UseNumber()
@@ -274,6 +278,11 @@ func (m *mcpRequestContext) callLegacy(ctx context.Context, w http.ResponseWrite
 	if err != nil {
 		return m.writeModernCallError(w, req, backend, result, err)
 	}
+	// An anonymous caller can still make a single-round request, but
+	// must never resume state or advertise interactive capabilities.
+	if m.callback != nil && (m.callback.state != "" || a.reusable()) {
+		return m.handleCallbackCall(ctx, w, req, backend, target, result, a, params)
+	}
 	l, err := m.acquireLegacySession(ctx, a)
 	if errors.Is(err, errSessionOverload) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 		return rejectLegacySession(w, req.ID, err)
@@ -343,9 +352,25 @@ func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, ms
 	if err != nil {
 		return nil, err
 	}
+	reply, err := l.runLegacyExchange(r, rt, a, msg, budget, nil)
+	if retireAfterExchange(err) {
+		l.invalidate()
+	}
+	return reply, err
+}
+
+// A complete business error leaves the exchange synchronized. Authentication
+// failures and ambiguous transport outcomes must still retire the session.
+func retireAfterExchange(err error) bool {
+	var rpcErr *backendJSONRPCError
+	return err != nil && (!errors.As(err, &rpcErr) || rpcErr.status == http.StatusUnauthorized || rpcErr.status == http.StatusForbidden)
+}
+
+// Dispatch exactly once. The owner decides when to retire the lease so
+// invalidation cannot race the delivery of a terminal JSON-RPC error.
+func (l *upstreamLease) runLegacyExchange(r *http.Request, rt http.RoundTripper, a *sessionAccess, msg *jsonrpc.Request, budget *int64, callback func(*jsonrpc.Request, []byte) error) (json.RawMessage, error) {
 	resp, err := rt.RoundTrip(r)
 	if err != nil {
-		l.invalidate()
 		return nil, errLegacyOperation
 	}
 	defer resp.Body.Close()
@@ -359,21 +384,28 @@ func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, ms
 	clientError := status >= 400 && status < 500 && status != http.StatusNotFound &&
 		status != http.StatusGone && isJSONContentType(content)
 	if !msg.IsCall() || (status != http.StatusOK && !clientError) {
-		l.invalidate()
 		return nil, errLegacyOperation
 	}
 	reader := &io.LimitedReader{R: resp.Body, N: *budget + 1}
-	reply, err := readLegacyResponse(msg, content, reader, func(id jsonrpc.ID) error {
+	reply, err := readLegacyResponse(msg, content, reader, func(request *jsonrpc.Request, event []byte) error {
+		if clientError {
+			return errLegacyOperation
+		}
+		if callback != nil {
+			return callback(request, event)
+		}
+		if request.Method != "ping" {
+			return errLegacyOperation
+		}
 		// Use the same binding, credentials and remaining operation deadline.
 		// postAccepted updates its local handshake accounting. The lease
 		// accounts for the entire business operation once, at release.
 		session := l.entry.session
-		return l.pool.postAccepted(r.Context(), &l.entry.key, a, &session, &jsonrpc.Response{ID: id, Result: emptyJSONRPCMessage})
+		return l.pool.postAccepted(r.Context(), &l.entry.key, a, &session, &jsonrpc.Response{ID: request.ID, Result: emptyJSONRPCMessage})
 	})
 	*budget = reader.N - 1
 	var rpcErr *backendJSONRPCError
 	if *budget < 0 || (err != nil && !errors.As(err, &rpcErr)) || (clientError && rpcErr == nil) {
-		l.invalidate()
 		return nil, errLegacyOperation
 	}
 	if rpcErr != nil {
@@ -382,27 +414,22 @@ func (l *upstreamLease) legacyExchange(ctx context.Context, a *sessionAccess, ms
 			Message *string `json:"message"`
 		}
 		if json.Unmarshal(rpcErr.raw, &detail) != nil || detail.Code == nil || detail.Message == nil {
-			l.invalidate()
 			return nil, errLegacyOperation
 		}
 		if clientError {
 			rpcErr.status = status
-			if status == http.StatusUnauthorized || status == http.StatusForbidden {
-				l.invalidate()
-			}
 		}
 		return nil, rpcErr
 	}
 	var fields map[string]json.RawMessage
 	if json.Unmarshal(reply, &fields) != nil || fields == nil || fields["inputRequests"] != nil ||
 		fields["requestState"] != nil || (fields["resultType"] != nil && string(fields["resultType"]) != `"complete"`) {
-		l.invalidate()
 		return nil, errLegacyOperation
 	}
 	return reply, nil
 }
 
-func readLegacyResponse(req *jsonrpc.Request, content string, body io.Reader, pong func(jsonrpc.ID) error) (json.RawMessage, error) {
+func readLegacyResponse(req *jsonrpc.Request, content string, body io.Reader, handle func(*jsonrpc.Request, []byte) error) (json.RawMessage, error) {
 	media, _, _ := mime.ParseMediaType(content)
 	switch media {
 	case "application/json":
@@ -420,7 +447,7 @@ func readLegacyResponse(req *jsonrpc.Request, content string, body io.Reader, po
 		}
 		return fields["result"], nil
 	case "text/event-stream":
-		msg, err := readHandshakeSSE(body, pong)
+		msg, err := readSessionSSE(body, handle)
 		resp, ok := msg.(*jsonrpc.Response)
 		if err == nil && ok {
 			return modernResultFromResponse(req, resp)
