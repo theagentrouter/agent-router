@@ -32,6 +32,7 @@ var errSubscriptionEvent = errors.New("invalid translated subscription event siz
 // The adapter owns wire IDs, filtering, acknowledgement and fan-in. It must
 // bind upstream I/O to ctx and defer release until its readers have exited.
 type translatedSubscription struct {
+	parked    bool       // idle GET registration, guarded by owner.pool.mu
 	get       *modernGET // legacy GET owning this stream, guarded by owner.pool.mu
 	owner     translationOwner
 	lease     *upstreamLease
@@ -71,6 +72,44 @@ func (c *ProxyConfig) subscriptionOwner(a *sessionAccess, legacyID string) (*tra
 }
 
 func (c *ProxyConfig) openSubscription(ctx context.Context, a *sessionAccess, legacyID string) (*translatedSubscription, error) {
+	return c.reserveSubscription(ctx, a, legacyID, false)
+}
+
+// Keep a separate, equally bounded allowance for authenticated legacy GET
+// registrations with no upstream stream. They still expire and drain on
+// shutdown, but leave all stream slots available to subsequent URI POSTs.
+func (p *upstreamSessionPool) subscriptionCapacity(key *sessionKey, parked bool) bool {
+	var total, route, principal int
+	for s := range p.subscriptions {
+		if s.parked != parked {
+			continue
+		}
+		total++
+		if s.owner.key.route == key.route {
+			route++
+		}
+		if s.owner.key.principal == key.principal {
+			principal++
+		}
+	}
+	return total < maxTranslatedStreams && route < maxRouteStreams && principal < maxPrincipalStreams
+}
+
+func (s *translatedSubscription) park() error {
+	p := s.owner.pool
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if !s.parked && !p.subscriptionCapacity(&s.owner.key, true) {
+		return errSessionOverload
+	}
+	s.parked = true
+	return s.check()
+}
+
+func (c *ProxyConfig) reserveSubscription(ctx context.Context, a *sessionAccess, legacyID string, parked bool) (*translatedSubscription, error) {
+	if parked && legacyID == "" {
+		return nil, errSessionDenied
+	}
 	owner, err := c.subscriptionOwner(a, legacyID)
 	if err != nil {
 		return nil, err
@@ -85,16 +124,7 @@ func (c *ProxyConfig) openSubscription(ctx context.Context, a *sessionAccess, le
 	if !p.current(&owner.key) || !now.Before(owner.expires) {
 		return nil, errSessionStale
 	}
-	var route, principal int
-	for s := range p.subscriptions {
-		if s.owner.key.route == owner.key.route {
-			route++
-		}
-		if s.owner.key.principal == owner.key.principal {
-			principal++
-		}
-	}
-	if len(p.subscriptions) >= maxTranslatedStreams || route >= maxRouteStreams || principal >= maxPrincipalStreams {
+	if !p.subscriptionCapacity(&owner.key, parked) {
 		return nil, errSessionOverload
 	}
 	deadline := owner.expires
@@ -112,7 +142,7 @@ func (c *ProxyConfig) openSubscription(ctx context.Context, a *sessionAccess, le
 
 	// Reserve the slot before open drops mu for the handshake. A rejected
 	// update or shutdown can then cancel the in-flight network request.
-	s := &translatedSubscription{owner: *owner, events: make(chan []byte, maxStreamEvents)}
+	s := &translatedSubscription{parked: parked, owner: *owner, events: make(chan []byte, maxStreamEvents)}
 	stream, cancel := context.WithDeadline(ctx, deadline)
 	s.stopTimer = cancel
 	s.ctx, s.cancel = context.WithCancelCause(stream)
