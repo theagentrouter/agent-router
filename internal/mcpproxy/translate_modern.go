@@ -152,7 +152,14 @@ func (m *mcpRequestContext) legacySessionAccess(route string, backend filterapi.
 		return nil, errSessionUnavailable
 	}
 	a, err := m.translationAccess(target, backend)
-	if err == nil {
+	if err != nil {
+		return nil, err
+	}
+	if cfg.autoTranslation {
+		if m.auto != nil {
+			a.protocol = m.auto.legacyVersions[backend.Name]
+		}
+	} else {
 		a.protocol = m.discovery.protocol(route, backend.Name)
 	}
 	return a, err
@@ -196,7 +203,7 @@ const legacyCatalogTimeout = 10 * time.Second
 // Queue work before starting goroutines. A single catalog cannot occupy
 // more workers than the pool could admit for one principal.
 func (m *mcpRequestContext) catalogLauncher(route string, wg *sync.WaitGroup) func(func()) {
-	if cfg := m.routes[route]; cfg == nil || cfg.legacyTargets == nil || m.sessions == nil {
+	if cfg := m.routes[route]; !m.translatesToLegacy(cfg) || m.sessions == nil {
 		return wg.Go
 	}
 	limits := &m.sessions.limits
@@ -222,7 +229,7 @@ func (m *mcpRequestContext) acquireLegacySession(ctx context.Context, a *session
 // retired configuration invalidates the entire translated catalog, even if
 // a transport masked cancellation or returned a successful last page.
 func (m *mcpRequestContext) legacyCatalogError(ctx context.Context, route string, overloaded bool) error {
-	if cfg := m.routes[route]; cfg == nil || cfg.legacyTargets == nil {
+	if cfg := m.routes[route]; !m.translatesToLegacy(cfg) {
 		return nil
 	}
 	p := m.sessions

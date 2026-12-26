@@ -180,6 +180,18 @@ func checkSessionAck(ack *http.Response) error {
 	}
 }
 
+func validLegacySessionID(id string) bool {
+	if len(id) == 0 || len(id) > 1024 {
+		return false
+	}
+	for _, c := range id {
+		if c < 0x21 || c > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *upstreamSessionPool) readLegacySession(ctx context.Context, resp *http.Response, key *sessionKey, a *sessionAccess, s *legacySession, id jsonrpc.ID) error {
 	defer resp.Body.Close()
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
@@ -189,13 +201,8 @@ func (p *upstreamSessionPool) readLegacySession(ctx context.Context, resp *http.
 		return errSessionHandshake
 	}
 	if ids := resp.Header.Values(sessionIDHeader); len(ids) > 0 {
-		if len(ids) != 1 || len(ids[0]) == 0 || len(ids[0]) > 1024 {
+		if len(ids) != 1 || !validLegacySessionID(ids[0]) {
 			return errSessionHandshake
-		}
-		for _, c := range ids[0] {
-			if c < 0x21 || c > 0x7e {
-				return errSessionHandshake
-			}
 		}
 		s.id = strings.Clone(ids[0])
 	}

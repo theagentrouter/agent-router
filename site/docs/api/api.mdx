@@ -2003,6 +2003,11 @@ MCPProtocolTranslation selects which client protocol to translate to the backend
 ##### Possible Values
 
 <ApiField
+  name="Auto"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationAuto detects one backend era for the selected set.<br />"
+/><ApiField
   name="LegacyToModern"
   type="enum"
   required="false"
@@ -2121,7 +2126,7 @@ MCPRouteBackendRef wraps a EG's BackendObjectReference to reference an MCP serve
   name="protocolVersion"
   type="string"
   required="false"
-  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Set it on every backend when protocolTranslation is set. Otherwise omit it."
+  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Required for LegacyToModern and ModernToLegacy. Omit for Auto or native routing."
 /><ApiField
   name="path"
   type="string"
@@ -2295,7 +2300,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Auto supports single-round<br />translation only. Omit protocolVersion on all backends.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
 /><ApiField
   name="translationCallbacks"
   type="boolean"
@@ -4978,6 +4983,11 @@ MCPProtocolTranslation selects which client protocol to translate to the backend
 ##### Possible Values
 
 <ApiField
+  name="Auto"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationAuto detects one backend era for the selected set.<br />"
+/><ApiField
   name="LegacyToModern"
   type="enum"
   required="false"
@@ -5096,7 +5106,7 @@ MCPRouteBackendRef wraps a EG's BackendObjectReference to reference an MCP serve
   name="protocolVersion"
   type="string"
   required="false"
-  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Set it on every backend when protocolTranslation is set. Otherwise omit it."
+  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Required for LegacyToModern and ModernToLegacy. Omit for Auto or native routing."
 /><ApiField
   name="path"
   type="string"
@@ -5314,7 +5324,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Auto supports single-round<br />translation only. Omit protocolVersion on all backends.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
 /><ApiField
   name="translationCallbacks"
   type="boolean"

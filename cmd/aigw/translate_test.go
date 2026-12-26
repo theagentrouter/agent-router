@@ -122,6 +122,8 @@ func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 		oauth         = "\n  securityPolicy: {oauth: {issuer: 'https://id.example.org', protectedResourceMetadata: {}}}"
 		callbacks     = "\n  translationCallbacks: true"
 		subscriptions = "\n  translationSubscriptions: true"
+		auto          = "protocolTranslation: Auto"
+		serviceAuto   = "{name: b, port: 443}"
 		modern        = "protocolTranslation: ModernToLegacy"
 		legacy        = "protocolTranslation: LegacyToModern"
 		service       = "{name: b, port: 443, protocolVersion: '2025-11-25'}"
@@ -131,6 +133,12 @@ func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 		for _, tc := range []struct{ name, option, refs, wantErr string }{
 			{"omitted", "", "{name: b, kind: Backend}", ""},
 			{"legacy client", legacy, "{name: b, protocolVersion: '2026-07-28'}", ""},
+			{"automatic", auto, serviceAuto, ""},
+			{"automatic pin", auto, service, "omit protocolVersion"},
+			{"automatic port", auto, "{name: b}", "explicit port"},
+			{"automatic namespace", auto, "{name: b, namespace: other, port: 80}", "local Service"},
+			{"automatic callbacks", auto + callbacks + oauth, serviceAuto, "explicit translation direction"},
+			{"automatic subscriptions", auto + subscriptions + oauth, serviceAuto, "explicit translation direction"},
 			{"mixed legacy services", modern, service + ", " + peer, ""},
 			{"interactive modern", modern + callbacks + oauth, service, ""},
 			{"subscriptions modern", modern + subscriptions + oauth, service, ""},

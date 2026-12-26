@@ -144,6 +144,13 @@ func bindingFixture(t *testing.T, name string) *bindingPeer {
 		p.mu.Lock()
 		p.calls = append(p.calls, msg.Method)
 		defer p.mu.Unlock()
+		if msg.Method == "server/discover" && name == "tools" {
+			assert.Empty(t, r.Header.Get(sessionIDHeader))
+			assert.Equal(t, protocolVersion20260728, r.Header.Get(protocolVersionHeader))
+			assert.Equal(t, msg.Method, r.Header.Get(mcpMethodHeader))
+			http.Error(w, "not initialized", http.StatusBadRequest)
+			return
+		}
 		if msg.Method != "initialize" {
 			assert.True(t, active[r.Header.Get(sessionIDHeader)], "unexpected session ID")
 		}
@@ -460,4 +467,19 @@ func TestModernToLegacyEnvoy(t *testing.T) {
 		"initialize", "notifications/initialized", "tools/list", "tools/call",
 		"resources/list", "resources/templates/list", "resources/read", "prompts/list", "prompts/get", "completion/complete", "DELETE",
 	}, peer.methods())
+}
+
+func TestAutoBoundSessionEnvoy(t *testing.T) {
+	peer := bindingFixture(t, "tools")
+	peer.start(t)
+	route := &peer.config.MCPConfig.Routes[0]
+	enableLegacyTools(route)
+	route.AutoTranslation, route.ModernToLegacy = true, false
+	route.DiscoveryProtocols["b"] = discoveryAuto
+	p, h := modernToolGateway(t, peer.config, nil)
+	w := modernToolRequest(t, h, "team/r", "tools/call", "b__run", "", "alice")
+	require.Equal(t, 200, w.Code, w.Body.String())
+	require.Contains(t, w.Body.String(), "envoy-ok")
+	require.NoError(t, p.ShutdownSessions(t.Context()))
+	require.Equal(t, []string{"server/discover", "initialize", "notifications/initialized", "tools/call", "DELETE"}, peer.methods())
 }

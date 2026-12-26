@@ -5315,6 +5315,10 @@ func TestMCPProtocolTranslation(t *testing.T) {
 			ProtocolTranslation: aigv1b1.MCPProtocolTranslationModernToLegacy,
 			BackendRefs:         []aigv1b1.MCPRouteBackendRef{backend("a", "2025-11-25"), backend("b", "2025-06-18")},
 		}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "auto"}, Spec: aigv1b1.MCPRouteSpec{
+			ProtocolTranslation: aigv1b1.MCPProtocolTranslationAuto,
+			BackendRefs:         []aigv1b1.MCPRouteBackendRef{backend("a", ""), backend("b", "")},
+		}},
 	}
 	for _, tc := range []struct {
 		backends []string
@@ -5329,7 +5333,13 @@ func TestMCPProtocolTranslation(t *testing.T) {
 		for _, name := range tc.backends {
 			legacy.SessionBindings[name] = filterapi.MCPSessionBinding{Revision: name}
 		}
+		auto := &cfg.Routes[3]
+		auto.SessionBindings = legacy.SessionBindings
 		enableBoundTranslations(cfg)
+		require.True(t, auto.AutoTranslation)
+		require.False(t, auto.ModernToLegacy || auto.LegacyToModern || auto.ModernToLegacyUnavailable)
+		require.Equal(t, map[string]string{"a": "auto", "b": "auto"}, auto.DiscoveryProtocols)
+		require.Equal(t, tc.ready, auto.SessionBindings != nil)
 		plain, modern := cfg.Routes[0], cfg.Routes[1]
 		require.False(t, plain.LegacyToModern || plain.ModernToLegacy || plain.ModernToLegacyUnavailable)
 		require.Nil(t, plain.DiscoveryProtocols)

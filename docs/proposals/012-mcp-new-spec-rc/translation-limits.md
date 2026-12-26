@@ -6,6 +6,8 @@ This guide covers the opt-in implementation of [Phase 2](proposal.md#phase-24-de
 
 ## Choose a direction
 
+For single-round requests, [`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. Use an explicit direction to enable translated callbacks or subscriptions.
+
 | Client operation                                | `LegacyToModern`                                                                                                                           | `ModernToLegacy`                                                                                                                        |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
 | Establish capabilities                          | The legacy client sends `initialize`. Agent Router discovers `2026-07-28` backends with `server/discover` and issues a gateway session ID. | The `2026-07-28` client sends `server/discover`. Agent Router initializes approved legacy backends and keeps their session IDs private. |

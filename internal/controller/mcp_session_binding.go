@@ -181,9 +181,11 @@ func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gw
 		ServerName: service.Name + "." + service.Namespace + ".svc", credentials: &secret, routeUID: route.UID, routeGeneration: route.Generation,
 		Binding: filterapi.MCPSessionBinding{Version: 1, Revision: string(ref.UID), Domain: c.Domain, RemoteTTLMillis: c.RemoteTTLMillis},
 	}
-	if route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationModernToLegacy {
+	switch route.Spec.ProtocolTranslation {
+	case aigv1b1.MCPProtocolTranslationAuto, aigv1b1.MCPProtocolTranslationModernToLegacy:
 		d.requiredBackends = len(route.Spec.BackendRefs)
-		d.AllowListen = route.Spec.TranslationSubscriptions && route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
+		d.AllowListen = route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationModernToLegacy &&
+			route.Spec.TranslationSubscriptions && route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
 	}
 	for i := range route.Spec.BackendRefs {
 		b := &route.Spec.BackendRefs[i]
@@ -260,7 +262,7 @@ func ApplySessionDestinations(config *filterapi.MCPConfig, routes []aigv1b1.MCPR
 func enableBoundTranslations(config *filterapi.MCPConfig) {
 	for i := range config.Routes {
 		r := &config.Routes[i]
-		if !r.ModernToLegacyUnavailable {
+		if !r.ModernToLegacyUnavailable && !r.AutoTranslation {
 			continue
 		}
 		ready := len(r.Backends) > 0 && len(r.Backends) == len(r.SessionBindings)
@@ -272,6 +274,10 @@ func enableBoundTranslations(config *filterapi.MCPConfig) {
 		}
 		if !ready {
 			r.SessionBindings = nil
+			continue
+		}
+		if r.AutoTranslation {
+			// An approval permits fallback. It does not select the backend era.
 			continue
 		}
 		r.ModernToLegacyUnavailable = false

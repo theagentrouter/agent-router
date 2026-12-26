@@ -697,18 +697,22 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 			Backends: []filterapi.MCPBackend{},
 		}
 		switch route.Spec.ProtocolTranslation {
+		case aigv1b1.MCPProtocolTranslationAuto:
+			mcpRoute.AutoTranslation = true
 		case aigv1b1.MCPProtocolTranslationLegacyToModern:
 			mcpRoute.LegacyToModern = true
 		case aigv1b1.MCPProtocolTranslationModernToLegacy:
 			// Start unavailable even if the operator has not configured profiles.
 			mcpRoute.ModernToLegacyUnavailable = true
 		}
-		if mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable {
+		if mcpRoute.AutoTranslation || mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable {
 			mcpRoute.DiscoveryProtocols = make(map[string]string, len(route.Spec.BackendRefs))
 		}
 		for j := range route.Spec.BackendRefs {
 			b := &route.Spec.BackendRefs[j]
-			if mcpRoute.DiscoveryProtocols != nil {
+			if mcpRoute.AutoTranslation {
+				mcpRoute.DiscoveryProtocols[string(b.Name)] = "auto"
+			} else if mcpRoute.DiscoveryProtocols != nil {
 				mcpRoute.DiscoveryProtocols[string(b.Name)] = b.ProtocolVersion
 			}
 			mcpBackend := filterapi.MCPBackend{

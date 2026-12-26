@@ -133,7 +133,7 @@ spec:
                     protocolVersion:
                       description: |-
                         ProtocolVersion is the backend MCP version for protocol translation.
-                        Set it on every backend when protocolTranslation is set. Otherwise omit it.
+                        Required for LegacyToModern and ModernToLegacy. Omit for Auto or native routing.
                       enum:
                       - "2025-06-18"
                       - "2025-11-25"
@@ -467,10 +467,12 @@ spec:
               protocolTranslation:
                 description: |-
                   ProtocolTranslation enables MCP translation. Omit to disable.
-                  LegacyToModern requires successful server/discover on modern backends.
+                  Auto probes the selected Services using server/discover. All selected
+                  backends must use one protocol era.
                 enum:
                 - LegacyToModern
                 - ModernToLegacy
+                - Auto
                 type: string
               securityPolicy:
                 description: SecurityPolicy defines the security policy for this MCPRoute.
@@ -5751,11 +5753,17 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
                 ''ModernToLegacy'' || self.backendRefs.all(b, has(b.protocolVersion)
                 && b.protocolVersion in [''2025-06-18'', ''2025-11-25''])'
-            - message: ModernToLegacy requires Services with explicit ports and no
-                backend securityPolicy
-              rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''ModernToLegacy'' || self.backendRefs.all(b, size(b.group) == 0 &&
+            - message: ModernToLegacy and Auto require Services with explicit ports
+                and no backend securityPolicy
+              rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
+                ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
+            - message: Auto requires unpinned backends and does not support translationCallbacks
+                or translationSubscriptions
+              rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
+                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationCallbacks)
+                || !self.translationCallbacks) && (!has(self.translationSubscriptions)
+                || !self.translationSubscriptions))'
           status:
             description: Status defines the status details of the MCPRoute.
             properties:
@@ -5986,7 +5994,7 @@ spec:
                     protocolVersion:
                       description: |-
                         ProtocolVersion is the backend MCP version for protocol translation.
-                        Set it on every backend when protocolTranslation is set. Otherwise omit it.
+                        Required for LegacyToModern and ModernToLegacy. Omit for Auto or native routing.
                       enum:
                       - "2025-06-18"
                       - "2025-11-25"
@@ -6339,10 +6347,12 @@ spec:
               protocolTranslation:
                 description: |-
                   ProtocolTranslation enables MCP translation. Omit to disable.
-                  LegacyToModern requires successful server/discover on modern backends.
+                  Auto probes the selected Services using server/discover. All selected
+                  backends must use one protocol era.
                 enum:
                 - LegacyToModern
                 - ModernToLegacy
+                - Auto
                 type: string
               securityPolicy:
                 description: SecurityPolicy defines the security policy for this MCPRoute.
@@ -11623,11 +11633,17 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
                 ''ModernToLegacy'' || self.backendRefs.all(b, has(b.protocolVersion)
                 && b.protocolVersion in [''2025-06-18'', ''2025-11-25''])'
-            - message: ModernToLegacy requires Services with explicit ports and no
-                backend securityPolicy
-              rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''ModernToLegacy'' || self.backendRefs.all(b, size(b.group) == 0 &&
+            - message: ModernToLegacy and Auto require Services with explicit ports
+                and no backend securityPolicy
+              rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
+                ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
+            - message: Auto requires unpinned backends and does not support translationCallbacks
+                or translationSubscriptions
+              rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
+                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationCallbacks)
+                || !self.translationCallbacks) && (!has(self.translationSubscriptions)
+                || !self.translationSubscriptions))'
           status:
             description: Status defines the status details of the MCPRoute.
             properties:
