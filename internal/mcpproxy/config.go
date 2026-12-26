@@ -62,6 +62,7 @@ type (
 		// The listen adapter is internal until route and listener opt-in
 		// are projected together. Callbacks alone never enable it.
 		legacyListen              bool
+		modernListen              bool
 		legacyCallbacks           bool
 		modernCallbacks           bool
 		legacyToModern            bool
@@ -523,7 +524,7 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 	for name, active := range p.routes {
 		candidate := candidates[name]
 		digest, ok := digests[name]
-		changed := (active.modernCallbacks || active.legacyCallbacks) && (candidate == nil || !ok || digest != active.callbackDigest)
+		changed := (active.modernCallbacks || active.legacyCallbacks || active.modernListen || active.legacyListen) && (candidate == nil || !ok || digest != active.callbackDigest)
 		if !changed && (active.legacyTargets == nil || p.sameTranslation(candidate, active.legacyTargets)) {
 			continue
 		}
@@ -541,6 +542,7 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 		// their in-flight exchanges by route as well.
 		withdrawn = append(withdrawn, name)
 		blocked.legacyCallbacks, blocked.modernCallbacks = false, false
+		blocked.legacyListen, blocked.modernListen = false, false
 		blocked.callbackRoute = ""
 		blocked.legacyTargets = nil
 		blocked.modernToLegacyUnavailable = active.legacyTargets != nil

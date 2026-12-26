@@ -11,6 +11,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"io"
+	"net/http"
 	"sync"
 	"time"
 )
@@ -31,6 +32,7 @@ var errSubscriptionEvent = errors.New("invalid translated subscription event siz
 // The adapter owns wire IDs, filtering, acknowledgement and fan-in. It must
 // bind upstream I/O to ctx and defer release until its readers have exited.
 type translatedSubscription struct {
+	get       *modernGET // legacy GET owning this stream, guarded by owner.pool.mu
 	owner     translationOwner
 	lease     *upstreamLease
 	ctx       context.Context
@@ -244,4 +246,25 @@ func (s *translatedSubscription) next() ([]byte, error) {
 		}
 		return event, nil
 	}
+}
+
+func writeListenEvent(ctx context.Context, w http.ResponseWriter, event []byte) error {
+	ctrl := http.NewResponseController(w)
+
+	if cause := context.Cause(ctx); cause != nil {
+		return cause
+	}
+	// An HTTP/2 write deadline also resets an idle stream. Scope the
+	// timer to one write and flush, not the wait for the next event.
+	_ = ctrl.SetWriteDeadline(time.Now().Add(listenIOTimeout))
+	defer func() { _ = ctrl.SetWriteDeadline(time.Time{}) }()
+	frame := []byte(": keep-alive\n\n")
+	if event != nil {
+		frame = append([]byte("event: message\ndata: "), event...)
+		frame = append(frame, '\n', '\n')
+	}
+	if _, writeErr := w.Write(frame); writeErr != nil {
+		return writeErr
+	}
+	return ctrl.Flush()
 }
