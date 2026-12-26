@@ -39,11 +39,68 @@ func (m *mcpRequestContext) initializeModernBackend(ctx context.Context, route s
 	if !slices.Contains(result.SupportedVersions, protocolVersion20260728) || result.Capabilities == nil {
 		return nil, errors.New("missing compatible version or capabilities in server/discover")
 	}
+	caps := singleRoundCapabilities(result.Capabilities)
+	if m.routes[route].modernListen {
+		a, accessErr := m.translationAccess(sessionTarget{route: route, backend: backend.Name}, backend)
+		if accessErr == nil && a.reusable() {
+			addSubscriptionCapabilities(caps, result.Capabilities)
+		}
+	}
 	return &initializeResult{result: &mcp.InitializeResult{
 		ProtocolVersion: protocolVersion20251125,
-		Capabilities:    singleRoundCapabilities(result.Capabilities),
+		Capabilities:    caps,
 		Instructions:    result.Instructions,
 	}}, nil
+}
+
+// Copy only the subscription bits into a fresh capability set. The
+// upstream discovery result or session may be shared by other callers.
+func addSubscriptionCapabilities(caps, reported *mcp.ServerCapabilities) {
+	if caps.Tools != nil {
+		caps.Tools.ListChanged = reported.Tools.ListChanged
+	}
+	if caps.Prompts != nil {
+		caps.Prompts.ListChanged = reported.Prompts.ListChanged
+	}
+	if caps.Resources != nil {
+		caps.Resources.ListChanged = reported.Resources.ListChanged
+		caps.Resources.Subscribe = reported.Resources.Subscribe
+	}
+}
+
+// A legacy GET combines every advertised list into one stream per backend.
+// Leave capacity for a first URI when resources are subscribable. Drop list
+// flags as a group so changes on one backend cannot silently go missing.
+// Apply this before encoding the session so GET sees the same capabilities.
+func limitLegacyNotifications(entries []compositeSessionEntry) {
+	var lists, resources int
+	for _, entry := range entries {
+		c := entry.capabilities
+		if (c.Tools != nil && c.Tools.ListChanged) || (c.Prompts != nil && c.Prompts.ListChanged) ||
+			(c.Resources != nil && c.Resources.ListChanged) {
+			lists++
+		}
+		if c.Resources != nil && c.Resources.Subscribe {
+			resources++
+		}
+	}
+	// Each resource backend may need a parked registration if its list
+	// acknowledgement is empty. This allowance is separate from live I/O.
+	subscribe := resources > 0 && resources <= maxPrincipalStreams
+	dropLists := lists > maxPrincipalStreams || (subscribe && lists == maxPrincipalStreams)
+	for _, entry := range entries {
+		c := entry.capabilities
+		if c.Tools != nil && dropLists {
+			c.Tools.ListChanged = false
+		}
+		if c.Prompts != nil && dropLists {
+			c.Prompts.ListChanged = false
+		}
+		if c.Resources != nil {
+			c.Resources.ListChanged = c.Resources.ListChanged && !dropLists
+			c.Resources.Subscribe = c.Resources.Subscribe && subscribe
+		}
+	}
 }
 
 // Both translation directions support the same single-round methods.

@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -921,6 +922,10 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
 	recreated := createMCPMainHTTPRoute(t, apiServer, ns, "recreated")
 	var current aigv1b1.MCPRoute
 	require.NoError(t, apiServer.Get(t.Context(), client.ObjectKey{Namespace: ns, Name: "recreated"}, &current))
+	current.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	current.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	current.Spec.TranslationSubscriptions = true
+	require.NoError(t, apiServer.Update(t.Context(), &current))
 	require.NoError(t, cache.Create(t.Context(), &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
 		Name: "recreated", Namespace: ns, UID: "uid-previous",
 	}}))
@@ -941,12 +946,22 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
 
 	routes := routeConfigOf(
 		&routev3.Route{Name: "httproute/" + ns + "/" + newHTTPRoute.Name + "/rule/0/match/0/*"},
-		&routev3.Route{Name: "httproute/" + ns + "/" + recreated.Name + "/rule/0/match/0/*"},
+		&routev3.Route{
+			Name:   "httproute/" + ns + "/" + recreated.Name + "/rule/0/match/0/*",
+			Match:  &routev3.RouteMatch{},
+			Action: &routev3.Route_Route{Route: &routev3.RouteAction{Timeout: durationpb.New(time.Minute)}},
+		},
 		&routev3.Route{Name: "httproute/" + ns + "/" + missing.Name + "/rule/0/match/0/*"},
 	)
 
 	s := &Server{log: testr.New(t), k8sClient: cache, apiReader: apiServer}
 	require.Equal(t, sets.New(newHTTPRoute, recreated), s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+	rules := routes[0].VirtualHosts[0].Routes
+	require.Len(t, rules, 4)
+	require.Equal(t, http.MethodGet, rules[1].Match.Headers[0].GetStringMatch().GetExact())
+	require.NotNil(t, rules[1].GetRoute().Timeout)
+	require.Zero(t, rules[1].GetRoute().Timeout.AsDuration())
+	require.Equal(t, time.Minute, rules[2].GetRoute().Timeout.AsDuration())
 
 	// Without an apiReader, only the cache is read.
 	s = &Server{log: testr.New(t), k8sClient: cache}
@@ -1090,5 +1105,65 @@ func TestServer_createBackendListener_headerToMetadataRules(t *testing.T) {
 	// unstable order changes the serialized listener and makes Envoy drain it on every translation.
 	for range 20 {
 		require.Equal(t, got, rulesOf(t))
+	}
+}
+
+func TestMCPSubscriptionTimeouts(t *testing.T) {
+	for _, direction := range []aigv1b1.MCPProtocolTranslation{aigv1b1.MCPProtocolTranslationLegacyToModern, aigv1b1.MCPProtocolTranslationModernToLegacy} {
+		t.Run(string(direction), func(t *testing.T) {
+			c := newFakeClient()
+			key := createMCPMainHTTPRoute(t, c, "ns", "stream")
+			s := &Server{log: testr.New(t), k8sClient: c}
+			var owner aigv1b1.MCPRoute
+			require.NoError(t, c.Get(t.Context(), client.ObjectKey{Namespace: key.Namespace, Name: "stream"}, &owner))
+			owner.Spec.ProtocolTranslation = direction
+			owner.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+			owner.Spec.TranslationSubscriptions = true
+			require.NoError(t, c.Update(t.Context(), &owner))
+			route := func(name string) *routev3.Route {
+				return &routev3.Route{Name: "httproute/ns/" + name + "/rule/0/match/0/*", Match: &routev3.RouteMatch{Headers: []*routev3.HeaderMatcher{{Name: "x-tenant"}}}, Action: &routev3.Route_Route{Route: &routev3.RouteAction{ClusterSpecifier: &routev3.RouteAction_Cluster{Cluster: "backend"}, Timeout: durationpb.New(time.Minute), RetryPolicy: &routev3.RetryPolicy{RetryOn: "5xx"}}}}
+			}
+			native := route(key.Name)
+			other := route(internalapi.MCPMainHTTPRoutePrefix + "foreign")
+			configs := routeConfigOf(native, other)
+			main := s.resolveMCPMainHTTPRoutes(t.Context(), configs)
+			s.maybeUpdateMCPRoutes(configs, main)
+			rules := configs[0].VirtualHosts[0].Routes
+			require.Len(t, rules, 3)
+			require.Same(t, native, rules[1])
+			require.Same(t, other, rules[2])
+			require.Equal(t, time.Minute, native.GetRoute().Timeout.AsDuration())
+			require.NotNil(t, native.GetRoute().RetryPolicy)
+			require.NotEmpty(t, native.RequestHeadersToAdd)
+			require.Equal(t, native.RequestHeadersToAdd, rules[0].RequestHeadersToAdd)
+			require.NotNil(t, rules[0].GetRoute().Timeout)
+			require.Zero(t, rules[0].GetRoute().Timeout.AsDuration())
+			require.Nil(t, rules[0].GetRoute().RetryPolicy)
+			headers := rules[0].Match.Headers
+			require.Equal(t, "x-tenant", headers[0].Name)
+			if direction == aigv1b1.MCPProtocolTranslationLegacyToModern {
+				require.Len(t, headers, 2)
+				require.Equal(t, http.MethodGet, headers[1].GetStringMatch().GetExact())
+			} else {
+				require.Len(t, headers, 3)
+				require.Equal(t, http.MethodPost, headers[1].GetStringMatch().GetExact())
+				require.Equal(t, "subscriptions/listen", headers[2].GetStringMatch().GetExact())
+			}
+			backend := route(internalapi.MCPPerBackendRefHTTPRoutePrefix + "stream")
+			backend.Match.Headers = nil
+			for _, kv := range [][2]string{{internalapi.MCPRouteHeader, "ns/stream@listen-" + strings.Repeat("a", 64)}, {":method", "POST"}, {"mcp-method", "subscriptions/listen"}} {
+				backend.Match.Headers = append(backend.Match.Headers, &routev3.HeaderMatcher{Name: kv[0], HeaderMatchSpecifier: &routev3.HeaderMatcher_StringMatch{StringMatch: sessionExact(kv[1])}})
+			}
+			ordinary := route(internalapi.MCPPerBackendRefHTTPRoutePrefix + "ordinary")
+			result := s.createRoutesForBackendListener(routeConfigOf(backend, ordinary))
+			upstream := result.VirtualHosts[0].Routes
+			require.Len(t, upstream, 2)
+			require.NotNil(t, upstream[0].GetRoute().IdleTimeout)
+			require.Zero(t, upstream[0].GetRoute().IdleTimeout.AsDuration())
+			require.Zero(t, upstream[0].GetRoute().Timeout.AsDuration())
+			require.Nil(t, upstream[0].GetRoute().RetryPolicy)
+			require.Nil(t, upstream[1].GetRoute().IdleTimeout)
+			require.Equal(t, time.Minute, upstream[1].GetRoute().Timeout.AsDuration())
+		})
 	}
 }

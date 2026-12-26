@@ -11,6 +11,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -46,11 +47,9 @@ func legacyListenRequest(ctx context.Context, id, filter string) *http.Request {
 
 func listenTestGateway(t *testing.T, config *filterapi.Config, bind sessionBinding) (*ProxyConfig, http.Handler) {
 	t.Helper()
-	// Borrow the existing revocation and identity projection. The public
-	// callbacks option must not expose the subscription adapter.
-	config.MCPConfig.Routes[0].TranslationCallbacks = true
+	config.MCPConfig.Routes[0].TranslationSubscriptions = true
 	cfg, mux := modernToolGateway(t, config, bind)
-	cfg.routes["r"].legacyListen = true
+	require.True(t, cfg.routes["r"].legacyListen)
 	return cfg, mux
 }
 
@@ -254,7 +253,7 @@ func TestTranslatedListenAdmission(t *testing.T) {
 			peer := &sessionPeer{}
 			config := legacyToolConfig()
 			r := &config.MCPConfig.Routes[0]
-			r.TranslationCallbacks = true
+			r.TranslationSubscriptions = tc.name != "disabled"
 			if tc.name == "denied" {
 				r.Authorization.DefaultAction = filterapi.AuthorizationActionDeny
 			}
@@ -262,7 +261,7 @@ func TestTranslatedListenAdmission(t *testing.T) {
 				r.BackendSelector = &filterapi.MCPRouteAuthorization{VerifiedJWT: true, DefaultAction: filterapi.AuthorizationActionDeny}
 			}
 			cfg, h := modernToolGateway(t, config, peer.bind)
-			cfg.routes["r"].legacyListen = tc.name != "disabled"
+			require.Equal(t, tc.name != "disabled", cfg.routes["r"].legacyListen)
 			id := listenID
 			if tc.name == "large-id" {
 				id = `"` + strings.Repeat("x", maxStreamEventBytes) + `"`
@@ -713,4 +712,99 @@ func TestTranslatedListenQueueTransition(t *testing.T) {
 		require.NoError(t, b.queue(g, []byte("item")))
 	}
 	require.ErrorIs(t, b.queue(g, []byte("another")), errSessionOverload)
+}
+
+func TestTranslatedSubscriptionCapabilities(t *testing.T) {
+	for _, enabled := range []bool{false, true} {
+		for _, identity := range []string{"", "alice"} {
+			config := legacyToolConfig()
+			config.MCPConfig.Routes[0].TranslationCallbacks = !enabled
+			config.MCPConfig.Routes[0].TranslationSubscriptions = enabled
+			_, bind := legacyToolPeer(t, `{"resources":{"subscribe":true,"listChanged":true},"tools":{"listChanged":true},"prompts":{}}`, nil)
+			_, h := modernToolGateway(t, config, bind)
+			w := modernToolRequest(t, h, "r", "server/discover", "", "", identity)
+			require.Equal(t, http.StatusOK, w.Code, w.Body.String())
+			var response struct {
+				Result mcp.DiscoverResult `json:"result"`
+			}
+			require.NoError(t, json.Unmarshal(w.Body.Bytes(), &response))
+			caps := response.Result.Capabilities
+			require.NotNil(t, caps)
+			require.NotNil(t, caps.Resources)
+			require.Equal(t, enabled && identity != "", caps.Resources.Subscribe)
+			require.Equal(t, enabled && identity != "", caps.Resources.ListChanged)
+			require.Equal(t, enabled && identity != "", caps.Tools.ListChanged)
+			require.False(t, caps.Prompts.ListChanged)
+		}
+	}
+}
+
+func TestTranslatedListenEffectiveTargets(t *testing.T) {
+	for _, tc := range []struct {
+		name                            string
+		count, capable, wantGET, status int
+		noSession                       bool
+	}{
+		{"sessionless peer", 2, 2, 1, http.StatusOK, true},
+		{"one eligible", 5, 1, 1, http.StatusOK, false},
+		{"at capacity", 5, maxPrincipalStreams, maxPrincipalStreams, http.StatusOK, false},
+		{"too many eligible", 5, 5, 0, http.StatusServiceUnavailable, false},
+		{"none eligible", 5, 0, 0, http.StatusOK, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := legacyToolConfig()
+			r := &config.MCPConfig.Routes[0]
+			for i := 1; i < tc.count; i++ {
+				name := fmt.Sprintf("peer%d", i)
+				r.Backends = append(r.Backends, filterapi.MCPBackend{Name: name})
+				r.DiscoveryProtocols[name] = protocolVersion20251125
+				binding := r.SessionBindings["b"]
+				binding.Revision = uuid.NewString()
+				r.SessionBindings[name] = binding
+			}
+			var gets atomic.Int32
+			_, h := listenTestGateway(t, config, func(_ context.Context, key sessionTarget, _ bool) (string, http.RoundTripper) {
+				eligible := slices.ContainsFunc(r.Backends[:tc.capable], func(b filterapi.MCPBackend) bool { return key.backend == b.Name })
+				sessionless := tc.noSession && key.backend != "b"
+				return "http://local/", poolTransport(func(req *http.Request) (*http.Response, error) {
+					w := httptest.NewRecorder()
+					switch req.Method {
+					case http.MethodDelete:
+						w.WriteHeader(http.StatusNoContent)
+					case http.MethodGet:
+						gets.Add(1)
+						assert.True(t, eligible && !sessionless)
+						w.Header().Set("Content-Type", "text/event-stream")
+						fmt.Fprint(w, "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n")
+					default:
+						var msg legacyTestMessage
+						if err := json.NewDecoder(req.Body).Decode(&msg); err != nil {
+							return nil, err
+						}
+						if msg.Method == "initialize" {
+							if !sessionless {
+								w.Header().Set(sessionIDHeader, "opaque-"+key.backend)
+							}
+							w.Header().Set("Content-Type", "application/json")
+							fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"protocolVersion":"2025-11-25","serverInfo":{"name":"peer","version":"1"},"capabilities":{"tools":{"listChanged":%t}}}}`, msg.ID, eligible)
+						} else {
+							assert.Equal(t, "notifications/initialized", msg.Method)
+							w.WriteHeader(http.StatusAccepted)
+						}
+					}
+					return w.Result(), nil
+				})
+			})
+			discover := modernToolRequest(t, h, "r", "server/discover", "", "", "alice")
+			require.Equal(t, http.StatusOK, discover.Code, discover.Body.String())
+			if tc.wantGET > 0 {
+				require.Contains(t, discover.Body.String(), `"listChanged":true`)
+			}
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, legacyListenRequest(t.Context(), listenID, `{"toolsListChanged":true}`))
+			require.Equal(t, tc.status, w.Code, w.Body.String())
+			require.EqualValues(t, tc.wantGET, gets.Load())
+			require.Equal(t, tc.wantGET, strings.Count(w.Body.String(), "notifications/tools/list_changed"))
+		})
+	}
 }

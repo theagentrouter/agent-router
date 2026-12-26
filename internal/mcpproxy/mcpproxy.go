@@ -349,6 +349,9 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 		return nil, errors.New("failed to create MCP session to any backend")
 	}
 
+	if backends.modernListen {
+		limitLegacyNotifications(finalEntries)
+	}
 	encrypted, err := m.currentSessionCrypto().Encrypt(string(clientToGatewaySessionIDFromEntries(subject, finalEntries, routeName)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt session ID: %w", err)

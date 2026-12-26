@@ -109,11 +109,64 @@ func (m *mcpRequestContext) listenLegacy(ctx context.Context, w http.ResponseWri
 		f.ResourceSubscriptions = uris[name]
 		targets = append(targets, &legacyListener{access: access, filter: f})
 	}
-	if len(targets) > maxPrincipalStreams {
-		_, err = rejectLegacySession(w, req.ID, errSessionOverload)
-		return err
-	}
 	return m.serveLegacyListeners(ctx, cw, req.ID, targets)
+}
+
+// On wide routes, a list filter can select far more backends than can
+// actually emit those notifications. Probe only authorized list targets
+// using the caller's bounded catalog pool. Explicit URIs remain mandatory.
+// Never treat a failed probe as proof of an unsupported capability.
+func (m *mcpRequestContext) selectLegacyListeners(ctx context.Context, targets []*legacyListener) ([]*legacyListener, error) {
+	if len(targets) <= maxPrincipalStreams {
+		return targets, nil
+	}
+	var selected []*legacyListener
+	for _, b := range targets {
+		if len(b.filter.ResourceSubscriptions) != 0 {
+			selected = append(selected, b)
+		}
+	}
+	if len(selected) > maxPrincipalStreams {
+		return nil, errSessionOverload
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	launch := m.catalogLauncher(targets[0].access.target.route, &wg)
+	for _, b := range targets {
+		if ctx.Err() != nil {
+			break
+		}
+		if len(b.filter.ResourceSubscriptions) != 0 {
+			continue
+		}
+		launch(func() {
+			lease, err := m.acquireLegacySession(ctx, b.access)
+			if err != nil {
+				cancel(err)
+				return
+			}
+			defer lease.release()
+			if lease.entry.session.id == "" {
+				return
+			}
+			narrowLegacyNotifications(&b.filter, lease.capabilities())
+			if wantsLists(&b.filter) {
+				mu.Lock()
+				selected = append(selected, b)
+				if len(selected) > maxPrincipalStreams {
+					cancel(errSessionOverload)
+				}
+				mu.Unlock()
+			}
+		})
+	}
+	wg.Wait()
+	if err := context.Cause(ctx); err != nil {
+		return nil, err
+	}
+	return selected, nil
 }
 
 // A marker corresponds to one buffered event or the final EOF. The events
@@ -128,7 +181,7 @@ type legacyListenGroup struct {
 
 func (m *mcpRequestContext) serveLegacyListeners(ctx context.Context, w *callbackWriter, id jsonrpc.ID, targets []*legacyListener) error {
 	ctx, cancel := context.WithCancelCause(ctx)
-	g := &legacyListenGroup{ctx: ctx, cancel: cancel, id: w.id, ready: make(chan *legacyListener, len(targets)*(maxStreamEvents+1))}
+	g := &legacyListenGroup{ctx: ctx, cancel: cancel, id: w.id, ready: make(chan *legacyListener, min(len(targets), maxPrincipalStreams)*(maxStreamEvents+1))}
 	defer func() {
 		cancel(context.Canceled)
 		g.readers.Wait()
@@ -142,6 +195,10 @@ func (m *mcpRequestContext) serveLegacyListeners(ctx context.Context, w *callbac
 	// Bound the entire setup without imposing the setup timeout on an
 	// established GET. Fail the group before committing a partial ack.
 	timer := time.AfterFunc(legacyCatalogTimeout, func() { cancel(context.DeadlineExceeded) })
+	targets, selectErr := m.selectLegacyListeners(ctx, targets)
+	if selectErr != nil {
+		cancel(selectErr)
+	}
 	var opening sync.WaitGroup
 	for _, b := range targets {
 		opening.Go(func() {
