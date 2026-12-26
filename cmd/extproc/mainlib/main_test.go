@@ -321,9 +321,8 @@ func TestListenAddress(t *testing.T) {
 	require.ErrorIs(t, err, os.ErrNotExist, "expected the stale socket file to be removed")
 }
 
-// TestExtProcStartupMessage ensures other programs can rely on the startup message to STDERR.
-func TestExtProcStartupMessage(t *testing.T) {
-	// Create a temporary config bundle.
+func startupBundle(t *testing.T) string {
+	t.Helper()
 	tmpDir := t.TempDir()
 	configRaw := []byte(`
 version: dev
@@ -345,6 +344,44 @@ backends:
 	require.NoError(t, err)
 	require.NoError(t, os.WriteFile(filepath.Join(configBundlePath, filterapi.ConfigBundleIndexFileName), indexRaw, 0o600))
 
+	return configBundlePath
+}
+
+func TestExtProcCancelDuringHandshake(t *testing.T) {
+	internaltesting.ClearTestEnv(t)
+	t.Setenv(pprof.DisableEnvVarKey, "true")
+	addr := fmt.Sprintf("127.0.0.1:%d", internaltesting.RequireRandomPorts(t, 1)[0])
+	args := []string{"-configBundlePath", startupBundle(t), "-extProcAddr", addr, "-adminPort", "0", "-mcpAddr", ""}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() { done <- Main(ctx, args, io.Discard) }()
+	var conn net.Conn
+	require.Eventually(t, func() bool {
+		var err error
+		conn, err = net.DialTimeout("tcp", addr, 100*time.Millisecond)
+		return err == nil
+	}, 5*time.Second, 20*time.Millisecond)
+	defer conn.Close()
+	// Wait until gRPC has accepted the connection but the HTTP/2
+	// handshake is still pending. No RPC or client preface has been sent.
+	require.NoError(t, conn.SetReadDeadline(time.Now().Add(4*time.Second)))
+	_, err := io.ReadFull(conn, make([]byte, 1))
+	require.NoError(t, err)
+	cancel()
+	select {
+	case err = <-done:
+		require.NoError(t, err)
+	case <-time.After(6 * time.Second):
+		t.Fatal("processor did not stop")
+	}
+	_, err = io.Copy(io.Discard, conn)
+	require.NoError(t, err)
+}
+
+// TestExtProcStartupMessage ensures other programs can rely on the startup message to STDERR.
+func TestExtProcStartupMessage(t *testing.T) {
+	configBundlePath := startupBundle(t)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 

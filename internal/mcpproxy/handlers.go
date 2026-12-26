@@ -83,7 +83,7 @@ func writeJSONRPCError(w http.ResponseWriter, status, code int, msg string, id *
 		},
 	}
 	if id != nil && id.IsValid() {
-		resp["id"] = id.Raw()
+		resp["id"] = responseID(w, *id)
 	} else {
 		resp["id"] = nil
 	}
@@ -127,7 +127,7 @@ func writeProtocolError(w http.ResponseWriter, pe *protocolError, requestID *jso
 		"error":   errObj,
 	}
 	if requestID != nil && requestID.IsValid() {
-		resp["id"] = requestID.Raw()
+		resp["id"] = responseID(w, *requestID)
 	} else {
 		resp["id"] = nil
 	}
@@ -196,6 +196,13 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	wire := m.translatedEnvelope(r, rawMsg, body)
+	if wire != nil {
+		if _, idErr := exactRPCID(wire.ID); idErr == nil {
+			w = &callbackWriter{ResponseWriter: w, id: wire.ID}
+		}
+	}
+
 	// detect the client era and handle the request accordingly.
 	detection := detectClientEra(r, rawMsg)
 	if detection.err != nil {
@@ -241,11 +248,19 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		if wire != nil && req.Method != "subscriptions/listen" {
+			m.callback, err = wire.callbackRequest(req)
+			if err != nil {
+				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid interactive request", req.ID)
+				m.recordPOSTCompletion(&postCompletion{ctx: r.Context(), method: req.Method, errType: metrics.MCPErrorInvalidParam, err: err, startAt: startAt})
+				return
+			}
+		}
 		m.serveModernPOST(w, r, req, startAt)
 		return
 	}
 
-	m.serveLegacyPOST(w, r, rawMsg, startAt)
+	m.serveLegacyPOST(w, r, rawMsg, body, startAt)
 }
 
 // recordPOSTCompletion logs completion, records metrics, and closes the tracing

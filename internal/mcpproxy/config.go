@@ -7,6 +7,7 @@ package mcpproxy
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"log/slog"
 	"maps"
@@ -15,9 +16,9 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
@@ -26,9 +27,11 @@ type (
 	// This implements [filterapi.ConfigReceiver] to gets the up-to-date configuration.
 	ProxyConfig struct {
 		*mcpProxyConfig
-		// configLoaded is set once mcpProxyConfig holds the first loaded config. Requests check it before they use
-		// the config, which is loaded on the config watcher's goroutine.
-		configLoaded       atomic.Bool
+		// Publish complete configuration snapshots to HTTP requests. Do not
+		// hold this lock across a backend operation or an SSE stream.
+		configMu           sync.RWMutex
+		sessions           *upstreamSessionPool
+		generation         uint64
 		toolChangeSignaler changeSignaler // signals tool changes to active sessions.
 		l                  *slog.Logger
 		// sessionCrypto is the session crypto configured at startup (from command line flags). It is
@@ -41,18 +44,33 @@ type (
 	}
 
 	mcpProxyConfig struct {
+		discovery           *discoveryCache
 		backendListenerAddr string
 		routes              map[filterapi.MCPRouteName]*mcpProxyConfigRoute // route name -> backends of that route.
 		// sessionCrypto is built from the session encryption config delivered in the filter config.
 		// It is nil when the filter config does not carry one.
-		sessionCrypto SessionCrypto
+		sessionCrypto  SessionCrypto
+		sessionTargets map[sessionTarget]struct{}
 	}
 
 	mcpProxyConfigRoute struct {
-		backends        map[filterapi.MCPBackendName]filterapi.MCPBackend
-		toolSelectors   map[filterapi.MCPBackendName]*toolSelector
-		promptSelectors map[filterapi.MCPBackendName]*toolSelector
-		authorization   *compiledAuthorization
+		// Digest of the approved route, independent of map order and
+		// any later changes to the caller's configuration.
+		callbackDigest    [sha256.Size]byte
+		callbackRoute     string
+		subscriptionRoute string
+		// Callbacks and subscriptions require separate opt-ins.
+		legacyListen              bool
+		modernListen              bool
+		legacyCallbacks           bool
+		modernCallbacks           bool
+		legacyToModern            bool
+		modernToLegacyUnavailable bool
+		legacyTargets             map[filterapi.MCPBackendName]sessionTarget
+		backends                  map[filterapi.MCPBackendName]filterapi.MCPBackend
+		toolSelectors             map[filterapi.MCPBackendName]*toolSelector
+		promptSelectors           map[filterapi.MCPBackendName]*toolSelector
+		authorization             *compiledAuthorization
 		// backendSelector reuses the same compiledAuthorization machinery as authorization
 		// above, but is evaluated once per candidate backend in newSession() instead of
 		// per JSON-RPC method call.
@@ -267,14 +285,26 @@ func (t *toolSelector) allows(tool string) bool {
 
 // LoadConfig implements [extproc.ConfigReceiver.LoadConfig] which will be called
 // when the configuration is updated on the file system.
-func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) error {
+func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (loadErr error) {
 	newConfig := &mcpProxyConfig{}
 	mcpConfig := config.MCPConfig
-	if config.MCPConfig == nil {
+	if mcpConfig == nil {
+		p.publishConfig(nil)
 		return nil
 	}
 
+	defer func() {
+		if loadErr != nil {
+			p.withdrawChangedTranslations(mcpConfig.Routes)
+		}
+	}()
+
 	// Talk to the backend MCP listener on the local Envoy instance.
+	targets, err := compileSessionTargets(mcpConfig.Routes)
+	if err != nil {
+		return err
+	}
+	newConfig.sessionTargets = targets
 	newConfig.backendListenerAddr = mcpConfig.BackendListenerAddr
 	newConfig.sessionCrypto = sessionCryptoFromConfig(mcpConfig.SessionEncryption)
 
@@ -283,7 +313,8 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 	// the MCP proxy initializes sessions only with the backends tied to that route.
 	newConfig.routes = make(map[filterapi.MCPRouteName]*mcpProxyConfigRoute, len(mcpConfig.Routes))
 
-	for _, route := range mcpConfig.Routes {
+	for i := range mcpConfig.Routes {
+		route := &mcpConfig.Routes[i]
 		compiledAuth, err := compileAuthorization(route.Authorization)
 		if err != nil {
 			return fmt.Errorf("failed to compile authorization rules for route %s: %w", route.Name, err)
@@ -294,14 +325,16 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		}
 
 		r := &mcpProxyConfigRoute{
-			backends:        make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
-			toolSelectors:   make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
-			promptSelectors: make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
-			authorization:   compiledAuth,
-			backendSelector: compiledBackendSel,
-			prm:             route.ProtectedResourceMetadata,
-			forwardHeaders:  route.ForwardHeaders,
-			routePrefixMode: route.PrefixMode,
+			legacyToModern:            route.LegacyToModern,
+			modernToLegacyUnavailable: route.ModernToLegacyUnavailable,
+			backends:                  make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
+			toolSelectors:             make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
+			promptSelectors:           make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
+			authorization:             compiledAuth,
+			backendSelector:           compiledBackendSel,
+			prm:                       route.ProtectedResourceMetadata,
+			forwardHeaders:            route.ForwardHeaders,
+			routePrefixMode:           route.PrefixMode,
 		}
 		for _, backend := range route.Backends {
 			r.backends[backend.Name] = backend
@@ -319,6 +352,79 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 				}
 				r.promptSelectors[backend.Name] = ps
 			}
+		}
+
+		if route.TranslationCallbacks || route.TranslationSubscriptions {
+			if route.Authorization == nil || !route.Authorization.VerifiedJWT ||
+				(!route.LegacyToModern && !route.ModernToLegacy && !route.ModernToLegacyUnavailable) || len(route.Backends) == 0 {
+				return fmt.Errorf("interactive translation requires a translation direction and verified JWT on route %s", route.Name)
+			}
+			if route.LegacyToModern {
+				for name := range r.backends {
+					if route.DiscoveryProtocols[name] != protocolVersion20260728 {
+						return fmt.Errorf("interactive translation requires a modern backend version for %s on %s", name, route.Name)
+					}
+				}
+				if route.TranslationCallbacks {
+					if revision, ok := strings.CutPrefix(route.CallbackRoute, route.Name+"@"); !ok || revision == "" || strings.HasPrefix(revision, "listen-") {
+						return fmt.Errorf("translationCallbacks requires a revision-specific callback route for %s", route.Name)
+					}
+					r.callbackRoute = route.CallbackRoute
+				}
+				if route.TranslationSubscriptions {
+					if revision, ok := strings.CutPrefix(route.SubscriptionRoute, route.Name+"@listen-"); !ok || revision == "" {
+						return fmt.Errorf("translationSubscriptions requires a revision-specific subscription route for %s", route.Name)
+					}
+					r.subscriptionRoute = route.SubscriptionRoute
+				}
+			}
+			r.legacyCallbacks = route.TranslationCallbacks && route.ModernToLegacy
+			r.modernCallbacks = route.TranslationCallbacks && route.LegacyToModern
+			r.legacyListen = route.TranslationSubscriptions && route.ModernToLegacy
+			r.modernListen = route.TranslationSubscriptions && route.LegacyToModern
+			if r.legacyCallbacks || r.modernCallbacks || r.legacyListen || r.modernListen {
+				digest, digestErr := callbackRouteDigest(route)
+				if digestErr != nil {
+					return digestErr
+				}
+				r.callbackDigest = digest
+			}
+		}
+		if route.ModernToLegacyUnavailable && (route.ModernToLegacy || route.LegacyToModern || len(route.SessionBindings) != 0) {
+			return fmt.Errorf("invalid unavailable translation on route %s", route.Name)
+		}
+		if route.ModernToLegacy {
+			if route.LegacyToModern || len(route.Backends) == 0 {
+				return fmt.Errorf("invalid modernToLegacy route %s", route.Name)
+			}
+			r.legacyTargets = make(map[filterapi.MCPBackendName]sessionTarget, len(route.Backends))
+			for target := range targets {
+				if target.route == route.Name {
+					r.legacyTargets[target.backend] = target
+				}
+			}
+			for name := range r.backends {
+				version := route.DiscoveryProtocols[name]
+				if _, ok := r.legacyTargets[name]; !ok || (version != protocolVersion20250618 && version != protocolVersion20251125) {
+					return fmt.Errorf("modernToLegacy needs a session binding and legacy protocol for %s on %s", name, route.Name)
+				}
+			}
+		}
+		if len(route.DiscoveryProtocols) > 0 {
+			for name, mode := range route.DiscoveryProtocols {
+				if _, ok := r.backends[name]; !ok {
+					return fmt.Errorf("discoveryProtocols references unknown backend %s on route %s", name, route.Name)
+				}
+				switch mode {
+				case "", discoveryAuto, protocolVersion20250618, protocolVersion20251125, protocolVersion20260728:
+				default:
+					return fmt.Errorf("invalid discovery protocol for route %s backend %s", route.Name, name)
+				}
+			}
+			if newConfig.discovery == nil {
+				newConfig.discovery = newDiscoveryCache()
+			}
+			newConfig.discovery.protocols[route.Name] = maps.Clone(route.DiscoveryProtocols)
 		}
 
 		// Build the static Never-mode indexes now that backends/routePrefixMode are populated,
@@ -362,14 +468,141 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		newConfig.routes[route.Name] = r
 	}
 
-	toolsChanged := !p.sameTools(newConfig)
-	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
-	p.configLoaded.Store(true)
-	if toolsChanged {
+	p.publishConfig(newConfig)
+	return nil
+}
+
+func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
+	p.configMu.Lock()
+	changed := !p.sameTools(next)
+	if p.sessions != nil {
+		var targets map[sessionTarget]struct{}
+		if next != nil {
+			targets = next.sessionTargets
+		}
+		p.generation = p.sessions.publish(next != nil && len(next.routes) > 0, targets)
+	}
+	p.mcpProxyConfig = next
+	p.configMu.Unlock()
+	if changed {
 		p.toolChangeSignaler.Signal()
 	}
+}
 
-	return nil
+func callbackRouteDigest(route *filterapi.MCPRoute) ([sha256.Size]byte, error) {
+	data, err := json.MarshalSorted(route)
+	if err != nil {
+		return [sha256.Size]byte{}, err
+	}
+	return sha256.Sum256(data), nil
+}
+
+// A rejected update cannot grant access, but it can withdraw approval.
+// Keep the last good snapshot for native traffic and unchanged routes.
+// Publish only on a transition so retries cannot keep retiring sessions.
+func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
+	// Prepare digests without blocking requests on configMu. A duplicate
+	// or unencodable candidate cannot preserve the existing approval.
+	candidates := make(map[string]*filterapi.MCPRoute, len(routes))
+	digests := make(map[string][sha256.Size]byte)
+	for i := range routes {
+		r := &routes[i]
+		if _, duplicate := candidates[r.Name]; duplicate {
+			candidates[r.Name] = nil
+			continue
+		}
+		candidates[r.Name] = r
+		if r.TranslationCallbacks || r.TranslationSubscriptions {
+			digest, err := callbackRouteDigest(r)
+			if err != nil {
+				candidates[r.Name] = nil
+				continue
+			}
+			digests[r.Name] = digest
+		}
+	}
+
+	p.configMu.Lock()
+	defer p.configMu.Unlock()
+	if p.mcpProxyConfig == nil {
+		return
+	}
+
+	var next *mcpProxyConfig
+	var withdrawn []string
+	for name, active := range p.routes {
+		candidate := candidates[name]
+		digest, ok := digests[name]
+		changed := (active.modernCallbacks || active.legacyCallbacks || active.modernListen || active.legacyListen) && (candidate == nil || !ok || digest != active.callbackDigest)
+		if !changed && (active.legacyTargets == nil || p.sameTranslation(candidate, active.legacyTargets)) {
+			continue
+		}
+		if next == nil {
+			snapshot := *p.mcpProxyConfig
+			snapshot.routes = maps.Clone(p.routes)
+			snapshot.sessionTargets = maps.Clone(p.sessionTargets)
+			next = &snapshot
+		}
+		for _, target := range active.legacyTargets {
+			delete(next.sessionTargets, target)
+		}
+		blocked := *active
+		// Modern backends have no session targets to remove. Fence
+		// their in-flight exchanges by route as well.
+		withdrawn = append(withdrawn, name)
+		blocked.legacyCallbacks, blocked.modernCallbacks = false, false
+		blocked.legacyListen, blocked.modernListen = false, false
+		blocked.callbackRoute, blocked.subscriptionRoute = "", ""
+		blocked.legacyTargets = nil
+		blocked.modernToLegacyUnavailable = active.legacyTargets != nil
+		next.routes[name] = &blocked
+	}
+	if next != nil {
+		if p.sessions != nil {
+			p.sessions.withdraw(next.sessionTargets, withdrawn...)
+		}
+		p.mcpProxyConfig = next
+	}
+}
+
+func (m *mcpProxyConfig) sameTranslation(r *filterapi.MCPRoute, active map[string]sessionTarget) bool {
+	if r == nil || !r.ModernToLegacy || r.LegacyToModern || r.ModernToLegacyUnavailable ||
+		len(r.Backends) != len(active) || len(r.SessionBindings) != len(active) {
+		return false
+	}
+	seen := make(map[string]bool, len(active))
+	for i := range r.Backends {
+		name := r.Backends[i].Name
+		target, ok := active[name]
+		if !ok || seen[name] || r.DiscoveryProtocols[name] != m.discovery.protocol(r.Name, name) {
+			return false
+		}
+		seen[name] = true
+		b := r.SessionBindings[name]
+		if b.Version != 1 || b.Revision != target.revision || b.Domain != target.domain || b.RemoteTTLMillis != target.remoteTTL.Milliseconds() {
+			return false
+		}
+	}
+	return true
+}
+
+// forRequest pins the routing table, listener and encryption settings to
+// the same load. A nil snapshot makes the existing readiness check fail.
+func (p *ProxyConfig) forRequest() *ProxyConfig {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return &ProxyConfig{
+		mcpProxyConfig:             p.mcpProxyConfig,
+		sessions:                   p.sessions,
+		generation:                 p.generation,
+		toolChangeSignaler:         p.toolChangeSignaler,
+		l:                          p.l,
+		sessionCrypto:              p.sessionCrypto,
+		tracer:                     p.tracer,
+		client:                     p.client,
+		logRequestHeaderAttributes: p.logRequestHeaderAttributes,
+		maxRequestBodySize:         p.maxRequestBodySize,
+	}
 }
 
 // newMultiWatcherSignaler creates a new multi-watcher signaler.
@@ -395,6 +628,8 @@ func (p *ProxyConfig) currentSessionCrypto() SessionCrypto {
 	if p == nil {
 		return nil
 	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	if c := p.mcpProxyConfig; c != nil && c.sessionCrypto != nil {
 		return c.sessionCrypto
 	}

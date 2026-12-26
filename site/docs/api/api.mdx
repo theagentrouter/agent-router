@@ -601,6 +601,7 @@ QuotaPolicyList contains a list of QuotaPolicy
 - [MCPBackendSelector](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpbackendselector)
 - [MCPBackendSelectorRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpbackendselectorrule)
 - [MCPHeaderForward](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpheaderforward)
+- [MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation)
 - [MCPRouteAuthorization](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcprouteauthorization)
 - [MCPRouteAuthorizationRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcprouteauthorizationrule)
 - [MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutebackendref)
@@ -1988,6 +1989,30 @@ MCPHeaderForward specifies a header to extract from the incoming request and for
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation">MCPProtocolTranslation</a>
+
+**Underlying type:** string
+
+**Appears in:**
+- [MCPRouteSpec](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutespec)
+
+MCPProtocolTranslation selects which client protocol to translate to the backend protocol.
+
+
+
+##### Possible Values
+
+<ApiField
+  name="LegacyToModern"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationLegacyToModern adapts legacy sessions to stateless backends.<br />"
+/><ApiField
+  name="ModernToLegacy"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationModernToLegacy adapts stateless requests to approved legacy sessions.<br />"
+/>
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-mcprouteauthorization">MCPRouteAuthorization</a>
 
 
@@ -2092,6 +2117,11 @@ MCPRouteBackendRef wraps a EG's BackendObjectReference to reference an MCP serve
   type="[PortNumber](#sigs-k8s-io-gateway-api-apis-v1-portnumber)"
   required="false"
   description="Port specifies the destination port number to use for this resource.<br />Port is required when the referent is a Kubernetes Service. In this<br />case, the port number is the service port number, not the target port.<br />For other resources, destination port might be derived from the referent<br />resource or this field."
+/><ApiField
+  name="protocolVersion"
+  type="string"
+  required="false"
+  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Set it on every backend when protocolTranslation is set. Otherwise omit it."
 /><ApiField
   name="path"
   type="string"
@@ -2261,6 +2291,21 @@ MCPRouteSpec details the MCPRoute configuration.
   type="Hostname array"
   required="false"
   description="Hostnames is a list of hostnames matched against the HTTP Host header to select this MCPRoute.<br />This is equivalent to the Hostnames field in the Gateway API HTTPRouteSpec. When specified, the<br />generated HTTPRoute includes these hostnames, so the MCP route lands in the per-host virtual host<br />instead of the wildcard vhost (the same scoping AIGatewayRoute.Hostnames provides).<br />See https://gateway-api.sigs.k8s.io/reference/api-types/httproute/#hostnames<br />for the details of the Hostnames field in the Gateway API."
+/><ApiField
+  name="protocolTranslation"
+  type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation)"
+  required="false"
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+/><ApiField
+  name="translationCallbacks"
+  type="boolean"
+  required="false"
+  description="TranslationCallbacks enables roots, form elicitation and basic sampling<br />across protocol versions. The default is single-round translation.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Route all requests for an<br />interaction to the same gateway replica."
+/><ApiField
+  name="translationSubscriptions"
+  type="boolean"
+  required="false"
+  description="TranslationSubscriptions enables cross-version notification streams.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutebackendref) array"
@@ -3230,6 +3275,7 @@ MCPRouteList contains a list of MCPRoute.
 - [MCPBackendSelectorRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpbackendselectorrule)
 - [MCPHeaderForward](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpheaderforward)
 - [MCPPromptFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcppromptfilter)
+- [MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation)
 - [MCPRouteAuthorization](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcprouteauthorization)
 - [MCPRouteAuthorizationRule](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcprouteauthorizationrule)
 - [MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcproutebackendref)
@@ -4918,6 +4964,30 @@ a prompt must match an include rule AND not match any exclude rule to be allowed
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation">MCPProtocolTranslation</a>
+
+**Underlying type:** string
+
+**Appears in:**
+- [MCPRouteSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcproutespec)
+
+MCPProtocolTranslation selects which client protocol to translate to the backend protocol.
+
+
+
+##### Possible Values
+
+<ApiField
+  name="LegacyToModern"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationLegacyToModern adapts legacy sessions to stateless backends.<br />"
+/><ApiField
+  name="ModernToLegacy"
+  type="enum"
+  required="false"
+  description="MCPProtocolTranslationModernToLegacy adapts stateless requests to approved legacy sessions.<br />"
+/>
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-mcprouteauthorization">MCPRouteAuthorization</a>
 
 
@@ -5022,6 +5092,11 @@ MCPRouteBackendRef wraps a EG's BackendObjectReference to reference an MCP serve
   type="[PortNumber](#sigs-k8s-io-gateway-api-apis-v1-portnumber)"
   required="false"
   description="Port specifies the destination port number to use for this resource.<br />Port is required when the referent is a Kubernetes Service. In this<br />case, the port number is the service port number, not the target port.<br />For other resources, destination port might be derived from the referent<br />resource or this field."
+/><ApiField
+  name="protocolVersion"
+  type="string"
+  required="false"
+  description="ProtocolVersion is the backend MCP version for protocol translation.<br />Set it on every backend when protocolTranslation is set. Otherwise omit it."
 /><ApiField
   name="path"
   type="string"
@@ -5235,6 +5310,21 @@ MCPRouteSpec details the MCPRoute configuration.
   type="Hostname array"
   required="false"
   description="Hostnames is a list of hostnames matched against the HTTP Host header to select this MCPRoute.<br />This is equivalent to the Hostnames field in the Gateway API HTTPRouteSpec. When specified, the<br />generated HTTPRoute includes these hostnames, so the MCP route lands in the per-host virtual host<br />instead of the wildcard vhost (the same scoping AIGatewayRoute.Hostnames provides).<br />See https://gateway-api.sigs.k8s.io/reference/api-types/httproute/#hostnames<br />for the details of the Hostnames field in the Gateway API."
+/><ApiField
+  name="protocolTranslation"
+  type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation)"
+  required="false"
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+/><ApiField
+  name="translationCallbacks"
+  type="boolean"
+  required="false"
+  description="TranslationCallbacks enables roots, form elicitation and basic sampling<br />across protocol versions. The default is single-round translation.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Route all requests for an<br />interaction to the same gateway replica."
+/><ApiField
+  name="translationSubscriptions"
+  type="boolean"
+  required="false"
+  description="TranslationSubscriptions enables cross-version notification streams.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcproutebackendref) array"
