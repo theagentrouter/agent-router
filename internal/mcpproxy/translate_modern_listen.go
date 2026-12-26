@@ -204,25 +204,7 @@ func (g *legacyListenGroup) write(w http.ResponseWriter, ack *mcp.NotificationSu
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	ctrl := http.NewResponseController(w)
-	send := func(event []byte) error {
-		if cause := context.Cause(g.ctx); cause != nil {
-			return cause
-		}
-		// An HTTP/2 write deadline also resets an idle stream. Scope the
-		// timer to one write and flush, not the wait for the next event.
-		_ = ctrl.SetWriteDeadline(time.Now().Add(listenIOTimeout))
-		defer func() { _ = ctrl.SetWriteDeadline(time.Time{}) }()
-		frame := []byte(": keep-alive\n\n")
-		if event != nil {
-			frame = append([]byte("event: message\ndata: "), event...)
-			frame = append(frame, '\n', '\n')
-		}
-		if _, writeErr := w.Write(frame); writeErr != nil {
-			return writeErr
-		}
-		return ctrl.Flush()
-	}
+	send := func(event []byte) error { return writeListenEvent(g.ctx, w, event) }
 	if err = send(data); err != nil {
 		return err
 	}

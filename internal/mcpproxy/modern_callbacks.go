@@ -113,7 +113,11 @@ type callbackPolicy struct {
 	params       map[string]any
 }
 
-func (m *mcpRequestContext) callbackCaller(s *session, backend filterapi.MCPBackend) (*continuationCaller, error) {
+func (m *mcpRequestContext) translatedBackendAccess(s *session, name string) (*sessionAccess, error) {
+	backend, err := m.getBackendForRoute(s.route, name)
+	if err != nil {
+		return nil, err
+	}
 	cfg := m.routes[s.route]
 	if cfg.backendSelector != nil {
 		allowed, _ := m.authorizeRequest(cfg.backendSelector, &authorizationRequest{Headers: m.requestHeaders, Backend: backend.Name})
@@ -121,7 +125,11 @@ func (m *mcpRequestContext) callbackCaller(s *session, backend filterapi.MCPBack
 			return nil, errContinuation
 		}
 	}
-	a, err := m.translationAccess(sessionTarget{route: s.route, backend: backend.Name}, backend)
+	return m.translationAccess(sessionTarget{route: s.route, backend: backend.Name}, backend)
+}
+
+func (m *mcpRequestContext) callbackCaller(s *session, backend filterapi.MCPBackend) (*continuationCaller, error) {
+	a, err := m.translatedBackendAccess(s, backend.Name)
 	if err != nil {
 		return nil, err
 	}

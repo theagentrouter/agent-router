@@ -139,6 +139,11 @@ func (m *mcpRequestContext) serveGET(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.legacyToModern {
+		if m.routes[s.route].modernListen {
+			m.httpRequest = r
+			m.serveModernGET(w, r, s)
+			return
+		}
 		w.Header().Set("Allow", "POST, DELETE")
 		http.Error(w, "subscriptions not supported for translated sessions", http.StatusMethodNotAllowed)
 		return
@@ -176,6 +181,18 @@ func (m *mcpRequestContext) serverDELETE(w http.ResponseWriter, r *http.Request)
 		m.l.Error("invalid session ID in DELETE request", slog.String("session_id", sessionID), slog.String("error", err.Error()))
 		http.Error(w, fmt.Sprintf("invalid session ID: %v", err), sessionErrorStatus(err))
 		return
+	}
+	if s.legacyToModern && m.routes[s.route].modernListen {
+		if len(r.Header.Values(sessionIDHeader)) != 1 {
+			http.Error(w, "ambiguous session", http.StatusBadRequest)
+			return
+		}
+		m.httpRequest = r
+		for name := range s.perBackendSessions {
+			if a, accessErr := m.translatedBackendAccess(s, name); accessErr == nil {
+				m.cancelSessionSubscriptions(a, string(s.id))
+			}
+		}
 	}
 	if s.legacyToModern && m.routes[s.route].modernCallbacks {
 		m.cancelCallbacks(s, nil)
@@ -282,6 +299,24 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			}
 			switch msg.Method {
 			case "ping":
+			case "resources/subscribe", "resources/unsubscribe":
+				if !m.routes[s.route].modernListen {
+					errType = metrics.MCPErrorUnsupportedMethod
+					err = errors.New("method unavailable on translated session")
+					onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Error(), msg.ID)
+					return
+				}
+				var wire continuationEnvelope
+				if json.Unmarshal(body, &wire) != nil || wire.Method != msg.Method || wire.Params == nil {
+					onErrorResponse(w, http.StatusBadRequest, "invalid subscription")
+					return
+				}
+				if _, idErr := exactRPCID(wire.ID); idErr != nil {
+					onErrorResponse(w, http.StatusBadRequest, "invalid subscription ID")
+					return
+				}
+				w = &callbackWriter{ResponseWriter: w, id: wire.ID}
+				fallthrough
 			case "tools/list", "tools/call", "resources/list", "resources/templates/list",
 				"resources/read", "prompts/list", "prompts/get", "completion/complete":
 				if m.routes[s.route].modernCallbacks {
@@ -1222,6 +1257,10 @@ func (m *mcpRequestContext) handleResourcesSubscriptionRequest(ctx context.Conte
 		// session; treat it as an authorization decision rather than a malformed request.
 		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
+	}
+
+	if s.legacyToModern {
+		return result, m.changeModernSubscription(ctx, w, s, req, uri, backendName, resourceName, cse.capabilities)
 	}
 
 	// update the resource name in params to the downstream name.
