@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"io"
 	"log/slog"
+	"slices"
 	"strings"
 	"testing"
 
@@ -962,6 +963,339 @@ func TestAnthropicMessagesToOpenAI_ToolConversation(t *testing.T) {
 		require.NotNil(t, msgs[2].OfAssistant)
 		assert.Equal(t, "hello!", msgs[2].OfAssistant.Content.Value)
 		require.NotNil(t, msgs[3].OfUser)
+	})
+
+	t.Run("inline system message is promoted to the system prompt", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: "system", Content: anthropic.MessageContent{Text: "You are helpful."}},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "hi"}},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 2)
+		require.NotNil(t, msgs[0].OfSystem)
+		assert.Equal(t, "You are helpful.", msgs[0].OfSystem.Content.Value)
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, "hi", msgs[1].OfUser.Content.Value)
+	})
+
+	t.Run("mid-conversation system message becomes a user system-reminder", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			System:    &anthropic.SystemPrompt{Text: "You are helpful. "},
+			Messages: []anthropic.MessageParam{
+				{Role: "system", Content: anthropic.MessageContent{Text: "Be concise."}},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "read a.txt"}},
+				{Role: anthropic.MessageRoleAssistant, Content: anthropic.MessageContent{Text: "done"}},
+				{Role: "system", Content: anthropic.MessageContent{Text: "Note: a.txt changed on disk since you last read it"}},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "what changed?"}},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 5)
+
+		require.NotNil(t, msgs[0].OfSystem)
+		assert.Equal(t, "You are helpful. Be concise.", msgs[0].OfSystem.Content.Value)
+
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, "read a.txt", msgs[1].OfUser.Content.Value)
+		require.NotNil(t, msgs[2].OfAssistant)
+		assert.Equal(t, "done", msgs[2].OfAssistant.Content.Value)
+
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, "<system-reminder>\nNote: a.txt changed on disk since you last read it\n</system-reminder>", msgs[3].OfUser.Content.Value)
+
+		require.NotNil(t, msgs[4].OfUser)
+		assert.Equal(t, "what changed?", msgs[4].OfUser.Content.Value)
+	})
+
+	t.Run("system message after a tool_result keeps the reminder right after the tool messages", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "write hello to file"}},
+				{
+					Role: anthropic.MessageRoleAssistant,
+					Content: anthropic.MessageContent{
+						Array: []anthropic.ContentBlockParam{
+							{ToolUse: &anthropic.ToolUseBlockParam{
+								Type: "tool_use", ID: "tool-1", Name: "Write",
+								Input: map[string]any{"file_path": "a.txt", "content": "hello"},
+							}},
+						},
+					},
+				},
+				{
+					Role: anthropic.MessageRoleUser,
+					Content: anthropic.MessageContent{
+						Array: []anthropic.ContentBlockParam{
+							{ToolResult: &anthropic.ToolResultBlockParam{
+								Type: "tool_result", ToolUseID: "tool-1",
+								Content: &anthropic.ToolResultContent{Text: "File written successfully"},
+							}},
+						},
+					},
+				},
+				{Role: "system", Content: anthropic.MessageContent{Text: "Note: a.txt changed on disk"}},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		// user, assistant with tool_calls, tool result, reminder
+		require.Len(t, msgs, 4)
+
+		require.NotNil(t, msgs[0].OfUser)
+		require.NotNil(t, msgs[1].OfAssistant)
+		require.Len(t, msgs[1].OfAssistant.ToolCalls, 1)
+		require.NotNil(t, msgs[2].OfTool)
+		assert.Equal(t, "tool-1", msgs[2].OfTool.ToolCallID)
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, "<system-reminder>\nNote: a.txt changed on disk\n</system-reminder>", msgs[3].OfUser.Content.Value)
+	})
+
+	t.Run("mid-conversation system message with content blocks becomes a user system-reminder", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "hi"}},
+				{
+					Role: "system",
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{Text: &anthropic.TextBlockParam{Type: "text", Text: "Be precise. "}},
+						{Text: &anthropic.TextBlockParam{Type: "text", Text: "Be concise."}},
+					}},
+				},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 2)
+		require.NotNil(t, msgs[0].OfUser)
+		assert.Equal(t, "hi", msgs[0].OfUser.Content.Value)
+		require.NotNil(t, msgs[1].OfUser)
+		assert.Equal(t, "<system-reminder>\nBe precise. Be concise.\n</system-reminder>", msgs[1].OfUser.Content.Value)
+	})
+
+	t.Run("system message between a tool call and its result moves after the result", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "read a.txt"}},
+				{
+					Role: anthropic.MessageRoleAssistant,
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{ToolUse: &anthropic.ToolUseBlockParam{
+							Type: "tool_use", ID: "tool-1", Name: "Read", Input: map[string]any{"file_path": "a.txt"},
+						}},
+					}},
+				},
+				{Role: "system", Content: anthropic.MessageContent{Text: "Note: a.txt changed on disk"}},
+				{
+					Role: anthropic.MessageRoleUser,
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{ToolResult: &anthropic.ToolResultBlockParam{
+							Type: "tool_result", ToolUseID: "tool-1",
+							Content: &anthropic.ToolResultContent{Text: "hello"},
+						}},
+					}},
+				},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 4)
+		require.NotNil(t, msgs[0].OfUser)
+		require.NotNil(t, msgs[1].OfAssistant)
+		require.Len(t, msgs[1].OfAssistant.ToolCalls, 1)
+		require.NotNil(t, msgs[2].OfTool)
+		assert.Equal(t, "tool-1", msgs[2].OfTool.ToolCallID)
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, "<system-reminder>\nNote: a.txt changed on disk\n</system-reminder>", msgs[3].OfUser.Content.Value)
+	})
+
+	t.Run("reminder follows tool result but precedes the user's remaining content", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "read this image"}},
+				{
+					Role: anthropic.MessageRoleAssistant,
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{ToolUse: &anthropic.ToolUseBlockParam{Type: "tool_use", ID: "tool-1", Name: "Read", Input: map[string]any{"file_path": "a.txt"}}},
+					}},
+				},
+				{Role: "system", Content: anthropic.MessageContent{Text: "Only the tool result belongs before this reminder"}},
+				{
+					Role: anthropic.MessageRoleUser,
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{ToolResult: &anthropic.ToolResultBlockParam{Type: "tool_result", ToolUseID: "tool-1", Content: &anthropic.ToolResultContent{Text: "contents"}}},
+						{Text: &anthropic.TextBlockParam{Type: "text", Text: "Describe this result and image"}},
+						{Image: &anthropic.ImageBlockParam{
+							Type: "image",
+							Source: anthropic.ImageSource{Base64: &anthropic.Base64ImageSource{
+								Type: "base64", MediaType: "image/jpeg", Data: "iVBORw0KGgo=",
+							}},
+						}},
+					}},
+				},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 5)
+		require.NotNil(t, msgs[2].OfTool)
+		assert.Equal(t, "tool-1", msgs[2].OfTool.ToolCallID)
+		require.NotNil(t, msgs[3].OfUser)
+		assert.Equal(t, "<system-reminder>\nOnly the tool result belongs before this reminder\n</system-reminder>", msgs[3].OfUser.Content.Value)
+		parts, ok := msgs[4].OfUser.Content.Value.([]openai.ChatCompletionContentPartUserUnionParam)
+		require.True(t, ok)
+		require.Len(t, parts, 2)
+		assert.Equal(t, "Describe this result and image", parts[0].OfText.Text)
+		require.NotNil(t, parts[1].OfImageURL)
+	})
+
+	t.Run("an unanswered old tool call does not reorder later reminders", func(t *testing.T) {
+		body := &anthropic.MessagesRequest{
+			Model:     "claude-3",
+			MaxTokens: 100,
+			Messages: []anthropic.MessageParam{
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "start"}},
+				{
+					Role: anthropic.MessageRoleAssistant,
+					Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+						{ToolUse: &anthropic.ToolUseBlockParam{Type: "tool_use", ID: "tool-old", Name: "Read", Input: map[string]any{"file_path": "a.txt"}}},
+					}},
+				},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "continue without the old interrupted call"}},
+				{Role: anthropic.MessageRoleAssistant, Content: anthropic.MessageContent{Text: "continuing"}},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "next question"}},
+				{Role: "system", Content: anthropic.MessageContent{Text: "this is the new reminder"}},
+				{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "another question"}},
+			},
+		}
+		msgs := anthropicMessagesToOpenAI(body)
+		require.Len(t, msgs, 7)
+		assert.Equal(t, "continuing", msgs[3].OfAssistant.Content.Value)
+		assert.Equal(t, "next question", msgs[4].OfUser.Content.Value)
+		assert.Equal(t, "<system-reminder>\nthis is the new reminder\n</system-reminder>", msgs[5].OfUser.Content.Value)
+		assert.Equal(t, "another question", msgs[6].OfUser.Content.Value)
+	})
+
+	t.Run("reminders wait for all consecutive tool results", func(t *testing.T) {
+		assistant := anthropic.MessageParam{
+			Role: anthropic.MessageRoleAssistant,
+			Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+				{ToolUse: &anthropic.ToolUseBlockParam{Type: "tool_use", ID: "tool-1", Name: "Read", Input: map[string]any{"file_path": "a.txt"}}},
+				{ToolUse: &anthropic.ToolUseBlockParam{Type: "tool_use", ID: "tool-2", Name: "Read", Input: map[string]any{"file_path": "b.txt"}}},
+			}},
+		}
+		result := func(id string) anthropic.MessageParam {
+			return anthropic.MessageParam{
+				Role: anthropic.MessageRoleUser,
+				Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+					{ToolResult: &anthropic.ToolResultBlockParam{
+						Type: "tool_result", ToolUseID: id, Content: &anthropic.ToolResultContent{Text: "contents"},
+					}},
+				}},
+			}
+		}
+		reminder := anthropic.MessageParam{Role: "system", Content: anthropic.MessageContent{Text: "Note: files changed"}}
+		for _, position := range []string{"before results", "between results"} {
+			t.Run(position, func(t *testing.T) {
+				messages := []anthropic.MessageParam{
+					{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "compare these files"}},
+					assistant,
+				}
+				if position == "before results" {
+					messages = append(messages, reminder)
+				}
+				messages = append(messages, result("tool-1"))
+				if position == "between results" {
+					messages = append(messages, reminder)
+				}
+				messages = append(messages, result("tool-2"))
+
+				msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Model: "claude-3", MaxTokens: 100, Messages: messages})
+				require.Len(t, msgs, 5)
+				require.NotNil(t, msgs[1].OfAssistant)
+				require.Len(t, msgs[1].OfAssistant.ToolCalls, 2)
+				require.NotNil(t, msgs[2].OfTool)
+				assert.Equal(t, "tool-1", msgs[2].OfTool.ToolCallID)
+				require.NotNil(t, msgs[3].OfTool)
+				assert.Equal(t, "tool-2", msgs[3].OfTool.ToolCallID)
+				require.NotNil(t, msgs[4].OfUser)
+				assert.Equal(t, "<system-reminder>\nNote: files changed\n</system-reminder>", msgs[4].OfUser.Content.Value)
+			})
+		}
+	})
+
+	t.Run("a system message appended after a user preserves the previous translation", func(t *testing.T) {
+		original := []anthropic.MessageParam{
+			{
+				Role: anthropic.MessageRoleUser,
+				Content: anthropic.MessageContent{Array: []anthropic.ContentBlockParam{
+					{Text: &anthropic.TextBlockParam{Type: "text", Text: "Describe this image"}},
+					{Image: &anthropic.ImageBlockParam{
+						Type: "image",
+						Source: anthropic.ImageSource{Base64: &anthropic.Base64ImageSource{
+							Type: "base64", MediaType: "image/jpeg", Data: "iVBORw0KGgo=",
+						}},
+					}},
+				}},
+			},
+		}
+		appended := slices.Concat(original, []anthropic.MessageParam{
+			{Role: "system", Content: anthropic.MessageContent{Text: "The user has not seen the image yet"}},
+		})
+		msgs := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Model: "claude-3", MaxTokens: 100, Messages: original})
+		next := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Model: "claude-3", MaxTokens: 100, Messages: appended})
+		require.Equal(t, msgs, next[:len(msgs)])
+		require.NotNil(t, next[len(msgs)].OfUser)
+		assert.Equal(t, "<system-reminder>\nThe user has not seen the image yet\n</system-reminder>", next[len(msgs)].OfUser.Content.Value)
+	})
+
+	t.Run("appended mid-conversation system message keeps the existing translation as a prefix", func(t *testing.T) {
+		system := &anthropic.SystemPrompt{Text: "You are helpful. "}
+		messagesA := []anthropic.MessageParam{
+			{Role: "system", Content: anthropic.MessageContent{Text: "Be concise."}},
+			{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "read a.txt"}},
+		}
+		messagesB := slices.Concat(messagesA, []anthropic.MessageParam{
+			{
+				Role: anthropic.MessageRoleAssistant,
+				Content: anthropic.MessageContent{
+					Array: []anthropic.ContentBlockParam{
+						{ToolUse: &anthropic.ToolUseBlockParam{
+							Type: "tool_use", ID: "tool-1", Name: "Read",
+							Input: map[string]any{"file_path": "a.txt"},
+						}},
+					},
+				},
+			},
+			{
+				Role: anthropic.MessageRoleUser,
+				Content: anthropic.MessageContent{
+					Array: []anthropic.ContentBlockParam{
+						{ToolResult: &anthropic.ToolResultBlockParam{
+							Type: "tool_result", ToolUseID: "tool-1",
+							Content: &anthropic.ToolResultContent{Text: "hello"},
+						}},
+					},
+				},
+			},
+			{Role: "system", Content: anthropic.MessageContent{Text: "Note: a.txt changed on disk"}},
+		})
+
+		msgsA := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Model: "claude-3", MaxTokens: 100, System: system, Messages: messagesA})
+		msgsB := anthropicMessagesToOpenAI(&anthropic.MessagesRequest{Model: "claude-3", MaxTokens: 100, System: system, Messages: messagesB})
+
+		require.Len(t, msgsA, 2)
+		require.Greater(t, len(msgsB), len(msgsA))
+		assert.Equal(t, msgsA, msgsB[:len(msgsA)])
 	})
 }
 
