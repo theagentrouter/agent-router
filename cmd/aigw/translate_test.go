@@ -151,33 +151,33 @@ func requireCollectTranslatedObjects(t *testing.T, yamlInput string) (
 		require.NoError(t, err)
 		switch obj.GetKind() {
 		case "HTTPRoute":
-			mustExtractAndAppend(obj, &outHTTPRoutes)
+			require.NoError(t, extractAndAppend(obj, &outHTTPRoutes))
 		case "HTTPRouteFilter":
-			mustExtractAndAppend(obj, &outHTTPRouteFilter)
+			require.NoError(t, extractAndAppend(obj, &outHTTPRouteFilter))
 		case "EnvoyExtensionPolicy":
-			mustExtractAndAppend(obj, &outEnvoyExtensionPolicy)
+			require.NoError(t, extractAndAppend(obj, &outEnvoyExtensionPolicy))
 		case "ConfigMap":
-			mustExtractAndAppend(obj, &outConfigMaps)
+			require.NoError(t, extractAndAppend(obj, &outConfigMaps))
 		case "Secret":
-			mustExtractAndAppend(obj, &outSecrets)
+			require.NoError(t, extractAndAppend(obj, &outSecrets))
 		case "Deployment":
-			mustExtractAndAppend(obj, &outDeployments)
+			require.NoError(t, extractAndAppend(obj, &outDeployments))
 		case "Service":
-			mustExtractAndAppend(obj, &outServices)
+			require.NoError(t, extractAndAppend(obj, &outServices))
 		case "Backend":
-			mustExtractAndAppend(obj, &outBackends)
+			require.NoError(t, extractAndAppend(obj, &outBackends))
 		case "BackendTLSPolicy":
-			mustExtractAndAppend(obj, &outBackendTLSPolicy)
+			require.NoError(t, extractAndAppend(obj, &outBackendTLSPolicy))
 		case "GatewayClass":
-			mustExtractAndAppend(obj, &outGatewayClasses)
+			require.NoError(t, extractAndAppend(obj, &outGatewayClasses))
 		case "Gateway":
-			mustExtractAndAppend(obj, &outGateway)
+			require.NoError(t, extractAndAppend(obj, &outGateway))
 		case "EnvoyProxy":
-			mustExtractAndAppend(obj, &outEnvoyProxy)
+			require.NoError(t, extractAndAppend(obj, &outEnvoyProxy))
 		case "BackendTrafficPolicy":
-			mustExtractAndAppend(obj, &outBackendTrafficPolicy)
+			require.NoError(t, extractAndAppend(obj, &outBackendTrafficPolicy))
 		case "SecurityPolicy":
-			mustExtractAndAppend(obj, &outSecurityPolicy)
+			require.NoError(t, extractAndAppend(obj, &outSecurityPolicy))
 		default:
 			t.Fatalf("Skipping unknown kind %q", obj.GetKind())
 		}
