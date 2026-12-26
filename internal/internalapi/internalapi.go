@@ -88,6 +88,7 @@ const (
 	MCPSessionRevisionHeader = EnvoyAIGatewayHeaderPrefix + "mcp-revision"
 	MCPSessionPurposeHeader  = EnvoyAIGatewayHeaderPrefix + "mcp-purpose"
 	MCPSessionCall           = "call"
+	MCPSessionListen         = "listen"
 	MCPSessionCleanup        = "cleanup"
 	// MCPProxyPort is the port where the MCP proxy listens.
 	MCPProxyPort = 9856

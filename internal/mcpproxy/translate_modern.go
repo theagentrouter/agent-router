@@ -457,7 +457,7 @@ func readLegacyResponse(req *jsonrpc.Request, content string, body io.Reader, ha
 		}
 		return fields["result"], nil
 	case "text/event-stream":
-		msg, err := readSessionSSE(body, handle)
+		msg, err := readSessionSSE(body, req.Method == "resources/subscribe", handle)
 		resp, ok := msg.(*jsonrpc.Response)
 		if err == nil && ok {
 			return modernResultFromResponse(req, resp)

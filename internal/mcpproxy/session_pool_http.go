@@ -246,7 +246,7 @@ func (p *upstreamSessionPool) readLegacySession(ctx context.Context, resp *http.
 // several data fields. EOF does not dispatch a partial event. Read from
 // the byte-limited body and stop at the response without waiting for EOF.
 func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Message, error) {
-	return readSessionSSE(body, func(req *jsonrpc.Request, _ []byte) error {
+	return readSessionSSE(body, false, func(req *jsonrpc.Request, _ []byte) error {
 		if req.Method != "ping" {
 			return errSessionHandshake
 		}
@@ -256,46 +256,18 @@ func readHandshakeSSE(body io.Reader, pong func(jsonrpc.ID) error) (jsonrpc.Mess
 
 // Handle requests before reusing the event buffer. Callbacks need the wire
 // ID because the SDK rounds numeric IDs through float64.
-func readSessionSSE(body io.Reader, handle func(*jsonrpc.Request, []byte) error) (jsonrpc.Message, error) {
+func readSessionSSE(body io.Reader, includeNotifications bool, handle func(*jsonrpc.Request, []byte) error) (jsonrpc.Message, error) {
 	const maxEvents = 64
-	r := bufio.NewReader(body)
-	var line, data []byte
-	var afterCR bool
-	first := true
-	for events := 0; events < maxEvents; {
-		c, err := r.ReadByte()
+	r := newSessionEvents(body)
+	for range maxEvents {
+		event, err := r.next(maxLegacyResponse)
 		if err != nil {
 			return nil, errSessionHandshake
 		}
-		if afterCR && c == '\n' {
-			afterCR = false
+		if len(event) == 0 {
 			continue
 		}
-		afterCR = c == '\r'
-		if !afterCR && c != '\n' {
-			line = append(line, c)
-			continue
-		}
-		if first {
-			line = bytes.TrimPrefix(line, utf8BOM)
-			first = false
-		}
-		if len(line) > 0 {
-			if field, ok := bytes.CutPrefix(line, sseDataPrefix); ok {
-				data = append(data, bytes.TrimPrefix(field, []byte(" "))...)
-				data = append(data, '\n')
-			}
-			line = line[:0]
-			continue
-		}
-		events++
-		if len(bytes.TrimSpace(data)) == 0 {
-			data = data[:0]
-			continue
-		}
-		event := data
 		msg, ok := tryDecodeJSONRPCMessage(event)
-		data = data[:0]
 		if !ok {
 			return nil, errSessionHandshake
 		}
@@ -303,7 +275,7 @@ func readSessionSSE(body io.Reader, handle func(*jsonrpc.Request, []byte) error)
 		case *jsonrpc.Response:
 			return m, nil
 		case *jsonrpc.Request:
-			if !m.IsCall() {
+			if !m.IsCall() && !includeNotifications {
 				continue
 			}
 			if err := handle(m, event); err != nil {
@@ -312,6 +284,58 @@ func readSessionSSE(body io.Reader, handle func(*jsonrpc.Request, []byte) error)
 		}
 	}
 	return nil, errSessionHandshake
+}
+
+// sessionEvents reads a single SSE frame at a time. Keep the CRLF state
+// across calls: an isolated CR dispatches immediately, even on an idle GET.
+// The returned bytes are valid only until the next call.
+type sessionEvents struct {
+	r              *bufio.Reader
+	line, data     []byte
+	first, afterCR bool
+}
+
+func newSessionEvents(body io.Reader) *sessionEvents {
+	return &sessionEvents{r: bufio.NewReader(body), first: true}
+}
+
+func (r *sessionEvents) next(limit int) ([]byte, error) {
+	r.data = r.data[:0]
+	for {
+		c, err := r.r.ReadByte()
+		if err != nil {
+			if err == io.EOF && (len(r.line) > 0 || len(r.data) > 0) {
+				return nil, io.ErrUnexpectedEOF
+			}
+			return nil, err
+		}
+		if r.afterCR && c == '\n' {
+			r.afterCR = false
+			continue
+		}
+		limit--
+		if limit < 0 {
+			return nil, errSubscriptionEvent
+		}
+		r.afterCR = c == '\r'
+		if !r.afterCR && c != '\n' {
+			r.line = append(r.line, c)
+			continue
+		}
+		line := r.line
+		r.line = r.line[:0]
+		if r.first {
+			line = bytes.TrimPrefix(line, utf8BOM)
+			r.first = false
+		}
+		if len(line) == 0 {
+			return bytes.TrimSpace(r.data), nil
+		}
+		if field, ok := bytes.CutPrefix(line, sseDataPrefix); ok {
+			r.data = append(r.data, bytes.TrimPrefix(field, []byte(" "))...)
+			r.data = append(r.data, '\n')
+		}
+	}
 }
 
 // prepare commits the lease to one operation. The caller owns one RoundTrip

@@ -62,10 +62,12 @@ type MCPSessionDestination struct {
 	Route, Backend, Path, ServerName, ServerSPKI string
 	Endpoint                                     netip.AddrPort
 	Binding                                      filterapi.MCPSessionBinding
-	routeUID                                     types.UID
-	routeGeneration                              int64
-	requiredBackends                             int
-	credentials                                  *corev1.Secret
+	// Only an explicitly approved stream may use the call identity for GET.
+	AllowListen      bool
+	routeUID         types.UID
+	routeGeneration  int64
+	requiredBackends int
+	credentials      *corev1.Secret
 }
 
 func (d *MCPSessionDestination) TLSMaterial(cleanup bool) (ca, cert, key []byte) {

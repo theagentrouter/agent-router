@@ -89,28 +89,34 @@ type callbackRequest struct {
 	answers map[string]json.RawMessage
 }
 
-// Only interactive routes need a second view of the wire request. Capture
-// the ID before protocol validation, which can itself produce an error.
-func (m *mcpRequestContext) callbackEnvelope(r *http.Request, msg jsonrpc.Message, body []byte) *continuationEnvelope {
+// Capture the ID before protocol validation, which can itself produce an
+// error. Subscriptions also need the exact ID on every notification.
+func (m *mcpRequestContext) translatedEnvelope(r *http.Request, msg jsonrpc.Message, body []byte) *continuationEnvelope {
 	req, ok := msg.(*jsonrpc.Request)
 	if !ok || !req.IsCall() || r.Header.Get(mcpProtocolVersionHeader) != protocolVersion20260728 || m.mcpProxyConfig == nil {
 		return nil
 	}
 	route := m.routes[r.Header.Get(internalapi.MCPRouteHeader)]
-	if route == nil || !route.legacyCallbacks || route.legacyTargets == nil {
+	if route == nil || route.legacyTargets == nil {
 		return nil
 	}
 	switch req.Method {
 	case "tools/call", "resources/read", "prompts/get":
-		var wire continuationEnvelope
-		// Leave a zero envelope on failure so the request is rejected.
-		if json.Unmarshal(body, &wire) != nil {
-			return &continuationEnvelope{}
+		if !route.legacyCallbacks {
+			return nil
 		}
-		return &wire
+	case "subscriptions/listen":
+		if !route.legacyListen {
+			return nil
+		}
 	default:
 		return nil
 	}
+	var wire continuationEnvelope
+	if json.Unmarshal(body, &wire) != nil {
+		return &continuationEnvelope{}
+	}
+	return &wire
 }
 
 // Only the retry envelope is local to the gateway. Reauthorize the

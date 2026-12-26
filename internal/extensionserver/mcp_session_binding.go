@@ -77,9 +77,9 @@ func (s *Server) addMCPSessionResources(ctx context.Context, req *egextension.Po
 	for i := range destinations {
 		d := &destinations[i]
 		for _, cleanup := range []bool{false, true} {
-			purpose, method := internalapi.MCPSessionCall, http.MethodPost
+			purpose := internalapi.MCPSessionCall
 			if cleanup {
-				purpose, method = internalapi.MCPSessionCleanup, http.MethodDelete
+				purpose = internalapi.MCPSessionCleanup
 			}
 			name := sessionListener + "-" + d.Binding.Revision + "-" + purpose
 			c, buildErr := newSessionCluster(d, name, cleanup)
@@ -87,7 +87,7 @@ func (s *Server) addMCPSessionResources(ctx context.Context, req *egextension.Po
 				return buildErr
 			}
 			clusters = append(clusters, c)
-			routes = append(routes, boundSessionRoute(d, name, purpose, method))
+			routes = append(routes, boundSessionRoutes(d, name, cleanup)...)
 		}
 	}
 	routes = append(routes, &routev3.Route{
@@ -215,6 +215,23 @@ func newSessionCluster(d *controller.MCPSessionDestination, name string, cleanup
 		TransportSocket:      &corev3.TransportSocket{Name: "envoy.transport_sockets.tls", ConfigType: &corev3.TransportSocket_TypedConfig{TypedConfig: tls}},
 		LoadAssignment:       &endpointv3.ClusterLoadAssignment{ClusterName: name, Endpoints: []*endpointv3.LocalityLbEndpoints{{LbEndpoints: []*endpointv3.LbEndpoint{ep}}}},
 	}, nil
+}
+
+// A stream uses the call cluster and its TLS identity, never the cleanup
+// credentials. The proxy enforces the lease deadline on the open GET.
+func boundSessionRoutes(d *controller.MCPSessionDestination, cluster string, cleanup bool) []*routev3.Route {
+	if cleanup {
+		return []*routev3.Route{boundSessionRoute(d, cluster, internalapi.MCPSessionCleanup, http.MethodDelete)}
+	}
+	call := boundSessionRoute(d, cluster, internalapi.MCPSessionCall, http.MethodPost)
+	if !d.AllowListen {
+		return []*routev3.Route{call}
+	}
+	r := boundSessionRoute(d, cluster, internalapi.MCPSessionListen, http.MethodGet)
+	r.Name = sessionListener + "-" + d.Binding.Revision + "-" + internalapi.MCPSessionListen
+	r.GetRoute().Timeout = durationpb.New(0)
+	r.GetRoute().IdleTimeout = durationpb.New(0)
+	return []*routev3.Route{call, r}
 }
 
 func boundSessionRoute(d *controller.MCPSessionDestination, cluster, purpose, method string) *routev3.Route {

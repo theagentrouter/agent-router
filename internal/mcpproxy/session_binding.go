@@ -76,6 +76,7 @@ type boundTransport struct {
 	pool    *upstreamSessionPool
 	key     sessionKey
 	cleanup bool
+	listen  bool
 	next    http.RoundTripper
 }
 
@@ -91,6 +92,8 @@ func (b *boundTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	method, purpose := http.MethodPost, internalapi.MCPSessionCall
 	if b.cleanup {
 		method, purpose = http.MethodDelete, internalapi.MCPSessionCleanup
+	} else if b.listen {
+		method, purpose = http.MethodGet, internalapi.MCPSessionListen
 	}
 	if req.Method != method || req.URL.String() != sessionEndpoint ||
 		req.Host != req.URL.Host || req.Context().Err() != nil {
