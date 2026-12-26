@@ -177,6 +177,9 @@ func (m *mcpRequestContext) serverDELETE(w http.ResponseWriter, r *http.Request)
 		http.Error(w, fmt.Sprintf("invalid session ID: %v", err), sessionErrorStatus(err))
 		return
 	}
+	if s.legacyToModern && m.routes[s.route].modernCallbacks {
+		m.cancelCallbacks(s, nil)
+	}
 	_ = s.Close() // Ignore error as it's not recoverable here. Errors per backend are logged in Close().
 	w.WriteHeader(http.StatusOK)
 }
@@ -193,7 +196,7 @@ func doNotForwardResponseToBackends(msg *jsonrpc.Response) bool {
 // serveLegacyPOST handles legacy (pre-2026-07-28) POST requests. The raw JSON-RPC
 // message has already been decoded by servePOST. Session resolution stays here so
 // the era-neutral dispatcher does not need to know about Mcp-Session-Id.
-func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Request, rawMsg jsonrpc.Message, startAt time.Time) {
+func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Request, rawMsg jsonrpc.Message, body []byte, startAt time.Time) {
 	var s *session
 	var (
 		ctx           = r.Context()
@@ -232,6 +235,12 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 	switch msg := rawMsg.(type) {
 	case *jsonrpc.Response:
 		if s != nil && s.legacyToModern {
+			if m.routes[s.route].modernCallbacks && m.acceptCallback(ctx, s, msg, body) {
+				m.perBackendMetricsRecorded = true
+				w.Header().Set(sessionIDHeader, string(s.id))
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
 			errType = metrics.MCPErrorUnsupportedResponse
 			err = errors.New("unexpected client response")
 			onLegacyErrorResponse(w, http.StatusBadRequest, err.Error())
@@ -256,6 +265,16 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		requestMethod = msg.Method
 		if s != nil && s.legacyToModern {
 			if !msg.ID.IsValid() {
+				if msg.Method == "notifications/cancelled" && m.routes[s.route].modernCallbacks {
+					var cancel struct {
+						ID json.RawMessage `json:"requestId"`
+					}
+					if json.Unmarshal(msg.Params, &cancel) == nil {
+						if id, idErr := exactRPCID(cancel.ID); idErr == nil {
+							m.cancelCallbacks(s, id)
+						}
+					}
+				}
 				// Translated sessions have no upstream notification channel.
 				m.perBackendMetricsRecorded = true
 				w.WriteHeader(http.StatusAccepted)
@@ -265,6 +284,14 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			case "ping":
 			case "tools/list", "tools/call", "resources/list", "resources/templates/list",
 				"resources/read", "prompts/list", "prompts/get", "completion/complete":
+				if m.routes[s.route].modernCallbacks {
+					w, err = prepareCallbackWriter(w, msg, body)
+					if err != nil {
+						errType = metrics.MCPErrorInvalidJSONRPC
+						onErrorResponse(w, http.StatusBadRequest, "invalid translated request")
+						return
+					}
+				}
 				// Capture the CEL view before tracing or routing modifies any
 				// fields. The same input bytes are used to build the backend call.
 				if route := m.routes[s.route]; route != nil && route.authorization.hasCEL() && len(msg.Params) > 0 {
@@ -327,7 +354,11 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			}
 			result, err = m.handleClientToServerNotificationsProgress(ctx, s, w, msg, params.(*mcp.ProgressNotificationParams), span)
 		case "initialize":
-			// The very first request from the client to establish a session.
+			// Take capabilities from the wire before tracing re-encodes the
+			// SDK params (which may add a default roots capability).
+			if cfg := m.routes[extractRoute(r)]; cfg != nil && cfg.legacyToModern && cfg.modernCallbacks {
+				m.clientCallbacks = clientCallbackProfile(msg.Params)
+			}
 			params = &mcp.InitializeParams{}
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {

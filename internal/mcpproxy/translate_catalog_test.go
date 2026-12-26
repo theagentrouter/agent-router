@@ -292,7 +292,7 @@ func TestTranslatedCatalogNumbers(t *testing.T) {
 	p := &mcp.ListPromptsParams{}
 	require.NoError(t, json.Unmarshal(raw, p))
 	p.GetMeta()["traceparent"] = "injected"
-	req, err := modernizeLegacyRequest(&jsonrpc.Request{Method: "prompts/list", Params: raw}, p)
+	req, err := modernizeLegacyRequest(&jsonrpc.Request{Method: "prompts/list", Params: raw}, p, callbackCapabilities{})
 	require.NoError(t, err)
 	require.Contains(t, string(req.Params), `"key":9007199254740993`)
 	require.Contains(t, string(req.Params), `"traceparent":"injected"`)

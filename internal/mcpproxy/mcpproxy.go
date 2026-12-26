@@ -44,6 +44,7 @@ type mcpRequestContext struct {
 	// SDK params. Each legacy backend receives a separate, unprefixed copy.
 	legacyCatalogParams []byte
 	callback            *callbackRequest
+	clientCallbacks     callbackProfile
 	*ProxyConfig
 	metrics                   metrics.MCPMetrics
 	requestHeaders            http.Header
@@ -321,6 +322,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 			}
 			entries[entryIndex] = compositeSessionEntry{
 				modern:          backends.legacyToModern,
+				clientCallbacks: m.clientCallbacks,
 				sessionID:       initResult.sessionID,
 				backendName:     backend.Name,
 				capabilities:    initResult.result.Capabilities,

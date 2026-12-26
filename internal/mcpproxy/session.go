@@ -548,11 +548,12 @@ type (
 	// compositeSessionEntry is used to track the session and last event ID for each backend in a composite session.
 	compositeSessionEntry struct {
 		// An empty upstream session ID is also valid on legacy backends.
-		modern       bool
-		backendName  string
-		sessionID    gatewayToMCPServerSessionID
-		lastEventID  string
-		capabilities *mcpsdk.ServerCapabilities
+		modern          bool
+		clientCallbacks callbackProfile
+		backendName     string
+		sessionID       gatewayToMCPServerSessionID
+		lastEventID     string
+		capabilities    *mcpsdk.ServerCapabilities
 		// protocolVersion is the protocolVersion this backend reported in its
 		// initialize response. It is only populated on freshly created sessions
 		// (newSession) and is NOT encoded in the session ID, so it is empty on
@@ -809,7 +810,15 @@ func (c clientToGatewaySessionID) backendSessionIDs() (perBackendSessionIDs map[
 		}
 		var sessionID gatewayToMCPServerSessionID
 		sessionIDBase64 := fields[1]
-		modern := sessionIDBase64 == modernBackendMarker
+		marker, flags, _ := strings.Cut(sessionIDBase64, "+")
+		modern := marker == modernBackendMarker
+		var profile callbackProfile
+		if modern {
+			profile = decodeCallbackProfile(flags)
+			if profile.marker() != sessionIDBase64 {
+				return nil, "", "", errors.New("invalid translated session profile")
+			}
+		}
 		if !modern && sessionIDBase64 != "" {
 			decoded, decodeErr := base64.StdEncoding.DecodeString(sessionIDBase64)
 			if decodeErr != nil {
@@ -826,10 +835,11 @@ func (c clientToGatewaySessionID) backendSessionIDs() (perBackendSessionIDs map[
 			caps = decodeCapabilityFlags("") // defaults to all capabilities
 		}
 		perBackendSessionIDs[backendName] = &compositeSessionEntry{
-			backendName:  backendName,
-			modern:       modern,
-			sessionID:    sessionID,
-			capabilities: caps,
+			backendName:     backendName,
+			modern:          modern,
+			clientCallbacks: profile,
+			sessionID:       sessionID,
+			capabilities:    caps,
 		}
 	}
 	return perBackendSessionIDs, route, subject, nil
@@ -847,7 +857,7 @@ func clientToGatewaySessionIDFromEntries(subject string, entries []compositeSess
 		_, _ = b.WriteString(entry.backendName)
 		_, _ = b.WriteString(":")
 		if entry.modern {
-			_, _ = b.WriteString(modernBackendMarker)
+			_, _ = b.WriteString(entry.clientCallbacks.marker())
 		} else {
 			_, _ = b.WriteString(base64.StdEncoding.EncodeToString([]byte(entry.sessionID)))
 		}

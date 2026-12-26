@@ -151,6 +151,16 @@ func (m *mcpRequestContext) legacySessionAccess(route string, backend filterapi.
 	if !ok {
 		return nil, errSessionUnavailable
 	}
+	a, err := m.translationAccess(target, backend)
+	if err == nil {
+		a.protocol = m.discovery.protocol(route, backend.Name)
+	}
+	return a, err
+}
+
+func (m *mcpRequestContext) translationAccess(target sessionTarget, backend filterapi.MCPBackend) (*sessionAccess, error) {
+	route := target.route
+	cfg := m.routes[route]
 	h := &http.Request{Header: make(http.Header)}
 	m.applyForwardHeaders(h, route, backend)
 	// Discard protocol headers before deriving the reuse partition, just
@@ -160,7 +170,7 @@ func (m *mcpRequestContext) legacySessionAccess(route string, backend filterapi.
 			delete(h.Header, key)
 		}
 	}
-	a := &sessionAccess{target: target, headers: h.Header, authorized: true, protocol: m.discovery.protocol(route, backend.Name)}
+	a := &sessionAccess{target: target, headers: h.Header, authorized: true}
 	if (cfg.authorization != nil && cfg.authorization.VerifiedJWT) || (cfg.backendSelector != nil && cfg.backendSelector.VerifiedJWT) {
 		claims := m.newAuthzContext(&authorizationRequest{Headers: m.requestHeaders}, true).claims
 		exp, err := claims.GetExpirationTime()

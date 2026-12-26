@@ -82,6 +82,12 @@ func runCallbackClient(t *testing.T, endpoint string) {
 		h.ServeHTTP(w, r)
 	}))
 	defer gateway.Close()
+	callSampleTool(t, gateway.URL, protocolVersion20260728)
+	require.EqualValues(t, 4, posts.Load())
+}
+
+func callSampleTool(t *testing.T, endpoint, version string) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
 	defer cancel()
 	client := mcp.NewClient(&mcp.Implementation{Name: "modern", Version: "1"}, &mcp.ClientOptions{
@@ -95,16 +101,15 @@ func runCallbackClient(t *testing.T, endpoint string) {
 		},
 	})
 	client.AddRoots(&mcp.Root{URI: "file:///fixture"})
-	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: gateway.URL + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1}, nil)
+	session, err := client.Connect(ctx, &mcp.StreamableClientTransport{Endpoint: endpoint + "/mcp", DisableStandaloneSSE: true, MaxRetries: -1}, nil)
 	require.NoError(t, err)
 	defer session.Close()
-	require.Equal(t, protocolVersion20260728, session.InitializeResult().ProtocolVersion)
+	require.Equal(t, version, session.InitializeResult().ProtocolVersion)
 	got, err := session.CallTool(ctx, &mcp.CallToolParams{Name: "b__check", Arguments: map[string]any{}})
 	require.NoError(t, err)
 	require.False(t, got.IsError, "%v", got.Content)
 	require.Len(t, got.Content, 1)
 	require.Equal(t, "sampled", got.Content[0].(*mcp.TextContent).Text)
-	require.EqualValues(t, 4, posts.Load())
 }
 
 const callbackRoots = `{"roots":{}}`
