@@ -74,6 +74,11 @@ type MCPRoute struct {
 	// interactive requests for callers with a verified JWT.
 	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
 
+	// TranslationSubscriptions enables notification streams independently of callbacks.
+	TranslationSubscriptions bool `json:"translationSubscriptions,omitempty"`
+	// SubscriptionRoute pins long-lived POSTs to the approved modern backend revision.
+	SubscriptionRoute string `json:"subscriptionRoute,omitempty"`
+
 	// CallbackRoute is the revision-specific MCPRouteHeader value for
 	// interactive calls to modern backends, including every retry.
 	CallbackRoute string `json:"callbackRoute,omitempty"`

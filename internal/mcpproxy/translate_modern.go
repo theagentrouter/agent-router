@@ -266,7 +266,11 @@ func (m *mcpRequestContext) discoverLegacy(ctx context.Context, route string, ba
 		return nil, err
 	}
 	defer l.release()
-	caps := singleRoundCapabilities(l.capabilities())
+	reported := l.capabilities()
+	caps := singleRoundCapabilities(reported)
+	if m.routes[route].legacyListen && a.reusable() && l.entry.session.id != "" {
+		addSubscriptionCapabilities(caps, reported)
+	}
 	return &mcp.DiscoverResult{
 		SupportedVersions: []string{protocolVersion20260728},
 		Capabilities:      caps, Cacheable: mcp.Cacheable{CacheScope: "private"},

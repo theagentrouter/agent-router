@@ -77,7 +77,7 @@ func (m *mcpRequestContext) serveModernGET(w http.ResponseWriter, r *http.Reques
 			b.stream.release()
 		}
 	}()
-	m.callbackRoute = m.routes[s.route].callbackRoute
+	m.callbackRoute = m.routes[s.route].subscriptionRoute
 	if err := g.start(m, s); err != nil {
 		switch {
 		case errors.Is(err, errSessionDenied):
@@ -137,15 +137,15 @@ func (g *modernGET) start(m *mcpRequestContext, s *session) error {
 			return ok
 		}
 		filter := mcp.NotificationSubscriptions{
-			ToolsListChanged:     caps.Tools != nil && allowed("tools/list", &mcp.ListToolsParams{}),
-			PromptsListChanged:   caps.Prompts != nil && allowed("prompts/list", &mcp.ListPromptsParams{}),
-			ResourcesListChanged: caps.Resources != nil && allowed("resources/list", &mcp.ListResourcesParams{}),
+			ToolsListChanged:     caps.Tools != nil && caps.Tools.ListChanged && allowed("tools/list", &mcp.ListToolsParams{}),
+			PromptsListChanged:   caps.Prompts != nil && caps.Prompts.ListChanged && allowed("prompts/list", &mcp.ListPromptsParams{}),
+			ResourcesListChanged: caps.Resources != nil && caps.Resources.ListChanged && allowed("resources/list", &mcp.ListResourcesParams{}),
 		}
 		// A URI-specific policy can deny the list filter while allowing a
 		// later subscription. Only reserve a local registration when the
 		// HTTP GET itself is allowed. No URI is authorized at this stage.
 		if !wantsLists(&filter) || !allowed("subscriptions/listen", &mcp.SubscriptionsListenParams{Notifications: &filter}) {
-			if caps.Resources == nil || !allowed("", nil) {
+			if caps.Resources == nil || !caps.Resources.Subscribe || !allowed("", nil) {
 				continue
 			}
 			filter = mcp.NotificationSubscriptions{}
@@ -164,8 +164,8 @@ func (g *modernGET) start(m *mcpRequestContext, s *session) error {
 		return err
 	}
 	for b := range g.active {
-		resources := s.perBackendSessions[b.stream.owner.key.backend].capabilities.Resources != nil
-		g.launch(m, b, resources)
+		resources := s.perBackendSessions[b.stream.owner.key.backend].capabilities.Resources
+		g.launch(m, b, resources != nil && resources.Subscribe)
 	}
 	// No data events or partial HTTP success until every backend has acked.
 	for range len(g.active) {
@@ -341,7 +341,7 @@ func (m *mcpRequestContext) changeModernSubscription(ctx context.Context, w http
 		}
 	}
 	a, err := m.translatedBackendAccess(s, name)
-	if err != nil || caps == nil || caps.Resources == nil {
+	if err != nil || caps == nil || caps.Resources == nil || !caps.Resources.Subscribe {
 		onRequestError(w, http.StatusForbidden, errCodeInvalidRequest, "access denied", req.ID)
 		return errSessionDenied
 	}

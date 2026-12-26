@@ -56,11 +56,10 @@ type (
 	mcpProxyConfigRoute struct {
 		// Digest of the approved route, independent of map order and
 		// any later changes to the caller's configuration.
-		callbackDigest [sha256.Size]byte
-		callbackRoute  string
-		// Only the configured translation direction can receive callbacks.
-		// The listen adapter is internal until route and listener opt-in
-		// are projected together. Callbacks alone never enable it.
+		callbackDigest    [sha256.Size]byte
+		callbackRoute     string
+		subscriptionRoute string
+		// Callbacks and subscriptions require separate opt-ins.
 		legacyListen              bool
 		modernListen              bool
 		legacyCallbacks           bool
@@ -355,25 +354,35 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 			}
 		}
 
-		if route.TranslationCallbacks {
+		if route.TranslationCallbacks || route.TranslationSubscriptions {
 			if route.Authorization == nil || !route.Authorization.VerifiedJWT ||
 				(!route.LegacyToModern && !route.ModernToLegacy && !route.ModernToLegacyUnavailable) || len(route.Backends) == 0 {
-				return fmt.Errorf("translationCallbacks requires a translation direction and verified JWT on route %s", route.Name)
+				return fmt.Errorf("interactive translation requires a translation direction and verified JWT on route %s", route.Name)
 			}
 			if route.LegacyToModern {
 				for name := range r.backends {
 					if route.DiscoveryProtocols[name] != protocolVersion20260728 {
-						return fmt.Errorf("translationCallbacks requires a modern backend version for %s on %s", name, route.Name)
+						return fmt.Errorf("interactive translation requires a modern backend version for %s on %s", name, route.Name)
 					}
 				}
-				if revision, ok := strings.CutPrefix(route.CallbackRoute, route.Name+"@"); !ok || revision == "" {
-					return fmt.Errorf("translationCallbacks requires a revision-specific callback route for %s", route.Name)
+				if route.TranslationCallbacks {
+					if revision, ok := strings.CutPrefix(route.CallbackRoute, route.Name+"@"); !ok || revision == "" || strings.HasPrefix(revision, "listen-") {
+						return fmt.Errorf("translationCallbacks requires a revision-specific callback route for %s", route.Name)
+					}
+					r.callbackRoute = route.CallbackRoute
 				}
-				r.callbackRoute = route.CallbackRoute
+				if route.TranslationSubscriptions {
+					if revision, ok := strings.CutPrefix(route.SubscriptionRoute, route.Name+"@listen-"); !ok || revision == "" {
+						return fmt.Errorf("translationSubscriptions requires a revision-specific subscription route for %s", route.Name)
+					}
+					r.subscriptionRoute = route.SubscriptionRoute
+				}
 			}
-			r.legacyCallbacks = route.ModernToLegacy
-			r.modernCallbacks = route.LegacyToModern
-			if r.legacyCallbacks || r.modernCallbacks {
+			r.legacyCallbacks = route.TranslationCallbacks && route.ModernToLegacy
+			r.modernCallbacks = route.TranslationCallbacks && route.LegacyToModern
+			r.legacyListen = route.TranslationSubscriptions && route.ModernToLegacy
+			r.modernListen = route.TranslationSubscriptions && route.LegacyToModern
+			if r.legacyCallbacks || r.modernCallbacks || r.legacyListen || r.modernListen {
 				digest, digestErr := callbackRouteDigest(route)
 				if digestErr != nil {
 					return digestErr
@@ -503,7 +512,7 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 			continue
 		}
 		candidates[r.Name] = r
-		if r.TranslationCallbacks {
+		if r.TranslationCallbacks || r.TranslationSubscriptions {
 			digest, err := callbackRouteDigest(r)
 			if err != nil {
 				candidates[r.Name] = nil
@@ -543,7 +552,7 @@ func (p *ProxyConfig) withdrawChangedTranslations(routes []filterapi.MCPRoute) {
 		withdrawn = append(withdrawn, name)
 		blocked.legacyCallbacks, blocked.modernCallbacks = false, false
 		blocked.legacyListen, blocked.modernListen = false, false
-		blocked.callbackRoute = ""
+		blocked.callbackRoute, blocked.subscriptionRoute = "", ""
 		blocked.legacyTargets = nil
 		blocked.modernToLegacyUnavailable = active.legacyTargets != nil
 		next.routes[name] = &blocked

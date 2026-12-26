@@ -817,8 +817,10 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 				mcpRoute.Authorization.Rules = append(mcpRoute.Authorization.Rules, mcpRule)
 			}
 		}
-		if route.Spec.TranslationCallbacks && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable) {
-			mcpRoute.TranslationCallbacks = true
+		if (route.Spec.TranslationCallbacks || route.Spec.TranslationSubscriptions) && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable) {
+			mcpRoute.TranslationCallbacks = route.Spec.TranslationCallbacks
+			mcpRoute.TranslationSubscriptions = route.Spec.TranslationSubscriptions
+			mcpRoute.SubscriptionRoute = mcpSubscriptionRouteHeaderValue(route)
 			mcpRoute.CallbackRoute = mcpCallbackRouteHeaderValue(route)
 			// OAuth can verify the caller without a separate authorization
 			// policy. Preserve the implicit allow in that case, and keep
