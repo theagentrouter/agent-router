@@ -466,7 +466,7 @@ spec:
                 type: string
               protocolTranslation:
                 description: |-
-                  ProtocolTranslation enables single-round MCP translation. Omit to disable.
+                  ProtocolTranslation enables MCP translation. Omit to disable.
                   LegacyToModern requires successful server/discover on modern backends.
                 enum:
                 - LegacyToModern
@@ -5711,6 +5711,12 @@ spec:
                   rule: '!(has(self.authorization) && self.authorization.rules.exists(r,
                     (has(r.source) && has(r.source.jwt)) || (has(r.cel) && r.cel.contains(''auth.jwt'')))
                     && !has(self.oauth))'
+              translationCallbacks:
+                description: |-
+                  TranslationCallbacks enables roots, form elicitation and basic sampling
+                  across protocol versions. The default is single-round translation.
+                  Requires protocolTranslation and securityPolicy.oauth.
+                type: boolean
             required:
             - backendRefs
             - parentRefs
@@ -5721,6 +5727,9 @@ spec:
               rule: '!(has(self.backendSelector) && self.backendSelector.rules.exists(r,
                 has(r.cel) && r.cel.contains(''auth.jwt'')) && !(has(self.securityPolicy)
                 && has(self.securityPolicy.oauth)))'
+            - message: translationCallbacks requires protocolTranslation and securityPolicy.oauth
+              rule: '!has(self.translationCallbacks) || !self.translationCallbacks
+                || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
             - message: backend protocolVersion requires protocolTranslation
               rule: has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))
             - message: LegacyToModern requires protocolVersion 2026-07-28 on every
@@ -6320,7 +6329,7 @@ spec:
                 type: string
               protocolTranslation:
                 description: |-
-                  ProtocolTranslation enables single-round MCP translation. Omit to disable.
+                  ProtocolTranslation enables MCP translation. Omit to disable.
                   LegacyToModern requires successful server/discover on modern backends.
                 enum:
                 - LegacyToModern
@@ -11565,6 +11574,12 @@ spec:
                   rule: '!(has(self.authorization) && self.authorization.rules.exists(r,
                     (has(r.source) && has(r.source.jwt)) || (has(r.cel) && r.cel.contains(''auth.jwt'')))
                     && !has(self.oauth))'
+              translationCallbacks:
+                description: |-
+                  TranslationCallbacks enables roots, form elicitation and basic sampling
+                  across protocol versions. The default is single-round translation.
+                  Requires protocolTranslation and securityPolicy.oauth.
+                type: boolean
             required:
             - backendRefs
             - parentRefs
@@ -11575,6 +11590,9 @@ spec:
               rule: '!(has(self.backendSelector) && self.backendSelector.rules.exists(r,
                 has(r.cel) && r.cel.contains(''auth.jwt'')) && !(has(self.securityPolicy)
                 && has(self.securityPolicy.oauth)))'
+            - message: translationCallbacks requires protocolTranslation and securityPolicy.oauth
+              rule: '!has(self.translationCallbacks) || !self.translationCallbacks
+                || (has(self.protocolTranslation) && has(self.securityPolicy) && has(self.securityPolicy.oauth))'
             - message: backend protocolVersion requires protocolTranslation
               rule: has(self.protocolTranslation) || self.backendRefs.all(b, !has(b.protocolVersion))
             - message: LegacyToModern requires protocolVersion 2026-07-28 on every

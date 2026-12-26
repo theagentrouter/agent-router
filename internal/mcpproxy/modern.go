@@ -2426,6 +2426,9 @@ func (m *mcpRequestContext) newModernBackendRequest(ctx context.Context, req *js
 	httpReq.Header.Set(mcpProtocolVersionHeader, protocolVersion20260728)
 	httpReq.Header.Set(mcpMethodHeader, req.Method)
 	httpReq.Header.Set(internalapi.MCPBackendHeader, backend.Name)
+	if m.callbackRoute != "" {
+		route = m.callbackRoute
+	}
 	httpReq.Header.Set(internalapi.MCPRouteHeader, route)
 	return httpReq, nil
 }

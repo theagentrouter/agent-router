@@ -30,14 +30,20 @@ import (
 
 const callbackClaims = `{"iss":"issuer","tid":"org","sub":"test","exp":2100000000}`
 
+func modernCallbackRoute() filterapi.MCPRoute {
+	route := translationRoute()
+	route.TranslationCallbacks = true
+	route.CallbackRoute = "route@revision-a"
+	route.DiscoveryProtocols = map[string]string{"b": protocolVersion20260728}
+	route.Authorization = &filterapi.MCPRouteAuthorization{VerifiedJWT: true, DefaultAction: filterapi.AuthorizationActionAllow}
+	return *route
+}
+
 func modernCallbackGateway(t *testing.T, endpoint string) (*ProxyConfig, http.Handler) {
 	t.Helper()
-	route := translationRoute()
-	route.Authorization = &filterapi.MCPRouteAuthorization{VerifiedJWT: true, DefaultAction: filterapi.AuthorizationActionAllow}
 	cfg, mux, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, NewPBKDF2AesGcmSessionCrypto("shared", 100), nil)
 	require.NoError(t, err)
-	require.NoError(t, cfg.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: endpoint, Routes: []filterapi.MCPRoute{*route}}}))
-	cfg.routes["route"].modernCallbacks = true
+	require.NoError(t, cfg.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: endpoint, Routes: []filterapi.MCPRoute{modernCallbackRoute()}}}))
 	t.Cleanup(cfg.BeginSessionShutdown)
 	return cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(internalapi.MCPRouteHeader, "route")
@@ -289,6 +295,7 @@ func TestModernCallbackBatch(t *testing.T) {
 		ids[string(msg.ID)] = true
 		assert.Equal(t, "tools/call", msg.Method)
 		assert.Equal(t, "echo", headers.Get(mcpNameHeader))
+		assert.Equal(t, "route@revision-a", headers.Get(internalapi.MCPRouteHeader))
 		assert.Equal(t, "9007199254740991", headers.Get("Mcp-Param-Num"))
 		assert.NotContains(t, headers, sessionIDHeader)
 		p := msg.Params
@@ -645,4 +652,41 @@ func TestModernCallbackReauthorization(t *testing.T) {
 	require.Contains(t, callbackEvent(t, stream), `"result"`)
 	require.EqualValues(t, 2, f.calls.Load())
 	f.drained()
+}
+
+func TestModernCallbackWithdrawOnRejectedUpdate(t *testing.T) {
+	for _, change := range []string{"disable", "replace target"} {
+		t.Run(change, func(t *testing.T) {
+			f := newCallbackFixture(t, func(_ int32, _ continuationEnvelope, _ http.Header) string { return askRoots })
+			stream := f.stream(t.Context(), callbackPrompt)
+			token := callbackID(t, callbackEvent(t, stream), "roots/list")
+			route := modernCallbackRoute()
+			// Empty optional fields have the same wire representation as nil.
+			route.Backends[0].ForwardHeaders = []filterapi.MCPHeaderForward{}
+			config := &filterapi.Config{MCPConfig: &filterapi.MCPConfig{
+				BackendListenerAddr: f.cfg.backendListenerAddr,
+				Routes:              []filterapi.MCPRoute{route, {Name: "other", TranslationCallbacks: true}},
+			}}
+			require.Error(t, f.cfg.LoadConfig(t.Context(), config))
+			require.True(t, f.cfg.routes["route"].modernCallbacks)
+			require.Equal(t, http.StatusAccepted, f.post(f.id, token, emptyRoots, nil))
+			next := callbackID(t, callbackEvent(t, stream), "roots/list")
+			require.NotEqual(t, token, next)
+			if change == "disable" {
+				config.MCPConfig.Routes[0].TranslationCallbacks = false
+			} else {
+				config.MCPConfig.Routes[0].CallbackRoute = "route@revision-b"
+			}
+			require.Error(t, f.cfg.LoadConfig(t.Context(), config))
+			require.False(t, f.cfg.routes["route"].modernCallbacks)
+			require.Contains(t, callbackEvent(t, stream), `"error"`)
+			require.Equal(t, http.StatusBadRequest, f.post(f.id, next, emptyRoots, nil))
+			require.EqualValues(t, 2, f.calls.Load())
+			f.drained()
+			config.MCPConfig.Routes = []filterapi.MCPRoute{route}
+			require.NoError(t, f.cfg.LoadConfig(t.Context(), config))
+			require.True(t, f.cfg.routes["route"].modernCallbacks)
+			require.Equal(t, http.StatusBadRequest, f.post(f.id, next, emptyRoots, nil))
+		})
+	}
 }

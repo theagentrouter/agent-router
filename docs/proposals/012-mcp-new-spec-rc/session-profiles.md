@@ -4,7 +4,7 @@ Session bindings are disabled by default. They prepare a dedicated loopback list
 
 ## Select translation on an MCPRoute
 
-Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit both `spec.protocolTranslation` and `spec.backendRefs[].protocolVersion` to keep the existing same-era behavior.
+Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit `spec.protocolTranslation`, `spec.backendRefs[].protocolVersion` and `spec.translationCallbacks` to keep the existing same-era behavior.
 
 For legacy clients using a modern backend, configure the following route. The proxy requires a successful `server/discover` advertising `2026-07-28` and capabilities before creating a translated session. This direction does not require operator session bindings.
 
@@ -44,13 +44,27 @@ spec:
       protocolVersion: "2025-11-25"
 ```
 
-Both directions cover single-round tools, resources, prompts and completion. Subscriptions and interactive callbacks are outside this scope. Same-era clients retain the native path. With `ModernToLegacy`, the proxy rejects modern requests with HTTP 503 when the filter snapshot lacks any required binding. Notifications receive no JSON-RPC body. Publishing that state retires existing sessions. A stale dependency can withdraw approvals across the enrolled Gateway. The filter and xDS updates arrive independently. A missing listener or mismatched revision can cause a handshake failure (HTTP 500) while the filter still has a binding. Wait for both updates before routing traffic.
+Both directions cover single-round tools, resources, prompts and completion. Interactive callbacks require a separate opt-in. Translation does not support subscriptions. Same-era clients retain the native path. With `ModernToLegacy`, the proxy rejects modern requests with HTTP 503 when the filter snapshot lacks any required binding. Notifications receive no JSON-RPC body. Publishing that state retires existing sessions. A stale dependency can withdraw approvals across the enrolled Gateway. The filter and xDS updates arrive independently. A missing listener or mismatched revision can cause a handshake failure (HTTP 500) while the filter still has a binding. Wait for both updates before routing traffic.
 
 Removing even one approval from a `ModernToLegacy` route withdraws the dedicated clusters for every backend on that route. If the proxy rejects a filter update because another route is invalid, it still disables translations with missing or changed bindings or protocol versions. The proxy retires sessions on the affected routes. Unchanged routes keep their previous configuration and sessions. Fix the invalid configuration and reload the complete set of approvals to restore service.
 
 `aigw run` and `aigw translate` validate the direction and backend versions for both API versions before reconciliation. For `ModernToLegacy`, use Services in the route namespace with explicit ports and no backend `securityPolicy`. Validating a route locally grants no session approval.
 
-Before rolling back to older binaries, drain translated traffic, follow the withdrawal procedure below and remove both route fields together.
+Before rolling back to older binaries, drain translated traffic, disable `spec.translationCallbacks`, follow the withdrawal procedure below and remove the translation direction and backend versions together.
+
+## Enable interactive calls
+
+On a translated route with `spec.securityPolicy.oauth` configured, set `spec.translationCallbacks: true`. Both API versions default to single-round calls. For `ModernToLegacy`, changing the route generation requires fresh binding approvals. For `LegacyToModern`, clients must initialize a new session after enabling callbacks.
+
+The gateway can translate `roots/list`, flat form elicitation and basic sampling during `tools/call`, `resources/read` and `prompts/get`. Clients must advertise the corresponding capabilities. Legacy clients must accept `text/event-stream` on the original POST and send answers in separate POSTs on the same session. Modern clients return `inputResponses` and `requestState` with a fresh request ID. State-only retries, URL elicitation and sampling with tools are unsupported.
+
+Use a verified token with nonempty `iss`, `tid` and `sub` claims and a valid `exp`. Keep the verified claims and forwarded headers stable across requests. An incomplete identity can still make authorized single-round calls. A backend that needs an answer cannot complete such a call.
+
+Route every request in an interaction to the same gateway replica. Pending calls live in memory for at most two minutes and can end earlier on token expiry, timeouts, cancellation, reload or shutdown. A different replica cannot accept an answer. Do not restart the original operation automatically after losing state, as it may already have produced side effects.
+
+A call permits up to ten rounds. A modern backend can request up to eight inputs per round. Each intermediate result and each round of answers is limited to 64 KiB. A legacy backend sends one question per round, with a 64 KiB limit per callback event. If a configuration update fails validation, the proxy withdraws callbacks on changed or removed routes. Restoring the route cannot revive a pending exchange.
+
+For `LegacyToModern`, the proxy and Envoy match interactive requests against the same route revision. Changing the route generation, replacing the route or changing a backend port or path invalidates the previous match. An interactive call can fail while the listener and proxy receive different revisions. Wait for both updates before starting another call.
 
 ## Trust boundary
 
