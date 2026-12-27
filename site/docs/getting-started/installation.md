@@ -74,7 +74,7 @@ helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version v${var
 
 :::note Webhook certificate from older installs
 
-Without cert-manager, the AI Gateway chart generates the certificate for its pod webhook on the first install and keeps it on later upgrades. Charts from v0.4 to v1.3 made it valid for one year. Once it expires, Kubernetes rejects new Envoy Gateway proxy pods. Pods that are already running are not affected.
+Without cert-manager, the Agent Router chart generates the certificate for its pod webhook on the first install and keeps it on later upgrades. Charts from v0.4 to v1.3 made it valid for one year. Once it expires, Kubernetes rejects new Envoy Gateway proxy pods. Pods that are already running are not affected.
 
 Check when yours expires:
 
