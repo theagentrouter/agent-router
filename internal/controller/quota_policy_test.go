@@ -1164,7 +1164,8 @@ func TestQuotaPolicyController_Reconcile_StatusUpdateError(t *testing.T) {
 					return cl.SubResource(subResourceName).Update(ctx, obj, opts...)
 				},
 			})
-			c := NewQuotaPolicyController(fakeClient, fake2.NewClientset(), ctrl.Log, rateLimitRunner, make(chan event.GenericEvent, 100))
+			routeCh := make(chan event.GenericEvent, 100)
+			c := NewQuotaPolicyController(fakeClient, fake2.NewClientset(), ctrl.Log, rateLimitRunner, routeCh)
 
 			// Create an AIServiceBackend.
 			backend := &aigv1b1.AIServiceBackend{
@@ -1177,6 +1178,17 @@ func TestQuotaPolicyController_Reconcile_StatusUpdateError(t *testing.T) {
 				},
 			}
 			require.NoError(t, fakeClient.Create(t.Context(), backend))
+
+			// Create an AIGatewayRoute that uses the backend.
+			route := &aigv1b1.AIGatewayRoute{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-status-error", Namespace: namespace},
+				Spec: aigv1b1.AIGatewayRouteSpec{
+					Rules: []aigv1b1.AIGatewayRouteRule{
+						{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: backend.Name}}},
+					},
+				},
+			}
+			require.NoError(t, fakeClient.Create(t.Context(), route))
 
 			// Create a QuotaPolicy targeting the backend.
 			qp := &aigv1a1.QuotaPolicy{
@@ -1205,6 +1217,8 @@ func TestQuotaPolicyController_Reconcile_StatusUpdateError(t *testing.T) {
 			_, err := c.Reconcile(t.Context(), reconcile.Request{
 				NamespacedName: types.NamespacedName{Namespace: namespace, Name: policyName},
 			})
+			// The route is notified in every case, because that is how the quotas of the policy reach Envoy.
+			require.Contains(t, drainRouteEvents(routeCh), namespace+"/"+route.Name)
 			if tc.expErr == "" {
 				require.NoError(t, err)
 				return
