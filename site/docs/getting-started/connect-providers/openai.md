@@ -67,7 +67,7 @@ See the [Basic Usage](../basic-usage.md) page for instructions.
 ```shell
 curl -H "Content-Type: application/json" \
   -d '{
-    "model": "gpt-4o-mini",
+    "model": "gpt-6-luna",
     "messages": [
       {
         "role": "user",

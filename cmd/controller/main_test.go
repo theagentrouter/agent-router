@@ -81,6 +81,10 @@ func Test_parseAndValidateFlags(t *testing.T) {
 		require.True(t, f.enableLeaderElection)
 		require.Equal(t, "info", f.logLevel.String())
 		require.Equal(t, ":1063", f.extensionServerPort)
+		require.Empty(t, f.extensionServerTLSCertFile)
+		require.Empty(t, f.extensionServerTLSKeyFile)
+		require.Empty(t, f.extensionServerTLSClientCAFile)
+		require.Equal(t, ":1065", f.extensionServerHealthPort)
 		require.Equal(t, "/certs", f.tlsCertDir)
 		require.Equal(t, "tls.crt", f.tlsCertName)
 		require.Equal(t, "tls.key", f.tlsKeyName)
@@ -112,6 +116,10 @@ func Test_parseAndValidateFlags(t *testing.T) {
 					tc.dash + "enableLeaderElection=false",
 					tc.dash + "logLevel=debug",
 					tc.dash + "port=:8080",
+					tc.dash + "extensionServerTLSCertFile=/tls/tls.crt",
+					tc.dash + "extensionServerTLSKeyFile=/tls/tls.key",
+					tc.dash + "extensionServerTLSClientCAFile=/tls/ca.crt",
+					tc.dash + "extensionServerHealthPort=:9090",
 					tc.dash + "webhookPort=19443",
 					tc.dash + "extProcExtraEnvVars=OTEL_SERVICE_NAME=test;OTEL_TRACES_EXPORTER=console",
 					tc.dash + "requestHeaderAttributes=x-tenant-id:tenant.id",
@@ -139,6 +147,10 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.False(t, f.enableLeaderElection)
 				require.Equal(t, "debug", f.logLevel.String())
 				require.Equal(t, ":8080", f.extensionServerPort)
+				require.Equal(t, "/tls/tls.crt", f.extensionServerTLSCertFile)
+				require.Equal(t, "/tls/tls.key", f.extensionServerTLSKeyFile)
+				require.Equal(t, "/tls/ca.crt", f.extensionServerTLSClientCAFile)
+				require.Equal(t, ":9090", f.extensionServerHealthPort)
 				require.Equal(t, 19443, f.webhookPort)
 				require.Equal(t, "OTEL_SERVICE_NAME=test;OTEL_TRACES_EXPORTER=console", f.extProcExtraEnvVars)
 				require.NotNil(t, f.requestHeaderAttributes)
@@ -267,6 +279,28 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				name:   "negative credential pre-rotation window",
 				flags:  []string{"--credentialPreRotationWindow=-1m"},
 				expErr: "credential pre-rotation window must be positive: -1m0s",
+			},
+			{
+				name:   "extension server TLS cert without key",
+				flags:  []string{"--extensionServerTLSCertFile=/tls/tls.crt"},
+				expErr: "extensionServerTLSCertFile and extensionServerTLSKeyFile must be set together",
+			},
+			{
+				name:   "extension server TLS key without cert",
+				flags:  []string{"--extensionServerTLSKeyFile=/tls/tls.key"},
+				expErr: "extensionServerTLSCertFile and extensionServerTLSKeyFile must be set together",
+			},
+			{
+				name:   "extension server TLS client CA without cert",
+				flags:  []string{"--extensionServerTLSClientCAFile=/tls/ca.crt"},
+				expErr: "extensionServerTLSClientCAFile requires extensionServerTLSCertFile and extensionServerTLSKeyFile",
+			},
+			{
+				name: "extension server TLS without health port",
+				flags: []string{
+					"--extensionServerTLSCertFile=/tls/tls.crt", "--extensionServerTLSKeyFile=/tls/tls.key", "--extensionServerHealthPort=",
+				},
+				expErr: "extensionServerHealthPort must be set when the extension server serves TLS",
 			},
 			{
 				name:   "zero filterConfigBundleMaxSlots",

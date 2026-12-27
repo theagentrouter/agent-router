@@ -185,6 +185,7 @@ func initKindCluster(ctx context.Context, clusterName string, _ bool) (err error
 		"docker.io/envoyproxy/ai-gateway-testupstream:latest",
 		"docker.io/envoyproxy/ai-gateway-testmcpserver:latest",
 		"docker.io/envoyproxy/ai-gateway-testextauthserver:latest",
+		"docker.io/envoyproxy/ai-gateway-testforwardproxy:latest",
 	}
 	for _, image := range loadImages {
 		cmd := testsinternal.GoToolCmdContext(ctx, "kind", "load", "docker-image", image, "--name", clusterName)
@@ -463,15 +464,6 @@ func EnvoyGatewaySupportsMultipleInferencePoolsPerRule() bool {
 // applies to every Gateway in the suite.
 func EnvoyGatewayMergeBackends() bool {
 	return os.Getenv("EG_MERGE_BACKENDS") == "true"
-}
-
-// SkipIfMergeBackends skips the test when MergeBackends is enabled, for a feature that does not
-// support it yet.
-func SkipIfMergeBackends(t *testing.T) {
-	t.Helper()
-	if EnvoyGatewayMergeBackends() {
-		t.Skip("not supported with Envoy Gateway MergeBackends yet")
-	}
 }
 
 // EnvoyClusterNames returns the names of the clusters in the Envoy of the first Gateway pod that
