@@ -7,6 +7,7 @@ package bodymutator
 
 import (
 	"bytes"
+	stdjson "encoding/json" //nolint: depguard // validate RFC 8259 output strictly in tests.
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -227,4 +228,69 @@ func TestBodyMutator_Mutate_DoesNotMutateInput(t *testing.T) {
 			require.True(t, bytes.Equal([]byte(original), requestBody), "Mutate must not modify the caller's buffer")
 		})
 	}
+}
+
+func TestBodyMutator_Mutate_InvalidJSONLikeStrings(t *testing.T) {
+	tests := []struct {
+		name  string
+		value string
+	}{
+		{name: "iso date", value: "2023-06-01"},
+		{name: "semver version", value: "1.2.3"},
+		{name: "leading plus number", value: "+123"},
+		{name: "leading zero number", value: "007"},
+		{name: "lone minus", value: "-"},
+		{name: "incomplete exponent", value: "1e"},
+		{name: "single quote char", value: `"`},
+		{name: "multiple quoted tokens", value: `"a" "b"`},
+		{name: "unescaped newline in quotes", value: "\"line1\nline2\""},
+		{name: "braces not valid json", value: "{not json}"},
+		{name: "concatenated json objects", value: `{"a":1}{"b":2}`},
+		{name: "brackets not valid json", value: "[foo]"},
+		{name: "multiple json numbers", value: "1 2"},
+		{name: "empty string", value: ""},
+		{name: "whitespace only", value: "   "},
+		{name: "non-ascii whitespace before digits", value: "\u00a042"},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			mutator := NewBodyMutator(&filterapi.HTTPBodyMutation{
+				Set: []filterapi.HTTPBodyField{{Path: "field", Value: tc.value}},
+			}, nil)
+			mutatedBody, err := mutator.Mutate([]byte(`{"model":"gpt-4"}`))
+			require.NoError(t, err)
+			require.True(t, stdjson.Valid(mutatedBody), "mutated body must be valid RFC 8259 JSON: %s", string(mutatedBody))
+
+			var result map[string]any
+			require.NoError(t, json.Unmarshal(mutatedBody, &result), "mutated body must unmarshal cleanly: %s", string(mutatedBody))
+			require.Equal(t, tc.value, result["field"])
+			require.Equal(t, "gpt-4", result["model"])
+		})
+	}
+}
+
+func TestBodyMutator_Mutate_WhitespacePaddedJSON(t *testing.T) {
+	mutator := NewBodyMutator(&filterapi.HTTPBodyMutation{
+		Set: []filterapi.HTTPBodyField{
+			{Path: "max_tokens", Value: "  42  "},
+			{Path: "stream", Value: "\ttrue\n"},
+			{Path: "service_tier", Value: `  "scale"  `},
+			{Path: "meta", Value: " {\"k\": 1} "},
+			{Path: "padded_plain", Value: "  hello  "},
+		},
+	}, nil)
+	mutatedBody, err := mutator.Mutate([]byte(`{"model":"gpt-4"}`))
+	require.NoError(t, err)
+	require.True(t, stdjson.Valid(mutatedBody))
+
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(mutatedBody, &result))
+	require.Equal(t, float64(42), result["max_tokens"])
+	stream, ok := result["stream"].(bool)
+	require.True(t, ok)
+	require.True(t, stream)
+	require.Equal(t, "scale", result["service_tier"])
+	require.Equal(t, map[string]any{"k": float64(1)}, result["meta"])
+	require.Equal(t, "  hello  ", result["padded_plain"])
 }

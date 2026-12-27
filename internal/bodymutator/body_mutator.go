@@ -6,6 +6,7 @@
 package bodymutator
 
 import (
+	stdjson "encoding/json" //nolint: depguard // internal/json has no Valid, and sonic accepts unescaped control chars in strings.
 	"fmt"
 	"strings"
 
@@ -37,48 +38,10 @@ func (b *BodyMutator) HasMutations() bool {
 	return b != nil && b.bodyMutations != nil
 }
 
-// isJSONValue checks if a string represents a JSON value (not a plain string)
+// isJSONValue reports whether value is a single RFC 8259 JSON value
+// (as opposed to an unquoted plain string).
 func isJSONValue(value string) bool {
-	value = strings.TrimSpace(value)
-
-	// Check for quoted strings (JSON strings)
-	if strings.HasPrefix(value, "\"") && strings.HasSuffix(value, "\"") {
-		return true
-	}
-
-	// Check for numbers (integers or floats)
-	if value == "0" || value == "true" || value == "false" || value == "null" {
-		return true
-	}
-
-	// Check for positive/negative numbers
-	if len(value) > 0 {
-		first := value[0]
-		if (first >= '0' && first <= '9') || first == '-' || first == '+' {
-			// Simple number check - contains only digits, dots, +, -, e, E
-			isNumber := true
-			for _, r := range value {
-				if (r < '0' || r > '9') && r != '.' && r != '-' && r != '+' && r != 'e' && r != 'E' {
-					isNumber = false
-					break
-				}
-			}
-			if isNumber {
-				return true
-			}
-		}
-	}
-
-	// Check for objects or arrays
-	if strings.HasPrefix(value, "{") && strings.HasSuffix(value, "}") {
-		return true
-	}
-	if strings.HasPrefix(value, "[") && strings.HasSuffix(value, "]") {
-		return true
-	}
-
-	// Default to plain string
-	return false
+	return stdjson.Valid([]byte(value))
 }
 
 // Mutate mutates the request body based on the body mutations.
@@ -111,7 +74,7 @@ func (b *BodyMutator) Mutate(requestBody []byte) ([]byte, error) {
 				// TODO handle JSON value check in configuration load time too.
 				if isJSONValue(field.Value) {
 					// Use SetRawBytes for JSON values (quoted strings, numbers, booleans, objects, arrays)
-					mutatedBody, err = sjson.SetRawBytes(mutatedBody, field.Path, []byte(field.Value))
+					mutatedBody, err = sjson.SetRawBytes(mutatedBody, field.Path, []byte(strings.TrimSpace(field.Value)))
 				} else {
 					// Use SetBytes for plain string values
 					mutatedBody, err = sjson.SetBytes(mutatedBody, field.Path, field.Value)
