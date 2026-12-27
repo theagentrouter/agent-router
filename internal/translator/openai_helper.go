@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"cmp"
 	"fmt"
+	"slices"
 	"strings"
 
 	"k8s.io/utils/ptr"
@@ -450,11 +451,13 @@ func splitPromptTokens(promptTokens int, details *openai.PromptTokensDetails) (u
 }
 
 // openAIResponseToAnthropic converts an OpenAI ChatCompletionResponse to an Anthropic MessagesResponse.
-func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string) *anthropic.MessagesResponse {
+// stopSequences are the request's stop_sequences, used to report which one ended the response.
+func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string, stopSequences []string) *anthropic.MessagesResponse {
 	// Anthropic requires content to be an array, so start non-nil to marshal as [] rather than null
 	// when the response has no blocks (e.g. a refusal-only response with content null).
 	content := []anthropic.MessagesContentBlock{}
 	var stopReason *anthropic.StopReason
+	var stopSequence *string
 	var stopDetails *anthropic.RefusalStopDetails
 
 	if len(resp.Choices) > 0 {
@@ -496,6 +499,11 @@ func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string
 		}
 
 		sr := openAIFinishReasonToAnthropic(choice.FinishReason)
+		if choice.FinishReason == openai.ChatCompletionChoicesFinishReasonStop {
+			if seq, ok := matchedStopSequence(choice.StopReason, stopSequences); ok {
+				sr, stopSequence = anthropic.StopReasonStopSequence, &seq
+			}
+		}
 		if msg.Refusal != nil && *msg.Refusal != "" {
 			sr = anthropic.StopReasonRefusal
 		}
@@ -519,14 +527,15 @@ func openAIResponseToAnthropic(resp *openai.ChatCompletionResponse, model string
 	}
 
 	return &anthropic.MessagesResponse{
-		ID:          resp.ID,
-		Type:        anthropic.ConstantMessagesResponseTypeMessages("message"),
-		Role:        anthropic.ConstantMessagesResponseRoleAssistant("assistant"),
-		Content:     content,
-		Model:       model,
-		StopReason:  stopReason,
-		StopDetails: stopDetails,
-		Usage:       usage,
+		ID:           resp.ID,
+		Type:         anthropic.ConstantMessagesResponseTypeMessages("message"),
+		Role:         anthropic.ConstantMessagesResponseRoleAssistant("assistant"),
+		Content:      content,
+		Model:        model,
+		StopReason:   stopReason,
+		StopSequence: stopSequence,
+		StopDetails:  stopDetails,
+		Usage:        usage,
 	}
 }
 
@@ -603,6 +612,26 @@ func openAIFinishReasonToAnthropic(reason openai.ChatCompletionChoicesFinishReas
 	default:
 		return anthropic.StopReasonEndTurn
 	}
+}
+
+// matchedStopSequence returns the request stop sequence that ended generation.
+// OpenAI reports a matched stop sequence only as finish_reason "stop", the same
+// as a natural end of turn. vLLM also sets stop_reason to the matched string, or
+// to a token ID when a stop token ended generation, which is not a stop sequence.
+// The string is checked against the request so that an unrelated value from
+// another backend is not reported as a stop sequence.
+func matchedStopSequence(stopReason json.RawMessage, stopSequences []string) (string, bool) {
+	if len(stopReason) == 0 || len(stopSequences) == 0 {
+		return "", false
+	}
+	var seq string
+	if err := json.Unmarshal(stopReason, &seq); err != nil {
+		return "", false
+	}
+	if !slices.Contains(stopSequences, seq) {
+		return "", false
+	}
+	return seq, true
 }
 
 // The following are helpers that convert an OpenAI Stream to an Anthropic Stream (SSE conversion)
@@ -756,7 +785,9 @@ type openAIStreamToAnthropicState struct {
 	closingEmitted   bool // flag indicating emitted content_block_stop + message_delta + message_stop
 	messageID        string
 	model            string
-	stopReason       string // Anthropic stop_reason, mapped from OpenAI finish_reason
+	stopReason       string   // Anthropic stop_reason, mapped from OpenAI finish_reason
+	stopSequence     string   // request stop sequence that ended the stream, when stopReason is stop_sequence
+	stopSequences    []string // the request's stop_sequences
 	refusal          strings.Builder
 	inputTokens      int
 	cacheReadTokens  int
@@ -903,6 +934,11 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	if choice.FinishReason != "" {
 		if s.stopReason != string(anthropic.StopReasonRefusal) {
 			s.stopReason = string(openAIFinishReasonToAnthropic(choice.FinishReason))
+			if choice.FinishReason == openai.ChatCompletionChoicesFinishReasonStop {
+				if seq, ok := matchedStopSequence(choice.StopReason, s.stopSequences); ok {
+					s.stopReason, s.stopSequence = string(anthropic.StopReasonStopSequence), seq
+				}
+			}
 		}
 		return s.flushDeferredDeltas(out)
 	}
@@ -1225,6 +1261,10 @@ func (s *openAIStreamToAnthropicState) emitClosingEvents(out *[]byte) error {
 	if stopReason == "" {
 		stopReason = string(anthropic.StopReasonEndTurn)
 	}
+	var stopSequence any
+	if stopReason == string(anthropic.StopReasonStopSequence) {
+		stopSequence = s.stopSequence
+	}
 	var stopDetails *anthropic.RefusalStopDetails
 	if stopReason == string(anthropic.StopReasonRefusal) {
 		stopDetails = &anthropic.RefusalStopDetails{
@@ -1239,7 +1279,7 @@ func (s *openAIStreamToAnthropicState) emitClosingEvents(out *[]byte) error {
 	// Backfill input_tokens here (not message_start): OpenAI doesn't report it until now.
 	msgDeltaPayload := sseMessageDelta{
 		Type:  "message_delta",
-		Delta: sseMessageDeltaBody{StopReason: stopReason, StopSequence: nil, StopDetails: stopDetails},
+		Delta: sseMessageDeltaBody{StopReason: stopReason, StopSequence: stopSequence, StopDetails: stopDetails},
 		Usage: sseOutputUsage{
 			InputTokens:              s.inputTokens,
 			CacheReadInputTokens:     s.cacheReadTokens,

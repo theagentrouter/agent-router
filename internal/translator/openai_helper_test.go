@@ -531,7 +531,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			},
 			Usage: openai.Usage{PromptTokens: 10, CompletionTokens: 20},
 		}
-		result := openAIResponseToAnthropic(resp, "gpt-4o")
+		result := openAIResponseToAnthropic(resp, "gpt-4o", nil)
 		assert.Equal(t, "chatcmpl-123", result.ID)
 		assert.Equal(t, "gpt-4o", result.Model)
 		require.Len(t, result.Content, 1)
@@ -554,7 +554,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 				},
 			},
 		}
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.NotNil(t, result.Content)
 		assert.Empty(t, result.Content)
 	})
@@ -568,7 +568,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 				},
 			},
 		}
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.NotNil(t, result.Content)
 		assert.Empty(t, result.Content)
 	})
@@ -588,7 +588,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			},
 		}
 
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.Len(t, result.Content, 1)
 		require.NotNil(t, result.Content[0].Text)
 		assert.Equal(t, partialContent, result.Content[0].Text.Text)
@@ -615,7 +615,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			},
 		}
 
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.NotNil(t, result.Content)
 		assert.Empty(t, result.Content)
 		require.NotNil(t, result.StopReason)
@@ -633,7 +633,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			}},
 		}
 
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.NotNil(t, result.StopReason)
 		assert.Equal(t, anthropic.StopReasonRefusal, *result.StopReason)
 		require.NotNil(t, result.StopDetails)
@@ -664,7 +664,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 				},
 			},
 		}
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.Len(t, result.Content, 1)
 		require.NotNil(t, result.Content[0].Tool)
 		assert.Equal(t, "call-abc", result.Content[0].Tool.ID)
@@ -692,7 +692,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 				},
 			},
 		}
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.Len(t, result.Content, 1)
 		require.NotNil(t, result.Content[0].Tool)
 		assert.Equal(t, map[string]any{}, result.Content[0].Tool.Input)
@@ -717,7 +717,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 				},
 			},
 		}
-		result := openAIResponseToAnthropic(resp, "test-model")
+		result := openAIResponseToAnthropic(resp, "test-model", nil)
 		require.Len(t, result.Content, 1)
 		assert.Empty(t, result.Content[0].Tool.ID)
 	})
@@ -728,7 +728,7 @@ func TestOpenAIResponseToAnthropic(t *testing.T) {
 			Model: "gpt-4o",
 			Usage: openai.Usage{PromptTokens: 5},
 		}
-		result := openAIResponseToAnthropic(resp, "gpt-4o")
+		result := openAIResponseToAnthropic(resp, "gpt-4o", nil)
 		require.NotNil(t, result.Content)
 		assert.Empty(t, result.Content)
 		assert.Nil(t, result.StopReason)
@@ -937,7 +937,7 @@ func TestOpenAIResponseToAnthropic_CachedTokens(t *testing.T) {
 			PromptTokensDetails: &openai.PromptTokensDetails{CachedTokens: 60, CacheWriteTokens: 30},
 		},
 	}
-	result := openAIResponseToAnthropic(resp, "test-model")
+	result := openAIResponseToAnthropic(resp, "test-model", nil)
 	require.NotNil(t, result.Usage)
 	// Anthropic counts a cache read and a cache write next to input_tokens,
 	// so the three add up to OpenAI's prompt_tokens.
@@ -1559,7 +1559,7 @@ func TestOpenAIResponseToAnthropic_ThinkingBlocks(t *testing.T) {
 		},
 		Usage: openai.Usage{PromptTokens: 10, CompletionTokens: 20},
 	}
-	result := openAIResponseToAnthropic(resp, "gpt-4o")
+	result := openAIResponseToAnthropic(resp, "gpt-4o", nil)
 
 	// Should have 2 content blocks: thinking first, then text
 	require.Len(t, result.Content, 2)
@@ -1588,7 +1588,7 @@ func TestOpenAIResponseToAnthropic_RedactedThinkingBlocks(t *testing.T) {
 			},
 		},
 	}
-	result := openAIResponseToAnthropic(resp, "test-model")
+	result := openAIResponseToAnthropic(resp, "test-model", nil)
 
 	// Should have redacted_thinking block before text
 	require.Len(t, result.Content, 2)
@@ -1616,7 +1616,7 @@ func TestOpenAIResponseToAnthropic_ThinkingBeforeText(t *testing.T) {
 			},
 		},
 	}
-	result := openAIResponseToAnthropic(resp, "model")
+	result := openAIResponseToAnthropic(resp, "model", nil)
 
 	require.Len(t, result.Content, 3)
 	// First two should be thinking blocks
@@ -1839,7 +1839,7 @@ func TestOpenAIResponseToAnthropic_ReasoningContentString(t *testing.T) {
 			},
 		},
 	}
-	result := openAIResponseToAnthropic(resp, "test-model")
+	result := openAIResponseToAnthropic(resp, "test-model", nil)
 
 	require.Len(t, result.Content, 2)
 	require.NotNil(t, result.Content[0].Thinking)

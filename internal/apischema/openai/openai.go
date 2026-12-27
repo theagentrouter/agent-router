@@ -1516,6 +1516,9 @@ type ChatCompletionResponseChoice struct {
 	Index int64 `json:"index"`
 	// Log probability information for the choice.
 	Logprobs ChatCompletionChoicesLogprobs `json:"logprobs,omitzero"`
+	// StopReason is a vLLM extension: the stop string or stop token ID that ended
+	// generation, or null when generation ended on an EOS token or for another reason.
+	StopReason json.RawMessage `json:"stop_reason,omitempty"`
 	// Message is described in the OpenAI API documentation:
 	// https://platform.openai.com/docs/api-reference/chat/object#chat/object-choices
 	Message ChatCompletionResponseChoiceMessage `json:"message,omitempty"`
@@ -1706,6 +1709,9 @@ type ChatCompletionResponseChunkChoice struct {
 	Delta        *ChatCompletionResponseChunkChoiceDelta `json:"delta,omitzero"`
 	Logprobs     *ChatCompletionChoicesLogprobs          `json:"logprobs,omitzero"`
 	FinishReason ChatCompletionChoicesFinishReason       `json:"finish_reason,omitempty"`
+	// StopReason is a vLLM extension: the stop string or stop token ID that ended
+	// generation, or null when generation ended on an EOS token or for another reason.
+	StopReason json.RawMessage `json:"stop_reason,omitempty"`
 }
 
 type ChatCompletionChunkChoiceDeltaToolCall struct {
