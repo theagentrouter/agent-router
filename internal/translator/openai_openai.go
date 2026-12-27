@@ -160,8 +160,9 @@ type streamChoiceFinish struct {
 }
 
 type streamChunkSummary struct {
-	hasError bool
-	choices  []streamChoiceFinish
+	hasError           bool
+	invalidChoiceIndex bool
+	choices            []streamChoiceFinish
 }
 
 func (o *openAIToOpenAITranslatorV1ChatCompletion) setStreamRequestConfig(req *openai.ChatCompletionRequest) {
@@ -221,6 +222,7 @@ type openaiStreamState struct {
 	streamSeenDone          bool
 	streamSeenError         bool
 	streamHasTrailingData   bool
+	streamInvalidIndex      bool
 	streamBOMChecked        bool
 	streamLastByteCR        bool
 	streamTrailingEOLCount  int
@@ -361,7 +363,6 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 				o.streamEventType = sseEventTypeDefault
 			case bytes.Equal(eventName, []byte("error")):
 				o.streamEventType = sseEventTypeError
-				o.streamSeenError = true
 			default:
 				o.streamEventType = sseEventTypeCustom
 			}
@@ -383,7 +384,9 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 			continue
 		}
 		data, ok := cutSSEDataPrefix(line)
-		if !ok {
+		// A field without a colon has an empty value, so a bare "data" is
+		// equivalent to "data:" and still contributes to the event's data buffer.
+		if !ok && !bytes.Equal(line, []byte("data")) {
 			if isUnterminated {
 				o.streamHasTrailingData = true
 			}
@@ -414,7 +417,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) extractUsageFromBufferEventWi
 		if len(trimmedData) > 2 && trimmedData[0] == '{' && !bytes.Equal(trimmedData, sseDoneMessage) {
 			event := &openai.ChatCompletionResponseChunk{}
 			if err := json.Unmarshal(data, event); err == nil {
-				summary := summarizeStreamChunk(event, data)
+				summary := o.summarizeStreamChunk(event, data)
 				parsedSummary = &summary
 				o.recordStreamChunkMetrics(event, span, &tokenUsage)
 			}
@@ -474,10 +477,14 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 	o.streamEventOverflowed = false
 	o.streamEventOmittedRaw = false
 
+	// An event name alone does not dispatch an SSE event.
+	if dataCount == 0 {
+		return
+	}
 	if eventType == sseEventTypeError {
 		o.streamSeenError = true
 	}
-	if overflowed || dataCount == 0 {
+	if overflowed {
 		return
 	}
 	if eventType != sseEventTypeDefault {
@@ -485,12 +492,16 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 		// valid JSON error payload still prevents synthesizing successful completion.
 		if nonEmptyLines == 1 && len(parsedChunks) == 1 {
 			o.streamSeenError = o.streamSeenError || parsedChunks[0].hasError
-		} else if nonEmptyLines > 1 && len(dataLines) > 0 {
+		} else if len(dataLines) > 0 {
 			joined := bytes.Join(dataLines, []byte{'\n'})
-			event := &openai.ChatCompletionResponseChunk{}
-			if err := json.Unmarshal(joined, event); err == nil {
-				o.streamSeenError = o.streamSeenError || summarizeStreamChunk(event, joined).hasError
-				o.recordStreamChunkMetrics(event, span, tokenUsage)
+			// A named error payload can be valid JSON without conforming to the
+			// chat completion schema (for example, with a null timestamp).
+			o.streamSeenError = o.streamSeenError || hasNonNullErrorField(joined)
+			if nonEmptyLines > 1 {
+				event := &openai.ChatCompletionResponseChunk{}
+				if err := json.Unmarshal(joined, event); err == nil {
+					o.recordStreamChunkMetrics(event, span, tokenUsage)
+				}
 			}
 		}
 		return
@@ -526,16 +537,21 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) dispatchSSEEvent(span tracing
 		}
 		return
 	}
-	o.applyStreamChunkSummary(summarizeStreamChunk(event, joined))
+	o.applyStreamChunkSummary(o.summarizeStreamChunk(event, joined))
 	o.recordStreamChunkMetrics(event, span, tokenUsage)
 }
 
-func summarizeStreamChunk(event *openai.ChatCompletionResponseChunk, raw []byte) streamChunkSummary {
-	if bytes.Contains(raw, []byte(`"error"`)) && hasNonNullErrorField(raw) {
+func (o *openAIToOpenAITranslatorV1ChatCompletion) summarizeStreamChunk(event *openai.ChatCompletionResponseChunk, raw []byte) streamChunkSummary {
+	if hasNonNullErrorField(raw) {
 		return streamChunkSummary{hasError: true}
 	}
 	var choices []streamChoiceFinish
 	if len(event.Choices) > 0 {
+		// The full chunk's int64 index cannot distinguish a missing or null
+		// index from zero. Multiple requested choices require explicit indices.
+		if o.streamExpectedChoices > 1 && !hasExplicitStreamChoiceIndices(raw, len(event.Choices)) {
+			return streamChunkSummary{invalidChoiceIndex: true}
+		}
 		choices = make([]streamChoiceFinish, len(event.Choices))
 		for i := range event.Choices {
 			choices[i] = streamChoiceFinish{
@@ -547,9 +563,30 @@ func summarizeStreamChunk(event *openai.ChatCompletionResponseChunk, raw []byte)
 	return streamChunkSummary{choices: choices}
 }
 
+func hasExplicitStreamChoiceIndices(raw []byte, count int) bool {
+	var payload struct {
+		Choices []struct {
+			Index *int64 `json:"index"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil || len(payload.Choices) != count {
+		return false
+	}
+	for _, choice := range payload.Choices {
+		if choice.Index == nil {
+			return false
+		}
+	}
+	return true
+}
+
 func (o *openAIToOpenAITranslatorV1ChatCompletion) applyStreamChunkSummary(summary streamChunkSummary) {
 	if summary.hasError {
 		o.streamSeenError = true
+		return
+	}
+	if summary.invalidChoiceIndex {
+		o.streamInvalidIndex = true
 		return
 	}
 	for _, ch := range summary.choices {
@@ -613,7 +650,7 @@ func (o *openAIToOpenAITranslatorV1ChatCompletion) updateStreamLineEndings(buf [
 }
 
 func (o *openAIToOpenAITranslatorV1ChatCompletion) shouldSynthesizeStreamDone(respHeaders map[string]string) bool {
-	if o.streamSuppressDone || o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || len(o.streamChoiceFinished) == 0 {
+	if o.streamSuppressDone || o.streamSeenDone || o.streamSeenError || o.streamHasTrailingData || o.streamInvalidIndex || len(o.streamChoiceFinished) == 0 {
 		return false
 	}
 	if o.streamExpectedChoices > 1 {
@@ -701,6 +738,11 @@ func appendStreamDoneSentinel(buf []byte, trailingEOLCount int, useCRLF, useCR, 
 }
 
 func hasNonNullErrorField(data []byte) bool {
+	// An escaped JSON key can spell "error" with Unicode escapes.
+	// Avoid decoding the common case only when neither spelling is possible.
+	if !bytes.Contains(data, []byte(`"error"`)) && !bytes.Contains(data, []byte(`\u`)) {
+		return false
+	}
 	var payload struct {
 		Error json.RawMessage `json:"error"`
 	}

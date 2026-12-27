@@ -24,6 +24,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/redaction"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
 func TestRedactResponseRefusal(t *testing.T) {
@@ -1578,4 +1579,65 @@ func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinel(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, toolCallStop+"data: [DONE]\n\n", string(nb2))
 	})
+}
+
+// Exercise the response entry point at every byte boundary with and without tracing.
+func TestOpenAIToOpenAI_ResponseBody_streaming_DoneSentinelReview(t *testing.T) {
+	const (
+		stop            = `data: {"choices":[{"index":0,"finish_reason":"stop"}]}` + "\n\n"
+		stopOne         = `data: {"choices":[{"index":1,"finish_reason":"stop"}]}` + "\n\n"
+		badCreatedError = `{"error":{"message":"failed"},"created":null}`
+		escapedError    = `{"\u0065rror":{"message":"failed"}}`
+	)
+	for _, tc := range []struct {
+		name     string
+		input    string
+		n        int
+		wantDone bool
+	}{
+		{name: "named error despite invalid chat chunk", input: stop + "event: provider_error\ndata: " + badCreatedError + "\n\n"},
+		{name: "named error despite invalid chat chunk reversed", input: stop + "data: " + badCreatedError + "\nevent: provider_error\n\n"},
+		{name: "named multiline invalid chat chunk with error", input: stop + "event: provider_error\ndata: {\ndata: \"error\":{\"message\":\"failed\"},\ndata: \"created\":null}\n\n"},
+		{name: "named escaped error key", input: stop + "event: provider_error\ndata: " + escapedError + "\n\n"},
+		{name: "default escaped error key", input: stop + "data: " + escapedError + "\n\n"},
+		{name: "named null error with invalid chat chunk ignored", input: stop + "event: provider_metrics\ndata: {\"error\":null,\"created\":null}\n\n", wantDone: true},
+		{name: "named nested error ignored", input: stop + "event: provider_metrics\ndata: {\"extra\":{\"error\":true},\"created\":null}\n\n", wantDone: true},
+		{name: "last event message controls block", input: "event: error\nevent: message\n" + stop, wantDone: true},
+		{name: "bare event resets error", input: "event: error\nevent\n" + stop, wantDone: true},
+		{name: "last event message after data controls block", input: "event: error\n" + strings.TrimSuffix(stop, "\n") + "event: message\n\n", wantDone: true},
+		{name: "last event error controls block", input: "event: message\nevent: error\n" + stop},
+		{name: "prior dispatched error is sticky", input: "event: error\ndata: {}\n\n" + stop},
+		{name: "error name without data does not dispatch", input: stop + "event: error\nid: 5\n\n", wantDone: true},
+		{name: "error name with only comment does not dispatch", input: "event: error\n: comment\n\n" + stop, wantDone: true},
+		{name: "bare data dispatches empty error event", input: stop + "event: error\ndata\n\n"},
+		{name: "empty data dispatches error event", input: stop + "event: error\ndata:\n\n"},
+		{name: "bare data default heartbeat is ignored for completion", input: stop + "data\n\n", wantDone: true},
+		{name: "missing index cannot finish zero", input: `data: {"choices":[{"finish_reason":"stop"}]}` + "\n\n" + stopOne, n: 2},
+		{name: "null index cannot finish zero", input: `data: {"choices":[{"index":null,"finish_reason":"stop"}]}` + "\n\n" + stopOne, n: 2},
+		{name: "valid explicit zero and one", input: stop + stopOne, n: 2, wantDone: true},
+		{name: "single-choice index omission stays compatible", input: `data: {"choices":[{"finish_reason":"stop"}]}` + "\n\n", wantDone: true},
+		{name: "default invalid chat chunk does not complete", input: stop + "data: {\"created\":null,\"choices\":[{\"index\":0,\"delta\":{}}]}\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, tracing := range []bool{false, true} {
+				for i := 0; i <= len(tc.input); i++ {
+					var span tracingapi.ChatCompletionSpan
+					if tracing {
+						span = &testotel.MockSpan{}
+					}
+					tr := &openAIToOpenAITranslatorV1ChatCompletion{stream: true, streamExpectedChoices: tc.n}
+					_, first, _, _, err := tr.ResponseBody(nil, strings.NewReader(tc.input[:i]), false, span)
+					require.NoError(t, err)
+					require.Nil(t, first)
+					_, last, _, _, err := tr.ResponseBody(nil, strings.NewReader(tc.input[i:]), true, span)
+					require.NoError(t, err)
+					if tc.wantDone {
+						require.Equal(t, tc.input[i:]+"data: [DONE]\n\n", string(last), "split=%d tracing=%v", i, tracing)
+					} else {
+						require.Nil(t, last, "split=%d tracing=%v", i, tracing)
+					}
+				}
+			}
+		})
+	}
 }

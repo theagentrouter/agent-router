@@ -2857,6 +2857,33 @@ func Test_chatCompletionProcessorUpstreamFilter_ProcessResponseBody_SynthesizeDo
 		mm.RequireRequestSuccess(t)
 	})
 
+	t.Run("named invalid chat error suppresses body mutation", func(t *testing.T) {
+		p, _ := newFilter(t, []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		})
+		first, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(chunk1 + chunk2), EndOfStream: false})
+		require.NoError(t, err)
+		require.Nil(t, first.GetResponseBody().GetResponse().GetBodyMutation())
+		frame := "event: provider_error\ndata: {\"error\":{\"message\":\"failed\"},\"created\":null}\n\n"
+		last, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(frame), EndOfStream: true})
+		require.NoError(t, err)
+		require.Nil(t, last.GetResponseBody().GetResponse().GetBodyMutation())
+	})
+
+	t.Run("last event field controls body mutation", func(t *testing.T) {
+		p, _ := newFilter(t, []*corev3.HeaderValue{
+			{Key: ":status", Value: "200"},
+			{Key: "content-type", Value: "text/event-stream"},
+		})
+		frame := "event: error\nevent: message\n" + chunk2
+		last, err := p.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte(frame), EndOfStream: true})
+		require.NoError(t, err)
+		bodyMut := last.GetResponseBody().GetResponse().GetBodyMutation()
+		require.NotNil(t, bodyMut)
+		require.Equal(t, frame+"data: [DONE]\n\n", string(bodyMut.GetBody()))
+	})
+
 	t.Run("gzip compressed stream preserves content-encoding without uncompressed mutation", func(t *testing.T) {
 		p, mm := newFilter(t, []*corev3.HeaderValue{
 			{Key: ":status", Value: "200"},
