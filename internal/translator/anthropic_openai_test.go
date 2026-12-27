@@ -1140,3 +1140,71 @@ func TestAnthropicToOpenAITranslator_ResponseBody_StreamStateNilGuard(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stream state not initialized")
 }
+
+// Claude Code's Read tool returns images inside tool_result blocks. OpenAI tool
+// messages carry text only, so the images must reach the model in the user
+// message after the tool messages.
+func TestAnthropicToOpenAITranslator_RequestBody_ToolResultImages(t *testing.T) {
+	const assistantToolUse = `{"role":"assistant","content":[
+		{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.png"}},
+		{"type":"tool_use","id":"toolu_2","name":"Read","input":{"file_path":"b.txt"}}]}`
+	const wantAssistant = `{"role":"assistant","content":null,"tool_calls":[
+		{"id":"toolu_1","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"a.png\"}"}},
+		{"id":"toolu_2","type":"function","function":{"name":"Read","arguments":"{\"file_path\":\"b.txt\"}"}}]}`
+	tests := []struct {
+		name         string
+		userMessage  string
+		wantMessages string // messages after the assistant message
+	}{
+		{
+			name: "image-only tool result",
+			userMessage: `{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0K"}}]},
+				{"type":"tool_result","tool_use_id":"toolu_2","content":"hello"}]}`,
+			wantMessages: `[
+				{"role":"tool","tool_call_id":"toolu_1","content":""},
+				{"role":"tool","tool_call_id":"toolu_2","content":"hello"},
+				{"role":"user","content":[{"type":"image_url","image_url":{"url":"data:image/png;base64,iVBORw0K"}}]}]`,
+		},
+		{
+			name: "tool result text and image followed by user text",
+			userMessage: `{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"Image read"},{"type":"image","source":{"type":"url","url":"https://example.com/a.png"}}]},
+				{"type":"tool_result","tool_use_id":"toolu_2","content":[{"type":"text","text":"hello"}]},
+				{"type":"text","text":"Describe the image."}]}`,
+			wantMessages: `[
+				{"role":"tool","tool_call_id":"toolu_1","content":"Image read"},
+				{"role":"tool","tool_call_id":"toolu_2","content":"hello"},
+				{"role":"user","content":[
+					{"type":"image_url","image_url":{"url":"https://example.com/a.png"}},
+					{"type":"text","text":"Describe the image."}]}]`,
+		},
+		{
+			name: "text-only tool results add no user message",
+			userMessage: `{"role":"user","content":[
+				{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"no image"}]},
+				{"type":"tool_result","tool_use_id":"toolu_2","content":"hello"}]}`,
+			wantMessages: `[
+				{"role":"tool","tool_call_id":"toolu_1","content":"no image"},
+				{"role":"tool","tool_call_id":"toolu_2","content":"hello"}]`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var req anthropic.MessagesRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"m","max_tokens":100,"messages":[
+				{"role":"user","content":"Read a.png and b.txt"},`+assistantToolUse+`,`+tt.userMessage+`]}`), &req))
+			_, body, err := NewAnthropicToChatCompletionOpenAITranslator("v1", "").RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			var got struct {
+				Messages []json.RawMessage `json:"messages"`
+			}
+			require.NoError(t, json.Unmarshal(body, &got))
+			require.GreaterOrEqual(t, len(got.Messages), 2)
+			assert.JSONEq(t, wantAssistant, string(got.Messages[1]))
+			rest, err := json.Marshal(got.Messages[2:])
+			require.NoError(t, err)
+			assert.JSONEq(t, tt.wantMessages, string(rest))
+		})
+	}
+}
