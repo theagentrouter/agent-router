@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"strings"
 
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
@@ -750,10 +751,13 @@ const (
 
 // openAIStreamToAnthropicState tracks the state for converting OpenAI SSE chunks to Anthropic SSE events.
 type openAIStreamToAnthropicState struct {
-	buffer           bytes.Buffer
-	messageStarted   bool // flag indicating emitted message_start
-	openBlock        anthropicStreamBlockType
-	closingEmitted   bool // flag indicating emitted content_block_stop + message_delta + message_stop
+	buffer         bytes.Buffer
+	messageStarted bool // flag indicating emitted message_start
+	openBlock      anthropicStreamBlockType
+	closingEmitted bool // flag indicating emitted content_block_stop + message_delta + message_stop
+	// failed is set once an upstream error event ends the stream. Anthropic ends a
+	// failed stream with the error event, without message_delta or message_stop.
+	failed           bool
 	messageID        string
 	model            string
 	stopReason       string // Anthropic stop_reason, mapped from OpenAI finish_reason
@@ -820,13 +824,24 @@ func (s *openAIStreamToAnthropicState) processEventBlock(block []byte, out *[]by
 		}
 	}
 
-	if len(eventData) == 0 {
+	if len(eventData) == 0 || s.failed {
 		return nil
 	}
 
 	// Skip the [DONE] marker; closing events are emitted on the usage chunk or endOfStream.
 	if bytes.Equal(eventData, sseDoneMessage) {
 		return nil
+	}
+
+	// OpenAI-compatible backends report a failure after the response started
+	// as a data event with a top-level error object instead of a chunk.
+	if gjson.GetBytes(eventData, "error").IsObject() {
+		var streamErr struct {
+			Error openai.ErrorType `json:"error"`
+		}
+		if err := json.Unmarshal(eventData, &streamErr); err == nil {
+			return s.emitError(&streamErr.Error, out)
+		}
 	}
 
 	var chunk openai.ChatCompletionResponseChunk
@@ -1260,6 +1275,26 @@ func (s *openAIStreamToAnthropicState) emitClosingEvents(out *[]byte) error {
 	}
 	appendAnthropicSSEEvent(out, "message_stop", data)
 
+	return nil
+}
+
+// emitError emits an Anthropic error event for an upstream stream error and ends the stream.
+// vLLM sets error.code to the HTTP status of the failure; OpenAI sets a string code
+// such as "server_error", which maps to the default error type.
+func (s *openAIStreamToAnthropicState) emitError(upstreamErr *openai.ErrorType, out *[]byte) error {
+	s.failed = true
+	s.closingEmitted = true
+	data, err := json.Marshal(anthropic.ErrorResponse{
+		Type: "error",
+		Error: anthropic.ErrorResponseMessage{
+			Type:    httpStatusToAnthropicErrorType(ptr.Deref(upstreamErr.Code, "")),
+			Message: upstreamErr.Message,
+		},
+	})
+	if err != nil {
+		return fmt.Errorf("failed to marshal error event: %w", err)
+	}
+	appendAnthropicSSEEvent(out, "error", data)
 	return nil
 }
 
