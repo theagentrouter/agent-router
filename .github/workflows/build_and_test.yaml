@@ -283,8 +283,8 @@ jobs:
             envoy_gateway_version: v0.0.0-latest
             merge_backends: "true"
           # The previous minor, to cover upgrading Agent Router before Envoy Gateway.
-          - name: v1.9.4
-            envoy_gateway_version: v1.9.4
+          - name: v1.9.5
+            envoy_gateway_version: v1.9.5
           # Envoy Gateway's XDSNameSchemeV2 runtime flag renames the xDS listeners and routes the
           # extension server patches; the tests must pass under it too.
           - name: latest-xds-name-scheme-v2
