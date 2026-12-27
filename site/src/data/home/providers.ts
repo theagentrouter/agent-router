@@ -31,6 +31,7 @@ export const providers: Provider[] = [
   { name: 'OpenAI', logoUrl: '/img/providers/openai.svg', status: 'supported' },
   { name: 'OpenRelay', logoUrl: '/img/providers/openrelay.svg', status: 'supported' },
   { name: 'Paxa Labs', logoUrl: '/img/providers/paxa-labs.svg', status: 'supported' },
+  { name: 'PopNow', logoUrl: '/img/providers/popnow.svg', status: 'supported' },
   { name: 'SambaNova', logoUrl: '/img/providers/sambanova.svg', status: 'supported' },
   { name: 'Tencent LLM Knowledge Engine', logoUrl: '/img/providers/tencent-lke.svg', status: 'supported' },
   { name: 'Tetrate Agent Router Service', logoUrl: '/img/providers/tars.svg', status: 'supported' },
