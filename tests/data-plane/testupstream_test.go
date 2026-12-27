@@ -1742,6 +1742,18 @@ data: {"type":"message_stop"}`,
 			expStatus:       http.StatusBadRequest,
 			expResponseBody: `{"error":{"message":"Model not found","type":"invalid_request_error"},"request_id":"","type":"error"}`,
 		},
+		{
+			name:            "anthropic-openai - /anthropic/v1/messages - disable_parallel_tool_use sets parallel_tool_calls false",
+			backend:         "openai",
+			path:            "/anthropic/v1/messages",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"claude-test","max_tokens":200,"messages":[{"role":"user","content":"Weather in Paris and Rome?"}],"tools":[{"type":"custom","name":"get_weather","input_schema":{"type":"object","properties":{"location":{"type":"string"}}}}],"tool_choice":{"type":"auto","disable_parallel_tool_use":true}}`,
+			expRequestBody:  `{"messages":[{"content":"Weather in Paris and Rome?","role":"user"}],"model":"claude-test","max_completion_tokens":200,"tools":[{"type":"function","function":{"name":"get_weather","parameters":{"type":"object","properties":{"location":{"type":"string"}}}}}],"tool_choice":"auto","parallel_tool_calls":false}`,
+			expPath:         "/v1/chat/completions",
+			responseBody:    `{"id":"chatcmpl-ptc","model":"gpt-4o","choices":[{"message":{"role":"assistant","tool_calls":[{"id":"call_1","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"Paris\"}"}}]},"finish_reason":"tool_calls"}],"usage":{"prompt_tokens":20,"completion_tokens":8}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"id":"chatcmpl-ptc","type":"message","role":"assistant","content":[{"type":"tool_use","id":"call_1","name":"get_weather","input":{"location":"Paris"}}],"model":"gpt-4o","stop_reason":"tool_use","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":20,"output_tokens":8}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listenerAddress := fmt.Sprintf("http://localhost:%d", listenerPort)

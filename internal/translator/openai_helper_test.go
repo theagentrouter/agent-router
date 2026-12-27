@@ -17,6 +17,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
@@ -510,6 +511,71 @@ func TestAnthropicToolChoiceToOpenAI(t *testing.T) {
 			}
 			require.NotNil(t, result)
 			assert.Equal(t, tt.expectVal, result.Value)
+		})
+	}
+}
+
+func TestBuildOpenAIChatCompletionRequest_ParallelToolCalls(t *testing.T) {
+	tools := []anthropic.ToolUnion{{Tool: &anthropic.Tool{Name: "search", InputSchema: json.RawMessage(`{"type":"object"}`)}}}
+	tests := []struct {
+		name       string
+		toolChoice *anthropic.ToolChoice
+		tools      []anthropic.ToolUnion
+		// expectJSON is the parallel_tool_calls value on the wire, "" when the field is absent.
+		expectJSON string
+	}{
+		{name: "no tool_choice", tools: tools},
+		{
+			name:       "auto with parallel tool use disabled",
+			toolChoice: &anthropic.ToolChoice{Auto: &anthropic.ToolChoiceAuto{Type: "auto", DisableParallelToolUse: ptr.To(true)}},
+			tools:      tools,
+			expectJSON: "false",
+		},
+		{
+			name:       "any with parallel tool use disabled",
+			toolChoice: &anthropic.ToolChoice{Any: &anthropic.ToolChoiceAny{Type: "any", DisableParallelToolUse: ptr.To(true)}},
+			tools:      tools,
+			expectJSON: "false",
+		},
+		{
+			name:       "tool with parallel tool use disabled",
+			toolChoice: &anthropic.ToolChoice{Tool: &anthropic.ToolChoiceTool{Type: "tool", Name: "search", DisableParallelToolUse: ptr.To(true)}},
+			tools:      tools,
+			expectJSON: "false",
+		},
+		{
+			name:       "auto with parallel tool use explicitly allowed",
+			toolChoice: &anthropic.ToolChoice{Auto: &anthropic.ToolChoiceAuto{Type: "auto", DisableParallelToolUse: ptr.To(false)}},
+			tools:      tools,
+		},
+		{
+			name:       "none",
+			toolChoice: &anthropic.ToolChoice{None: &anthropic.ToolChoiceNone{Type: "none"}},
+			tools:      tools,
+		},
+		{
+			name:       "disabled without tools",
+			toolChoice: &anthropic.ToolChoice{Auto: &anthropic.ToolChoiceAuto{Type: "auto", DisableParallelToolUse: ptr.To(true)}},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			body := &anthropic.MessagesRequest{
+				Model:      "m",
+				MaxTokens:  10,
+				Messages:   []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+				Tools:      tt.tools,
+				ToolChoice: tt.toolChoice,
+			}
+			req := mustBuildOpenAIChatCompletionRequest(t, body, "")
+			raw, err := json.Marshal(req)
+			require.NoError(t, err)
+			got := gjson.GetBytes(raw, "parallel_tool_calls")
+			if tt.expectJSON == "" {
+				assert.False(t, got.Exists(), "parallel_tool_calls must be absent, got %s", got.Raw)
+				return
+			}
+			assert.Equal(t, tt.expectJSON, got.Raw)
 		})
 	}
 }

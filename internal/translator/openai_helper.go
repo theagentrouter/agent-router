@@ -49,6 +49,10 @@ func buildOpenAIChatCompletionRequest(body *anthropic.MessagesRequest, modelName
 	if len(tools) > 0 {
 		req.Tools = tools
 		req.ToolChoice = toolChoice
+		// OpenAI accepts parallel_tool_calls only together with tools.
+		if anthropicDisablesParallelToolUse(toolChoiceVal) {
+			req.ParallelToolCalls = ptr.To(false)
+		}
 	}
 
 	if body.Stream {
@@ -427,6 +431,21 @@ func anthropicToolChoiceToOpenAI(tc anthropic.ToolChoice, hasTools bool) *openai
 		}
 	default:
 		return nil
+	}
+}
+
+// anthropicDisablesParallelToolUse reports whether tool_choice sets
+// disable_parallel_tool_use, which limits the model to at most one tool call.
+func anthropicDisablesParallelToolUse(tc anthropic.ToolChoice) bool {
+	switch {
+	case tc.Auto != nil:
+		return ptr.Deref(tc.Auto.DisableParallelToolUse, false)
+	case tc.Any != nil:
+		return ptr.Deref(tc.Any.DisableParallelToolUse, false)
+	case tc.Tool != nil:
+		return ptr.Deref(tc.Tool.DisableParallelToolUse, false)
+	default:
+		return false
 	}
 }
 
