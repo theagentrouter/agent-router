@@ -117,7 +117,7 @@ func (o *openAIToOpenAITranslatorV1Transcription) ResponseBody(respHeaders map[s
 
 // inputAudioSeconds returns the input audio duration of a transcription or translation response.
 // It prefers the "usage" object and falls back to the top-level "duration" that
-// response_format=verbose_json reports. Plain json responses of whisper-1 carry neither.
+// response_format=verbose_json reports. Plain json translations of whisper-1 carry neither.
 func inputAudioSeconds(usage *openai.TranscriptionUsage, duration float64) (float64, bool) {
 	if usage != nil && usage.Seconds > 0 {
 		return usage.Seconds, true

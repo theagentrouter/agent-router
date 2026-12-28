@@ -175,7 +175,7 @@ const (
 	// LLMRequestCostTypeReasoningToken is the cost type of the reasoning token.
 	LLMRequestCostTypeReasoningToken LLMRequestCostType = "ReasoningToken"
 	// LLMRequestCostTypeInputAudioSeconds is the cost type of the input audio duration in seconds,
-	// truncated to whole seconds.
+	// rounded up to whole seconds.
 	LLMRequestCostTypeInputAudioSeconds LLMRequestCostType = "InputAudioSeconds"
 	// LLMRequestCostTypeCEL is for calculating the cost using the CEL expression.
 	LLMRequestCostTypeCEL LLMRequestCostType = "CEL"

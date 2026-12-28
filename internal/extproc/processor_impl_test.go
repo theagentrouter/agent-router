@@ -2472,7 +2472,7 @@ func TestBuildDynamicMetadata_inputAudioSeconds(t *testing.T) {
 	require.NoError(t, err)
 
 	ns := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields
-	require.Equal(t, float64(90), ns["audio_seconds"].GetNumberValue())
+	require.Equal(t, float64(91), ns["audio_seconds"].GetNumberValue())
 	require.Equal(t, float64(905), ns["audio_cel"].GetNumberValue())
 }
 

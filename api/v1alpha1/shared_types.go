@@ -140,7 +140,7 @@ type LLMRequestCost struct {
 	//	* total_tokens: the total number of tokens. Type: unsigned integer.
 	//	* reasoning_tokens: the number of reasoning tokens. Type: unsigned integer.
 	//	* input_audio_seconds: the duration of the input audio in seconds, reported by
-	//	  /v1/audio/transcriptions and /v1/audio/translations. Type: double.
+	//	  /v1/audio/transcriptions and /v1/audio/translations; 0 without a duration, e.g. whisper-1 translations as json. Type: double.
 	//
 	// For example, the following expressions are valid:
 	//
@@ -171,7 +171,7 @@ const (
 	// LLMRequestCostTypeReasoningToken is the cost type of the reasoning token.
 	LLMRequestCostTypeReasoningToken LLMRequestCostType = "ReasoningToken"
 	// LLMRequestCostTypeInputAudioSeconds is the cost type of the input audio duration in seconds,
-	// truncated to whole seconds.
+	// rounded up to whole seconds.
 	LLMRequestCostTypeInputAudioSeconds LLMRequestCostType = "InputAudioSeconds"
 	// LLMRequestCostTypeCEL is for calculating the cost using the CEL expression.
 	LLMRequestCostTypeCEL LLMRequestCostType = "CEL"

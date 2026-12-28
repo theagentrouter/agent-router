@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"strconv"
 	"strings"
 
@@ -967,7 +968,7 @@ func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs 
 		cost = uint64(v)
 	case filterapi.LLMRequestCostTypeInputAudioSeconds:
 		v, _ := costs.InputAudioSeconds()
-		cost = uint64(v)
+		cost = uint64(math.Ceil(v))
 	case filterapi.LLMRequestCostTypeCEL:
 		var err error
 

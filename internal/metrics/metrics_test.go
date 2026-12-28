@@ -477,3 +477,13 @@ func TestTokenUsage_IsZero(t *testing.T) {
 	u.SetOutputTokens(1)
 	require.False(t, u.IsZero())
 }
+
+func TestTokenUsage_Override_InputAudioSeconds(t *testing.T) {
+	var got, audio TokenUsage
+	audio.SetInputAudioSeconds(7.5)
+	got.Override(audio)
+	got.Override(TokenUsage{})
+	seconds, ok := got.InputAudioSeconds()
+	require.True(t, ok)
+	require.Equal(t, 7.5, seconds)
+}
