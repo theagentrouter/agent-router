@@ -556,6 +556,11 @@ type (
 		// entries reconstructed from a session ID via backendSessionIDs. That is
 		// fine because it is only consumed during initialize (handleInitializeRequest).
 		protocolVersion string
+		// instructions is the server instructions this backend reported in its
+		// initialize response. Like protocolVersion, it is only populated on freshly
+		// created sessions and is NOT encoded in the session ID; it is only consumed
+		// during initialize (handleInitializeRequest).
+		instructions string
 	}
 )
 
@@ -647,6 +652,20 @@ func decodeCapabilityFlags(hex string) *mcpsdk.ServerCapabilities {
 		caps.Completions = &mcpsdk.CompletionCapabilities{}
 	}
 	return caps
+}
+
+// mergedInstructions returns the instructions reported by the backends of this session, merged into a
+// single string with one labeled section per backend. It returns an empty string when no backend
+// reported instructions, preserving the behavior of not advertising any instructions in that case.
+func (s *session) mergedInstructions() string {
+	backends := make([]backendInstructions, 0, len(s.perBackendSessions))
+	for name, entry := range s.perBackendSessions {
+		backends = append(backends, backendInstructions{backendName: name, instructions: entry.instructions})
+	}
+	if !hasBackendInstructions(backends) {
+		return ""
+	}
+	return mergeBackendInstructions(aggregatingInstructionsPreamble(len(s.perBackendSessions)), backends)
 }
 
 // mergedCapabilities computes the union of all backend capabilities in this session.
