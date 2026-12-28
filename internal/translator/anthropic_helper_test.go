@@ -1283,10 +1283,11 @@ func TestAnthropicStreamParserTokenUsage_TotalTokensBeforeEndOfStream(t *testing
 	// must already be accurate there rather than only once end of stream is observed.
 	parser := newAnthropicStreamParser("test-model")
 
-	sseStream := `event: message_start
+	messageStart := `event: message_start
 data: {"type": "message_start", "message": {"id": "msg_1nZdL29xx5MUA1yADyHTEsnR8uuvGzszyY", "type": "message", "role": "assistant", "content": [], "model": "claude-opus-5-5", "stop_reason": null, "stop_sequence": null, "usage": {"input_tokens": 25, "output_tokens": 1}}}
 
-event: content_block_start
+`
+	rest := `event: content_block_start
 data: {"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}
 
 event: content_block_delta
@@ -1303,9 +1304,16 @@ data: {"type": "message_stop"}
 
 `
 
-	_, _, tokenUsage, _, err := parser.Process(strings.NewReader(sseStream), false, nil)
+	// A stream that breaks off before message_delta must still report its input.
+	_, _, tokenUsage, _, err := parser.Process(strings.NewReader(messageStart), false, nil)
 	require.NoError(t, err)
 	totalTokens, totalSet := tokenUsage.TotalTokens()
+	require.True(t, totalSet, "total tokens should be set from message_start")
+	require.Equal(t, uint32(25), totalTokens)
+
+	_, _, tokenUsage, _, err = parser.Process(strings.NewReader(rest), false, nil)
+	require.NoError(t, err)
+	totalTokens, totalSet = tokenUsage.TotalTokens()
 	require.True(t, totalSet, "total tokens should be set before end of stream")
 	require.Equal(t, uint32(40), totalTokens)
 
