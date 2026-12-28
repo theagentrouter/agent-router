@@ -18,3 +18,22 @@ spec:
   {{- end }}
   selector:
     {{- include "ai-gateway-helm.controller.selectorLabels" . | nindent 4 }}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "ai-gateway-helm.controller.fullname" . }}-ratelimit-xds
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "ai-gateway-helm.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.controller.service.type }}
+  ports:
+    - name: ratelimit-xds
+      protocol: TCP
+      appProtocol: grpc
+      port: 18002
+      targetPort: 18002
+  selector:
+    {{- include "ai-gateway-helm.controller.selectorLabels" . | nindent 4 }}
+    aigateway.envoyproxy.io/ratelimit-xds-leader: "true"

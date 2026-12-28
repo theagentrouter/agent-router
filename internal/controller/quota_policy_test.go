@@ -126,16 +126,14 @@ func TestQuotaPolicyController_Reconcile_NotFound(t *testing.T) {
 	require.False(t, res.Requeue)
 }
 
-func TestQuotaPolicyController_Reconcile_SyncError(t *testing.T) {
+func TestQuotaPolicyController_Reconcile_UpdatesSnapshotBeforeRunnerStarts(t *testing.T) {
 	fakeClient := requireNewFakeClientWithIndexesForQuotaPolicy(t)
-	// Use a runner whose cache is not initialized to trigger UpdateConfigs error.
-	uninitializedRunner := runner.New(ctrl.Log, 0)
-	c := NewQuotaPolicyController(fakeClient, fake2.NewClientset(), ctrl.Log, uninitializedRunner, make(chan event.GenericEvent, 100))
+	rateLimitRunner := runner.New(ctrl.Log, 0)
+	c := NewQuotaPolicyController(fakeClient, fake2.NewClientset(), ctrl.Log, rateLimitRunner, make(chan event.GenericEvent, 100))
 	namespace := "default"
 
-	// Create an AIServiceBackend.
 	backend := &aigv1b1.AIServiceBackend{
-		ObjectMeta: metav1.ObjectMeta{Name: "backend-for-error", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "backend-before-runner-start", Namespace: namespace},
 		Spec: aigv1b1.AIServiceBackendSpec{
 			BackendRef: gwapiv1a2.BackendObjectReference{
 				Name: "some-service",
@@ -145,9 +143,8 @@ func TestQuotaPolicyController_Reconcile_SyncError(t *testing.T) {
 	}
 	require.NoError(t, fakeClient.Create(t.Context(), backend))
 
-	// Create a QuotaPolicy targeting the backend with valid config.
 	qp := &aigv1a1.QuotaPolicy{
-		ObjectMeta: metav1.ObjectMeta{Name: "qp-sync-error", Namespace: namespace},
+		ObjectMeta: metav1.ObjectMeta{Name: "qp-before-runner-start", Namespace: namespace},
 		Spec: aigv1a1.QuotaPolicySpec{
 			TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{
 				{
@@ -163,17 +160,16 @@ func TestQuotaPolicyController_Reconcile_SyncError(t *testing.T) {
 	}
 	require.NoError(t, fakeClient.Create(t.Context(), qp))
 
-	// Reconcile should fail because the runner's cache is not initialized.
 	_, err := c.Reconcile(t.Context(), reconcile.Request{
-		NamespacedName: types.NamespacedName{Namespace: namespace, Name: "qp-sync-error"},
+		NamespacedName: types.NamespacedName{Namespace: namespace, Name: qp.Name},
 	})
-	require.Error(t, err)
+	require.NoError(t, err)
 
-	// Verify status is NotAccepted.
 	var updatedQP aigv1a1.QuotaPolicy
-	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: "qp-sync-error"}, &updatedQP))
+	require.NoError(t, fakeClient.Get(t.Context(), types.NamespacedName{Namespace: namespace, Name: qp.Name}, &updatedQP))
 	require.Len(t, updatedQP.Status.Conditions, 1)
-	require.Equal(t, aigv1a1.ConditionTypeNotAccepted, updatedQP.Status.Conditions[0].Type)
+	require.Equal(t, aigv1a1.ConditionTypeAccepted, updatedQP.Status.Conditions[0].Type)
+	require.NoError(t, rateLimitRunner.UpdateConfigs(t.Context(), nil))
 }
 
 func TestQuotaPolicyController_Reconcile_InvalidDuration(t *testing.T) {
