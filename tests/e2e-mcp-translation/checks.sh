@@ -59,35 +59,39 @@ probe() {
         {jsonrpc:"2.0",id:1,method:"tools/call",params:{name:$name,arguments:{text:$marker},
          _meta:{"io.modelcontextprotocol/protocolVersion":"2026-07-28",
          "io.modelcontextprotocol/clientInfo":{name:"probe",version:"1"},"io.modelcontextprotocol/clientCapabilities":{}}}}') || return 1
-    status=$(curl --noproxy 127.0.0.1 -s --max-time 6 -o "$work/result" -w '%{http_code}' "$endpoint/legacy" \
+    status=$(curl --noproxy 127.0.0.1 -s --max-time 6 -o "$work/result" -w '%{http_code}' "$endpoint/${MCP_TEST_PREFIX:-}legacy" \
         -H 'Content-Type: application/json' -H 'Accept: application/json' \
         -H 'Mcp-Protocol-Version: 2026-07-28' -H 'Mcp-Method: tools/call' -H "Mcp-Name: $name" \
         -d "$payload") || return 1
+    last_probe_status=$status
     [[ "$status" == "$expected" ]] || return 1
     case "$expected" in
         200) jq -e --arg marker "$marker" '.result.content[0].text==$marker' "$work/result" >/dev/null &&
             kubectl logs backend | grep "echo=$marker credential=call-$service-$4$" >/dev/null ;;
-        503) jq -e '.error.message=="MCP protocol translation unavailable"' "$work/result" >/dev/null ;;
+        503) local reason="MCP protocol translation unavailable"
+            if [[ -n "${MCP_TEST_PREFIX:-}" ]]; then reason="upstream session binding unavailable"; fi
+            jq -e --arg reason "$reason" '.error.code == -32603 and .error.message==$reason' "$work/result" >/dev/null ;;
         500) jq -e '.error.code == -32603' "$work/result" >/dev/null ;;
         *) return 1 ;;
     esac
 }
 
 await_status() {
-    local expected=$1 url service revision deadline
+    local expected=$1 url service revision deadline last_probe_status
     for url in "${endpoints[@]}"; do
         for service in legacy second; do
             revision=${2:-}
             if [[ "$service" == second ]]; then revision=${3:-}; fi
+            last_probe_status=none
             deadline=$((SECONDS+120))
             until probe "$url" "$service" "$expected" "$revision"; do
                 if ((SECONDS >= deadline)); then
-                    echo "Timed out waiting for HTTP $expected at $url/legacy ($service $revision)" >&2
+                    echo "Timed out waiting for HTTP $expected at $url/${MCP_TEST_PREFIX:-}legacy ($service $revision), last HTTP $last_probe_status" >&2
                     return 1
                 fi
                 sleep 2
             done
-            echo "$url/legacy $service HTTP $expected ${revision:+credential=call-$service-$revision}"
+            echo "$url/${MCP_TEST_PREFIX:-}legacy $service HTTP $expected ${revision:+credential=call-$service-$revision}"
         done
     done
 }

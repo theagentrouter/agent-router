@@ -34,6 +34,8 @@ func TestTranslation(t *testing.T) {
 	require.Contains(t, []string{legacy, modern}, version)
 	endpoints := strings.Fields(os.Getenv("MCP_TEST_ENDPOINTS"))
 	require.Len(t, endpoints, 2)
+	prefix := os.Getenv("MCP_TEST_PREFIX")
+	require.Contains(t, []string{"", "auto-"}, prefix)
 	routes := map[string][]string{"modern": {"modern"}}
 	if version == legacy {
 		routes["native"] = []string{"native"}
@@ -43,12 +45,12 @@ func TestTranslation(t *testing.T) {
 
 	for i, addr := range endpoints {
 		for route, backends := range routes {
-			t.Run(fmt.Sprintf("pod%d/%s/%s", i, version, route), func(t *testing.T) {
+			t.Run(fmt.Sprintf("pod%d/%s/%s", i, version, prefix+route), func(t *testing.T) {
 				ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 				defer cancel()
 				client := mcp.NewClient(&mcp.Implementation{Name: "translation", Version: "1"}, nil)
 				cs, err := client.Connect(ctx, &mcp.StreamableClientTransport{
-					Endpoint: addr + "/" + route, DisableStandaloneSSE: true, MaxRetries: -1,
+					Endpoint: addr + "/" + prefix + route, DisableStandaloneSSE: true, MaxRetries: -1,
 					HTTPClient: &http.Client{Transport: peerTransport(strings.TrimPrefix(endpoints[1-i], "http://"))},
 				}, nil)
 				require.NoError(t, err)
@@ -61,7 +63,7 @@ func TestTranslation(t *testing.T) {
 					if route == "native" {
 						other = "modern"
 					}
-					rejectCrossRoute(ctx, t, peer+"/"+other, cs.ID())
+					rejectCrossRoute(ctx, t, peer+"/"+prefix+other, cs.ID())
 				} else {
 					require.Empty(t, cs.ID())
 				}
@@ -172,5 +174,42 @@ func exercise(ctx context.Context, t *testing.T, cs *mcp.ClientSession, backend 
 		out, err := cs.Complete(ctx, &mcp.CompleteParams{Ref: tc.ref, Argument: mcp.CompleteParamsArgument{Name: tc.name, Value: tc.value}})
 		require.NoError(t, err)
 		require.Equal(t, tc.want, out.Completion.Values)
+	}
+}
+
+// Both old route configurations can pass the SDK operations on a new
+// path. Only Auto probes before serving a direct modern tools/list.
+func TestAutoRouteDiscovery(t *testing.T) {
+	if os.Getenv("MCP_TEST_VERSION") != modern || os.Getenv("MCP_TEST_PREFIX") != "auto-" {
+		t.Skip("requires the Auto routes")
+	}
+	endpoints := strings.Fields(os.Getenv("MCP_TEST_ENDPOINTS"))
+	require.Len(t, endpoints, 2)
+	require.NotEqual(t, endpoints[0], endpoints[1])
+	for i, endpoint := range endpoints {
+		for _, route := range []string{"native", "modern"} {
+			t.Run(fmt.Sprintf("pod%d/%s", i, route), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint+"/auto-"+route, strings.NewReader(
+					`{"jsonrpc":"2.0","id":17,"method":"tools/list","params":{"_meta":{
+                    "io.modelcontextprotocol/protocolVersion":"2026-07-28",
+                    "io.modelcontextprotocol/clientInfo":{"name":"probe","version":"1"},
+                    "io.modelcontextprotocol/clientCapabilities":{}}}}`))
+				require.NoError(t, err)
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json")
+				req.Header.Set("Mcp-Protocol-Version", modern)
+				req.Header.Set("Mcp-Method", "tools/list")
+				req.Header.Set("X-Test-Deny-Discovery", "1")
+				resp, err := http.DefaultClient.Do(req)
+				require.NoError(t, err)
+				defer resp.Body.Close()
+				body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+				require.NoError(t, err)
+				require.Equal(t, http.StatusBadGateway, resp.StatusCode, string(body))
+				require.JSONEq(t, `{"jsonrpc":"2.0","id":17,"error":{"code":-32603,"message":"could not determine a single MCP backend protocol era"}}`, string(body))
+			})
+		}
 	}
 }

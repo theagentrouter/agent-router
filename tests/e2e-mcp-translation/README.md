@@ -24,6 +24,22 @@ The same Go test runs with the legacy-only MCP Go SDK v1.6.0 using a temporary m
 
 The legacy client initializes on one replica and continues on the other. The test also replays the session ID on a different route and checks the rejection. Anonymous translated requests must use separate upstream sessions. Both approved Services point at one test Pod with a single session store and distinct call and cleanup credentials. The fixture associates each session with the Service and call certificate revision. It counts a cleanup only after the corresponding cleanup certificate matches and the SDK accepts the DELETE. The modern fixture checks the protocol version, client metadata, method, name or URI and absence of a legacy session header.
 
+## Auto discovery and recovery
+
+After the explicit matrix and outage checks, the runner updates the three existing routes to `protocolTranslation: Auto` and removes the backend version pins. It adds an `auto-` prefix to each path to distinguish the new routes during propagation. The same client and backend assertions run on both Pods for all four combinations.
+
+A new path alone cannot prove that a Pod loaded Auto. On each Pod a raw modern `tools/list` request to `/auto-native` and `/auto-modern` carries `X-Test-Deny-Discovery: 1`. The fixtures reject only a marked `server/discover`. The gateway must report the discovery failure as HTTP 502 with the original request ID. A stale route that skips the probe fails this check.
+
+The legacy SDK connects to `/auto-native` and `/auto-modern`. The modern SDK connects to `/auto-modern` and `/auto-legacy`. On the last route, both approved Services expose the stateful SDK over mutual TLS. The fixture accepts `server/discover` only with the Auto call credentials. The test withdraws one approval, checks that neither Service receives new authenticated requests, and restores both approvals.
+
+A separate `/switching` route exercises a controlled backend with no session approvals. A Pod port-forward targets its loopback-only control listener. The runner changes the advertised protocol without editing Kubernetes resources, which could otherwise reset discovery caches. It counts discoveries and calls, checks the upstream `echo` name, headers and arguments, and echoes the submitted text. Each round records the initial counts and forwards a fresh `X-Test-Run` value to isolate its discovery cache. The runner executes two rounds against the same Pods. Two independent proxy instances run the same checks under `make test` without a cluster. To run just that test, use the following command.
+
+```sh
+go test -race -count=3 -run '^TestAutoTransitions$' ./tests/internal/testmcp
+```
+
+Each replica must reject a forbidden, uncorrelated or malformed discovery without a tool call. A legacy response needs approval. After an upgrade, two calls reuse one public discovery. On downgrade, the first call returns error `-32022` without replay. Only the next request may probe again. The test repeats this cycle for an HTTP 200 error envelope and for the SDK's HTTP 400 response with `data.requested` and `data.supported`. Each upgrade must restore service. This fixture simulates protocol changes for a single tool. The SDK matrix separately checks real negotiation and the full single-round operations.
+
 ## Rollout and recovery
 
 By default the suite rolls the current image. For a version upgrade, supply a compatible, locally available **tagged** extproc image with a fully qualified registry name. The previous image must support the native MCP route, session encryption and current controller arguments.

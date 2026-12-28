@@ -5,11 +5,12 @@
 # the root of the repo.
 
 set -euo pipefail
-unset MCP_TEST_WITHDRAWN
+unset MCP_TEST_WITHDRAWN MCP_TEST_PREFIX MCP_TEST_CONTROL
 cd "$(dirname "$0")/../.."
 suite=tests/e2e-mcp-translation
 source "$suite/install.sh"
 source "$suite/checks.sh"
+source "$suite/auto.sh"
 bash "$suite/checks_test.sh"
 
 # Never point kubectl or Helm at a pre-existing cluster.
@@ -89,3 +90,4 @@ check_clients
 await_cleanup
 check_lifecycle
 check_outage
+check_auto
