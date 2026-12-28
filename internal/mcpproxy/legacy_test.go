@@ -1209,6 +1209,80 @@ data: %s
 	require.Contains(t, rr.Body.String(), id.Raw())
 }
 
+// TestProxyResponseBody_JSONLabeledSSEFallback verifies that a backend that labels an SSE
+// body as application/json does not leave stale JSON response headers on the rewritten
+// SSE response. The proxy re-encodes every event (the event ID is replaced), so the
+// upstream Content-Length no longer matches the bytes it writes downstream.
+func TestProxyResponseBody_JSONLabeledSSEFallback(t *testing.T) {
+	tests := []struct {
+		name       string
+		upstreamID string
+	}{
+		{
+			// The re-encoded frame is smaller than the announced length: the client must
+			// not get an unexpected EOF part-way through the body.
+			name:       "rewritten response shorter than upstream Content-Length",
+			upstreamID: strings.Repeat("u", 400),
+		},
+		{
+			// The re-encoded frame is larger than the announced length: Go's server must
+			// not truncate the tail of the response.
+			name:       "rewritten response longer than upstream Content-Length",
+			upstreamID: "u",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "tools/call", r.Header.Get(internalapi.MCPMetadataHeaderMethod))
+				// Claim JSON while sending an SSE frame, the shape some backends produce.
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = fmt.Fprintf(w, "event: message\nid: %s\ndata: {\"jsonrpc\":\"2.0\",\"id\":\"1\",\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"hello\"}]}}\n\n", tt.upstreamID)
+			}))
+			t.Cleanup(backend.Close)
+
+			proxy := newTestMCPProxy()
+			proxy.backendListenerAddr = backend.URL
+
+			id, err := jsonrpc.MakeID("1")
+			require.NoError(t, err)
+			callReq := &jsonrpc.Request{Method: "tools/call", ID: id, Params: []byte(`{"name":"backend1__test-tool"}`)}
+			body, err := jsonrpc.EncodeMessage(callReq)
+			require.NoError(t, err)
+
+			// Use a real HTTP server: httptest.ResponseRecorder does not enforce
+			// Content-Length, so it cannot observe the truncation.
+			proxyServer := httptest.NewServer(http.HandlerFunc(proxy.servePOST))
+			t.Cleanup(proxyServer.Close)
+
+			httpReq, err := http.NewRequestWithContext(t.Context(), http.MethodPost, proxyServer.URL, bytes.NewReader(body))
+			require.NoError(t, err)
+			httpReq.Header.Set("Content-Type", "application/json")
+			httpReq.Header.Set(internalapi.MCPRouteHeader, "test-route")
+			httpReq.Header.Set(sessionIDHeader, secureID(t, proxy, "test-route@@backend1:dGVzdC1zZXNzaW9u")) // "test-session" base64 encoded.
+
+			resp, err := http.DefaultClient.Do(httpReq)
+			require.NoError(t, err)
+			defer resp.Body.Close()
+			require.Equal(t, http.StatusOK, resp.StatusCode)
+			require.Equal(t, "text/event-stream", resp.Header.Get("Content-Type"))
+
+			got, err := io.ReadAll(resp.Body)
+			require.NoError(t, err)
+
+			parser := newSSEEventParser(bytes.NewReader(got), "backend1")
+			event, err := parser.next()
+			require.NoError(t, err)
+			require.NotNil(t, event)
+			require.Len(t, event.messages, 1)
+			respMsg, ok := event.messages[0].(*jsonrpc.Response)
+			require.True(t, ok)
+			require.Equal(t, id.Raw(), respMsg.ID.Raw())
+			require.Contains(t, string(respMsg.Result), `"text":"hello"`)
+		})
+	}
+}
+
 func TestRecordResponse(t *testing.T) {
 	t.Run("response", func(t *testing.T) {
 		msg := jsonrpc.Response{Result: []byte(`{"test": "data"}`)}
