@@ -267,6 +267,10 @@ test-e2e: build-e2e ## Run the end-to-end tests with a local kind cluster.
 	@echo "Run E2E tests"
 	@go test -v ./tests/e2e/... $(GO_TEST_ARGS) $(GO_TEST_E2E_ARGS)
 
+.PHONY: test-e2e-mcp-translation
+test-e2e-mcp-translation: ## Run the MCP protocol matrix and approval lifecycle in a disposable kind cluster.
+	@tests/e2e-mcp-translation/run.sh
+
 # TODO: remove this once there's a new release for GAIE
 # contains https://github.com/kubernetes-sigs/gateway-api-inference-extension/pull/3033
 WORKAROUND_GAIE_EPP_IMAGE ?= us-central1-docker.pkg.dev/k8s-staging-images/gateway-api-inference-extension/lwepp:main
