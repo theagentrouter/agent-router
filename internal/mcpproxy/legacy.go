@@ -401,7 +401,7 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		case "initialize":
 			// Take capabilities from the wire before tracing re-encodes the
 			// SDK params (which may add a default roots capability).
-			if cfg := m.routes[extractRoute(r)]; cfg != nil && cfg.legacyToModern && cfg.modernCallbacks {
+			if cfg := m.routes[extractRoute(r)]; cfg != nil && cfg.modernCallbacks {
 				m.clientCallbacks = clientCallbackProfile(msg.Params)
 			}
 			params = &mcp.InitializeParams{}

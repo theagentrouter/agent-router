@@ -48,6 +48,7 @@ type mcpRequestContext struct {
 	// Keep extension fields that would be lost when tracing re-encodes the
 	// SDK params. Each legacy backend receives a separate, unprefixed copy.
 	legacyCatalogParams []byte
+	callbackWire        *continuationEnvelope
 	callback            *callbackRequest
 	clientCallbacks     callbackProfile
 	*ProxyConfig
@@ -282,6 +283,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 			translate = m.auto.modern
 			if !translate {
 				m.translatedHeaders = nil
+				m.clientCallbacks = callbackProfile{}
 			}
 		}
 	}

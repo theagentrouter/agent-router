@@ -2084,6 +2084,11 @@ func TestTranslationCallbacksBackendMatch(t *testing.T) {
 	require.NotEqual(t, third, fourth)
 	route.UID = "replacement"
 	require.NotEqual(t, fourth, project())
+	route.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	route.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto := project()
+	route.Spec.BackendRefs[0].Path = ptr.To("/new")
+	require.NotEqual(t, auto, project())
 	route.Spec.TranslationCallbacks = false
 	project()
 }

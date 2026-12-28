@@ -297,6 +297,18 @@ func (m *mcpRequestContext) runModernCallbacks(ctx context.Context, w *callbackW
 		if roundErr != nil {
 			return nil, roundErr
 		}
+		if m.routes[s.route].autoTranslation {
+			// The backend may have changed era while the caller was
+			// answering. Probe only this revision, without any answers.
+			if err = op.checkDispatch(ctx); err != nil {
+				return nil, err
+			}
+			discovered, probeErr := m.probeBackend(ctx, s.route, backend, protocolVersion20260728)
+			if probeErr != nil || !supportsTranslatedMethod(discovered.Capabilities, req.Method) {
+				m.discovery.invalidate(s.route, backend.Name)
+				return nil, errContinuation
+			}
+		}
 		if round.State != nil {
 			params["requestState"] = round.State
 		}

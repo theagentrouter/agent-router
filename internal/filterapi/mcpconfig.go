@@ -66,7 +66,7 @@ const (
 
 // MCPRoute is the route configuration for routing to each MCP backend based on the tool name.
 type MCPRoute struct {
-	// AutoTranslation selects native or single-round translated dispatch after
+	// AutoTranslation selects native or translated dispatch after
 	// probing the selected backends. Only complete bindings permit legacy
 	// session acquisition on behalf of a modern client.
 	AutoTranslation bool `json:"autoTranslation,omitempty"`

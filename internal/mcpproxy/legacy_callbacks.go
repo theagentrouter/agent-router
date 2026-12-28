@@ -82,6 +82,21 @@ func parseCallbackCapabilities(raw json.RawMessage) (callbackCapabilities, error
 	}, nil
 }
 
+// A retry can outlive its route or arrive at a different replica. Reserve
+// a namespace so a gateway-issued input response can never be forwarded
+// as a native modern operation, even when its registry entry has expired.
+const translationStatePrefix = "agent-router:mcp:callback:v1:"
+
+func hasTranslationState(params []byte) bool {
+	if !bytes.Contains(params, []byte(translationStatePrefix)) && !bytes.Contains(params, []byte(`\u`)) {
+		return false
+	}
+	var fields struct {
+		State string `json:"requestState"`
+	}
+	return json.Unmarshal(params, &fields) == nil && strings.HasPrefix(fields.State, translationStatePrefix)
+}
+
 type callbackRequest struct {
 	call    continuationCall
 	caps    callbackCapabilities
@@ -97,16 +112,15 @@ func (m *mcpRequestContext) translatedEnvelope(r *http.Request, msg jsonrpc.Mess
 		return nil
 	}
 	route := m.routes[r.Header.Get(internalapi.MCPRouteHeader)]
-	if route == nil || route.legacyTargets == nil {
-		return nil
-	}
 	switch req.Method {
 	case "tools/call", "resources/read", "prompts/get":
-		if !route.legacyCallbacks {
+		// Even a withdrawn binding or disabled route must echo the exact
+		// ID when rejecting a gateway-issued retry.
+		if (route == nil || !route.legacyCallbacks || route.legacyTargets == nil) && !hasTranslationState(req.Params) {
 			return nil
 		}
 	case "subscriptions/listen":
-		if !route.legacyListen {
+		if route == nil || route.legacyTargets == nil || !route.legacyListen {
 			return nil
 		}
 	default:
@@ -142,7 +156,7 @@ func (wire *continuationEnvelope) callbackRequest(req *jsonrpc.Request) (*callba
 		}
 		return c, nil
 	}
-	if json.Unmarshal(state, &c.state) != nil || c.state == "" || len(c.state) > 256 ||
+	if json.Unmarshal(state, &c.state) != nil || !strings.HasPrefix(c.state, translationStatePrefix) || len(c.state) > 256 ||
 		json.Unmarshal(answers, &c.answers) != nil || len(c.answers) != 1 {
 		return nil, errContinuation
 	}
@@ -161,11 +175,23 @@ type callbackReply struct {
 func (m *mcpRequestContext) handleCallbackCall(ctx context.Context, w http.ResponseWriter, req *jsonrpc.Request, backend filterapi.MCPBackend, target mcp.Params, result handlerResult, a *sessionAccess, params map[string]json.RawMessage) (handlerResult, error) {
 	c := m.callback
 	a.callbacks = c.caps
+	upgraded := m.auto != nil && m.auto.modern
+	if upgraded {
+		// Modern discovery no longer supplies the original version
+		// constraint. Recover just that field for the caller key. The
+		// binding, claims and forwarded headers come from this request.
+		p := m.sessions
+		p.mu.Lock()
+		if slot, ok := p.inputs[c.state]; ok {
+			a.protocol = slot.round.op.owner.legacyProtocol
+		}
+		p.mu.Unlock()
+	}
 	caller, err := m.continuationCaller(a, "")
 	var op *continuation
 	if err == nil {
 		if c.state != "" {
-			op, err = c.resume(ctx, caller)
+			op, err = c.resume(ctx, caller, upgraded)
 		} else {
 			op, err = m.startCallbackCall(ctx, caller, c.call, a, req.Method, params)
 		}
@@ -211,7 +237,7 @@ func (m *mcpRequestContext) handleCallbackCall(ctx context.Context, w http.Respo
 	return m.writeModernCallError(w, req, backend, result, err)
 }
 
-func (c *callbackRequest) resume(ctx context.Context, caller *continuationCaller) (*continuation, error) {
+func (c *callbackRequest) resume(ctx context.Context, caller *continuationCaller, upgraded bool) (*continuation, error) {
 	// A malformed response must not burn a valid state. The existing resume
 	// path rechecks ownership, cancellation and single use after validation.
 	p := caller.pool
@@ -225,7 +251,7 @@ func (c *callbackRequest) resume(ctx context.Context, caller *continuationCaller
 	if len(answer) == 0 || len(answer) > maxRoundBytes || !slot.round.checkAnswer(answer) {
 		return nil, errContinuation
 	}
-	return caller.resume(ctx, c.state, c.call, c.answers)
+	return caller.resolveRetry(ctx, c, upgraded)
 }
 
 func (m *mcpRequestContext) startCallbackCall(ctx context.Context, caller *continuationCaller, call continuationCall, a *sessionAccess, method string, params map[string]json.RawMessage) (*continuation, error) {

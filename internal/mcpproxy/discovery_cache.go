@@ -144,6 +144,12 @@ func (m *mcpRequestContext) probeBackend(ctx context.Context, route string, back
 	if c == nil || m.client.Jar != nil {
 		return nil, errDiscoveryFailed
 	}
+	// Never reuse a cached result when checking a live callback's
+	// revision-specific target before sending the user's answer.
+	if cfg := m.routes[route]; m.callbackRoute != "" && cfg != nil && cfg.autoTranslation {
+		result, _, _, probeErr := c.runProbe(ctx, load)
+		return result, probeErr
+	}
 	return c.lookup(ctx, c.key(route, backend.Name, req), load)
 }
 

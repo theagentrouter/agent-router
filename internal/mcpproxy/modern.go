@@ -133,7 +133,8 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 
 	// A withdrawn translation must never fall through to modern forwarding.
 	// Reject notifications before installing the normal 202 response writer.
-	if cfg := m.routes[route]; cfg != nil && cfg.modernToLegacyUnavailable {
+	cfg := m.routes[route]
+	if cfg != nil && cfg.modernToLegacyUnavailable {
 		errType = metrics.MCPErrorInternal
 		err = errors.New("MCP protocol translation unavailable")
 		if req.ID.IsValid() {
@@ -148,11 +149,38 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 	// forwardHeaders, and per-tool authorization. Tests that invoke handlers
 	// directly still set m.requestHeaders themselves.
 	m.requestHeaders = r.Header
-	if cfg := m.routes[route]; cfg != nil && cfg.autoTranslation && autoBackendMethod(req.Method) {
+	if cfg != nil && cfg.autoTranslation && autoBackendMethod(req.Method) {
 		if err = m.prepareAutoDispatch(ctx, w, route, req); err != nil {
 			errType = metrics.MCPErrorInternal
 			return
 		}
+	}
+
+	wire := m.callbackWire
+	m.callbackWire = nil
+	reserved := hasTranslationState(req.Params)
+	switch {
+	case wire != nil && cfg != nil && cfg.legacyCallbacks && (m.translatesToLegacy(cfg) || reserved):
+		m.callback, err = wire.callbackRequest(req)
+		if reserved && (m.callback == nil || m.callback.state == "") {
+			err = errContinuation
+		}
+	case reserved:
+		err = errContinuation
+	case wire != nil:
+		// Restore the original writer (including streaming support).
+		if cw, ok := w.(*callbackWriter); ok {
+			w = cw.ResponseWriter
+		}
+	}
+	if err != nil {
+		errType = metrics.MCPErrorInvalidParam
+		if req.IsCall() {
+			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid interactive request", req.ID)
+		} else {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+		return
 	}
 
 	// A JSON-RPC notification is defined by the absent id, not by a
@@ -169,7 +197,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		}()
 	}
 
-	if cfg := m.routes[route]; m.translatesToLegacy(cfg) {
+	if m.translatesToLegacy(cfg) {
 		if cfg.legacyListen && req.Method == "subscriptions/listen" && req.IsCall() {
 			m.perBackendMetricsRecorded = true
 			p := &mcp.SubscriptionsListenParams{}
@@ -284,7 +312,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 			onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid params", req.ID)
 			return
 		}
-		if cfg := m.routes[route]; m.translatesToLegacy(cfg) {
+		if m.translatesToLegacy(cfg) {
 			var raw mcp.CallToolParamsRaw
 			if err = json.Unmarshal(original, &raw); err != nil {
 				errType = metrics.MCPErrorInvalidParam

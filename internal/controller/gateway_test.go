@@ -5360,6 +5360,7 @@ func TestMCPProtocolTranslation(t *testing.T) {
 
 func TestTranslationCallbacksProjection(t *testing.T) {
 	for _, direction := range []aigv1b1.MCPProtocolTranslation{
+		aigv1b1.MCPProtocolTranslationAuto,
 		aigv1b1.MCPProtocolTranslationLegacyToModern,
 		aigv1b1.MCPProtocolTranslationModernToLegacy,
 	} {

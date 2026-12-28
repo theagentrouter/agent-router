@@ -33,6 +33,11 @@ func callbackGateway(t *testing.T, bind sessionBinding) (*ProxyConfig, http.Hand
 }
 
 func TestLegacyCallbackSDK(t *testing.T) {
+	runLegacyCallbackSDK(t, false)
+}
+
+func runLegacyCallbackSDK(t *testing.T, auto bool) {
+	t.Helper()
 	s := mcp.NewServer(&mcp.Implementation{Name: "legacy", Version: "1"}, nil)
 	var calls atomic.Int32
 	mcp.AddTool(s, &mcp.Tool{Name: "check"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
@@ -63,13 +68,18 @@ func TestLegacyCallbackSDK(t *testing.T) {
 	})
 	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
 	t.Cleanup(upstream.Close)
-	runCallbackClient(t, upstream.URL)
+	runCallbackClient(t, upstream.URL, auto)
 	require.EqualValues(t, 1, calls.Load())
 }
 
-func runCallbackClient(t *testing.T, endpoint string) {
+func runCallbackClient(t *testing.T, endpoint string, auto bool) {
 	t.Helper()
-	_, h := callbackGateway(t, func(_ context.Context, _ sessionTarget, _ bool) (string, http.RoundTripper) {
+	cfg := legacyToolConfig()
+	cfg.MCPConfig.Routes[0].TranslationCallbacks = true
+	if auto {
+		cfg = autoCallbackConfig(endpoint)
+	}
+	_, h := modernToolGateway(t, cfg, func(_ context.Context, _ sessionTarget, _ bool) (string, http.RoundTripper) {
 		return endpoint, http.DefaultTransport
 	})
 	var posts atomic.Int32
@@ -162,6 +172,11 @@ func callbackState(t *testing.T, w *httptest.ResponseRecorder) string {
 }
 
 func TestLegacyCallbackSingleUse(t *testing.T) {
+	runLegacyCallbackSingleUse(t, false)
+}
+
+func runLegacyCallbackSingleUse(t *testing.T, auto bool) {
+	t.Helper()
 	const callbackID = "9007199254740995"
 	var answers atomic.Int32
 	peer, bind := legacyToolPeer(t, `{"tools":{}}`, func(w http.ResponseWriter, _ *http.Request, msg legacyTestMessage, _ int32) {
@@ -176,7 +191,12 @@ func TestLegacyCallbackSingleUse(t *testing.T) {
 		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"method\":\"roots/list\"}\r\n\r\n", callbackID)
 		fmt.Fprintf(w, "data: {\"jsonrpc\":\"2.0\",\"id\":%s,\"result\":{\"content\":[]}}\n\n", msg.ID)
 	})
-	_, h := callbackGateway(t, bind)
+	var h http.Handler
+	if auto {
+		_, h = modernToolGateway(t, autoCallbackConfig("http://native.invalid/mcp"), autoLegacyBinding(bind, new(atomic.Bool)))
+	} else {
+		_, h = callbackGateway(t, bind)
+	}
 	ctx, cancel := context.WithCancel(t.Context())
 	first := callbackPOST(ctx, h, "9007199254740993", "alice", callbackRoots, "")
 	cancel() // The first HTTP request ends before any retries.
