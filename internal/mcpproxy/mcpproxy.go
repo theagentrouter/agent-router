@@ -35,7 +35,8 @@ import (
 // mcpRequestContext serves /mcp endpoint.
 type mcpRequestContext struct {
 	// Set once, before dispatch. Private discoveries never outlive this request.
-	auto *autoSelection
+	auto           *autoSelection
+	freshDiscovery bool
 	// Non-nil only when the gateway originates modern requests for a legacy
 	// client. Never use the caller's Mcp-Param-* as translation input.
 	translatedHeaders http.Header
@@ -363,7 +364,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 		return nil, errors.New("failed to create MCP session to any backend")
 	}
 
-	if backends.modernListen {
+	if translate && backends.modernListen {
 		limitLegacyNotifications(finalEntries)
 	}
 	encrypted, err := m.currentSessionCrypto().Encrypt(string(clientToGatewaySessionIDFromEntries(subject, finalEntries, routeName)))

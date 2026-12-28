@@ -144,13 +144,24 @@ func (m *mcpRequestContext) probeBackend(ctx context.Context, route string, back
 	if c == nil || m.client.Jar != nil {
 		return nil, errDiscoveryFailed
 	}
-	// Never reuse a cached result when checking a live callback's
-	// revision-specific target before sending the user's answer.
-	if cfg := m.routes[route]; m.callbackRoute != "" && cfg != nil && cfg.autoTranslation {
+	// Reconfirm the protocol before a new Auto stream or a callback
+	// answer, including the revision-specific target of a legacy client.
+	cfg := m.routes[route]
+	fresh := m.freshDiscovery || (m.callbackRoute != "" && cfg != nil && cfg.autoTranslation)
+	return c.probe(ctx, c.key(route, backend.Name, req), fresh, load)
+}
+
+func (c *discoveryCache) probe(ctx context.Context, key discoveryKey, fresh bool, load discoveryLoader) (*mcp.DiscoverResult, error) {
+	if fresh {
 		result, _, _, probeErr := c.runProbe(ctx, load)
+		if errors.Is(probeErr, errBackendNotModern) || errors.Is(probeErr, errDiscoveryModern) {
+			// Only modern successes are cached. Forget both the bound
+			// and native observations when live discovery contradicts them.
+			c.invalidate(key.route, key.backend)
+		}
 		return result, probeErr
 	}
-	return c.lookup(ctx, c.key(route, backend.Name, req), load)
+	return c.lookup(ctx, key, load)
 }
 
 type discoveryLoader func() (*mcp.DiscoverResult, bool, error)

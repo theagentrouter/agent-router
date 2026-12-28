@@ -700,19 +700,22 @@ func addSubscriptionRoutes(configs []*routev3.RouteConfiguration, streams map[cl
 			for _, route := range vh.GetRoutes() {
 				key, index, ok := parseHTTPRouteRuleFromRouteName(route.GetName())
 				if ok && index == 0 && route.GetRoute() != nil && route.GetMatch() != nil {
-					var headers []*routev3.HeaderMatcher
-					switch streams[key] {
-					case aigv1b1.MCPProtocolTranslationLegacyToModern:
-						headers = []*routev3.HeaderMatcher{match(":method", http.MethodGet)}
-					case aigv1b1.MCPProtocolTranslationModernToLegacy:
-						headers = []*routev3.HeaderMatcher{match(":method", http.MethodPost), match("mcp-method", "subscriptions/listen")}
-					}
-					if len(headers) > 0 {
+					addStream := func(headers ...*routev3.HeaderMatcher) {
 						stream := proto.CloneOf(route)
 						stream.Match.Headers = append(stream.Match.Headers, headers...)
 						stream.GetRoute().Timeout = durationpb.New(0)
 						stream.GetRoute().RetryPolicy = nil
 						routes = append(routes, stream)
+					}
+					direction := streams[key]
+					if direction == aigv1b1.MCPProtocolTranslationLegacyToModern || direction == aigv1b1.MCPProtocolTranslationAuto {
+						addStream(match(":method", http.MethodGet))
+					}
+					if direction == aigv1b1.MCPProtocolTranslationModernToLegacy || direction == aigv1b1.MCPProtocolTranslationAuto {
+						// Only modern clients must mirror the JSON-RPC method
+						// accurately. Keep ordinary legacy POST timeouts intact.
+						addStream(match(":method", http.MethodPost), match("mcp-method", "subscriptions/listen"),
+							match("mcp-protocol-version", "2026-07-28"))
 					}
 				}
 				routes = append(routes, route)

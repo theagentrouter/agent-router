@@ -140,8 +140,11 @@ func TestCollectMCPRouteProtocolTranslation(t *testing.T) {
 			{"interactive automatic", auto + callbacks + oauth, serviceAuto, ""},
 			{"automatic missing OAuth", auto + callbacks, serviceAuto, "securityPolicy.oauth"},
 			{"automatic missing metadata", auto + callbacks + strings.Replace(oauth, ", protectedResourceMetadata: {}", "", 1), serviceAuto, "protectedResourceMetadata"},
-			{"automatic both", auto + callbacks + subscriptions + oauth, serviceAuto, "explicit translation direction"},
-			{"automatic subscriptions", auto + subscriptions + oauth, serviceAuto, "explicit translation direction"},
+			{"automatic both", auto + callbacks + subscriptions + oauth, serviceAuto, ""},
+			{"automatic subscriptions", auto + subscriptions + oauth, serviceAuto, ""},
+			{"automatic subscriptions need OAuth", auto + subscriptions, serviceAuto, "securityPolicy.oauth"},
+			{"automatic subscriptions need metadata", auto + subscriptions + strings.Replace(oauth, ", protectedResourceMetadata: {}", "", 1), serviceAuto, "protectedResourceMetadata"},
+			{"automatic subscriptions reject pinned version", auto + subscriptions + oauth, service, "omit protocolVersion"},
 			{"mixed legacy services", modern, service + ", " + peer, ""},
 			{"interactive modern", modern + callbacks + oauth, service, ""},
 			{"subscriptions modern", modern + subscriptions + oauth, service, ""},
@@ -200,7 +203,7 @@ spec:
 				require.NoError(t, err)
 				require.Len(t, routes, 1)
 				require.Equal(t, "r", routes[0].Name)
-				require.Equal(t, strings.HasPrefix(tc.name, "interactive "), routes[0].Spec.TranslationCallbacks)
+				require.Equal(t, strings.Contains(tc.option, callbacks), routes[0].Spec.TranslationCallbacks)
 				require.Equal(t, strings.Contains(tc.option, subscriptions), routes[0].Spec.TranslationSubscriptions)
 			})
 		}

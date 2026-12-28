@@ -65,6 +65,11 @@ func listenTestConfig() *filterapi.Config {
 }
 
 func TestTranslatedListenSDK(t *testing.T) {
+	runTranslatedListenSDK(t, legacyToolConfig())
+}
+
+func runTranslatedListenSDK(t *testing.T, config *filterapi.Config) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
 	var calls atomic.Int32
@@ -79,9 +84,19 @@ func TestTranslatedListenSDK(t *testing.T) {
 	s.AddResource(&mcp.Resource{URI: "file:///a", Name: "a"}, func(context.Context, *mcp.ReadResourceRequest) (*mcp.ReadResourceResult, error) {
 		return nil, fmt.Errorf("unexpected read")
 	})
+	callbacks := config.MCPConfig.Routes[0].TranslationCallbacks
+	var answered atomic.Bool
+	if callbacks {
+		mcp.AddTool(s, &mcp.Tool{Name: "check"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
+			_, err := req.Session.ListRoots(ctx, &mcp.ListRootsParams{})
+			answered.Store(err == nil)
+			return &mcp.CallToolResult{}, nil, err
+		})
+	}
 	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, nil))
 	defer upstream.Close()
-	cfg, h := listenTestGateway(t, legacyToolConfig(), func(context.Context, sessionTarget, bool) (string, http.RoundTripper) {
+	config.MCPConfig.BackendListenerAddr = upstream.URL
+	cfg, h := listenTestGateway(t, config, func(context.Context, sessionTarget, bool) (string, http.RoundTripper) {
 		return upstream.URL, http.DefaultTransport
 	})
 	gateway := httptest.NewServer(h)
@@ -105,12 +120,27 @@ func TestTranslatedListenSDK(t *testing.T) {
 	require.Contains(t, string(ack), `"io.modelcontextprotocol/subscriptionId":`+listenID)
 	require.Contains(t, string(ack), `"resourceSubscriptions":["b+file:///a"]`)
 	require.EqualValues(t, 1, calls.Load())
+	if callbacks {
+		// Complete a separate interaction while the subscription remains live.
+		post := func(id, retry string) *httptest.ResponseRecorder {
+			return callbackMethodPOST(ctx, h, "tools/call", "b__check", id, "alice", callbackRoots, retry)
+		}
+		state := callbackState(t, post("1", ""))
+		reply := post("2", fmt.Sprintf(`,"requestState":%q,"inputResponses":{"input":{"roots":[]}}`, state))
+		require.Contains(t, reply.Body.String(), `"resultType":"complete"`)
+		require.True(t, answered.Load())
+	}
 	require.NoError(t, s.ResourceUpdated(ctx, &mcp.ResourceUpdatedNotificationParams{URI: "file:///a"}))
 	event, err := events.next(maxStreamEventBytes)
 	require.NoError(t, err)
 	require.Contains(t, string(event), `"io.modelcontextprotocol/subscriptionId":`+listenID)
 	require.Contains(t, string(event), `"uri":"b+file:///a"`)
 	require.NoError(t, resp.Body.Close())
+	checkStreamCount(t, cfg, 0)
+	if callbacks {
+		// The completed interaction may return its own session to the pool.
+		require.NoError(t, cfg.ShutdownSessions(ctx))
+	}
 	require.Eventually(t, func() bool { return cfg.sessions.snapshot().live == 0 }, time.Second, time.Millisecond)
 }
 
@@ -467,11 +497,16 @@ func TestTranslatedListenBoundGET(t *testing.T) {
 }
 
 func TestTranslatedListenRevocation(t *testing.T) {
+	runTranslatedListenRevocation(t, legacyToolConfig())
+}
+
+func runTranslatedListenRevocation(t *testing.T, config *filterapi.Config) {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 4*time.Second)
 	defer cancel()
 	peer, base := legacyToolPeer(t, `{"tools":{"listChanged":true}}`, nil)
 	streamGone := make(chan struct{})
-	cfg, h := listenTestGateway(t, legacyToolConfig(), func(ctx context.Context, key sessionTarget, cleanup bool) (string, http.RoundTripper) {
+	bind := func(ctx context.Context, key sessionTarget, cleanup bool) (string, http.RoundTripper) {
 		endpoint, next := base(ctx, key, cleanup)
 		return endpoint, poolTransport(func(r *http.Request) (*http.Response, error) {
 			if r.Method != http.MethodGet {
@@ -485,7 +520,12 @@ func TestTranslatedListenRevocation(t *testing.T) {
 			}()
 			return &http.Response{StatusCode: 200, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: reader}, nil
 		})
-	})
+	}
+	auto := config.MCPConfig.Routes[0].AutoTranslation
+	if auto {
+		bind = autoLegacyBindingForVersion(bind, &atomic.Bool{}, protocolVersion20251125)
+	}
+	cfg, h := listenTestGateway(t, config, bind)
 	gateway := httptest.NewServer(h)
 	defer gateway.Close()
 	req := legacyListenRequest(ctx, listenID, `{"toolsListChanged":true}`)
@@ -500,7 +540,14 @@ func TestTranslatedListenRevocation(t *testing.T) {
 	ack, err := events.next(maxStreamEventBytes)
 	require.NoError(t, err)
 	require.Contains(t, string(ack), "acknowledged")
-	require.NoError(t, cfg.LoadConfig(ctx, legacyToolConfig()))
+	if auto {
+		config.MCPConfig.Routes[0].SessionBindings = nil
+		require.NoError(t, cfg.LoadConfig(ctx, config))
+		require.False(t, cfg.routes["r"].legacyListen)
+		require.True(t, cfg.routes["r"].modernListen)
+	} else {
+		require.NoError(t, cfg.LoadConfig(ctx, legacyToolConfig()))
+	}
 	select {
 	case <-streamGone:
 	case <-ctx.Done():

@@ -5722,8 +5722,8 @@ spec:
               translationSubscriptions:
                 description: |-
                   TranslationSubscriptions enables cross-version notification streams.
-                  Requires an explicit direction (LegacyToModern or ModernToLegacy).
-                  Requires protocolTranslation and securityPolicy.oauth.
+                  Auto selects the backend protocol at initialize for legacy clients
+                  and at subscriptions/listen for modern clients.
                 type: boolean
             required:
             - backendRefs
@@ -5758,10 +5758,9 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
                 ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
-            - message: Auto requires unpinned backends and does not support translationSubscriptions
+            - message: Auto requires unpinned backends
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationSubscriptions)
-                || !self.translationSubscriptions))'
+                ''Auto'' || self.backendRefs.all(b, !has(b.protocolVersion))'
           status:
             description: Status defines the status details of the MCPRoute.
             properties:
@@ -11600,8 +11599,8 @@ spec:
               translationSubscriptions:
                 description: |-
                   TranslationSubscriptions enables cross-version notification streams.
-                  Requires an explicit direction (LegacyToModern or ModernToLegacy).
-                  Requires protocolTranslation and securityPolicy.oauth.
+                  Auto selects the backend protocol at initialize for legacy clients
+                  and at subscriptions/listen for modern clients.
                 type: boolean
             required:
             - backendRefs
@@ -11636,10 +11635,9 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
                 ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
-            - message: Auto requires unpinned backends and does not support translationSubscriptions
+            - message: Auto requires unpinned backends
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationSubscriptions)
-                || !self.translationSubscriptions))'
+                ''Auto'' || self.backendRefs.all(b, !has(b.protocolVersion))'
           status:
             description: Status defines the status details of the MCPRoute.
             properties:

@@ -2300,7 +2300,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Omit protocolVersion on all<br />backends. Auto supports translationCallbacks with OAuth.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Omit protocolVersion on all<br />backends. Auto supports callbacks and subscriptions with OAuth.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
 /><ApiField
   name="translationCallbacks"
   type="boolean"
@@ -2310,7 +2310,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="translationSubscriptions"
   type="boolean"
   required="false"
-  description="TranslationSubscriptions enables cross-version notification streams.<br />Requires an explicit direction (LegacyToModern or ModernToLegacy).<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
+  description="TranslationSubscriptions enables cross-version notification streams.<br />Auto selects the backend protocol at initialize for legacy clients<br />and at subscriptions/listen for modern clients.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutebackendref) array"
@@ -5324,7 +5324,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="protocolTranslation"
   type="[MCPProtocolTranslation](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcpprotocoltranslation)"
   required="false"
-  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Omit protocolVersion on all<br />backends. Auto supports translationCallbacks with OAuth.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
+  description="ProtocolTranslation enables MCP translation. Omit to disable.<br />Auto probes the selected Services using server/discover. All selected<br />backends must use one protocol era. Modern clients need session bindings<br />for every backend to use legacy servers. Omit protocolVersion on all<br />backends. Auto supports callbacks and subscriptions with OAuth.<br />LegacyToModern requires successful server/discover on modern backends.<br />ModernToLegacy requires an operator-approved session binding for every<br />backend. Modern requests receive HTTP 503 while any binding is missing."
 /><ApiField
   name="translationCallbacks"
   type="boolean"
@@ -5334,7 +5334,7 @@ MCPRouteSpec details the MCPRoute configuration.
   name="translationSubscriptions"
   type="boolean"
   required="false"
-  description="TranslationSubscriptions enables cross-version notification streams.<br />Requires an explicit direction (LegacyToModern or ModernToLegacy).<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
+  description="TranslationSubscriptions enables cross-version notification streams.<br />Auto selects the backend protocol at initialize for legacy clients<br />and at subscriptions/listen for modern clients.<br />Requires protocolTranslation and securityPolicy.oauth. The verified<br />token must include iss, tid, sub and exp. Legacy clients must open a<br />GET before subscribing and use the same gateway replica throughout.<br />Defaults to false and is independent of translationCallbacks."
 /><ApiField
   name="backendRefs"
   type="[MCPRouteBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-mcproutebackendref) array"

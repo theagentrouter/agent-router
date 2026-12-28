@@ -321,7 +321,7 @@ func TestAutoCallbackConfig(t *testing.T) {
 		func(r *filterapi.MCPRoute) { r.CallbackRoute = r.Name + "@listen-revision-a" },
 		func(r *filterapi.MCPRoute) {
 			r.TranslationSubscriptions = true
-			r.SubscriptionRoute = r.Name + "@listen-revision-a"
+			r.SubscriptionRoute = r.CallbackRoute
 		},
 	} {
 		cfg := autoCallbackConfig("http://localhost")

@@ -167,7 +167,7 @@ func (m *mcpRequestContext) serveModernPOST(w http.ResponseWriter, r *http.Reque
 		}
 	case reserved:
 		err = errContinuation
-	case wire != nil:
+	case wire != nil || (req.Method == "subscriptions/listen" && !m.translatesToLegacy(cfg)):
 		// Restore the original writer (including streaming support).
 		if cw, ok := w.(*callbackWriter); ok {
 			w = cw.ResponseWriter

@@ -33,6 +33,18 @@ func (b *modernListener) request(m *mcpRequestContext) (*http.Response, error) {
 	if err != nil || s.check() != nil || m.callbackRoute != target.revision || m.translatedHeaders == nil {
 		return nil, errSessionStale
 	}
+	if m.routes[target.route].autoTranslation {
+		// A GET can outlive a backend upgrade. Check the revision before
+		// opening the list stream and before disclosing each new URI.
+		result, probeErr := m.probeBackend(s.ctx, target.route, backend, protocolVersion20260728)
+		if probeErr != nil || result.Capabilities == nil || !b.supported(result.Capabilities) {
+			m.discovery.invalidate(target.route, target.backend)
+			return nil, errSessionUnavailable
+		}
+		if s.check() != nil || !m.autoRouteCurrent(target.route) {
+			return nil, errSessionStale
+		}
+	}
 	params := &mcp.SubscriptionsListenParams{Notifications: &b.filter}
 	raw, err := json.Marshal(params)
 	if err != nil {
@@ -44,6 +56,13 @@ func (b *modernListener) request(m *mcpRequestContext) (*http.Response, error) {
 	}
 	b.id, _ = req.ID.Raw().(string) // mustJSONRPCRequestID generates a UUID.
 	return m.sendModernHTTP(s.ctx, req, target.route, backend)
+}
+
+func (b *modernListener) supported(caps *mcp.ServerCapabilities) bool {
+	f := b.filter
+	narrowLegacyNotifications(&f, caps)
+	return f.ToolsListChanged == b.filter.ToolsListChanged && f.PromptsListChanged == b.filter.PromptsListChanged &&
+		f.ResourcesListChanged == b.filter.ResourcesListChanged && slices.Equal(f.ResourceSubscriptions, b.filter.ResourceSubscriptions)
 }
 
 func (b *modernListener) acknowledge(resp *http.Response) error {

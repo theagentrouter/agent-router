@@ -236,6 +236,32 @@ func TestMCPSessionSourceLifecycle(t *testing.T) {
 		}
 		t.Log(name, "partial approvals suppressed in both projections, unrelated binding preserved")
 	}
+	// Grant GET only for the approved generation, including Auto. The
+	// existing approval must stop working as soon as the setting changes.
+	auto := route.DeepCopy()
+	auto.ObjectMeta = meta("listen-auto")
+	auto.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	auto.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto.Spec.TranslationSubscriptions = true
+	auto.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	require.NoError(t, c.Create(ctx, auto))
+	contract.Route, contract.RouteUID, contract.RouteGeneration = auto.Name, auto.UID, auto.Generation
+	resolveRevision := func(secret *corev1.Secret) (*MCPSessionDestination, error) {
+		return resolveSessionDestination(ctx, c, gw, MCPSessionRef{Name: secret.Name, UID: secret.UID})
+	}
+	listen := makeRevision("listen")
+	dest, err := resolveRevision(listen)
+	require.NoError(t, err)
+	require.True(t, dest.AllowListen)
+	auto.Spec.TranslationSubscriptions = false
+	require.NoError(t, c.Update(ctx, auto))
+	_, err = resolveRevision(listen)
+	require.ErrorContains(t, err, "stale MCP session route")
+	contract.RouteGeneration = auto.Generation
+	dest, err = resolveRevision(makeRevision("calls-only"))
+	require.NoError(t, err)
+	require.False(t, dest.AllowListen)
+
 	require.NoError(t, c.Delete(ctx, approval))
 	replacement := &corev1.Secret{ObjectMeta: meta("approval"), Type: approvalType, Data: approval.Data}
 	require.NoError(t, c.Create(ctx, replacement))
@@ -270,6 +296,9 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	autoAlpha.Spec.BackendRefs[0].ProtocolVersion = ""
 	autoAlpha.Spec.TranslationCallbacks = true
 	require.True(t, apierrors.IsInvalid(c.Create(ctx, autoAlpha, client.DryRunAll)))
+	autoAlpha.Spec.TranslationCallbacks, autoAlpha.Spec.TranslationSubscriptions = false, true
+	require.True(t, apierrors.IsInvalid(c.Create(ctx, autoAlpha, client.DryRunAll)))
+	autoAlpha.Spec.TranslationCallbacks = true
 	autoAlpha.Spec.SecurityPolicy = &aigv1a1.MCPRouteSecurityPolicy{OAuth: &aigv1a1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
 	require.NoError(t, c.Create(ctx, autoAlpha))
 	var autoBeta aigv1b1.MCPRoute
@@ -277,6 +306,7 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	require.Equal(t, aigv1b1.MCPProtocolTranslationAuto, autoBeta.Spec.ProtocolTranslation)
 	require.Empty(t, autoBeta.Spec.BackendRefs[0].ProtocolVersion)
 	require.True(t, autoBeta.Spec.TranslationCallbacks)
+	require.True(t, autoBeta.Spec.TranslationSubscriptions)
 	alpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationLegacyToModern
 	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
 	alpha.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
@@ -302,8 +332,15 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	missingOAuth := auto.DeepCopy()
 	missingOAuth.Spec.SecurityPolicy = nil
 	require.True(t, apierrors.IsInvalid(c.Update(ctx, missingOAuth, client.DryRunAll)))
-	auto.Spec.TranslationCallbacks, auto.Spec.TranslationSubscriptions = false, true
-	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
+	auto.Spec.TranslationSubscriptions = true
+	require.NoError(t, c.Update(ctx, auto, client.DryRunAll))
+	auto.Spec.TranslationCallbacks = false
+	require.NoError(t, c.Update(ctx, auto, client.DryRunAll))
+	missingOAuth.Spec.TranslationCallbacks, missingOAuth.Spec.TranslationSubscriptions = false, true
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, missingOAuth, client.DryRunAll)))
+	pinned := auto.DeepCopy()
+	pinned.Spec.BackendRefs[0].ProtocolVersion = "2025-11-25"
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, pinned, client.DryRunAll)))
 	auto.Spec.TranslationSubscriptions = false
 	require.NoError(t, c.Update(ctx, auto, client.DryRunAll))
 	auto.Spec.BackendRefs[0].Port = nil

@@ -120,7 +120,9 @@ func (m *mcpRequestContext) translatedEnvelope(r *http.Request, msg jsonrpc.Mess
 			return nil
 		}
 	case "subscriptions/listen":
-		if route == nil || route.legacyTargets == nil || !route.legacyListen {
+		// Capture before Auto resolves the direction. Withdrawal can
+		// remove every binding while the client is still reconnecting.
+		if route == nil || (!route.legacyListen && !route.autoTranslation) {
 			return nil
 		}
 	default:

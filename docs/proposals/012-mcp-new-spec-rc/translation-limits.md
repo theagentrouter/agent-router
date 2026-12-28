@@ -6,7 +6,7 @@ This guide covers the opt-in implementation of [Phase 2](proposal.md#phase-24-de
 
 ## Choose a direction
 
-[`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. Enable `translationCallbacks` with OAuth for interactive requests in either direction. Translated subscriptions require an explicit direction.
+[`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. With OAuth, enable `translationCallbacks` for interactive calls and `translationSubscriptions` for notifications. Both switches work independently in either direction.
 
 | Client operation                                | `LegacyToModern`                                                                                                                           | `ModernToLegacy`                                                                                                                        |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
@@ -41,13 +41,13 @@ Neither direction relays `notifications/progress` end to end. For a modern clien
 
 Client, proxy and backend deadlines can expire independently. The gateway does not translate a client timeout into an equivalent timeout on every upstream request. These are implementation limits. Earlier cancellation, token expiry or transport timeouts can shorten them.
 
-| Operation                | Limit and scope                                                                                                                                                                                                      |
-| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Modern backend discovery | A live discovery probe has 5 seconds.                                                                                                                                                                                |
-| Legacy session setup     | The gateway allows 10 seconds to acquire a session, including up to 5 seconds for a new handshake. Each modern discovery or list request shares one 10-second budget across all legacy backends and pages.           |
-| Legacy session reuse     | The pool retires idle sessions after one minute. The lifetime is at most 15 minutes, bounded by the approved remote lifetime and token expiry. A dedicated legacy subscription session also has this lifetime limit. |
-| Interactive call         | At most two minutes across all input rounds. A reply does not restart the timer.                                                                                                                                     |
-| Subscription setup       | A modern client's group has 10 seconds to open. For a legacy client each upstream listen has 10 seconds to acknowledge. These timers end after setup.                                                                |
+| Operation                | Limit and scope                                                                                                                                                                                                                  |
+| ------------------------ | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| Modern backend discovery | A live discovery probe has 5 seconds.                                                                                                                                                                                            |
+| Legacy session setup     | The gateway allows 10 seconds to acquire a session, including up to 5 seconds for a new handshake. Each modern discovery or list request shares one 10-second budget across all legacy backends and pages.                       |
+| Legacy session reuse     | The pool retires idle sessions after one minute. The lifetime is at most 15 minutes, bounded by the approved remote lifetime and token expiry. A dedicated legacy subscription session also has this lifetime limit.             |
+| Interactive call         | At most two minutes across all input rounds. A reply does not restart the timer.                                                                                                                                                 |
+| Subscription setup       | A modern client's group has 10 seconds to open. For a legacy client each upstream listen has 10 seconds to acknowledge. For legacy clients on Auto routes this includes the fresh discovery probe. These timers end after setup. |
 
 The gateway removes the total request timeout and retry policy from the client-facing Envoy route for a translated subscription. The downstream idle timeout remains in effect. Keep-alives do not extend credentials or session leases. Ordinary calls keep their route timeouts.
 
