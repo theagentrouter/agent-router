@@ -304,6 +304,40 @@ data: {"type":"message_stop"}`
 	})
 }
 
+func TestAnthropicToAnthropic_ResponseBody_thinkingTokens(t *testing.T) {
+	t.Run("non-streaming", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		const responseBody = `{"model":"claude-opus-5-5","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":"end_turn","usage":{"input_tokens":25,"output_tokens":15,"output_tokens_details":{"thinking_tokens":10}}}`
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), true, nil)
+		require.NoError(t, err)
+		// Thinking tokens are already part of output_tokens, so the total does not include them again.
+		require.Equal(t, tokenUsageFrom(25, 0, 0, 15, 40, 10), tokenUsage)
+	})
+
+	t.Run("streaming", func(t *testing.T) {
+		translator := NewAnthropicToAnthropicTranslator("", "")
+		translator.(*anthropicToAnthropicTranslator).stream = true
+
+		// The second message_delta has no breakdown and must not clear the recorded value.
+		const responseBody = `event: message_start
+data: {"type":"message_start","message":{"model":"claude-opus-5-5","id":"msg_x","type":"message","role":"assistant","content":[],"stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":25,"output_tokens":1}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":15,"output_tokens_details":{"thinking_tokens":10}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn","stop_sequence":null},"usage":{"output_tokens":15}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), false, nil)
+		require.NoError(t, err)
+		require.Equal(t, tokenUsageFrom(25, 0, 0, 15, 40, 10), tokenUsage)
+	})
+}
+
 func TestAnthropicToAnthropic_ResponseError(t *testing.T) {
 	t.Run("json error", func(t *testing.T) {
 		translator := NewAnthropicToAnthropicTranslator("", "")
