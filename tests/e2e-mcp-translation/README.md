@@ -40,6 +40,19 @@ go test -race -count=3 -run '^TestAutoTransitions$' ./tests/internal/testmcp
 
 Each replica must reject a forbidden, uncorrelated or malformed discovery without a tool call. A legacy response needs approval. After an upgrade, two calls reuse one public discovery. On downgrade, the first call returns error `-32022` without replay. Only the next request may probe again. The test repeats this cycle for an HTTP 200 error envelope and for the SDK's HTTP 400 response with `data.requested` and `data.supported`. Each upgrade must restore service. This fixture simulates protocol changes for a single tool. The SDK matrix separately checks real negotiation and the full single-round operations.
 
+## Interactive Auto routes
+
+The last phase patches the two translation routes to require OAuth and enables both `translationCallbacks` and `translationSubscriptions`. The runner generates a short-lived test token for each of two tenants with the same issuer and subject. Only the public key is installed in the cluster. The runner checks for HTTP 401 without a token before testing each route.
+
+| Route          | Client and backend                   | What each replica must do                                                                                                                       |
+| -------------- | ------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------- |
+| `/live-legacy` | 2026-07-28 client, stateful backend  | Keep the legacy tool call open for roots, a form and sampling. Reject a continuation on the other replica, under the other tenant or after use. |
+| `/live-modern` | 2025-11-25 client, stateless backend | Pass the three responses back in separate requests. Bind URI changes to the session, tenant and replica that own the GET.                       |
+
+Both SDKs must observe a list change, subscribe to a resource, finish the tool exactly once, receive a namespaced URI update and unsubscribe. The test counts backend calls and completed effects separately. The loopback control port also simulates a downgrade during an open GET. A fresh probe must reject the new URI subscription before sending it to the backend.
+
+The wire tests fill four streams on each replica in turn, check the fifth rejection and replace one stream after closing it. They check subscription IDs above `2^53` without converting them to floating point. The runner withdraws approval with a callback and a live subscription on each replica, checks that the upstream GETs close, then restores approval and rejects the old continuations. It also checks each switch independently on `/live-modern`. After replacing both proxies it rejects pending continuations from the previous replicas and runs the SDK checks again with fresh connections.
+
 ## Rollout and recovery
 
 By default the suite rolls the current image. For a version upgrade, supply a compatible, locally available **tagged** extproc image with a fully qualified registry name. The previous image must support the native MCP route, session encryption and current controller arguments.
@@ -52,4 +65,4 @@ The chart starts with the current controller and CRDs. The script opens a native
 
 For a cluster without registry access, set `MCP_KIND_IMAGE` to a local kind node image, `MCP_EG_CHART` to the matching chart archive, and `MCP_EG_IMAGE` and `MCP_ENVOY_IMAGE` to fully qualified local image tags. The Go modules, including the legacy SDK, must be available to the build host.
 
-The fixtures use short-lived test certificates. The assertions cover single-round requests, replica handoff and recovery. They do not measure uninterrupted availability during the rollout, authenticated tenant isolation or distributed backend quotas.
+The fixtures use short-lived test certificates. The two proxies run on one node. This suite does not measure uninterrupted availability during rollouts, cross-node failover or distributed backend quotas.

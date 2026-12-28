@@ -19,7 +19,7 @@ enable_auto() {
     kubectl create -f "$suite/auto.yaml"
 }
 
-check_transitions() {
+connect_control() {
     local log="$work/control.log" port
     : > "$log"
     kubectl port-forward --address 127.0.0.1 pod/backend :9090 > "$log" 2>&1 &
@@ -30,7 +30,12 @@ check_transitions() {
         sleep 0.1
     done
     if [[ -z "$port" ]]; then cat "$log" >&2; return 1; fi
-    MCP_TEST_CONTROL="http://127.0.0.1:$port" go test -mod=readonly -run '^TestAutoClusterTransitions$' -v -count=2 ./tests/internal/testmcp
+    export MCP_TEST_CONTROL="http://127.0.0.1:$port"
+}
+
+check_transitions() {
+    connect_control
+    go test -mod=readonly -run '^TestAutoClusterTransitions$' -v -count=2 ./tests/internal/testmcp
 }
 
 check_auto() {

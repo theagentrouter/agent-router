@@ -11,6 +11,7 @@ cd "$(dirname "$0")"
 source install.sh
 source checks.sh
 source auto.sh
+source interactive.sh
 unset MCP_TEST_PREFIX
 work=$(mktemp -d "${TMPDIR:-/tmp}/mcp-checks.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -75,4 +76,22 @@ kubectl() {
 go() { [[ "$MCP_TEST_CONTROL" == http://127.0.0.1:9001 ]]; }
 check_transitions
 wait "${forwards[0]}"
+
+# A route with the right capabilities but no OAuth enforcement must fail.
+MCP_TEST_LIVE=$work
+curl() {
+    if [[ "$*" != *"@$work/auth"* ]]; then echo "$unauthenticated"; return; fi
+    echo "$discovery" > "$work/result"
+    echo 200
+}
+discovery='{"result":{"capabilities":{"resources":{"subscribe":true,"listChanged":true}}}}'
+unauthenticated=200
+if live_ready one legacy true; then echo "Accepted anonymous discovery" >&2; exit 1; fi
+unauthenticated=401
+live_ready one legacy true
+if live_ready one modern false; then echo "Accepted stale subscription capabilities" >&2; exit 1; fi
+discovery='{"result":{"capabilities":{"resources":{}}}}'
+live_ready one modern false
+discovery='{"error":{"code":-32603}}'
+if live_ready one modern false; then echo "Accepted failed initialize" >&2; exit 1; fi
 echo "Harness checks passed"

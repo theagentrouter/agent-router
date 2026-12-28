@@ -135,3 +135,35 @@ func TestRejectMarkedDiscovery(t *testing.T) {
 		require.Equal(t, tc.status, rec.Code, "method %s marker %q", tc.method, tc.marker)
 	}
 }
+
+func TestInteractiveFixture(t *testing.T) {
+	f := newInteractive()
+	serve := func(h http.Handler, verb, path, method, identity string) int {
+		req := httptest.NewRequest(verb, path, nil)
+		if identity != "" {
+			req.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: identity}}}}
+		}
+		req.Header.Set("Mcp-Method", method)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	for _, identity := range []string{"", "call-legacy-auto", "cleanup-legacy-live"} {
+		require.Equal(t, http.StatusForbidden, serve(f.legacy, http.MethodGet, "/live", "", identity))
+	}
+	require.Equal(t, http.StatusForbidden, serve(f.legacy, http.MethodDelete, "/live", "", "call-legacy-live"))
+	require.Zero(t, f.gets.Load())
+
+	control := withInteractive(http.NotFoundHandler(), http.HandlerFunc(f.control))
+	require.Equal(t, http.StatusNotFound, serve(control, http.MethodPost, "/?action=downgrade", "", ""))
+	require.Equal(t, http.StatusOK, serve(control, http.MethodGet, "/live?action=downgrade", "", ""))
+	require.False(t, f.downgrade.Load())
+	require.Equal(t, http.StatusBadRequest, serve(control, http.MethodPost, "/live?action=unknown", "", ""))
+	require.Equal(t, http.StatusOK, serve(control, http.MethodPost, "/live?action=downgrade", "", ""))
+	require.True(t, f.downgrade.Load())
+	require.Equal(t, http.StatusBadRequest, serve(f.modern, http.MethodPost, "/live", "server/discover", ""))
+	require.Equal(t, int32(1), f.probes.Load())
+	require.Zero(t, f.listens.Load())
+	require.Equal(t, http.StatusOK, serve(control, http.MethodPost, "/live?action=restore", "", ""))
+	require.False(t, f.downgrade.Load())
+}

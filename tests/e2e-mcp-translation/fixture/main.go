@@ -43,13 +43,17 @@ func main() {
 		Port: 8080, ForceJSONResponse: true, DisableLog: true, WriteTimeout: time.Minute,
 		AllowStatefulDiscovery: true, WrapHTTP: rejectMarkedDiscovery,
 	})
+	live := newInteractive()
 	testmcp.NewModernServer(&testmcp.ModernOptions{
-		Port: 8081, WriteTimeout: time.Minute, Strict: true, WrapHTTP: rejectMarkedDiscovery,
+		Port: 8081, WriteTimeout: time.Minute, Strict: true,
+		WrapHTTP: func(next http.Handler) http.Handler {
+			return withInteractive(rejectMarkedDiscovery(next), live.modern)
+		},
 	})
 	switching, control := testmcp.NewSwitchingBackend()
 	for addr, handler := range map[string]http.Handler{
 		":8082":          switching,
-		"127.0.0.1:9090": control,
+		"127.0.0.1:9090": withInteractive(control, http.HandlerFunc(live.control)),
 	} {
 		srv := &http.Server{Addr: addr, Handler: handler, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
 		go func() { log.Fatal(srv.ListenAndServe()) }()
@@ -75,7 +79,7 @@ func main() {
 	server := &http.Server{
 		Addr: ":8443", ReadHeaderTimeout: 5 * time.Second, WriteTimeout: time.Minute,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool},
-		Handler:   trackSessions(legacy, log.Default()),
+		Handler:   withInteractive(trackSessions(legacy, log.Default()), live.legacy),
 	}
 	log.Fatal(server.ListenAndServeTLS("/certs/tls.crt", "/certs/tls.key"))
 }

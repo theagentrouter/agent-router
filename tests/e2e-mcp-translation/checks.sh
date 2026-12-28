@@ -44,8 +44,8 @@ connect_replicas() {
 }
 
 check_clients() {
-    MCP_TEST_VERSION=2025-11-25 go test -modfile="$work/legacy.mod" -mod=readonly -v -count=1 "./$suite"
-    MCP_TEST_VERSION=2026-07-28 go test -mod=readonly -v -count=1 "./$suite"
+    MCP_TEST_VERSION=2025-11-25 go test -modfile="$work/legacy.mod" -mod=readonly -v -count=1 -skip '^TestLive' "./$suite"
+    MCP_TEST_VERSION=2026-07-28 go test -mod=readonly -v -count=1 -skip '^TestLive' "./$suite"
 }
 
 # Correlate a single operation and its client certificate. Shared backend
