@@ -382,10 +382,12 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 					r.subscriptionRoute = route.SubscriptionRoute
 				}
 			}
-			r.legacyCallbacks = route.TranslationCallbacks && (route.ModernToLegacy || (route.AutoTranslation && len(route.SessionBindings) > 0))
-			r.modernCallbacks = route.TranslationCallbacks && (route.LegacyToModern || route.AutoTranslation)
-			r.legacyListen = route.TranslationSubscriptions && route.ModernToLegacy
-			r.modernListen = route.TranslationSubscriptions && route.LegacyToModern
+			legacyTarget := route.ModernToLegacy || (route.AutoTranslation && len(route.SessionBindings) > 0)
+			modernTarget := route.LegacyToModern || route.AutoTranslation
+			r.legacyCallbacks = route.TranslationCallbacks && legacyTarget
+			r.modernCallbacks = route.TranslationCallbacks && modernTarget
+			r.legacyListen = route.TranslationSubscriptions && legacyTarget
+			r.modernListen = route.TranslationSubscriptions && modernTarget
 			if r.legacyCallbacks || r.modernCallbacks || r.legacyListen || r.modernListen {
 				digest, digestErr := callbackRouteDigest(route)
 				if digestErr != nil {
@@ -399,7 +401,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 		}
 		if route.AutoTranslation {
 			if route.LegacyToModern || route.ModernToLegacy || route.ModernToLegacyUnavailable ||
-				route.TranslationSubscriptions || len(r.backends) == 0 || len(r.backends) != len(route.Backends) {
+				len(r.backends) == 0 || len(r.backends) != len(route.Backends) {
 				return fmt.Errorf("invalid autoTranslation on route %s", route.Name)
 			}
 			for name := range r.backends {

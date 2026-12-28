@@ -1109,7 +1109,7 @@ func TestServer_createBackendListener_headerToMetadataRules(t *testing.T) {
 }
 
 func TestMCPSubscriptionTimeouts(t *testing.T) {
-	for _, direction := range []aigv1b1.MCPProtocolTranslation{aigv1b1.MCPProtocolTranslationLegacyToModern, aigv1b1.MCPProtocolTranslationModernToLegacy} {
+	for _, direction := range []aigv1b1.MCPProtocolTranslation{aigv1b1.MCPProtocolTranslationLegacyToModern, aigv1b1.MCPProtocolTranslationModernToLegacy, aigv1b1.MCPProtocolTranslationAuto} {
 		t.Run(string(direction), func(t *testing.T) {
 			c := newFakeClient()
 			key := createMCPMainHTTPRoute(t, c, "ns", "stream")
@@ -1129,25 +1129,36 @@ func TestMCPSubscriptionTimeouts(t *testing.T) {
 			main := s.resolveMCPMainHTTPRoutes(t.Context(), configs)
 			s.maybeUpdateMCPRoutes(configs, main)
 			rules := configs[0].VirtualHosts[0].Routes
-			require.Len(t, rules, 3)
-			require.Same(t, native, rules[1])
-			require.Same(t, other, rules[2])
+			streams := 1
+			if direction == aigv1b1.MCPProtocolTranslationAuto {
+				streams = 2
+			}
+			require.Len(t, rules, streams+2)
+			require.Same(t, native, rules[streams])
+			require.Same(t, other, rules[streams+1])
 			require.Equal(t, time.Minute, native.GetRoute().Timeout.AsDuration())
 			require.NotNil(t, native.GetRoute().RetryPolicy)
 			require.NotEmpty(t, native.RequestHeadersToAdd)
-			require.Equal(t, native.RequestHeadersToAdd, rules[0].RequestHeadersToAdd)
-			require.NotNil(t, rules[0].GetRoute().Timeout)
-			require.Zero(t, rules[0].GetRoute().Timeout.AsDuration())
-			require.Nil(t, rules[0].GetRoute().RetryPolicy)
-			headers := rules[0].Match.Headers
-			require.Equal(t, "x-tenant", headers[0].Name)
-			if direction == aigv1b1.MCPProtocolTranslationLegacyToModern {
-				require.Len(t, headers, 2)
-				require.Equal(t, http.MethodGet, headers[1].GetStringMatch().GetExact())
-			} else {
-				require.Len(t, headers, 3)
-				require.Equal(t, http.MethodPost, headers[1].GetStringMatch().GetExact())
-				require.Equal(t, "subscriptions/listen", headers[2].GetStringMatch().GetExact())
+			for i, rule := range rules[:streams] {
+				require.Equal(t, native.RequestHeadersToAdd, rule.RequestHeadersToAdd)
+				require.NotNil(t, rule.GetRoute().Timeout)
+				require.Zero(t, rule.GetRoute().Timeout.AsDuration())
+				require.Nil(t, rule.GetRoute().RetryPolicy)
+				headers := rule.Match.Headers
+				require.Equal(t, "x-tenant", headers[0].Name)
+				require.Equal(t, ":method", headers[1].Name)
+				if i == 0 && direction != aigv1b1.MCPProtocolTranslationModernToLegacy {
+					require.Len(t, headers, 2)
+					require.Equal(t, http.MethodGet, headers[1].GetStringMatch().GetExact())
+				} else {
+					require.Len(t, headers, 4)
+					require.Equal(t, http.MethodPost, headers[1].GetStringMatch().GetExact())
+					require.Equal(t, "mcp-method", headers[2].Name)
+					require.Equal(t, "subscriptions/listen", headers[2].GetStringMatch().GetExact())
+					require.Equal(t, "mcp-protocol-version", headers[3].Name)
+					require.Equal(t, "2026-07-28", headers[3].GetStringMatch().GetExact())
+					require.False(t, headers[3].GetInvertMatch())
+				}
 			}
 			backend := route(internalapi.MCPPerBackendRefHTTPRoutePrefix + "stream")
 			backend.Match.Headers = nil

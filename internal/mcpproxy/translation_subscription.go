@@ -55,17 +55,29 @@ func (c *ProxyConfig) subscriptionOwner(a *sessionAccess, legacyID string) (*tra
 		return nil, err
 	}
 	r := c.routes[owner.key.route]
-	if (!r.legacyListen && !r.modernListen) || r.callbackDigest == ([sha256.Size]byte{}) || a.callbacks != (callbackCapabilities{}) {
+	if r.callbackDigest == ([sha256.Size]byte{}) || a.callbacks != (callbackCapabilities{}) {
 		return nil, errSessionDenied
 	}
-	if r.legacyToModern {
-		if r.subscriptionRoute == "" {
+	if legacyID != "" {
+		if !r.modernListen || r.subscriptionRoute == "" {
 			return nil, errSessionUnavailable
 		}
 		// Preserve the exact listener match for this stream. Never resolve
 		// a backend by name again after a route change.
 		owner.key.revision = r.subscriptionRoute
-	} else if a.protocol == "" || a.protocol != c.discovery.protocol(a.target.route, a.target.backend) {
+		return owner, nil
+	}
+	if !r.legacyListen {
+		return nil, errSessionDenied
+	}
+	mode := c.discovery.protocol(a.target.route, a.target.backend)
+	if r.autoTranslation {
+		// Live discovery can require a specific legacy version or leave
+		// both versions available for the dedicated session's handshake.
+		if mode != discoveryAuto || (a.protocol != "" && a.protocol != protocolVersion20250618 && a.protocol != protocolVersion20251125) {
+			return nil, errSessionUnavailable
+		}
+	} else if a.protocol == "" || a.protocol != mode {
 		return nil, errSessionUnavailable
 	}
 	return owner, nil

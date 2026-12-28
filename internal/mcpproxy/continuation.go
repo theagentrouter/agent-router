@@ -78,7 +78,7 @@ func (c *ProxyConfig) translationOwner(a *sessionAccess, legacyID string) (*tran
 	var err error
 	// Auto can serve both directions on one route. Only a translated
 	// legacy session carries a downstream ID and uses a stateless target.
-	if route.legacyToModern || (route.autoTranslation && route.modernCallbacks && legacyID != "") {
+	if route.legacyToModern || (route.autoTranslation && (route.modernCallbacks || route.modernListen) && legacyID != "") {
 		// Use the authenticated legacy session, never the modern backend's
 		// opaque requestState. The generation pins this stateless target.
 		if legacyID == "" || t != (sessionTarget{route: t.route, backend: t.backend}) {

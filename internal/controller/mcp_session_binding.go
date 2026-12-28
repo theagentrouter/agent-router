@@ -184,8 +184,7 @@ func resolveSessionDestination(ctx context.Context, reader client.Reader, gw *gw
 	switch route.Spec.ProtocolTranslation {
 	case aigv1b1.MCPProtocolTranslationAuto, aigv1b1.MCPProtocolTranslationModernToLegacy:
 		d.requiredBackends = len(route.Spec.BackendRefs)
-		d.AllowListen = route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationModernToLegacy &&
-			route.Spec.TranslationSubscriptions && route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
+		d.AllowListen = route.Spec.TranslationSubscriptions && route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
 	}
 	for i := range route.Spec.BackendRefs {
 		b := &route.Spec.BackendRefs[i]
@@ -243,7 +242,7 @@ func ApplySessionDestinations(config *filterapi.MCPConfig, routes []aigv1b1.MCPR
 				r.SessionBindings = make(map[string]filterapi.MCPSessionBinding)
 			}
 			// Only a modern client needs a dedicated GET to a legacy backend.
-			if (r.ModernToLegacyUnavailable || r.ModernToLegacy) && r.TranslationSubscriptions && !d.AllowListen {
+			if (r.ModernToLegacyUnavailable || r.ModernToLegacy || r.AutoTranslation) && r.TranslationSubscriptions && !d.AllowListen {
 				return errors.New("missing MCP subscription approval")
 			}
 			r.SessionBindings[d.Backend] = d.Binding

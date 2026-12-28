@@ -60,13 +60,21 @@ type legacyListenClient struct {
 
 func newLegacyListenClient(t *testing.T, h http.Handler, version string) *legacyListenClient {
 	t.Helper()
-	srv := httptest.NewServer(h)
-	t.Cleanup(srv.Close)
 	init := testTranslationRequest(t, h, http.MethodPost, "", strings.Replace(legacyInit, protocolVersion20251125, version, 1))
 	require.Equal(t, http.StatusOK, init.Code, init.Body.String())
 	require.NotEmpty(t, init.Header().Get(sessionIDHeader))
-
-	return &legacyListenClient{h: h, srv: srv, sid: init.Header().Get(sessionIDHeader)}
+	var response struct {
+		Result mcp.InitializeResult `json:"result"`
+	}
+	require.NoError(t, json.Unmarshal(init.Body.Bytes(), &response))
+	require.Equal(t, version, response.Result.ProtocolVersion)
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		r.Header.Set(mcpProtocolVersionHeader, version)
+		h.ServeHTTP(w, r)
+	})
+	srv := httptest.NewServer(handler)
+	t.Cleanup(srv.Close)
+	return &legacyListenClient{h: handler, srv: srv, sid: init.Header().Get(sessionIDHeader)}
 }
 
 func (c *legacyListenClient) do(t *testing.T, method, body string, mutate ...func(*http.Request)) *http.Response {
@@ -149,10 +157,15 @@ func modernListenSDKServer(t *testing.T) (*mcp.Server, http.Handler) {
 }
 
 func TestLegacyListenSDK(t *testing.T) {
-	s, handler := modernListenSDKServer(t)
 	route := modernSubscriptionRoute()
-	cfg, h := legacyListenGateway(t, handler, &route)
-	c := newLegacyListenClient(t, h, protocolVersion20251125)
+	runLegacyListenSDK(t, &route, protocolVersion20251125)
+}
+
+func runLegacyListenSDK(t *testing.T, route *filterapi.MCPRoute, version string) {
+	t.Helper()
+	s, handler := modernListenSDKServer(t)
+	cfg, h := legacyListenGateway(t, handler, route)
+	c := newLegacyListenClient(t, h, version)
 	res, events := c.get(t)
 	require.JSONEq(t, `{"jsonrpc":"2.0","id":9007199254740993,"result":{}}`, c.post(t, legacySubscribe))
 	require.NoError(t, s.ResourceUpdated(t.Context(), &mcp.ResourceUpdatedNotificationParams{URI: "ui://page"}))
@@ -278,6 +291,11 @@ func TestLegacyListenFanout(t *testing.T) {
 
 func TestLegacyListenAccess(t *testing.T) {
 	route := modernSubscriptionRoute()
+	runLegacyListenAccess(t, &route)
+}
+
+func runLegacyListenAccess(t *testing.T, route *filterapi.MCPRoute) {
+	t.Helper()
 	expr := `request.mcp.method == "tools/list" || (request.mcp.method == "resources/subscribe" && request.mcp.params.uri == "b+file:///hidden") || (request.method == "GET" && "x-block" in request.headers)`
 	route.Authorization.Rules = []filterapi.MCPRouteAuthorizationRule{{Action: filterapi.AuthorizationActionDeny, CEL: &expr}}
 	selector := `"x-deny" in request.headers`
@@ -289,7 +307,7 @@ func TestLegacyListenAccess(t *testing.T) {
 		wire.ack(w, `{}`)
 		<-r.Context().Done()
 	})
-	cfg, h := legacyListenGateway(t, backend, &route)
+	cfg, h := legacyListenGateway(t, backend, route)
 	c := newLegacyListenClient(t, h, protocolVersion20251125)
 	require.Contains(t, c.post(t, legacySubscribe), "no matching notification stream")
 	require.Equal(t, http.StatusNotAcceptable, c.status(t, http.MethodGet, "", func(r *http.Request) { r.Header.Set("Accept", "text/event-stream;q=0") }))
@@ -558,8 +576,13 @@ func TestLegacyListenChainedCompletion(t *testing.T) {
 }
 
 func TestLegacyListenResourceOnly(t *testing.T) {
+	runLegacyListenResourceOnly(t, modernSubscriptionRoute)
+}
+
+func runLegacyListenResourceOnly(t *testing.T, makeRoute func() filterapi.MCPRoute) {
+	t.Helper()
 	for _, n := range []int{1, 2, maxPrincipalStreams - 1, maxPrincipalStreams} {
-		route := modernSubscriptionRoute()
+		route := makeRoute()
 		if n == 1 {
 			expr := `request.mcp.method=="subscriptions/listen" && (!("resourceSubscriptions" in request.mcp.params.notifications) || request.mcp.params.notifications.resourceSubscriptions[0] != "ui://b/page")`
 			route.Authorization.Rules = []filterapi.MCPRouteAuthorizationRule{{Action: filterapi.AuthorizationActionDeny, CEL: &expr}}
@@ -567,7 +590,7 @@ func TestLegacyListenResourceOnly(t *testing.T) {
 			for i := 1; i < n; i++ {
 				name := fmt.Sprintf("peer%d", i)
 				route.Backends = append(route.Backends, filterapi.MCPBackend{Name: name})
-				route.DiscoveryProtocols[name] = protocolVersion20260728
+				route.DiscoveryProtocols[name] = route.DiscoveryProtocols["b"]
 			}
 		}
 		t.Run(route.Backends[n-1].Name, func(t *testing.T) {

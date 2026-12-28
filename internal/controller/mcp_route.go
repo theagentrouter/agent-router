@@ -900,10 +900,17 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 		matches = append(matches, match(headers.callback))
 	}
 	if headers.subscription != "" {
-		subscription := match(headers.subscription)
-		subscription.Method = ptr.To(gwapiv1.HTTPMethodPost)
-		subscription.Headers = append(subscription.Headers, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"})
-		matches = append(matches, subscription)
+		addPOST := func(method string) {
+			subscription := match(headers.subscription)
+			subscription.Method = ptr.To(gwapiv1.HTTPMethodPost)
+			subscription.Headers = append(subscription.Headers, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: method})
+			matches = append(matches, subscription)
+		}
+		addPOST("subscriptions/listen")
+		if mcpRoute.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationAuto {
+			// Confirm the same target before opening each new stream.
+			addPOST("server/discover")
+		}
 	}
 	return gwapiv1.HTTPRouteRule{
 		Matches: matches,
@@ -940,15 +947,15 @@ func mcpBackendHeaders(route *aigv1b1.MCPRoute) mcpBackendRouteHeaders {
 }
 
 func hasModernTranslationWithOAuth(route *aigv1b1.MCPRoute) bool {
-	return route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationLegacyToModern &&
+	return (route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationLegacyToModern ||
+		route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationAuto) &&
 		route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
 }
 
 // A callback can carry a user's answer across requests. Bind it to the
 // precise generation in which the interaction started.
 func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
-	if !route.Spec.TranslationCallbacks || route.Spec.SecurityPolicy == nil || route.Spec.SecurityPolicy.OAuth == nil ||
-		(route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationLegacyToModern && route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationAuto) {
+	if !route.Spec.TranslationCallbacks || !hasModernTranslationWithOAuth(route) {
 		return ""
 	}
 	h := sha256.New()

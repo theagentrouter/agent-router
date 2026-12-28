@@ -54,7 +54,7 @@ Before rolling back to older binaries, drain translated traffic, disable both op
 
 ## Detect the backend protocol
 
-Set `protocolTranslation: Auto` to serve one backend era without configuring its version. Use Services in the route namespace with explicit ports and omit `backendRefs[].protocolVersion` and backend `securityPolicy`. To translate [interactive calls](#enable-interactive-calls), enable `translationCallbacks` and configure OAuth. Subscriptions require an explicit direction.
+Set `protocolTranslation: Auto` to serve one backend era without configuring its version. Use Services in the route namespace with explicit ports and omit `backendRefs[].protocolVersion` and backend `securityPolicy`. To translate [interactive calls](#enable-interactive-calls), enable `translationCallbacks` and configure OAuth. To translate [subscriptions](#enable-subscriptions), enable `translationSubscriptions` and configure OAuth.
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -95,7 +95,7 @@ With `Auto`, the gateway checks the selected protocol before resuming an interac
 
 ## Enable subscriptions
 
-Set `spec.translationSubscriptions: true` on a `LegacyToModern` or `ModernToLegacy` route with `spec.securityPolicy.oauth`. This works independently of `spec.translationCallbacks`. Both default to false.
+Set `spec.translationSubscriptions: true` on an `Auto`, `LegacyToModern` or `ModernToLegacy` route with `spec.securityPolicy.oauth`. This works independently of `spec.translationCallbacks`. Both default to false.
 
 For example, merge the following patch into the `modern-tools` route above to enable subscriptions only. Replace the issuer and public route URL with your own values. This example uses the issuer's metadata to discover its signing keys.
 
@@ -113,10 +113,12 @@ spec:
 
 Use verified tokens with nonempty `iss`, `tid` and `sub` and an unexpired `exp`. Check the stored route and wait for the proxy and Envoy to receive the same revision.
 
-- For `LegacyToModern`, initialize a new client session. Open a GET with `Accept: text/event-stream` and the returned `Mcp-Session-Id`. Wait for success before sending `resources/subscribe` on the same session and replica. Use the URI returned by `resources/list`.
-- For `ModernToLegacy`, [approve fresh revisions](#prepare-a-revision) for every backend at the new route generation. The controller derives GET permission from the approved route generation and the enabled subscription setting. The proxy uses the call identity for the backend GET. Run `server/discover`, then send `subscriptions/listen` and check the acknowledged filter before relying on updates.
+- For `LegacyToModern` or a legacy client reaching modern backends through `Auto`, initialize a new client session. Open a GET with `Accept: text/event-stream` and the returned `Mcp-Session-Id`. Wait for success before sending `resources/subscribe` on the same session and replica. Use the URI returned by `resources/list`.
+- For `ModernToLegacy` or a modern client reaching legacy backends through `Auto`, [approve fresh revisions](#prepare-a-revision) for every backend at the new route generation. The controller derives GET permission from the approved route generation and the enabled subscription setting. The proxy uses the call identity for the backend GET. Run `server/discover`, then send `subscriptions/listen` and check the acknowledged filter before relying on updates.
 
-To disable subscriptions, drain streams and remove `spec.translationSubscriptions` or set it to false. Keep `spec.translationCallbacks` if interactive calls are still needed. Renew approvals after any `ModernToLegacy` generation change. Rediscover or reinitialize and verify that the translated endpoint no longer advertises subscriptions.
+With subscriptions enabled, `Auto` probes the selected backends again for each modern `subscriptions/listen` request. A legacy client keeps the protocol selected at `initialize`. Before opening each upstream list or URI stream for that client, the gateway sends a fresh `server/discover` to the same route revision. If the target has changed protocol or lost the required capability, the new stream fails. The gateway does not migrate an active stream or replay a subscription. After a backend upgrade or downgrade, rediscover or start a new session and restore the subscriptions.
+
+To disable subscriptions, drain streams and remove `spec.translationSubscriptions` or set it to false. Keep `spec.translationCallbacks` if interactive calls are still needed. Renew approvals for legacy backends after any `ModernToLegacy` or `Auto` generation change. Rediscover or reinitialize and verify that the translated endpoint no longer advertises subscriptions.
 
 ## Trust boundary
 

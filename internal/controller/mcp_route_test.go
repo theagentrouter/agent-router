@@ -2120,7 +2120,15 @@ func TestTranslationSubscriptionsProjection(t *testing.T) {
 		require.True(t, active.TranslationSubscriptions)
 		require.Equal(t, r.Spec.TranslationCallbacks, active.TranslationCallbacks)
 		require.NotEqual(t, active.CallbackRoute, active.SubscriptionRoute)
-		require.Len(t, rule.Matches, want+1)
+		if active.AutoTranslation {
+			require.Len(t, rule.Matches, want+2)
+			probe := rule.Matches[want+1]
+			require.Equal(t, gwapiv1.HTTPMethodPost, *probe.Method)
+			require.Equal(t, active.SubscriptionRoute, probe.Headers[1].Value)
+			require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "server/discover"}, probe.Headers[2])
+		} else {
+			require.Len(t, rule.Matches, want+1)
+		}
 		listen := rule.Matches[want]
 		require.Equal(t, gwapiv1.HTTPMethodPost, *listen.Method)
 		require.Equal(t, active.SubscriptionRoute, listen.Headers[1].Value)
@@ -2139,8 +2147,16 @@ func TestTranslationSubscriptionsProjection(t *testing.T) {
 		require.Equal(t, first, project())
 		require.Equal(t, enabled, r.Spec.TranslationCallbacks)
 	}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	r.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto := project()
+	require.NotEmpty(t, auto)
+	require.NotEqual(t, first, auto)
+	r.Spec.TranslationCallbacks = true
+	r.Generation++
+	require.Equal(t, auto, project())
 	r.Spec.BackendRefs[0].Path = ptr.To("/replacement")
-	require.NotEqual(t, first, project())
+	require.NotEqual(t, auto, project())
 	r.Spec.TranslationSubscriptions = false
 	project()
 }
@@ -2201,6 +2217,19 @@ func TestTranslationSubscriptionApproval(t *testing.T) {
 	enableBoundTranslations(cfg)
 	require.False(t, active.ModernToLegacy)
 	require.Empty(t, active.SessionBindings)
+	auto := r.DeepCopy()
+	auto.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	auto.Spec.BackendRefs[0].ProtocolVersion = ""
+	autoRoutes := []aigv1b1.MCPRoute{*auto}
+	autoConfig, ok := mcpConfig(autoRoutes)
+	require.True(t, ok)
+	require.ErrorContains(t, ApplySessionDestinations(autoConfig, autoRoutes, dest), "missing MCP subscription approval")
+	dest[0].AllowListen = true
+	require.NoError(t, ApplySessionDestinations(autoConfig, autoRoutes, dest))
+	enableBoundTranslations(autoConfig)
+	require.True(t, autoConfig.Routes[0].AutoTranslation)
+	require.False(t, autoConfig.Routes[0].ModernToLegacy)
+	require.Contains(t, autoConfig.Routes[0].SessionBindings, "svc")
 	// A current binding on a reverse translation needs no legacy GET.
 	// Rejecting it would withdraw all bindings on this gateway.
 	reverse := r.DeepCopy()

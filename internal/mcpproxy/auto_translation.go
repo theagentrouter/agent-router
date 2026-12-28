@@ -143,7 +143,9 @@ func (m *mcpRequestContext) detectBackends(ctx context.Context, route string, se
 	if method == "initialize" || method == "server/discover" {
 		selection.discoveries = make(map[string]autoDiscovery, len(selected))
 	}
-	bound := method != "initialize" && m.routes[route].legacyTargets != nil
+	cfg := m.routes[route]
+	bound := method != "initialize" && cfg.legacyTargets != nil
+	m.freshDiscovery = method == "subscriptions/listen" && cfg.modernListen
 	var modern int
 	for name, backend := range selected {
 		if probeCtx.Err() != nil {
@@ -230,7 +232,7 @@ func (m *mcpRequestContext) detectBackend(ctx context.Context, route string, bac
 	req.Header.Set(mcpProtocolVersionHeader, protocolVersion20260728)
 	req.Header.Set(mcpMethodHeader, rpc.Method)
 	cache := m.discovery
-	_, err = cache.lookup(ctx, cache.key(route, backend.Name, req), func() (*mcp.DiscoverResult, bool, error) {
+	_, err = cache.probe(ctx, cache.key(route, backend.Name, req), m.freshDiscovery, func() (*mcp.DiscoverResult, bool, error) {
 		return fetchDiscovery(http.Client{Transport: transport}, req, rpc, discoveryAuto)
 	})
 	if err != nil {
