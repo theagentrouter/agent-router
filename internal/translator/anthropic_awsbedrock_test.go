@@ -2201,13 +2201,11 @@ func TestAWSBedrockTranslators_ToolRestrictions(t *testing.T) {
 			{`{"type":"none"}`, `null`, `{"type":"none"}`},
 		} {
 			for _, history := range []bool{false, true} {
-				for _, model := range []string{claude, arn} {
-					native, extra, tools, err := run(t, NewAnthropicToAWSBedrockTranslator(""), model, tc.choice, history, nil)
-					require.NoError(t, err, tc.choice)
-					assert.JSONEq(t, tc.native, native, "%s history=%t", tc.choice, history)
-					assert.JSONEq(t, tc.extra, extra, "%s history=%t", tc.choice, history)
-					assert.Equal(t, 1, tools)
-				}
+				native, extra, tools, err := run(t, NewAnthropicToAWSBedrockTranslator(""), claude, tc.choice, history, nil)
+				require.NoError(t, err, tc.choice)
+				assert.JSONEq(t, tc.native, native, "%s history=%t", tc.choice, history)
+				assert.JSONEq(t, tc.extra, extra, "%s history=%t", tc.choice, history)
+				assert.Equal(t, 1, tools)
 			}
 		}
 	})
@@ -2259,29 +2257,31 @@ func TestAWSBedrockTranslators_ToolRestrictions(t *testing.T) {
 				disable:  &disabled,
 			},
 		} {
-			t.Run(tr.name, func(t *testing.T) {
-				native, extra, tools, err := run(t, tr.new(), nova, tr.none, false, nil)
-				require.NoError(t, err)
-				assert.JSONEq(t, `null`, native)
-				assert.JSONEq(t, `null`, extra)
-				assert.Zero(t, tools)
-
-				// Converse requires the tools once the conversation used one, so these stay unrestricted.
-				for _, c := range []struct {
-					choice  string
-					history bool
-					disable *bool
-				}{
-					{choice: tr.none, history: true},
-					{choice: tr.parallel, history: false, disable: tr.disable},
-					{choice: tr.parallel, history: true, disable: tr.disable},
-				} {
-					_, extra, tools, err = run(t, tr.new(), nova, c.choice, c.history, c.disable)
+			for _, model := range []string{nova, arn} {
+				t.Run(tr.name+" "+model, func(t *testing.T) {
+					native, extra, tools, err := run(t, tr.new(), model, tr.none, false, nil)
 					require.NoError(t, err)
+					assert.JSONEq(t, `null`, native)
 					assert.JSONEq(t, `null`, extra)
-					assert.Equal(t, 1, tools)
-				}
-			})
+					assert.Zero(t, tools)
+
+					// Converse requires the tools once the conversation used one, so these stay unrestricted.
+					for _, c := range []struct {
+						choice  string
+						history bool
+						disable *bool
+					}{
+						{choice: tr.none, history: true},
+						{choice: tr.parallel, history: false, disable: tr.disable},
+						{choice: tr.parallel, history: true, disable: tr.disable},
+					} {
+						_, extra, tools, err = run(t, tr.new(), model, c.choice, c.history, c.disable)
+						require.NoError(t, err)
+						assert.JSONEq(t, `null`, extra)
+						assert.Equal(t, 1, tools)
+					}
+				})
+			}
 		}
 	})
 }

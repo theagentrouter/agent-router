@@ -34,10 +34,8 @@ func applyBedrockToolRestrictions(req *awsbedrock.ConverseInput, model string, n
 	if !none && !disableParallel {
 		return
 	}
-	// Application inference profile and provisioned model ARNs do not name the model, so Bedrock decides for them.
-	claude := strings.Contains(model, "claude") ||
-		strings.Contains(model, ":application-inference-profile/") || strings.Contains(model, ":provisioned-model/")
-	if !claude {
+	// An ARN that does not name the model counts as another model, which could reject Claude's field.
+	if !strings.Contains(model, "claude") {
 		// Leaving the tools out also forbids calls, but Converse requires them once the conversation used one.
 		if none && !slices.ContainsFunc(req.Messages, hasToolBlock) {
 			req.ToolConfig = nil
