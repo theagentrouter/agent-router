@@ -414,6 +414,13 @@ func TestServer_insertRouterLevelAIGatewayExtProc_setsSchemeHeaderTransformation
 	require.NoError(t, err)
 	require.True(t, updatedHCM.GetSchemeHeaderTransformation().GetMatchUpstream(),
 		"SchemeHeaderTransformation.MatchUpstream must be true so :scheme matches upstream TLS transport")
+
+	filter := updatedHCM.HttpFilters[0]
+	require.Equal(t, aiGatewayExtProcName, filter.Name)
+	extProc := &extprocv3.ExternalProcessor{}
+	require.NoError(t, filter.GetTypedConfig().UnmarshalTo(extProc))
+	require.Equal(t, []string{aigv1b1.AIGatewayFilterMetadataNamespace, internalapi.QuotaModelMetadataNamespace},
+		extProc.MetadataOptions.GetReceivingNamespaces().GetUntyped())
 }
 
 func Test_findListenerRouteConfigs(t *testing.T) {

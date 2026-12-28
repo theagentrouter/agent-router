@@ -1133,13 +1133,14 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 		return nil, nil
 	}
 
-	return &structpb.Struct{
-		Fields: map[string]*structpb.Value{
-			internalapi.AIGatewayFilterMetadataNamespace: {
-				Kind: &structpb.Value_StructValue{
-					StructValue: &structpb.Struct{Fields: metadata},
-				},
-			},
-		},
-	}, nil
+	namespaces := map[string]*structpb.Value{
+		internalapi.AIGatewayFilterMetadataNamespace: structpb.NewStructValue(&structpb.Struct{Fields: metadata}),
+	}
+	if actualModel != "" {
+		namespaces[internalapi.QuotaModelMetadataNamespace] = structpb.NewStructValue(&structpb.Struct{
+			Fields: map[string]*structpb.Value{actualModel: structpb.NewStringValue(actualModel)},
+		})
+	}
+
+	return &structpb.Struct{Fields: namespaces}, nil
 }
