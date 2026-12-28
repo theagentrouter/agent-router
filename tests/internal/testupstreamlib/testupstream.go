@@ -40,6 +40,12 @@ const (
 	// NonExpectedRequestHeadersKey is the key for the non-expected request headers.
 	// The value is a base64 encoded string of comma separated header keys expected to be absent.
 	NonExpectedRequestHeadersKey = "x-non-expected-request-headers"
+	// NonExpectedHeaderValuesKey is the key for header values that must not appear in the request.
+	// The value is a base64 encoded string of comma separated "name:substring" pairs; a request whose
+	// header "name" contains "substring" is rejected. A missing header passes.
+	// Pairs are comma separated, so a substring cannot contain a comma, and only the first value
+	// of a repeated header is checked.
+	NonExpectedHeaderValuesKey = "x-non-expected-header-values"
 	// ExpectedTestUpstreamIDKey is the key for the expected testupstream-id in the request,
 	// and the value will be compared with the TESTUPSTREAM_ID environment variable.
 	// If the values do not match, the request will be rejected, meaning that the request

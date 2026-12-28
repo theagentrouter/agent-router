@@ -6,6 +6,7 @@
 package extproc
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"log/slog"
@@ -53,6 +54,7 @@ func NewModelsProcessor(config *filterapi.RuntimeConfig, requestHeaders map[stri
 	for _, m := range selectedModels {
 		modelList.Data = append(modelList.Data, openai.Model{
 			ID:      m.Name,
+			Name:    m.DisplayName,
 			Object:  "model",
 			OwnedBy: m.OwnedBy,
 			Created: openai.JSONUNIXTime(m.CreatedAt),
@@ -123,7 +125,7 @@ func NewAnthropicModelsProcessor(config *filterapi.RuntimeConfig, requestHeaders
 		modelList.Data = append(modelList.Data, anthropic.Model{
 			ID:          m.Name,
 			Type:        "model",
-			DisplayName: m.Name,
+			DisplayName: cmp.Or(m.DisplayName, m.Name),
 			CreatedAt:   m.CreatedAt.UTC().Format(time.RFC3339),
 		})
 	}

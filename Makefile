@@ -446,6 +446,9 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret | grep -q -- "mcp-session-encryption-fallback"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret --set controller.mcp.sessionEncryption.fallback.seed=my-old-seed | grep -q -- "mcp-session-encryption-fallback"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.mcp.sessionEncryption.fallback.existingSecret=my-fallback-secret --set controller.mcp.sessionEncryption.fallback.seed=my-old-seed | grep -q -- "bXktb2xkLXNlZWQ="
+	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--extensionServerTLSCertFile"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "--extensionServerTLSCertFile=/extension-server-tls/tls.crt"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "port: 1065"
 
 # This pushes the helm chart to the OCI registry, requiring the access to the registry endpoint.
 .PHONY: helm-push
