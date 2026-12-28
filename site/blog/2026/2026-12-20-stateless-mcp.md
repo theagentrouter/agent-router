@@ -5,14 +5,14 @@ title: "Stateless MCP: one gateway endpoint for every era"
 authors: [hritik003]
 tags: [features, news]
 og_subtitle: Agent Router now speaks the stateless 2026-07-28 MCP spec — alongside the classic flow you already use.
-image: /img/og/blog/mcp-in-envoy-ai-gateway.png
+image: /img/og/blog/stateless-mcp.png
 description: >-
   Agent Router now supports the stateless 2026-07-28 Model Context Protocol
   alongside the classic session-based flow. Use the pairing that matches your
   clients and backends — the gateway handles each one cleanly.
 ---
 
-![Stateless MCP on Agent Router](/img/og/blog/mcp-in-envoy-ai-gateway.png)
+![Stateless MCP on Agent Router](/img/og/blog/stateless-mcp.png)
 
 The [Model Context Protocol](https://modelcontextprotocol.io/) is how AI agents call tools for searching your docs, querying a database, opening a ticket, and so on.
 
