@@ -22,7 +22,7 @@ spec:
 apiVersion: v1
 kind: Service
 metadata:
-  name: {{ include "ai-gateway-helm.controller.fullname" . }}-ratelimit-xds
+  name: {{ include "ai-gateway-helm.controller.fullname" . | trunc 49 | trimSuffix "-" }}-ratelimit-xds
   namespace: {{ .Release.Namespace }}
   labels:
     {{- include "ai-gateway-helm.labels" . | nindent 4 }}

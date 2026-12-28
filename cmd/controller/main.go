@@ -586,9 +586,13 @@ func main() {
 	// Serve rate limit xDS on the elected leader, alongside the QuotaPolicy
 	// controller that writes its snapshots.
 	rlRunner := runner.New(ctrl.Log, runner.DefaultPort)
-	if err = rlRunner.SetLeaderPod(cli, os.Getenv("POD_NAMESPACE"), os.Getenv("POD_NAME")); err != nil {
-		setupLog.Error(err, "failed to configure rate limit xDS leader pod")
-		os.Exit(1)
+	if podName := os.Getenv("POD_NAME"); podName != "" {
+		if err = rlRunner.SetLeaderPod(ctx, cli, os.Getenv("POD_NAMESPACE"), podName); err != nil {
+			setupLog.Error(err, "failed to configure rate limit xDS leader pod")
+			os.Exit(1)
+		}
+	} else {
+		setupLog.Info("POD_NAME is unset, skipping rate limit xDS leader labeling")
 	}
 	if err = mgr.Add(rlRunner); err != nil {
 		setupLog.Error(err, "failed to register rate limit xDS server")
