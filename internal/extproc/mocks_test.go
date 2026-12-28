@@ -355,3 +355,22 @@ type mockBackendAuthHandlerError struct {
 func (m *mockBackendAuthHandlerError) Do(context.Context, map[string]string, []byte) ([]internalapi.Header, error) {
 	return nil, m.err
 }
+
+// mockBackendAuthHandlerHeaders returns fixed headers from the auth handler.
+type mockBackendAuthHandlerHeaders struct {
+	headers []internalapi.Header
+}
+
+// Do implements [filterapi.BackendAuthHandler.Do].
+func (m *mockBackendAuthHandlerHeaders) Do(context.Context, map[string]string, []byte) ([]internalapi.Header, error) {
+	return m.headers, nil
+}
+
+// mockRemovingTranslator is a [mockTranslator] that also implements [translator.RequestHeadersRemover].
+type mockRemovingTranslator struct {
+	*mockTranslator
+	removed []string
+}
+
+// RemovedRequestHeaders implements [translator.RequestHeadersRemover].
+func (m *mockRemovingTranslator) RemovedRequestHeaders() []string { return m.removed }
