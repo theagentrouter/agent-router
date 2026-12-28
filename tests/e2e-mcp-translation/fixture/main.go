@@ -26,9 +26,34 @@ import (
 	"github.com/envoyproxy/ai-gateway/tests/internal/testmcp"
 )
 
+// Only the gateway's discovery probe should fail. A direct tools/list
+// on a stale, non-Auto route bypasses this rejection.
+func rejectMarkedDiscovery(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Test-Deny-Discovery") == "1" && r.Header.Get("Mcp-Method") == "server/discover" {
+			http.Error(w, "discovery denied", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func main() {
-	_, s := testmcp.NewServer(&testmcp.Options{Port: 8080, ForceJSONResponse: true, DisableLog: true, WriteTimeout: time.Minute})
-	testmcp.NewModernServer(&testmcp.ModernOptions{Port: 8081, WriteTimeout: time.Minute, Strict: true})
+	_, s := testmcp.NewServer(&testmcp.Options{
+		Port: 8080, ForceJSONResponse: true, DisableLog: true, WriteTimeout: time.Minute,
+		AllowStatefulDiscovery: true, WrapHTTP: rejectMarkedDiscovery,
+	})
+	testmcp.NewModernServer(&testmcp.ModernOptions{
+		Port: 8081, WriteTimeout: time.Minute, Strict: true, WrapHTTP: rejectMarkedDiscovery,
+	})
+	switching, control := testmcp.NewSwitchingBackend()
+	for addr, handler := range map[string]http.Handler{
+		":8082":          switching,
+		"127.0.0.1:9090": control,
+	} {
+		srv := &http.Server{Addr: addr, Handler: handler, ReadTimeout: 5 * time.Second, WriteTimeout: 5 * time.Second}
+		go func() { log.Fatal(srv.ListenAndServe()) }()
+	}
 	ca, err := os.ReadFile("/certs/ca.crt")
 	if err != nil {
 		log.Fatal(err)
@@ -76,9 +101,20 @@ func trackSessions(next http.Handler, logger *log.Logger) http.Handler {
 			logger.Print("upstream-request")
 		}
 		credential, ok := strings.CutPrefix(identity, prefix)
-		if !ok || !strings.HasPrefix(credential, service+"-") || r.Header.Get("Mcp-Method") != "" {
+		// Auto can discover the stateful SDK with the approved call
+		// credential. Preserve the strict legacy-only control otherwise.
+		method := r.Header.Get("Mcp-Method")
+		probe := method == "server/discover" && r.Method == http.MethodPost &&
+			r.Header.Get("Mcp-Protocol-Version") == "2026-07-28" &&
+			r.Header.Get("Mcp-Session-Id") == "" && credential == service+"-auto"
+		if !ok || !strings.HasPrefix(credential, service+"-") || (method != "" && !probe) {
 			logger.Print("session-error credential or protocol")
 			http.Error(w, "unexpected credential or protocol", http.StatusForbidden)
+			return
+		}
+		if probe {
+			logger.Printf("discovery credential=%s", identity)
+			next.ServeHTTP(w, r)
 			return
 		}
 		id := r.Header.Get("Mcp-Session-Id")

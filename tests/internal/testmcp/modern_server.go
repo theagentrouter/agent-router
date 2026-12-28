@@ -27,6 +27,8 @@ const (
 
 // ModernOptions configures the modern MCP test server.
 type ModernOptions struct {
+	// WrapHTTP lets a fixture intercept requests before protocol handling.
+	WrapHTTP       func(http.Handler) http.Handler
 	Port           int
 	WriteTimeout   time.Duration
 	DumbEchoServer bool
@@ -74,6 +76,9 @@ func NewModernServer(opts *ModernOptions) *http.Server {
 		handler = newModernDumbHandler()
 	} else {
 		handler = newModernFullHandler(opts.Strict)
+	}
+	if opts.WrapHTTP != nil {
+		handler = opts.WrapHTTP(handler)
 	}
 
 	server := &http.Server{

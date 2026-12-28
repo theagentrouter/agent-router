@@ -72,3 +72,66 @@ func TestTrackSessions(t *testing.T) {
 		})
 	}
 }
+
+func TestAutoDiscoveryCredential(t *testing.T) {
+	for _, tc := range []struct {
+		name, credential, method, version, session string
+		status                                     int
+	}{
+		{"approved discovery", "call-legacy-auto", "server/discover", "2026-07-28", "", 200},
+		{"explicit control", "call-legacy-d", "server/discover", "2026-07-28", "", 403},
+		{"wrong service", "call-second-auto", "server/discover", "2026-07-28", "", 403},
+		{"cleanup certificate", "cleanup-legacy-auto", "server/discover", "2026-07-28", "", 403},
+		{"unexpected session", "call-legacy-auto", "server/discover", "2026-07-28", "opaque", 403},
+		{"wrong protocol", "call-legacy-auto", "server/discover", "2025-11-25", "", 403},
+		{"modern business request", "call-legacy-auto", "tools/call", "2026-07-28", "", 403},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var events bytes.Buffer
+			called := false
+			handler := trackSessions(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				called = true
+				w.WriteHeader(http.StatusOK)
+			}), log.New(&events, "", 0))
+			r := httptest.NewRequest(http.MethodPost, "https://legacy.default.svc/mcp", nil)
+			r.TLS = &tls.ConnectionState{ServerName: "legacy.default.svc", PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: tc.credential}}}}
+			r.Header.Set("Mcp-Method", tc.method)
+			r.Header.Set("Mcp-Protocol-Version", tc.version)
+			if tc.session != "" {
+				r.Header.Set("Mcp-Session-Id", tc.session)
+			}
+			rec := httptest.NewRecorder()
+			handler.ServeHTTP(rec, r)
+			require.Equal(t, tc.status, rec.Code)
+			require.Equal(t, tc.status == 200, called)
+			require.NotContains(t, events.String(), "session-opened")
+			if called {
+				require.Contains(t, events.String(), "discovery credential=call-legacy-auto")
+				require.NotContains(t, events.String(), "session-error")
+			}
+		})
+	}
+}
+
+func TestRejectMarkedDiscovery(t *testing.T) {
+	handler := rejectMarkedDiscovery(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	for _, tc := range []struct {
+		method, marker string
+		status         int
+	}{
+		{"server/discover", "1", http.StatusForbidden},
+		{"server/discover", "", http.StatusNoContent},
+		{"tools/list", "1", http.StatusNoContent},
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+		req.Header.Set("Mcp-Method", tc.method)
+		if tc.marker != "" {
+			req.Header.Set("X-Test-Deny-Discovery", tc.marker)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		require.Equal(t, tc.status, rec.Code, "method %s marker %q", tc.method, tc.marker)
+	}
+}

@@ -10,6 +10,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 source install.sh
 source checks.sh
+source auto.sh
+unset MCP_TEST_PREFIX
 work=$(mktemp -d "${TMPDIR:-/tmp}/mcp-checks.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 
@@ -38,6 +40,17 @@ observed=b
 probe one second 200 b
 if probe one second 503 ''; then echo "Accepted withdrawn target" >&2; exit 1; fi
 
+# The same HTTP status on the old route must not satisfy Auto readiness.
+curl() {
+    [[ "$*" == *'one/auto-legacy'* ]] || return 1
+    jq -nc --arg msg "$observed" '{error:{code:-32603,message:$msg}}' > "$work/result"
+    echo 503
+}
+observed="MCP protocol translation unavailable"
+if MCP_TEST_PREFIX=auto- probe one second 503 ''; then echo "Accepted explicit route response for Auto" >&2; exit 1; fi
+observed="upstream session binding unavailable"
+MCP_TEST_PREFIX=auto- probe one second 503 ''
+
 # Verify the exact set of probes on a full rotation and a withdrawal.
 probe() { echo "$*" >> "$work/probes"; }
 endpoints=(one two)
@@ -53,4 +66,13 @@ done
 echo "session-opened credential=call-second-b" > "$work/log"
 echo "session-error DELETE status=404" >> "$work/log"
 if await_cleanup 2>/dev/null; then echo "Accepted failed cleanup" >&2; exit 1; fi
+# A new control port may take several polls to appear. Never use stale output.
+echo "Forwarding from 127.0.0.1:9000 -> 9090" > "$work/control.log"
+kubectl() {
+    sleep 0.2
+    echo "Forwarding from 127.0.0.1:9001 -> 9090"
+}
+go() { [[ "$MCP_TEST_CONTROL" == http://127.0.0.1:9001 ]]; }
+check_transitions
+wait "${forwards[0]}"
 echo "Harness checks passed"
