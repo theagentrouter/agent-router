@@ -2,7 +2,7 @@
 slug: stateless-mcp
 date: 2026-12-20
 title: "Stateless MCP: one gateway endpoint for every era"
-authors: [hritik003]
+authors: [hritik003, aish1331]
 tags: [features, news]
 og_subtitle: Agent Router now speaks the stateless 2026-07-28 MCP spec — alongside the classic flow you already use.
 image: /img/og/blog/stateless-mcp.png
