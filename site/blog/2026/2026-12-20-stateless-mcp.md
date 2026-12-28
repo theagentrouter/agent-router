@@ -18,7 +18,7 @@ The [Model Context Protocol](https://modelcontextprotocol.io/) is how AI agents 
 
 Until recently, every MCP connection started with a handshake. The client sent `initialize`, the server sent back a session ID, and every call after had to carry it. Lose it and you started over. Agent Router kept the upstream session state in an encrypted ID itself, so any Agent Router replica could handle the next call, but renewing or re-establishing a session was still an extra step. Upstream MCP servers often still held their own in-memory sessions, so those backends still needed sticky routing or a shared session store.
 
-The **2026-07-28** revision, shaped by the [MCP Transports Working Group](https://developers.googleblog.com/scaling-ai-agent-infrastructure-with-the-mcp-stateless-updates/), takes that away. There is no session to create or keep. Each request carries everything it needs and stands on its own.
+The **2026-07-28** revision, shaped by the MCP working groups, takes that away. There is no session to create or keep. Each request carries everything it needs and stands on its own.
 
 **Agent Router now supports this stateless flow as well as the classic one you already use.** You can keep existing agents and backends where they are, and build new ones on the simpler protocol on the same Gateway, with the same policy and observability around both.
 
@@ -28,10 +28,17 @@ The **2026-07-28** revision, shaped by the [MCP Transports Working Group](https:
 
 The session model made sense when MCP was young. It gave client and server a place to agree on capabilities up front, and it fit a single client talking to a single local server over `stdio`.
 
-At gateway scale, with many agents, many backends, and many replicas, the same model starts to fight the way cloud-native systems are supposed to work. Operators hit the same walls that [Google's write-up on the stateless updates](https://developers.googleblog.com/scaling-ai-agent-infrastructure-with-the-mcp-stateless-updates/) describes for remote MCP:
+At gateway scale, with many agents, many backends, and many replicas, the same model starts to fight the way cloud-native systems are supposed to work. That is not just our experience. A growing set of operator writeups keep landing on the same bottlenecks:
+
+- [Google's Transports Working Group post](https://developers.googleblog.com/scaling-ai-agent-infrastructure-with-the-mcp-stateless-updates/) frames sticky affinity, pod restarts that wipe in-memory sessions, and Redis (or similar) session stores as the tax of protocol-level sessions at cloud scale.
+- [DigitalOcean's migration guide](https://www.digitalocean.com/community/conceptual-articles/migrate-mcp-server-beyond-sticky-sessions) shows the failure mode concretely: `initialize` lands on one replica, the next `POST` round-robins to another, and the client gets `404` / `Session terminated` before it can list a single tool. Sticky cookies help browsers more than agents, and they leave load uneven across pods.
+- [Ben Greenberg's gateway-focused note](https://dev.to/bengreenberg/what-stateless-mcp-changes-for-gateways-74h) (looking at Agent Router's own design) points out that even when a gateway packs upstream session IDs into an encrypted client token, backends that still keep sessions force sticky upstream routing, and the handshake still fans out `initialize` before the first real tool call.
+- Others, from [load-balancer / sticky-session explainers](https://bex.co/blog/2026/07/09/mcp-stateless-spec-freeze-load-balancers) to [Kuadrant's scaling guide](https://github.com/kuadrant/mcp-gateway/blob/main/docs/guides/scaling.md), draw the same line: classic `2025-11-25` traffic needs affinity or a shared session store before you scale replicas; `2026-07-28` traffic does not.
+
+Put together, the recurring costs look like this:
 
 - an extra round trip before the first real tool call
-- a new kind of error when a session expired
+- a new kind of error when a session expired or landed on the wrong replica
 - more for the gateway to do for tracking sessions and encrypting them, and more pressure to pin traffic to the right MCP server replica when that server kept session state in memory
 - sticky routing or shared stores on the MCP server side so round-robin did not return "session not found"
 - weak fault tolerance: if an MCP server pod crashed, in-memory sessions disappeared and active clients had to reconnect
@@ -290,18 +297,18 @@ Point classic clients at the classic path and stateless clients at the stateless
 
 ## Before and after at a glance
 
-|                     | Session-based (classic)                 | Stateless (`2026-07-28`) on Agent Router                 |
-| ------------------- | --------------------------------------- | -------------------------------------------------------- |
-| How you start       | `initialize` and get a session ID       | `server/discover` (no session)                           |
-| What follows        | Include `Mcp-Session-Id` each time      | No session header                                        |
-| Who you are         | Agreed once, remembered                 | Sent on every request in `_meta` and headers             |
-| Gateway work        | Track and route sessions                | Route each request on its own                            |
-| Backend set         | Fixed for the life of the session       | Re-evaluated per request                                 |
-| Routing at the edge | Often needs body inspection             | `Mcp-Method` / `Mcp-Name` headers                        |
-| MCP server scale    | Sticky sessions or a shared session store | Plain round-robin; any replica can answer              |
-| Running both styles | Each style has its own route            | Both routes live on the same Gateway, same observability |
-| Allowed backends    | Legacy + dual-era                       | Modern + dual-era                                        |
-| If something fails  | Session lost; reconnect and start over  | Retry an idempotent call, or use app-level dedupe for writes |
+|                     | Session-based (classic)                   | Stateless (`2026-07-28`) on Agent Router                     |
+| ------------------- | ----------------------------------------- | ------------------------------------------------------------ |
+| How you start       | `initialize` and get a session ID         | `server/discover` (no session)                               |
+| What follows        | Include `Mcp-Session-Id` each time        | No session header                                            |
+| Who you are         | Agreed once, remembered                   | Sent on every request in `_meta` and headers                 |
+| Gateway work        | Track and route sessions                  | Route each request on its own                                |
+| Backend set         | Fixed for the life of the session         | Re-evaluated per request                                     |
+| Routing at the edge | Often needs body inspection               | `Mcp-Method` / `Mcp-Name` headers                            |
+| MCP server scale    | Sticky sessions or a shared session store | Plain round-robin; any replica can answer                    |
+| Running both styles | Each style has its own route              | Both routes live on the same Gateway, same observability     |
+| Allowed backends    | Legacy + dual-era                         | Modern + dual-era                                            |
+| If something fails  | Session lost; reconnect and start over    | Retry an idempotent call, or use app-level dedupe for writes |
 
 ## Wrapping up
 
