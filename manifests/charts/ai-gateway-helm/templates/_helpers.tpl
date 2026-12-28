@@ -31,6 +31,18 @@ If release name contains chart name it will be used as a full name.
 {{- end }}
 
 {{/*
+Reserve 14 characters for the xDS suffix. Hash the full controller name when
+shortening it so names sharing a prefix get distinct Services.
+*/}}
+{{- define "ai-gateway-helm.controller.rateLimitXDSServiceName" -}}
+{{- $name := include "ai-gateway-helm.controller.fullname" . -}}
+{{- if gt (len $name) 49 -}}
+{{- $name = printf "%s-%s" (trunc 40 $name | trimSuffix "-") (sha256sum $name | trunc 8) -}}
+{{- end -}}
+{{- printf "%s-ratelimit-xds" $name -}}
+{{- end }}
+
+{{/*
 Name of the Secret that holds the MCP session encryption seed.
 */}}
 {{- define "ai-gateway-helm.controller.mcpSessionEncryptionSecretName" -}}
