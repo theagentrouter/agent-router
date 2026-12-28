@@ -30,6 +30,8 @@ static_resources:
                         json_format:
                           session.id: "%DYNAMIC_METADATA(io.envoy.ai_gateway:session.id)%"
                           mcp.provider.name: "%DYNAMIC_METADATA(io.envoy.ai_gateway:mcp_backend)%"
+                          backend_name: "%DYNAMIC_METADATA(io.envoy.ai_gateway:backend_name)%"
+                          model_name_override: "%DYNAMIC_METADATA(io.envoy.ai_gateway:model_name_override)%"
                 route_config:
                   name: local_route
                   virtual_hosts:

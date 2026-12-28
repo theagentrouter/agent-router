@@ -12,6 +12,7 @@ import (
 	"github.com/tidwall/sjson"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
+	"github.com/envoyproxy/ai-gateway/internal/apischema/awsbedrock"
 	cohereschema "github.com/envoyproxy/ai-gateway/internal/apischema/cohere"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
@@ -132,6 +133,12 @@ type RequestHeadersSetter interface {
 	SetRequestHeaders(headers map[string]string)
 }
 
+// RequestHeadersRemover is implemented by translators that need client request headers dropped
+// before the request goes upstream.
+type RequestHeadersRemover interface {
+	RemovedRequestHeaders() []string
+}
+
 // HeaderValueFilterSetter is an optional interface for translators that can filter individual
 // values out of a multi-valued request header before forwarding upstream.
 //
@@ -195,6 +202,8 @@ type (
 	OpenAIResponsesInputTokensTranslator = Translator[openai.ResponseRequest, tracingapi.ResponsesInputTokensSpan]
 	// AnthropicCountTokensTranslator translates the Anthropic's /v1/messages/count_tokens endpoint.
 	AnthropicCountTokensTranslator = Translator[anthropicschema.CountTokensRequest, tracingapi.CountTokensSpan]
+	// ConverseTranslator translates the AWS Bedrock Converse and ConverseStream endpoints.
+	ConverseTranslator = Translator[awsbedrock.ConverseRequest, tracingapi.ConverseSpan]
 )
 
 var (

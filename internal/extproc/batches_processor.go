@@ -195,7 +195,7 @@ func (p *batchesProcessor) translateUpstreamRequest(ctx context.Context) (*extpr
 		return resp, err
 	}
 	dm := mergeDynamicMetadata(
-		buildBackendDynamicMetadata(p.backendName),
+		buildBackendDynamicMetadata(p.backendName, p.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
 		buildRequestHeaderDynamicMetadata(p.requestHeaders),
 	)
 	if bodyMutation == nil {
