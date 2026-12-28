@@ -12,12 +12,31 @@ Support for Envoy Gateway's `MergeBackends` is experimental. Which rules are mer
 
 ## Overview
 
-By default, Envoy Gateway generates a separate Envoy cluster for every route rule, even when many rules use the same provider. With `EnvoyProxy.spec.mergeBackends`, rules that reference the same `Backend` share one cluster instead.
+By default, Envoy Gateway generates a separate Envoy cluster for every route rule, even when many rules use the same provider. With `EnvoyProxy.spec.mergeBackends`, rules that reference the same `Backend` share one cluster instead. For how Envoy Gateway merges backends in general, see [Merge Backends](https://gateway.envoyproxy.io/docs/tasks/traffic/merge-backends/) in the Envoy Gateway documentation.
 
-Consider enabling it when many `AIGatewayRoute` rules send traffic to a few providers:
+Because the number of clusters follows the number of backends instead of the number of rules, enabling it gives:
 
-- **Smaller xDS configuration:** the number of clusters grows with the number of backends, not the number of rules.
+- **Smaller xDS configuration and lower Envoy memory usage:** each cluster carries its own endpoints, health check state, connection pools and stats, so fewer clusters use less memory.
 - **Less overhead per cluster:** there are fewer active health checks and cluster metrics, and rules share upstream connection pools.
+
+## When to Use It
+
+`mergeBackends` helps when the number of rules grows much faster than the number of providers. Two setups are common in Agent Router.
+
+### One Rule per Model
+
+Many deployments give each model its own rule, for example to map a model alias to the provider's model name with `modelNameOverride`, or to set headers for each model. The number of rules then grows with the number of models, while the models are served by only a few providers. With `mergeBackends`, Envoy keeps one cluster for each provider instead of one for each model.
+
+### Multi-Tenant Gateways
+
+Platform teams often give each tenant its own `AIGatewayRoute` and its own API key, while all tenants call the same providers. The number of rules then grows with the number of tenants times the number of models. Clusters are merged per `Backend`, so the routes of different tenants share them, and each request still uses the API key of its own tenant's `AIServiceBackend`.
+
+Note that the tenants also share what is stored on the cluster, such as circuit breaker limits. See [BackendTrafficPolicy](#backendtrafficpolicy) for how to keep separate limits.
+
+### When It Helps Little
+
+- **Each provider is used by only one rule.** There is nothing to share.
+- **Most rules [are not merged](#rules-that-are-not-merged)**, for example because they use [Provider Fallback](./provider-fallback.md) with `priority`, or because their `BackendTrafficPolicy` sets cluster-scoped fields.
 
 ## How It Works
 
@@ -190,4 +209,5 @@ Cluster-scoped settings can go in `BackendTrafficPolicy` that targets Gateway or
 
 ## References
 
+- [Envoy Gateway Merge Backends task](https://gateway.envoyproxy.io/docs/tasks/traffic/merge-backends/)
 - [Envoy Gateway `EnvoyProxy` API](https://gateway.envoyproxy.io/docs/api/extension_types/#envoyproxyspec)

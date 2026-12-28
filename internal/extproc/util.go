@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"strings"
 
 	"github.com/andybalholm/brotli"
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -166,4 +167,25 @@ func (c *headerMutationCarrier) Set(key, value string) {
 // Keys implements the same method as defined on propagation.TextMapCarrier.
 func (c *headerMutationCarrier) Keys() []string {
 	panic("unexpected as this carrier is write-only for injection")
+}
+
+// withoutSetHeader returns sets without the entries for name, compared case-insensitively.
+func withoutSetHeader(sets []*corev3.HeaderValueOption, name string) []*corev3.HeaderValueOption {
+	out := sets[:0]
+	for _, h := range sets {
+		if !strings.EqualFold(h.GetHeader().GetKey(), name) {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+// authSetsHeader reports whether backend auth returned a value for name, compared case-insensitively.
+func authSetsHeader(authHeaders []internalapi.Header, name string) bool {
+	for _, h := range authHeaders {
+		if strings.EqualFold(h.Key(), name) {
+			return true
+		}
+	}
+	return false
 }
