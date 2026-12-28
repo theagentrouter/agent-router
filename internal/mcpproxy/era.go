@@ -444,10 +444,19 @@ func validateBodyDeclaredVersion(reqDetails *requestDetails) eraDetection {
 // and header method would be silently trusted. Reject explicitly so the
 // client gets a clear signal instead of a confusing "missing session ID".
 //
+// One request is exempt: an initialize whose Mcp-Method matches the body. A
+// client that sent server/discover and got -32022 falls back to the legacy
+// handshake, and legacy clients send no Mcp-Protocol-Version on initialize
+// because no version has been negotiated yet. A client that mirrors
+// Mcp-Method on every request also mirrors it there. initialize does not exist
+// in 2026-07-28, so the request can only be legacy, and a header that matches
+// the body leaves nothing to trust silently. Rejecting it leaves such a client
+// with no handshake that works.
+//
 // If the header is present but not a known legacy version, return an error.
 func validateHeaderVersion(reqDetails *requestDetails) eraDetection {
 	// Mcp-Method without a version → client looks modern but didn't declare an era.
-	if reqDetails.headerVersion == "" && reqDetails.headerMethod != "" {
+	if reqDetails.headerVersion == "" && reqDetails.headerMethod != "" && !isLegacyInitializeFallback(reqDetails) {
 		return eraDetection{err: &protocolError{
 			Code:       errCodeHeaderMismatch,
 			Message:    fmt.Sprintf("%s header is present but %s is missing; set %s to declare a protocol version", mcpMethodHeader, mcpProtocolVersionHeader, mcpProtocolVersionHeader),
@@ -468,4 +477,11 @@ func validateHeaderVersion(reqDetails *requestDetails) eraDetection {
 		}}
 	}
 	return eraDetection{}
+}
+
+// isLegacyInitializeFallback reports whether the request is a legacy
+// initialize with Mcp-Method mirrored to the same method. See
+// validateHeaderVersion.
+func isLegacyInitializeFallback(reqDetails *requestDetails) bool {
+	return reqDetails.isRequest && reqDetails.method == "initialize" && reqDetails.headerMethod == reqDetails.method
 }

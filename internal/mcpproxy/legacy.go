@@ -1640,11 +1640,15 @@ func extractSubject(r *http.Request) string {
 
 // sessionErrorStatus maps an error from sessionFromID to the HTTP status code that should be
 // returned to the client. A subject mismatch is an authorization failure (the caller is
-// authenticated but is not the subject the session was created for), so it is reported as 401
-// rather than the generic 400 used for malformed/undecryptable session IDs.
+// authenticated but is not the subject the session was created for), so it is reported as 401.
+// A session ID that does not decrypt is unknown to this gateway and is reported as 404, so the
+// client re-initializes. Anything else, such as a session from another route, is the generic 400.
 func sessionErrorStatus(err error) int {
 	if errors.Is(err, errSessionSubjectMismatch) {
 		return http.StatusUnauthorized
+	}
+	if errors.Is(err, errSessionUnknown) {
+		return http.StatusNotFound
 	}
 	return http.StatusBadRequest
 }

@@ -251,6 +251,46 @@ func TestDetectClientEra_NoVersionHeader(t *testing.T) {
 		require.Equal(t, http.StatusBadRequest, got.err.HTTPStatus)
 	})
 
+	t.Run("legacy initialize fallback with matching Mcp-Method is accepted", func(t *testing.T) {
+		// A 2026-07-28 client that got -32022 from server/discover falls back
+		// to initialize. It mirrors Mcp-Method as it does on every request, and
+		// sends no version header because none has been negotiated yet.
+		r := newHTTPRequest(t, http.MethodPost, map[string]string{mcpMethodHeader: "initialize"})
+		msg := newRequestMsg(t, "initialize", "id", []byte(`{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}`))
+		got := detectClientEra(r, msg)
+		require.Nil(t, got.err, "got %+v", got.err)
+		require.Equal(t, eraLegacy, got.era)
+		require.Empty(t, got.version)
+	})
+
+	t.Run("Mcp-Method initialize over a different body method is rejected", func(t *testing.T) {
+		r := newHTTPRequest(t, http.MethodPost, map[string]string{mcpMethodHeader: "initialize"})
+		msg := newRequestMsg(t, "tools/call", "id", nil)
+		got := detectClientEra(r, msg)
+		require.NotNil(t, got.err)
+		require.Equal(t, errCodeHeaderMismatch, got.err.Code)
+		require.Equal(t, http.StatusBadRequest, got.err.HTTPStatus)
+	})
+
+	t.Run("initialize body with a different Mcp-Method is rejected", func(t *testing.T) {
+		r := newHTTPRequest(t, http.MethodPost, map[string]string{mcpMethodHeader: "tools/call"})
+		msg := newRequestMsg(t, "initialize", "id", nil)
+		got := detectClientEra(r, msg)
+		require.NotNil(t, got.err)
+		require.Equal(t, errCodeHeaderMismatch, got.err.Code)
+		require.Equal(t, http.StatusBadRequest, got.err.HTTPStatus)
+	})
+
+	t.Run("initialize with Mcp-Method and a 2026-07-28 body version is rejected", func(t *testing.T) {
+		// The exemption does not bypass the body-declared version check.
+		r := newHTTPRequest(t, http.MethodPost, map[string]string{mcpMethodHeader: "initialize"})
+		msg := newRequestMsg(t, "initialize", "id", []byte(`{"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28"}}`))
+		got := detectClientEra(r, msg)
+		require.NotNil(t, got.err)
+		require.Equal(t, errCodeHeaderMismatch, got.err.Code)
+		require.Equal(t, http.StatusBadRequest, got.err.HTTPStatus)
+	})
+
 	t.Run("plain request with nothing declared defaults to legacy", func(t *testing.T) {
 		r := newHTTPRequest(t, http.MethodPost, nil)
 		msg := newRequestMsg(t, "tools/list", "id", nil)
