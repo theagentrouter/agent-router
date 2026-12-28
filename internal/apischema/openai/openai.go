@@ -1638,6 +1638,8 @@ type PromptTokensDetails struct {
 	CachedTokens int `json:"cached_tokens,omitzero"`
 	// Tokens written to the cache.
 	CacheWriteTokens int `json:"cache_write_tokens,omitzero"`
+	// The part of CacheWriteTokens written with a 1-hour lifetime.
+	CacheWrite1hTokens int `json:"cache_write_1h_tokens,omitzero"`
 	// Deprecated: use CacheWriteTokens. This field will be removed in v1.3.0.
 	CacheCreationTokens int `json:"cache_creation_input_tokens,omitzero"`
 }

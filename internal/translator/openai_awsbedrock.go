@@ -452,6 +452,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 		if bedrockResp.Usage.CacheWriteInputTokens != nil {
 			tokenUsage.SetCacheCreationInputTokens(uint32(*bedrockResp.Usage.CacheWriteInputTokens)) //nolint:gosec
 			openAIResp.Usage.PromptTokensDetails.CacheWriteTokens = int(*bedrockResp.Usage.CacheWriteInputTokens)
+			openAIResp.Usage.PromptTokensDetails.CacheWrite1hTokens = cacheWrite1hTokensFromBedrock(bedrockResp.Usage.CacheDetails)
 		}
 	}
 
@@ -554,6 +555,16 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) extractAmazonEventStreamE
 	}
 }
 
+// cacheWrite1hTokensFromBedrock returns the cache-write tokens reported with a 1-hour lifetime.
+func cacheWrite1hTokensFromBedrock(details []awsbedrock.CacheDetail) (tokens int) {
+	for _, detail := range details {
+		if detail.TTL == "1h" {
+			tokens += int(detail.InputTokens)
+		}
+	}
+	return tokens
+}
+
 var emptyString = ""
 
 // convertEvent converts an [awsbedrock.ConverseStreamEvent] to an [openai.ChatCompletionResponseChunk].
@@ -593,6 +604,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) convertEvent(event *awsbe
 		}
 		if event.Usage.CacheWriteInputTokens != nil {
 			chunk.Usage.PromptTokensDetails.CacheWriteTokens = int(*event.Usage.CacheWriteInputTokens)
+			chunk.Usage.PromptTokensDetails.CacheWrite1hTokens = cacheWrite1hTokensFromBedrock(event.Usage.CacheDetails)
 		}
 	// messageStart event.
 	case awsbedrock.ConverseStreamEventTypeMessageStart.String():
