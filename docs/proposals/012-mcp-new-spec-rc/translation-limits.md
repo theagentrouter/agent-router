@@ -6,7 +6,7 @@ This guide covers the opt-in implementation of [Phase 2](proposal.md#phase-24-de
 
 ## Choose a direction
 
-For single-round requests, [`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. Use an explicit direction to enable translated callbacks or subscriptions.
+[`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. Enable `translationCallbacks` with OAuth for interactive requests in either direction. Translated subscriptions require an explicit direction.
 
 | Client operation                                | `LegacyToModern`                                                                                                                           | `ModernToLegacy`                                                                                                                        |
 | ----------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |

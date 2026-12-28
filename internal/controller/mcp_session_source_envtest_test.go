@@ -268,11 +268,15 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	autoAlpha.Name = "automatic"
 	autoAlpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationAuto
 	autoAlpha.Spec.BackendRefs[0].ProtocolVersion = ""
+	autoAlpha.Spec.TranslationCallbacks = true
+	require.True(t, apierrors.IsInvalid(c.Create(ctx, autoAlpha, client.DryRunAll)))
+	autoAlpha.Spec.SecurityPolicy = &aigv1a1.MCPRouteSecurityPolicy{OAuth: &aigv1a1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
 	require.NoError(t, c.Create(ctx, autoAlpha))
 	var autoBeta aigv1b1.MCPRoute
 	require.NoError(t, c.Get(ctx, client.ObjectKeyFromObject(autoAlpha), &autoBeta))
 	require.Equal(t, aigv1b1.MCPProtocolTranslationAuto, autoBeta.Spec.ProtocolTranslation)
 	require.Empty(t, autoBeta.Spec.BackendRefs[0].ProtocolVersion)
+	require.True(t, autoBeta.Spec.TranslationCallbacks)
 	alpha.Spec.ProtocolTranslation = aigv1a1.MCPProtocolTranslationLegacyToModern
 	require.True(t, apierrors.IsInvalid(c.Create(ctx, &alpha)))
 	alpha.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
@@ -294,7 +298,10 @@ func checkMCPTranslationAPI(t *testing.T, c client.Client, route *aigv1b1.MCPRou
 	auto.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
 	auto.Spec.BackendRefs[0].ProtocolVersion = ""
 	auto.Spec.TranslationSubscriptions = false
-	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
+	require.NoError(t, c.Update(ctx, auto, client.DryRunAll))
+	missingOAuth := auto.DeepCopy()
+	missingOAuth.Spec.SecurityPolicy = nil
+	require.True(t, apierrors.IsInvalid(c.Update(ctx, missingOAuth, client.DryRunAll)))
 	auto.Spec.TranslationCallbacks, auto.Spec.TranslationSubscriptions = false, true
 	require.True(t, apierrors.IsInvalid(c.Update(ctx, auto, client.DryRunAll)))
 	auto.Spec.TranslationSubscriptions = false

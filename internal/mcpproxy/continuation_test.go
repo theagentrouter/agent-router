@@ -21,6 +21,10 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
+func (c *continuationCaller) resume(ctx context.Context, state string, call continuationCall, answers map[string]json.RawMessage) (*continuation, error) {
+	return c.resolveRetry(ctx, &callbackRequest{state: state, call: call, answers: answers}, false)
+}
+
 func continuationAccess(legacyClient bool) sessionAccess {
 	a := sessionCaller()
 	a.expires = time.Now().Add(time.Hour)

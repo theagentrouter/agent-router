@@ -821,7 +821,7 @@ func mcpConfig(mcpRoutes []aigv1b1.MCPRoute) (_ *filterapi.MCPConfig, hasEffecti
 				mcpRoute.Authorization.Rules = append(mcpRoute.Authorization.Rules, mcpRule)
 			}
 		}
-		if (route.Spec.TranslationCallbacks || route.Spec.TranslationSubscriptions) && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable) {
+		if (route.Spec.TranslationCallbacks || route.Spec.TranslationSubscriptions) && hasVerifiedJWT && (mcpRoute.LegacyToModern || mcpRoute.ModernToLegacyUnavailable || mcpRoute.AutoTranslation) {
 			mcpRoute.TranslationCallbacks = route.Spec.TranslationCallbacks
 			mcpRoute.TranslationSubscriptions = route.Spec.TranslationSubscriptions
 			headers := mcpBackendHeaders(route)

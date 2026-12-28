@@ -49,7 +49,8 @@ type translationOwner struct {
 
 type continuationCaller struct {
 	translationOwner
-	policy *callbackPolicy
+	policy         *callbackPolicy
+	legacyProtocol string
 }
 
 func (c *ProxyConfig) continuationCaller(a *sessionAccess, legacyID string) (*continuationCaller, error) {
@@ -57,7 +58,7 @@ func (c *ProxyConfig) continuationCaller(a *sessionAccess, legacyID string) (*co
 	if err != nil {
 		return nil, err
 	}
-	return &continuationCaller{translationOwner: *owner}, nil
+	return &continuationCaller{translationOwner: *owner, legacyProtocol: a.protocol}, nil
 }
 
 func (c *ProxyConfig) translationOwner(a *sessionAccess, legacyID string) (*translationOwner, error) {
@@ -75,7 +76,9 @@ func (c *ProxyConfig) translationOwner(a *sessionAccess, legacyID string) (*tran
 
 	caller := &translationOwner{pool: c.sessions, expires: a.expires}
 	var err error
-	if route.legacyToModern {
+	// Auto can serve both directions on one route. Only a translated
+	// legacy session carries a downstream ID and uses a stateless target.
+	if route.legacyToModern || (route.autoTranslation && route.modernCallbacks && legacyID != "") {
 		// Use the authenticated legacy session, never the modern backend's
 		// opaque requestState. The generation pins this stateless target.
 		if legacyID == "" || t != (sessionTarget{route: t.route, backend: t.backend}) {
@@ -379,7 +382,7 @@ func (op *continuation) registerRound(keys []string, check func(json.RawMessage)
 		r.answers[strings.Clone(key)] = nil
 	}
 	if op.lease != nil {
-		r.state = rand.Text()
+		r.state = translationStatePrefix + rand.Text()
 		p.inputs[r.state] = pendingInput{round: r}
 	} else {
 		r.callbacks = make(map[string]string, len(keys))
@@ -410,7 +413,8 @@ func (c *continuationCaller) lookupLocked(token string) (pendingInput, error) {
 
 // The adapter validates each answer against its negotiated callback type
 // before handoff. Validate the whole batch before consuming the state.
-func (c *continuationCaller) resume(ctx context.Context, state string, call continuationCall, answers map[string]json.RawMessage) (*continuation, error) {
+func (c *continuationCaller) resolveRetry(ctx context.Context, retry *callbackRequest, upgraded bool) (*continuation, error) {
+	state, call, answers := retry.state, retry.call, retry.answers
 	p := c.pool
 	p.mu.Lock()
 	defer p.mu.Unlock()
@@ -435,6 +439,12 @@ func (c *continuationCaller) resume(ctx context.Context, state string, call cont
 	// to resume. Check at the commit point while holding the pool lock.
 	if err := ctx.Err(); err != nil {
 		return nil, err
+	}
+	// Retire only the validated, still-pending round. A concurrent
+	// answer, cancellation or new round must win before this point.
+	if upgraded {
+		op.stopLocked(errContinuation)
+		return nil, errContinuation
 	}
 	for key := range r.answers {
 		r.answers[key] = bytes.Clone(answers[key])

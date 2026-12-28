@@ -88,7 +88,7 @@ const (
 // +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'LegacyToModern' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion == '2026-07-28')",message="LegacyToModern requires protocolVersion 2026-07-28 on every backend"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'ModernToLegacy' || self.backendRefs.all(b, has(b.protocolVersion) && b.protocolVersion in ['2025-06-18', '2025-11-25'])",message="ModernToLegacy requires protocolVersion 2025-06-18 or 2025-11-25 on every backend"
 // +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation == 'LegacyToModern' || self.backendRefs.all(b, size(b.group) == 0 && b.kind == 'Service' && has(b.port) && !has(b.securityPolicy))",message="ModernToLegacy and Auto require Services with explicit ports and no backend securityPolicy"
-// +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'Auto' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationCallbacks) || !self.translationCallbacks) && (!has(self.translationSubscriptions) || !self.translationSubscriptions))",message="Auto requires unpinned backends and does not support translationCallbacks or translationSubscriptions"
+// +kubebuilder:validation:XValidation:rule="!has(self.protocolTranslation) || self.protocolTranslation != 'Auto' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationSubscriptions) || !self.translationSubscriptions))",message="Auto requires unpinned backends and does not support translationSubscriptions"
 type MCPRouteSpec struct {
 	// ParentRefs are the names of the Gateway resources this MCPRoute is being attached to.
 	// Cross namespace references are not supported. In other words, the Gateway resources must be in the
@@ -132,8 +132,8 @@ type MCPRouteSpec struct {
 	// ProtocolTranslation enables MCP translation. Omit to disable.
 	// Auto probes the selected Services using server/discover. All selected
 	// backends must use one protocol era. Modern clients need session bindings
-	// for every backend to use legacy servers. Auto supports single-round
-	// translation only. Omit protocolVersion on all backends.
+	// for every backend to use legacy servers. Omit protocolVersion on all
+	// backends. Auto supports translationCallbacks with OAuth.
 	// LegacyToModern requires successful server/discover on modern backends.
 	// ModernToLegacy requires an operator-approved session binding for every
 	// backend. Modern requests receive HTTP 503 while any binding is missing.
@@ -151,6 +151,7 @@ type MCPRouteSpec struct {
 	TranslationCallbacks bool `json:"translationCallbacks,omitempty"`
 
 	// TranslationSubscriptions enables cross-version notification streams.
+	// Requires an explicit direction (LegacyToModern or ModernToLegacy).
 	// Requires protocolTranslation and securityPolicy.oauth. The verified
 	// token must include iss, tid, sub and exp. Legacy clients must open a
 	// GET before subscribing and use the same gateway replica throughout.

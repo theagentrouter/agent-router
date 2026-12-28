@@ -41,9 +41,15 @@ func modernCallbackRoute() filterapi.MCPRoute {
 
 func modernCallbackGateway(t *testing.T, endpoint string) (*ProxyConfig, http.Handler) {
 	t.Helper()
+	route := modernCallbackRoute()
+	return modernCallbackGatewayForRoute(t, endpoint, &route)
+}
+
+func modernCallbackGatewayForRoute(t *testing.T, endpoint string, route *filterapi.MCPRoute) (*ProxyConfig, http.Handler) {
+	t.Helper()
 	cfg, mux, err := NewMCPProxy(slog.Default(), stubMetrics{}, noopTracer, NewPBKDF2AesGcmSessionCrypto("shared", 100), nil)
 	require.NoError(t, err)
-	require.NoError(t, cfg.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: endpoint, Routes: []filterapi.MCPRoute{modernCallbackRoute()}}}))
+	require.NoError(t, cfg.LoadConfig(t.Context(), &filterapi.Config{MCPConfig: &filterapi.MCPConfig{BackendListenerAddr: endpoint, Routes: []filterapi.MCPRoute{*route}}}))
 	t.Cleanup(cfg.BeginSessionShutdown)
 	return cfg, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.Header.Set(internalapi.MCPRouteHeader, "route")
@@ -56,10 +62,10 @@ func modernCallbackGateway(t *testing.T, endpoint string) (*ProxyConfig, http.Ha
 }
 
 func TestModernCallbackSDK(t *testing.T) {
-	runModernCallbackServer(t, func(endpoint string) { callSampleTool(t, endpoint, protocolVersion20251125) })
+	runModernCallbackServer(t, false, func(endpoint string) { callSampleTool(t, endpoint, protocolVersion20251125) })
 }
 
-func runModernCallbackServer(t *testing.T, runClient func(string)) {
+func runModernCallbackServer(t *testing.T, auto bool, runClient func(string)) {
 	t.Helper()
 	s := mcp.NewServer(&mcp.Implementation{Name: "modern", Version: "1"}, nil)
 	var posts, effects atomic.Int32
@@ -99,7 +105,11 @@ func runModernCallbackServer(t *testing.T, runClient func(string)) {
 	})
 	upstream := httptest.NewServer(mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{Stateless: true, JSONResponse: true}))
 	t.Cleanup(upstream.Close)
-	_, h := modernCallbackGateway(t, upstream.URL)
+	route := modernCallbackRoute()
+	if auto {
+		route = autoCallbackRoute()
+	}
+	_, h := modernCallbackGatewayForRoute(t, upstream.URL, &route)
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Exercise the SDK's legacy fallback against a legacy-only frontend.
 		if r.Header.Get(mcpMethodHeader) == "server/discover" {

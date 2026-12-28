@@ -947,7 +947,8 @@ func hasModernTranslationWithOAuth(route *aigv1b1.MCPRoute) bool {
 // A callback can carry a user's answer across requests. Bind it to the
 // precise generation in which the interaction started.
 func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
-	if !route.Spec.TranslationCallbacks || !hasModernTranslationWithOAuth(route) {
+	if !route.Spec.TranslationCallbacks || route.Spec.SecurityPolicy == nil || route.Spec.SecurityPolicy.OAuth == nil ||
+		(route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationLegacyToModern && route.Spec.ProtocolTranslation != aigv1b1.MCPProtocolTranslationAuto) {
 		return ""
 	}
 	h := sha256.New()

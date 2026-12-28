@@ -54,7 +54,7 @@ Before rolling back to older binaries, drain translated traffic, disable both op
 
 ## Detect the backend protocol
 
-Set `protocolTranslation: Auto` to serve one backend era without configuring its version. Use Services in the route namespace with explicit ports and omit `backendRefs[].protocolVersion` and backend `securityPolicy`. To translate callbacks or subscriptions, use an explicit direction.
+Set `protocolTranslation: Auto` to serve one backend era without configuring its version. Use Services in the route namespace with explicit ports and omit `backendRefs[].protocolVersion` and backend `securityPolicy`. To translate [interactive calls](#enable-interactive-calls), enable `translationCallbacks` and configure OAuth. Subscriptions require an explicit direction.
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -73,13 +73,13 @@ spec:
 
 The gateway applies `backendSelector` first. It checks every selected Service with `server/discover` within a shared five-second deadline, even for direct tool calls. Public discovery results can be reused for the advertised TTL up to one minute. Private results and failures stay within the request. During discovery and initialization, the gateway discards backend `_meta` and limits the combined serialized results to 4 MiB per request. A protocol version rejection invalidates the cached result for the next request. A legacy client keeps its initial selection for the life of its session.
 
-A valid modern response selects the native modern path or single-round legacy-to-modern translation. A legacy rejection permits an `initialize` handshake. A complete discovery response also permits a handshake if it lists only known legacy versions and includes `2025-06-18` or `2025-11-25`. If only one supported legacy version is listed, the handshake must use that version. For a modern client, [approve every backend](#prepare-a-revision) before using legacy servers. With complete approvals the gateway probes through the revision-bound mutual TLS listener. If this returns a modern result, the native path must confirm it before serving modern requests. Legacy clients and unbound probes use the ordinary backend listener. Make sure that listener can reach the Services for those clients.
+A valid modern response selects the native modern path or legacy-to-modern translation. A legacy rejection permits an `initialize` handshake. A complete discovery response also permits a handshake if it lists only known legacy versions and includes `2025-06-18` or `2025-11-25`. If only one supported legacy version is listed, the handshake must use that version. For a modern client, [approve every backend](#prepare-a-revision) before using legacy servers. With complete approvals the gateway probes through the revision-bound mutual TLS listener. If this returns a modern result, the native path must confirm it before serving modern requests. Legacy clients and unbound probes use the ordinary backend listener. Make sure that listener can reach the Services for those clients.
 
 A modern client receives HTTP 503 if a legacy rejection requires missing bindings. A configuration change or approval withdrawal during discovery can also interrupt the request with HTTP 503. Mixed eras, inconclusive responses, authorization failures during discovery, oversized discoveries and timeouts return HTTP 502. No business request is replayed across protocols. For a legacy server that rejects discovery with HTTP 401 or 403, use `ModernToLegacy` and pin the version.
 
 ## Enable interactive calls
 
-On a translated route with `spec.securityPolicy.oauth` configured, set `spec.translationCallbacks: true`. Both API versions default to single-round calls. For `ModernToLegacy`, changing the route generation requires fresh binding approvals. For `LegacyToModern`, clients must initialize a new session after enabling callbacks.
+On a translated route with `spec.securityPolicy.oauth` configured, set `spec.translationCallbacks: true`. Both API versions default to single-round calls. Changing the route generation requires fresh binding approvals for legacy backends. Legacy clients must initialize a new session after enabling callbacks.
 
 The gateway can translate `roots/list`, flat form elicitation and basic sampling during `tools/call`, `resources/read` and `prompts/get`. Clients must advertise the corresponding capabilities. Legacy clients must accept `text/event-stream` on the original POST and send answers in separate POSTs on the same session. Modern clients return `inputResponses` and `requestState` with a fresh request ID. State-only retries, URL elicitation and sampling with tools are unsupported.
 
@@ -89,11 +89,13 @@ Route every request in an interaction to the same gateway replica. Pending calls
 
 A call permits up to ten rounds. A modern backend can request up to eight inputs per round. Each intermediate result and each round of answers is limited to 64 KiB. A legacy backend sends one question per round, with a 64 KiB limit per callback event. If a configuration update fails validation, the proxy withdraws callbacks on changed or removed routes. Restoring the route cannot revive a pending exchange.
 
-For `LegacyToModern`, the proxy and Envoy match interactive requests against the same route revision. Changing the route generation, replacing the route or changing a backend port or path invalidates the previous match. An interactive call can fail while the listener and proxy receive different revisions. Wait for both updates before starting another call.
+For modern backends, the proxy and Envoy match translated interactive requests against the same route revision. Changing the route generation, replacing the route or changing a backend port or path invalidates the previous match. An interactive call can fail while the listener and proxy receive different revisions. Wait for both updates before starting another call.
+
+With `Auto`, the gateway checks the selected protocol before resuming an interaction. For a legacy client it sends a fresh `server/discover` to the original modern target before forwarding each round of answers. A failed probe, a protocol change or loss of the required capability ends that call. For a modern client the gateway reserves the `agent-router:mcp:callback:v1:` prefix in `requestState`. A retry with that prefix cannot be forwarded to a native modern backend. If discovery confirms an upgrade, the gateway rejects the answer and retires the matching interaction after validating the caller and the pending round. Switching the backend back to the legacy protocol cannot revive that interaction. Keep native application state outside this namespace.
 
 ## Enable subscriptions
 
-Set `spec.translationSubscriptions: true` on a translated route with `spec.securityPolicy.oauth`. This works independently of `spec.translationCallbacks`. Both default to false.
+Set `spec.translationSubscriptions: true` on a `LegacyToModern` or `ModernToLegacy` route with `spec.securityPolicy.oauth`. This works independently of `spec.translationCallbacks`. Both default to false.
 
 For example, merge the following patch into the `modern-tools` route above to enable subscriptions only. Replace the issuer and public route URL with your own values. This example uses the issuer's metadata to discover its signing keys.
 

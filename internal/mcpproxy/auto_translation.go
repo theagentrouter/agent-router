@@ -121,7 +121,10 @@ func autoBackendMethod(method string) bool {
 // A complete set of bindings permits fallback. The permission alone must
 // never switch a modern backend to the session listener.
 func (m *mcpRequestContext) translatesToLegacy(cfg *mcpProxyConfigRoute) bool {
-	return cfg != nil && cfg.legacyTargets != nil && (!cfg.autoTranslation || (m.auto != nil && !m.auto.modern))
+	// A gateway-issued retry belongs to the original adapter even after
+	// an upgrade. Run its normal authorization checks before retiring it.
+	retry := m.callback != nil && m.callback.state != ""
+	return cfg != nil && cfg.legacyTargets != nil && (!cfg.autoTranslation || (m.auto != nil && (!m.auto.modern || retry)))
 }
 
 // detectBackends runs after backendSelector and header resolution. Probe
@@ -254,6 +257,10 @@ func (m *mcpRequestContext) prepareAutoDispatch(ctx context.Context, w http.Resp
 	}
 	status := http.StatusBadGateway
 	err = m.detectBackends(ctx, route, selected, req.Method)
+	if m.callbackWire != nil && ctx.Err() != nil {
+		_, err = rejectLegacySession(w, id, ctx.Err())
+		return err
+	}
 	if errors.Is(err, errSessionStale) {
 		status = http.StatusServiceUnavailable
 	}

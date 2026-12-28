@@ -358,7 +358,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 
 		if route.TranslationCallbacks || route.TranslationSubscriptions {
 			if route.Authorization == nil || !route.Authorization.VerifiedJWT ||
-				(!route.LegacyToModern && !route.ModernToLegacy && !route.ModernToLegacyUnavailable) || len(route.Backends) == 0 {
+				(!route.LegacyToModern && !route.ModernToLegacy && !route.ModernToLegacyUnavailable && !route.AutoTranslation) || len(route.Backends) == 0 {
 				return fmt.Errorf("interactive translation requires a translation direction and verified JWT on route %s", route.Name)
 			}
 			if route.LegacyToModern {
@@ -367,6 +367,8 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 						return fmt.Errorf("interactive translation requires a modern backend version for %s on %s", name, route.Name)
 					}
 				}
+			}
+			if route.LegacyToModern || route.AutoTranslation {
 				if route.TranslationCallbacks {
 					if revision, ok := strings.CutPrefix(route.CallbackRoute, route.Name+"@"); !ok || revision == "" || strings.HasPrefix(revision, "listen-") {
 						return fmt.Errorf("translationCallbacks requires a revision-specific callback route for %s", route.Name)
@@ -380,8 +382,8 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 					r.subscriptionRoute = route.SubscriptionRoute
 				}
 			}
-			r.legacyCallbacks = route.TranslationCallbacks && route.ModernToLegacy
-			r.modernCallbacks = route.TranslationCallbacks && route.LegacyToModern
+			r.legacyCallbacks = route.TranslationCallbacks && (route.ModernToLegacy || (route.AutoTranslation && len(route.SessionBindings) > 0))
+			r.modernCallbacks = route.TranslationCallbacks && (route.LegacyToModern || route.AutoTranslation)
 			r.legacyListen = route.TranslationSubscriptions && route.ModernToLegacy
 			r.modernListen = route.TranslationSubscriptions && route.LegacyToModern
 			if r.legacyCallbacks || r.modernCallbacks || r.legacyListen || r.modernListen {
@@ -397,7 +399,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) (l
 		}
 		if route.AutoTranslation {
 			if route.LegacyToModern || route.ModernToLegacy || route.ModernToLegacyUnavailable ||
-				route.TranslationCallbacks || route.TranslationSubscriptions || len(r.backends) == 0 || len(r.backends) != len(route.Backends) {
+				route.TranslationSubscriptions || len(r.backends) == 0 || len(r.backends) != len(route.Backends) {
 				return fmt.Errorf("invalid autoTranslation on route %s", route.Name)
 			}
 			for name := range r.backends {

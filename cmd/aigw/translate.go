@@ -220,7 +220,7 @@ func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
 		if !ok {
 			return nil, fmt.Errorf("%s must be a boolean", option)
 		}
-		if enabled && direction == string(aigv1b1.MCPProtocolTranslationAuto) {
+		if enabled && option == "translationSubscriptions" && direction == string(aigv1b1.MCPProtocolTranslationAuto) {
 			return nil, fmt.Errorf("%s requires an explicit translation direction", option)
 		}
 		policy, _ := spec["securityPolicy"].(map[string]any)

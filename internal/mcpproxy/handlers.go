@@ -248,13 +248,10 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
+		// Auto needs the original envelope for the legacy adapter, but
+		// native modern retries belong to the backend and must pass through.
 		if wire != nil && req.Method != "subscriptions/listen" {
-			m.callback, err = wire.callbackRequest(req)
-			if err != nil {
-				onRequestError(w, http.StatusBadRequest, errCodeInvalidParams, "invalid interactive request", req.ID)
-				m.recordPOSTCompletion(&postCompletion{ctx: r.Context(), method: req.Method, errType: metrics.MCPErrorInvalidParam, err: err, startAt: startAt})
-				return
-			}
+			m.callbackWire = wire
 		}
 		m.serveModernPOST(w, r, req, startAt)
 		return

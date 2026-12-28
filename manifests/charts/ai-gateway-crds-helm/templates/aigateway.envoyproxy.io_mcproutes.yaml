@@ -5722,8 +5722,8 @@ spec:
               translationSubscriptions:
                 description: |-
                   TranslationSubscriptions enables cross-version notification streams.
-                  Requires protocolTranslation and securityPolicy.oauth. The verified
-                  token must include iss, tid, sub and exp.
+                  Requires an explicit direction (LegacyToModern or ModernToLegacy).
+                  Requires protocolTranslation and securityPolicy.oauth.
                 type: boolean
             required:
             - backendRefs
@@ -5758,11 +5758,9 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
                 ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
-            - message: Auto requires unpinned backends and does not support translationCallbacks
-                or translationSubscriptions
+            - message: Auto requires unpinned backends and does not support translationSubscriptions
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationCallbacks)
-                || !self.translationCallbacks) && (!has(self.translationSubscriptions)
+                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationSubscriptions)
                 || !self.translationSubscriptions))'
           status:
             description: Status defines the status details of the MCPRoute.
@@ -11602,8 +11600,8 @@ spec:
               translationSubscriptions:
                 description: |-
                   TranslationSubscriptions enables cross-version notification streams.
-                  Requires protocolTranslation and securityPolicy.oauth. The verified
-                  token must include iss, tid, sub and exp.
+                  Requires an explicit direction (LegacyToModern or ModernToLegacy).
+                  Requires protocolTranslation and securityPolicy.oauth.
                 type: boolean
             required:
             - backendRefs
@@ -11638,11 +11636,9 @@ spec:
               rule: '!has(self.protocolTranslation) || self.protocolTranslation ==
                 ''LegacyToModern'' || self.backendRefs.all(b, size(b.group) == 0 &&
                 b.kind == ''Service'' && has(b.port) && !has(b.securityPolicy))'
-            - message: Auto requires unpinned backends and does not support translationCallbacks
-                or translationSubscriptions
+            - message: Auto requires unpinned backends and does not support translationSubscriptions
               rule: '!has(self.protocolTranslation) || self.protocolTranslation !=
-                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationCallbacks)
-                || !self.translationCallbacks) && (!has(self.translationSubscriptions)
+                ''Auto'' || (self.backendRefs.all(b, !has(b.protocolVersion)) && (!has(self.translationSubscriptions)
                 || !self.translationSubscriptions))'
           status:
             description: Status defines the status details of the MCPRoute.
