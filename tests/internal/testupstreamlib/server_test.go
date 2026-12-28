@@ -15,6 +15,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"strings"
 	"testing"
@@ -313,14 +314,19 @@ func Test_main(t *testing.T) {
 		request, err := http.NewRequestWithContext(t.Context(), "GET", "http://"+l.Addr().String()+"/", strings.NewReader("some-body"))
 		require.NoError(t, err)
 		request.Header.Set(ResponseTypeKey, "aws-event-stream")
+		const firstEvent = `{"contentBlockIndex": 0, "delta":{"text":"1"}}`
 		request.Header.Set(ResponseBodyHeaderKey,
 			base64.StdEncoding.EncodeToString([]byte(strings.Join([]string{
-				"{\"contentBlockIndex\": 0, \"delta\":{\"text\":\"1\"}}",
+				firstEvent,
 				"{\"contentBlockIndex\": 0, \"delta\":{\"text\":\"2\"}}",
 				"{\"contentBlockIndex\": 0, \"delta\":{\"text\":\"3\"}}",
 				"{\"contentBlockIndex\": 0, \"delta\":{\"text\":\"4\"}}",
 				"{\"contentBlockIndex\": 0, \"delta\":{\"text\":\"5\"}}",
 			}, "\n"))))
+
+		// Warm the handler's JSON decoder before measuring event delivery.
+		var firstPayload map[string]any
+		require.NoError(t, json.Unmarshal([]byte(firstEvent), &firstPayload))
 
 		now := time.Now()
 		response, err := http.DefaultClient.Do(request)
@@ -703,4 +709,27 @@ func Test_main(t *testing.T) {
 		expectedBody := "data: first\n\ndata: second\n\n"
 		require.Equal(t, expectedBody, string(bodyBytes))
 	})
+}
+
+func TestServer_errorLogEscapesNewlines(t *testing.T) {
+	var logs bytes.Buffer
+	s := &Server{ID: "aaaaaaaaa", Logger: log.New(&logs, "", 0)}
+
+	// %0A is decoded into a real newline in r.URL.Path, which then lands in the error message.
+	r := httptest.NewRequest(http.MethodGet, "/injected%0Aforged%20log%20line", nil)
+	r.Header.Set(ExpectedPathHeaderKey, base64.StdEncoding.EncodeToString([]byte("/expected")))
+	w := httptest.NewRecorder()
+	s.handler(w, r)
+
+	require.Equal(t, http.StatusBadRequest, w.Code)
+	require.Contains(t, w.Body.String(), "/injected\nforged log line")
+
+	var errorLines int
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		require.False(t, strings.HasPrefix(line, "forged log line"), "newline from the request forged a log entry: %q", logs.String())
+		if strings.HasPrefix(line, "ERROR [400]") {
+			errorLines++
+		}
+	}
+	require.Equal(t, 1, errorLines)
 }

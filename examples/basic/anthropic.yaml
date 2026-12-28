@@ -18,7 +18,7 @@ spec:
         - headers:
             - type: Exact
               name: x-ai-eg-model
-              value: claude-sonnet-4-5
+              value: claude-sonnet-5-5
       backendRefs:
         - name: envoy-ai-gateway-basic-anthropic
 ---

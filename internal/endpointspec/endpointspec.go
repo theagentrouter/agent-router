@@ -444,15 +444,62 @@ func (ResponsesEndpointSpec) ParseMultipartBody([]byte, string, bool) (internala
 	return "", nil, false, nil, errMultipartNotSupported
 }
 
+var nativeResponsesTranslators = map[filterapi.APISchemaName]struct {
+	native func(string, string) translator.OpenAIResponsesTranslator
+	chat   func(string, string) translator.OpenAIResponsesTranslator
+}{
+	filterapi.APISchemaOpenAI: {
+		native: translator.NewResponsesOpenAIToOpenAITranslator,
+		chat:   translator.NewResponsesOpenAIToChatCompletionTranslator,
+	},
+	filterapi.APISchemaAWSOpenAI: {
+		native: translator.NewResponsesOpenAIToAWSOpenAITranslator,
+		chat: func(prefix, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAWSOpenAITranslator(prefix, model))
+		},
+	},
+	filterapi.APISchemaAzureOpenAI: {
+		native: translator.NewResponsesOpenAIToAzureOpenAITranslator,
+		chat: func(version, model string) translator.OpenAIResponsesTranslator {
+			return translator.NewResponsesViaChatCompletionTranslator(translator.NewChatCompletionOpenAIToAzureOpenAITranslator(version, model))
+		},
+	},
+}
+
 // GetTranslator implements [EndpointSpec.GetTranslator].
 func (ResponsesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, modelNameOverride string) (translator.OpenAIResponsesTranslator, error) {
+	factories, native := nativeResponsesTranslators[schema.Name]
+	if mode := schema.ResponsesTranslation; mode != "" {
+		if mode != "Responses" && mode != "ChatCompletions" {
+			return nil, fmt.Errorf("%w: unsupported responsesTranslation: %s", internalapi.ErrInvalidRequestBody, mode)
+		}
+		if !native {
+			return nil, fmt.Errorf("%w: responsesTranslation cannot select the backend API for %s; leave it unset to use the schema's default translation", internalapi.ErrInvalidRequestBody, schema.Name)
+		}
+	}
+	if native {
+		version := schema.OpenAIPrefix()
+		if schema.Name == filterapi.APISchemaAzureOpenAI {
+			version = schema.Version
+		}
+		if schema.ResponsesTranslation == "ChatCompletions" {
+			return factories.chat(version, modelNameOverride), nil
+		}
+		return factories.native(version, modelNameOverride), nil
+	}
 	switch schema.Name {
-	case filterapi.APISchemaOpenAI:
-		return translator.NewResponsesOpenAIToOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaAWSOpenAI:
-		return translator.NewResponsesOpenAIToAWSOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaAzureOpenAI:
-		return translator.NewResponsesOpenAIToAzureOpenAITranslator(schema.Version, modelNameOverride), nil
+	case filterapi.APISchemaAWSAnthropic:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToAWSAnthropicTranslator(schema.Version, modelNameOverride),
+		), nil
+	case filterapi.APISchemaGCPVertexAI:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToGCPVertexAITranslator(modelNameOverride),
+		), nil
+	case filterapi.APISchemaGCPAnthropic:
+		return translator.NewResponsesViaChatCompletionTranslator(
+			translator.NewChatCompletionOpenAIToGCPAnthropicTranslator(schema.Version, modelNameOverride),
+		), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported API schema: backend=%s", internalapi.ErrInvalidRequestBody, schema)
 	}
@@ -610,7 +657,6 @@ func (MessagesEndpointSpec) ParseMultipartBody([]byte, string, bool) (internalap
 
 // GetTranslator implements [EndpointSpec.GetTranslator].
 func (MessagesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, modelNameOverride string) (translator.AnthropicMessagesTranslator, error) {
-	// Messages processor only supports Anthropic-native translators.
 	switch schema.Name {
 	case filterapi.APISchemaGCPAnthropic:
 		return translator.NewAnthropicToGCPAnthropicTranslator(schema.Version, modelNameOverride), nil
@@ -618,12 +664,12 @@ func (MessagesEndpointSpec) GetTranslator(schema filterapi.VersionedAPISchema, m
 		return translator.NewAnthropicToAWSAnthropicTranslator(schema.Version, modelNameOverride), nil
 	case filterapi.APISchemaAnthropic:
 		return translator.NewAnthropicToAnthropicTranslator(schema.AnthropicPrefix(), modelNameOverride), nil
-	case filterapi.APISchemaOpenAI:
+	case filterapi.APISchemaOpenAI, filterapi.APISchemaAWSOpenAI:
 		return translator.NewAnthropicToChatCompletionOpenAITranslator(schema.OpenAIPrefix(), modelNameOverride), nil
 	case filterapi.APISchemaAWSBedrock:
 		return translator.NewAnthropicToAWSBedrockTranslator(modelNameOverride), nil
 	default:
-		return nil, fmt.Errorf("%w: /v1/messages endpoint only supports backends that return native Anthropic format (Anthropic, GCPAnthropic, AWSAnthropic). OpenAI and AWSBedrock translation is also supported. Backend %s uses different model format", internalapi.ErrInvalidRequestBody, schema.Name)
+		return nil, fmt.Errorf("%w: /v1/messages endpoint only supports Anthropic, GCPAnthropic, AWSAnthropic, OpenAI, AWSOpenAI, and AWSBedrock backends; got %s", internalapi.ErrInvalidRequestBody, schema.Name)
 	}
 }
 
