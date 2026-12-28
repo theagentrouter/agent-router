@@ -292,6 +292,33 @@ func Test_parseAndValidateFlags(t *testing.T) {
 	})
 }
 
+func Test_parseAndValidateFlags_sseHeartbeat(t *testing.T) {
+	for _, tc := range []struct {
+		name, env string
+		args      []string
+		exp       time.Duration
+		expErr    string
+	}{
+		{name: "off by default"},
+		{name: "flag", args: []string{"-sseHeartbeat", "15s"}, exp: 15 * time.Second},
+		{name: "environment", env: "20s", exp: 20 * time.Second},
+		{name: "flag beats environment", env: "20s", args: []string{"-sseHeartbeat", "0"}},
+		{name: "negative", args: []string{"-sseHeartbeat", "-1s"}, expErr: "sseHeartbeat must not be negative: -1s"},
+		{name: "invalid environment", env: "soon", expErr: "invalid AI_GATEWAY_SSE_HEARTBEAT: parse error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv(sseHeartbeatEnv, tc.env)
+			flags, err := parseAndValidateFlags(append([]string{"-configBundlePath", "/path"}, tc.args...))
+			if tc.expErr != "" {
+				require.EqualError(t, err, tc.expErr)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.exp, flags.sseHeartbeat)
+		})
+	}
+}
+
 func TestListenAddress(t *testing.T) {
 	unixPath := t.TempDir() + "/extproc.sock"
 	// Create a stale file to ensure that removing the file works correctly.

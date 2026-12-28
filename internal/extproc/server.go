@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	corev3 "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
@@ -68,6 +69,7 @@ type Server struct {
 	routerProcessorsPerReqID      map[string]Processor
 	routerProcessorsPerReqIDMutex sync.RWMutex
 	uuidFn                        func() string
+	sseHeartbeat                  time.Duration // see [heartbeat]; zero disables.
 }
 
 // prefixProcessorFactory associates a path prefix with a processor factory. It is used for
@@ -100,6 +102,12 @@ func (s *Server) LoadConfig(ctx context.Context, config *filterapi.Config) error
 	}
 	s.config.Store(newConfig)
 	return nil
+}
+
+// SetSSEHeartbeat sets the quiet period after which a streaming SSE response gets a keepalive
+// comment. Zero disables it. It must be called before the server handles streams.
+func (s *Server) SetSSEHeartbeat(interval time.Duration) {
+	s.sseHeartbeat = interval
 }
 
 // Register a new processor for the given request path.
@@ -203,6 +211,9 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			delete(s.routerProcessorsPerReqID, internalReqID)
 		}
 	}()
+
+	hb := &heartbeat{stream: stream, interval: s.sseHeartbeat}
+	defer hb.stop()
 
 	for {
 		select {
@@ -316,7 +327,7 @@ func (s *Server) Process(stream extprocv3.ExternalProcessor_ProcessServer) error
 			s.logger.Error("error processing request message", slog.String("error", err.Error()))
 			return status.Errorf(codes.Unknown, "error processing request message: %v", err)
 		}
-		if err := stream.Send(resp); err != nil {
+		if err := hb.send(req, resp); err != nil {
 			s.logger.Error("cannot send response", slog.String("error", err.Error()))
 			return status.Errorf(codes.Unknown, "cannot send response: %v", err)
 		}
@@ -443,6 +454,9 @@ func (s *Server) processMsg(ctx context.Context, p Processor, req *extprocv3.Pro
 		}
 
 		return resp, nil
+	case *extprocv3.ProcessingRequest_ResponseTrailers:
+		// Full duplex body mode requires the trailer mode SEND, so Envoy reports trailers.
+		return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseTrailers{}}, nil
 	default:
 		l.Error("unknown request type", slog.Any("request", value))
 		return nil, fmt.Errorf("unknown request type: %T", value)
