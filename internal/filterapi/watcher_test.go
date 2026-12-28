@@ -102,6 +102,50 @@ func TestConfigBundlePublication(t *testing.T) {
 	}
 }
 
+func TestBundleConfigWatcherRejectsMismatchedPart(t *testing.T) {
+	dir := t.TempDir()
+	var received []string
+	rcv := publicationReceiver(func(cfg *Config) {
+		received = append(received, cfg.UUID)
+	})
+	cw := bundleConfigWatcher{path: dir, rcv: rcv, l: slog.Default(), versionStr: "dev"}
+
+	write := func(name string, raw []byte, stamp time.Time) {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		require.NoError(t, os.WriteFile(path, raw, 0o600))
+		require.NoError(t, os.Chtimes(path, stamp, stamp))
+	}
+	writeIndex := func(part []byte, stamp time.Time) {
+		t.Helper()
+		index, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
+			Checksum: ConfigBundleChecksum(part),
+			Parts:    []ConfigBundlePart{{Name: "part", Path: "part"}},
+		})
+		require.NoError(t, err)
+		write(ConfigBundleIndexFileName, index, stamp)
+	}
+
+	first := []byte("version: dev\nuuid: first\n")
+	next := []byte("version: dev\nuuid: next\n")
+	t1 := time.Unix(1, 0)
+	t2 := t1.Add(time.Second)
+	write("part", first, t1)
+	writeIndex(first, t1)
+	require.NoError(t, cw.loadConfig(t.Context()))
+	require.Equal(t, []string{"first"}, received)
+
+	// The new part is valid, but the old index still describes the first bundle.
+	write("part", next, t2)
+	require.ErrorIs(t, cw.loadConfig(t.Context()), ErrBundleChecksumMismatch)
+	require.Equal(t, []string{"first"}, received)
+
+	// Publishing the matching index need not advance the bundle's latest mtime.
+	writeIndex(next, t2)
+	require.NoError(t, cw.loadConfig(t.Context()))
+	require.Equal(t, []string{"first", "next"}, received)
+}
+
 func TestConfigBundlePollingFallback(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		tmpdir := t.TempDir()
