@@ -174,7 +174,8 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 	reqHeader map[string]string, metrics metrics.Metrics,
 	logger *slog.Logger,
 ) *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT] {
-	// The backend lookup comes before ProcessRequestHeaders, which starts the metrics again, and it can end the request.
+	// The backend lookup comes before ProcessRequestHeaders. It can wait for a config reload, which counts toward the
+	// request's duration, and it can end the request.
 	metrics.StartRequest(reqHeader)
 	return &upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]{
 		requestHeaders: reqHeader,
@@ -461,8 +462,6 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}()
 
-	// Start tracking metrics for this request.
-	u.metrics.StartRequest(u.requestHeaders)
 	u.setMetricsModels(u.parent.originalModel)
 
 	if u.unsupportedBackendErr != nil {

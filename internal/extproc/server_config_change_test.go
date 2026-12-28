@@ -415,6 +415,30 @@ func TestServer_bedrockAttemptAfterRetryForBackendNotInConfig(t *testing.T) {
 	}
 }
 
+// The clock of a request starts before the reload that finds its backend, and the backend does not start it again. So the
+// request's duration and its time to first token include the wait.
+func TestServer_requestDurationIncludesTheReload(t *testing.T) {
+	dir := t.TempDir()
+	s, _, _, recorded := newBedrockTest(t, dir)
+	var start time.Time
+	reload := s.reloadConfig
+	s.SetConfigReloader(func(ctx context.Context) error {
+		require.Len(t, recorded.attempts, 1)
+		start = recorded.attempts[0].requestStart
+		writeConfigChangeTestConfig(t, dir, time.Now().Add(time.Minute), configChangeTestBedrockConfig+
+			"- name: "+configChangeTestBackend1+"\n  schema:\n    name: OpenAI\n")
+		return reload(ctx)
+	})
+
+	sent, err := configChangeTestAttempt(t.Context(), s, configChangeTestBackend1)
+
+	require.NoError(t, err)
+	require.Len(t, sent, 1)
+	require.NotNil(t, sent[0].GetRequestHeaders(), "the reload found the backend")
+	require.False(t, start.IsZero())
+	require.Equal(t, start, recorded.attempts[0].requestStart)
+}
+
 // configChangeTestTokens returns the cost the test route's request costs put in metadata.
 func configChangeTestTokens(t *testing.T, metadata *structpb.Struct) float64 {
 	t.Helper()
