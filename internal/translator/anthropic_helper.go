@@ -1241,7 +1241,7 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 				case map[string]any:
 					// for case where "input":{}, skip adding it to arguments.
 					if len(input) > 0 {
-						argsBytes, err := json.Marshal(input)
+						argsBytes, err := json.MarshalSorted(input)
 						if err != nil {
 							return nil, fmt.Errorf("failed to marshal tool use input: %w", err)
 						}

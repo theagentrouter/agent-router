@@ -1626,7 +1626,7 @@ func (m *MessagesContentBlock) MarshalJSON() ([]byte, error) {
 		return json.Marshal(m.Text)
 	}
 	if m.Tool != nil {
-		return json.Marshal(m.Tool)
+		return json.MarshalSorted(m.Tool)
 	}
 	if m.Thinking != nil {
 		return json.Marshal(m.Thinking)

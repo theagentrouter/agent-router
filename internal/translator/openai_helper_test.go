@@ -1329,6 +1329,39 @@ func TestAppendAnthropicAssistantMessage_ThinkingPlusToolUse(t *testing.T) {
 	assert.Equal(t, "calculator", assistantMsg.ToolCalls[0].Function.Name)
 }
 
+func TestAppendAnthropicAssistantMessage_ToolUseInputDeterministicOrder(t *testing.T) {
+	msg := anthropic.MessageParam{
+		Role: anthropic.MessageRoleAssistant,
+		Content: anthropic.MessageContent{
+			Array: []anthropic.ContentBlockParam{
+				{
+					ToolUse: &anthropic.ToolUseBlockParam{
+						Type: "tool_use",
+						ID:   "call_det_001",
+						Name: "search",
+						Input: map[string]any{
+							"z": 9,
+							"a": 2,
+							"m": map[string]any{"y": 2, "x": 1},
+							"d": 4,
+							"b": 1,
+							"c": 3,
+						},
+					},
+				},
+			},
+		},
+	}
+	const want = `{"a":2,"b":1,"c":3,"d":4,"m":{"x":1,"y":2},"z":9}`
+	for range 50 {
+		msgs := appendAnthropicAssistantMessage(nil, msg)
+		require.Len(t, msgs, 1)
+		require.NotNil(t, msgs[0].OfAssistant)
+		require.Len(t, msgs[0].OfAssistant.ToolCalls, 1)
+		require.Equal(t, want, msgs[0].OfAssistant.ToolCalls[0].Function.Arguments) //nolint:testifylint // Exact JSON key order matters for prompt caching.
+	}
+}
+
 func TestAppendAnthropicAssistantMessage_MultipleThinkingBlocks(t *testing.T) {
 	// multiple thinking blocks → all preserved in order
 	msg := anthropic.MessageParam{
