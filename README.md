@@ -164,6 +164,10 @@ Agent Router supports a wide range of AI providers, making it easy to integrate 
         <img src="site/static/img/providers/openrelay.svg" width="60" height="60" alt="OpenRelay"/>
         <br><sub><b>OpenRelay</b></sub>
       </td>
+      <td align="center" width="120">
+        <img src="site/static/img/providers/wiro-ai.svg" width="60" height="60" alt="Wiro AI"/>
+        <br><sub><b>Wiro AI</b></sub>
+      </td>
     </tr>
   </table>
 </div>
