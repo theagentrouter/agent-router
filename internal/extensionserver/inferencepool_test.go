@@ -81,8 +81,8 @@ func TestBuildAndParseMetadata_RoundTrip(t *testing.T) {
 	require.Len(t, val.GetListValue().GetValues(), 1)
 	encodedStr := val.GetListValue().GetValues()[0].GetStringValue()
 
-	// Check encoded format: ns/name/svc/port/mode/override/keepalive/appProtocol
-	assert.Equal(t, "test-ns/test-pool/test-picker/9090/buffered/true/false/", encodedStr)
+	// Check encoded format: ns/name/svc/port/mode/override/appProtocol
+	assert.Equal(t, "test-ns/test-pool/test-picker/9090/buffered/true/", encodedStr)
 
 	// 2. Parse Metadata back to Pool
 	parsedPools := getInferencePoolsByMetadata(metadata)
@@ -205,7 +205,7 @@ func TestGetInferencePoolsByMetadata_Malformed(t *testing.T) {
 			internalapi.InternalEndpointMetadataNamespace: {
 				Fields: map[string]*structpb.Value{
 					internalMetadataInferencePoolKey: structpb.NewListValue(&structpb.ListValue{
-						Values: []*structpb.Value{structpb.NewStringValue("ns/name/svc/not-a-port/duplex/false/false/")},
+						Values: []*structpb.Value{structpb.NewStringValue("ns/name/svc/not-a-port/duplex/false/")},
 					}),
 				},
 			},
@@ -260,58 +260,67 @@ func TestBuildAndParseMetadata_EndpointPickerKeepalive(t *testing.T) {
 	assert.NotNil(t, http2OptionsOfEndpointPickerCluster(t, cluster).GetConnectionKeepalive())
 }
 
-// TestParseInferencePoolMetadataString_SevenFieldFormat ensures metadata written before the
-// endpointPickerKeepalive field was added is still parsed, with keepalive disabled. An older
-// controller can write this format during an upgrade. The kubernetes.io/h2c case matters most:
-// its "/" gives the old string eight fields, so a length check alone would misread it.
-func TestParseInferencePoolMetadataString_SevenFieldFormat(t *testing.T) {
+// TestBuildAndParseMetadata_EndpointPickerKeepaliveFormat pins the encoded metadata: a pool
+// without keepalive keeps the format written before the annotation existed, so an upgrade doesn't
+// change its metadata, and a pool with keepalive has "Keepalive/" in front of appProtocol, whose
+// own "/" must survive.
+func TestBuildAndParseMetadata_EndpointPickerKeepaliveFormat(t *testing.T) {
 	tests := []struct {
 		name        string
-		metadata    string
+		annotations map[string]string
 		appProtocol gwaiev1.AppProtocol
+		encoded     string
+		keepalive   bool
 	}{
 		{
-			name:        "appProtocol unset",
-			metadata:    "test-ns/test-pool/test-picker/9002/buffered/true/",
-			appProtocol: "",
+			name:    "unset, appProtocol unset",
+			encoded: "test-ns/test-pool/test-picker/9002/duplex/false/",
 		},
 		{
-			name:        "appProtocol http",
-			metadata:    "test-ns/test-pool/test-picker/9002/buffered/true/http",
+			name:        "disabled, appProtocol http",
+			annotations: map[string]string{endpointPickerKeepaliveAnnotation: "false"},
 			appProtocol: gwaiev1.AppProtocol("http"),
+			encoded:     "test-ns/test-pool/test-picker/9002/duplex/false/http",
 		},
 		{
-			name:        "appProtocol kubernetes.io/h2c",
-			metadata:    "test-ns/test-pool/test-picker/9002/buffered/true/kubernetes.io/h2c",
+			name:        "unset, appProtocol kubernetes.io/h2c",
 			appProtocol: gwaiev1.AppProtocolH2C,
+			encoded:     "test-ns/test-pool/test-picker/9002/duplex/false/kubernetes.io/h2c",
+		},
+		{
+			name:        "enabled, appProtocol unset",
+			annotations: map[string]string{endpointPickerKeepaliveAnnotation: "true"},
+			encoded:     "test-ns/test-pool/test-picker/9002/duplex/false/Keepalive/",
+			keepalive:   true,
+		},
+		{
+			name:        "enabled, appProtocol kubernetes.io/h2c",
+			annotations: map[string]string{endpointPickerKeepaliveAnnotation: "true"},
+			appProtocol: gwaiev1.AppProtocolH2C,
+			encoded:     "test-ns/test-pool/test-picker/9002/duplex/false/Keepalive/kubernetes.io/h2c",
+			keepalive:   true,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			pool := parseInferencePoolMetadataString(tc.metadata)
-			require.NotNil(t, pool)
-			assert.Equal(t, "test-pool", pool.Name)
-			assert.Equal(t, "test-ns", pool.Namespace)
-			assert.Equal(t, "test-picker", string(pool.Spec.EndpointPickerRef.Name))
-			assert.Equal(t, gwaiev1.PortNumber(9002), pool.Spec.EndpointPickerRef.Port.Number)
-			assert.Equal(t, "buffered", pool.Annotations[processingBodyModeAnnotation])
-			assert.Equal(t, "true", pool.Annotations[allowModeOverrideAnnotation])
-			assert.Equal(t, "false", pool.Annotations[endpointPickerKeepaliveAnnotation])
-			assert.Equal(t, tc.appProtocol, pool.Spec.AppProtocol)
+			pool := &gwaiev1.InferencePool{
+				ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "test-ns", Annotations: tc.annotations},
+				Spec: gwaiev1.InferencePoolSpec{
+					AppProtocol:       tc.appProtocol,
+					EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-picker"},
+				},
+			}
+			metadata := &corev3.Metadata{}
+			buildEPPMetadata(metadata, []*gwaiev1.InferencePool{pool})
+			encoded := metadata.FilterMetadata[internalapi.InternalEndpointMetadataNamespace].
+				Fields[internalMetadataInferencePoolKey].GetListValue().Values[0].GetStringValue()
+			require.Equal(t, tc.encoded, encoded)
 
-			cluster, err := buildExtProcClusterForInferencePoolEndpointPicker(pool)
-			require.NoError(t, err)
-			assert.Nil(t, http2OptionsOfEndpointPickerCluster(t, cluster).GetConnectionKeepalive())
+			parsed := parseInferencePoolMetadataString(encoded)
+			require.NotNil(t, parsed)
+			assert.Equal(t, tc.appProtocol, parsed.Spec.AppProtocol)
+			assert.Equal(t, tc.keepalive, getEndpointPickerKeepaliveFromAnnotations(parsed))
 		})
 	}
-}
-
-// TestParseInferencePoolMetadataString_EightFieldFormatWithH2C ensures the current format keeps
-// the "/" inside appProtocol together with an enabled keepalive field.
-func TestParseInferencePoolMetadataString_EightFieldFormatWithH2C(t *testing.T) {
-	pool := parseInferencePoolMetadataString("test-ns/test-pool/test-picker/9002/duplex/false/true/kubernetes.io/h2c")
-	require.NotNil(t, pool)
-	assert.Equal(t, gwaiev1.AppProtocolH2C, pool.Spec.AppProtocol)
-	assert.Equal(t, "true", pool.Annotations[endpointPickerKeepaliveAnnotation])
 }

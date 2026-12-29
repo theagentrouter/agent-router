@@ -72,6 +72,9 @@ const (
 	// endpointPickerKeepaliveTimeout is how long Envoy waits for a PING response before closing the
 	// connection, so that requests stop going to an endpoint picker that is no longer reachable.
 	endpointPickerKeepaliveTimeout = 5 * time.Second
+	// endpointPickerKeepaliveMetadataPrefix precedes the appProtocol segment in the encoded metadata
+	// of a pool with endpoint picker keepalive enabled.
+	endpointPickerKeepaliveMetadataPrefix = "Keepalive/"
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -176,42 +179,21 @@ func getInferencePoolsByMetadata(meta *corev3.Metadata) []*gwaiev1.InferencePool
 	return pools
 }
 
-// splitInferencePoolMetadataString splits an InferencePool reference encoded by buildEPPMetadata.
-// It returns the seven fields that every version of the format has, in the order
-// namespace/name/serviceName/port/bodyMode/allowModeOverride/appProtocol, the
-// endpointPickerKeepalive value, and whether the reference could be split.
-//
-// The current format has eight fields, with endpointPickerKeepalive before appProtocol:
-// "namespace/name/serviceName/port/bodyMode/allowModeOverride/endpointPickerKeepalive/appProtocol".
-// The older seven-field format, written before endpointPickerKeepalive was added, is also
-// accepted, with endpointPickerKeepalive set to "false", so that metadata written by an older
-// controller keeps working during an upgrade. The two are told apart by the seventh field:
-// endpointPickerKeepalive is always "true" or "false", while in the older format that field is
-// appProtocol, a protocol name such as "http" or "kubernetes.io/h2c".
-// appProtocol is last in both formats because its value can itself contain "/".
-func splitInferencePoolMetadataString(metadata string) ([]string, string, bool) {
-	current := strings.SplitN(metadata, "/", 8)
-	if len(current) == 8 && (current[6] == "true" || current[6] == "false") {
-		sharedFields := []string{current[0], current[1], current[2], current[3], current[4], current[5], current[7]}
-		return sharedFields, current[6], true
-	}
-
-	older := strings.SplitN(metadata, "/", 7)
-	if len(older) == 7 {
-		return older, "false", true
-	}
-	return nil, "", false
-}
-
 // parseInferencePoolMetadataString parses a single InferencePool reference encoded by
-// buildEPPMetadata (see splitInferencePoolMetadataString for the format). appProtocol is
-// empty when the pool doesn't set one.
+// buildEPPMetadata as "namespace/name/serviceName/port/bodyMode/allowModeOverride/appProtocol".
+// The appProtocol segment is last because its value can itself contain "/" (e.g.
+// "kubernetes.io/h2c"), and is empty when the pool doesn't set one.
+//
+// A pool with endpoint picker keepalive enabled has "Keepalive/" in front of the appProtocol
+// segment, which no appProtocol value starts with. Every other pool keeps the format above, so
+// its metadata is unchanged.
 func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
-	result, endpointPickerKeepalive, ok := splitInferencePoolMetadataString(metadata)
-	if !ok {
+	result := strings.SplitN(metadata, "/", 7)
+	if len(result) != 7 {
 		return nil
 	}
-	appProtocol := gwaiev1.AppProtocol(result[6])
+	lastSegment, endpointPickerKeepalive := strings.CutPrefix(result[6], endpointPickerKeepaliveMetadataPrefix)
+	appProtocol := gwaiev1.AppProtocol(lastSegment)
 	ns := result[0]
 	name := result[1]
 	serviceName := result[2]
@@ -228,7 +210,7 @@ func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
 			Annotations: map[string]string{
 				processingBodyModeAnnotation:      processingBodyMode,
 				allowModeOverrideAnnotation:       allowModeOverride,
-				endpointPickerKeepaliveAnnotation: endpointPickerKeepalive,
+				endpointPickerKeepaliveAnnotation: strconv.FormatBool(endpointPickerKeepalive),
 			},
 		},
 		Spec: gwaiev1.InferencePoolSpec{
@@ -284,8 +266,11 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 		processingBodyMode := getProcessingBodyModeStringFromAnnotations(inferencePool)
 		// Read allow mode override from annotations, default to false
 		allowModeOverride := getAllowModeOverrideStringFromAnnotations(inferencePool)
-		// Read endpoint picker HTTP/2 keepalive from annotations, default to false
-		endpointPickerKeepalive := getEndpointPickerKeepaliveStringFromAnnotations(inferencePool)
+		appProtocol := string(inferencePool.Spec.AppProtocol)
+		if getEndpointPickerKeepaliveFromAnnotations(inferencePool) {
+			// The endpoint picker's cluster is built from this metadata alone.
+			appProtocol = endpointPickerKeepaliveMetadataPrefix + appProtocol
+		}
 		values = append(values, structpb.NewStringValue(
 			clusterRefInferencePool(
 				inferencePool.Namespace,
@@ -294,8 +279,7 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 				portForInferencePool(inferencePool),
 				processingBodyMode,
 				allowModeOverride,
-				endpointPickerKeepalive,
-				string(inferencePool.Spec.AppProtocol),
+				appProtocol,
 			),
 		))
 	}
@@ -619,17 +603,6 @@ func getEndpointPickerKeepaliveFromAnnotations(pool *gwaiev1.InferencePool) bool
 		// Invalid value, default to disabled
 		return false
 	}
-}
-
-// getEndpointPickerKeepaliveStringFromAnnotations reads the endpoint picker keepalive setting from
-// InferencePool annotations, for encoding into the metadata.
-func getEndpointPickerKeepaliveStringFromAnnotations(pool *gwaiev1.InferencePool) string {
-	// Only encode the values getEndpointPickerKeepaliveFromAnnotations understands, so a raw annotation
-	// value can't add a "/" to the encoded metadata (see parseInferencePoolMetadataString).
-	if getEndpointPickerKeepaliveFromAnnotations(pool) {
-		return "true"
-	}
-	return "false"
 }
 
 // authorityForInferencePool formats the gRPC authority based on the given InferencePool.

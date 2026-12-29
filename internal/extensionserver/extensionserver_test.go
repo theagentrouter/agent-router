@@ -892,7 +892,7 @@ func TestMaybeModifyClusterExtended(t *testing.T) {
 					internalapi.InternalEndpointMetadataNamespace: {
 						Fields: map[string]*structpb.Value{
 							"per_route_rule_inference_pool": structpb.NewListValue(&structpb.ListValue{
-								Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/false/")},
+								Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/")},
 							}),
 						},
 					},
@@ -1111,7 +1111,7 @@ func TestMaybeModifyListenerAndRoutes(t *testing.T) {
 					internalapi.InternalEndpointMetadataNamespace: {
 						Fields: map[string]*structpb.Value{
 							"per_route_rule_inference_pool": structpb.NewListValue(&structpb.ListValue{
-								Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/false/")},
+								Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/")},
 							}),
 						},
 					},
@@ -1559,7 +1559,7 @@ func TestPatchVirtualHostWithInferencePool(t *testing.T) {
 					Fields: map[string]*structpb.Value{
 						"per_route_rule_inference_pool": structpb.NewListValue(&structpb.ListValue{
 							Values: []*structpb.Value{structpb.NewStringValue(
-								fmt.Sprintf("%s/%s/test-epp/9002/duplex/false/false/", pool.Namespace, pool.Name),
+								fmt.Sprintf("%s/%s/test-epp/9002/duplex/false/", pool.Namespace, pool.Name),
 							)},
 						}),
 					},
@@ -3042,7 +3042,7 @@ func TestBuildClustersForInferencePoolEndpointPickers(t *testing.T) {
 				internalapi.InternalEndpointMetadataNamespace: {
 					Fields: map[string]*structpb.Value{
 						"per_route_rule_inference_pool": structpb.NewListValue(&structpb.ListValue{
-							Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/false/")},
+							Values: []*structpb.Value{structpb.NewStringValue("test-ns/test-pool/test-epp/9002/duplex/false/")},
 						}),
 					},
 				},
