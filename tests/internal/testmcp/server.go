@@ -26,6 +26,11 @@ import (
 var logger = log.New(os.Stdout, "[mcptestserver] ", 0)
 
 type Options struct {
+	// WrapHTTP lets a fixture intercept requests before protocol handling.
+	WrapHTTP func(http.Handler) http.Handler
+	// AllowStatefulDiscovery lets callers reusing the returned SDK server
+	// discover its supported legacy versions. The HTTP listener stays legacy-only.
+	AllowStatefulDiscovery            bool
 	Port                              int
 	ForceJSONResponse, DumbEchoServer bool
 	WriteTimeout                      time.Duration
@@ -86,18 +91,20 @@ func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 		},
 	)
 
-	// Reject server/discover at the MCP method layer so go-sdk v1.7+ Connect
-	// falls back to the legacy initialize handshake. HTTP-level rejection alone
-	// is not enough because the Streamable handler may route discover before our
-	// wrapper sees modern headers consistently.
-	s.AddReceivingMiddleware(func(handler mcp.MethodHandler) mcp.MethodHandler {
-		return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
-			if method == "server/discover" {
-				return nil, fmt.Errorf("server/discover is not supported by legacy testmcp server")
+	if !opts.AllowStatefulDiscovery {
+		// Reject server/discover at the MCP method layer so go-sdk v1.7+ Connect
+		// falls back to the legacy initialize handshake. HTTP-level rejection alone
+		// is not enough because the Streamable handler may route discover before our
+		// wrapper sees modern headers consistently.
+		s.AddReceivingMiddleware(func(handler mcp.MethodHandler) mcp.MethodHandler {
+			return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+				if method == "server/discover" {
+					return nil, fmt.Errorf("server/discover is not supported by legacy testmcp server")
+				}
+				return handler(ctx, method, req)
 			}
-			return handler(ctx, method, req)
-		}
-	})
+		})
+	}
 
 	// Setup API key auth when environment variable TEST_API_KEY is set.
 	apiKey := os.Getenv("TEST_API_KEY")
@@ -185,6 +192,9 @@ func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 	// server/discover to the legacy initialize handshake. Without this, dataplane
 	// legacy tests would silently exercise the modern path.
 	legacyOnly := rejectModernProtocol(handler)
+	if opts.WrapHTTP != nil {
+		legacyOnly = opts.WrapHTTP(legacyOnly)
+	}
 
 	// --- Streamable HTTP transport (default endpoint path is "/mcp").
 	server := &http.Server{

@@ -7,6 +7,8 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	stdjson "encoding/json" //nolint:depguard // Stable route hashes across controller and filter config generation.
 	"errors"
 	"fmt"
 	"slices"
@@ -197,6 +199,7 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 	//
 	// Each backend will have its own rule that matches the internalapi.MCPBackendHeader set by the MCP proxy.
 	// This allows the MCP proxy to route requests to the correct backend based on the header.
+	headers := mcpBackendHeaders(mcpRoute)
 	for i := range mcpRoute.Spec.BackendRefs {
 		ref := &mcpRoute.Spec.BackendRefs[i]
 		name := mcpPerBackendRefHTTPRouteName(mcpRoute.Name, ref.Name)
@@ -207,7 +210,7 @@ func (c *MCPRouteController) syncMCPRoute(ctx context.Context, mcpRoute *aigv1b1
 				return fmt.Errorf("failed to construct a new HTTPRoute for backend %s: %w", ref.Name, err)
 			}
 		}
-		if err = c.newPerBackendRefHTTPRoute(ctx, httpRoute, mcpRoute, ref); err != nil {
+		if err = c.newPerBackendRefHTTPRoute(ctx, httpRoute, mcpRoute, ref, headers); err != nil {
 			return fmt.Errorf("failed to construct a new HTTPRoute for backend %s: %w", ref.Name, err)
 		}
 		if err = c.createOrUpdateHTTPRoute(ctx, httpRoute, existing); err != nil {
@@ -591,13 +594,13 @@ func copyMCPRouteMetadataToHTTPRoute(dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.M
 }
 
 // newPerBackendRefHTTPRoute creates an HTTPRoute for each backend reference in the MCPRoute.
-func (c *MCPRouteController) newPerBackendRefHTTPRoute(ctx context.Context, dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBackendRef) error {
+func (c *MCPRouteController) newPerBackendRefHTTPRoute(ctx context.Context, dst *gwapiv1.HTTPRoute, mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBackendRef, headers mcpBackendRouteHeaders) error {
 	if ns := ref.Namespace; ns != nil && *ns != gwapiv1.Namespace(mcpRoute.Namespace) {
 		// TODO: do this in a CEL or webhook validation or start supporting cross-namespace references with ReferenceGrant.
 		return fmt.Errorf("cross-namespace backend reference is not supported: backend %s/%s in MCPRoute %s/%s",
 			*ns, ref.Name, mcpRoute.Namespace, mcpRoute.Name)
 	}
-	mcpBackendToHTTPRouteRule, err := c.mcpBackendRefToHTTPRouteRule(ctx, mcpRoute, ref)
+	mcpBackendToHTTPRouteRule, err := c.mcpBackendRefToHTTPRouteRule(ctx, mcpRoute, ref, headers)
 	if err != nil {
 		return fmt.Errorf("failed to convert MCPRouteRule to HTTPRouteRule: %w", err)
 	}
@@ -795,7 +798,7 @@ func mcpCredentialSecretName(mcpRoute *aigv1b1.MCPRoute, backendName gwapiv1.Obj
 // The rule routes requests to the specified backend using internalapi.MCPBackendHeader,
 // which is set by the MCP proxy based on its routing logic.
 // This route rule will eventually be moved to the backend listener in the extension server.
-func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBackendRef) (gwapiv1.HTTPRouteRule, error) {
+func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, mcpRoute *aigv1b1.MCPRoute, ref *aigv1b1.MCPRouteBackendRef, headers mcpBackendRouteHeaders) (gwapiv1.HTTPRouteRule, error) {
 	egFilterName := mcpBackendRefFilterName(mcpRoute, ref.Name)
 
 	// Determine credential handling from the backend's security policy.
@@ -883,16 +886,27 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 		},
 	})
 
-	return gwapiv1.HTTPRouteRule{
-		Matches: []gwapiv1.HTTPRouteMatch{
-			{
-				Path: &gwapiv1.HTTPPathMatch{Type: ptr.To(gwapiv1.PathMatchPathPrefix), Value: ptr.To("/")},
-				Headers: []gwapiv1.HTTPHeaderMatch{
-					{Name: internalapi.MCPBackendHeader, Value: string(ref.Name)},
-					{Name: internalapi.MCPRouteHeader, Value: mcpRouteHeaderValue(mcpRoute)},
-				},
+	match := func(route string) gwapiv1.HTTPRouteMatch {
+		return gwapiv1.HTTPRouteMatch{
+			Path: &gwapiv1.HTTPPathMatch{Type: ptr.To(gwapiv1.PathMatchPathPrefix), Value: ptr.To("/")},
+			Headers: []gwapiv1.HTTPHeaderMatch{
+				{Name: internalapi.MCPBackendHeader, Value: string(ref.Name)},
+				{Name: internalapi.MCPRouteHeader, Value: route},
 			},
-		},
+		}
+	}
+	matches := []gwapiv1.HTTPRouteMatch{match(mcpRouteHeaderValue(mcpRoute))}
+	if headers.callback != "" {
+		matches = append(matches, match(headers.callback))
+	}
+	if headers.subscription != "" {
+		subscription := match(headers.subscription)
+		subscription.Method = ptr.To(gwapiv1.HTTPMethodPost)
+		subscription.Headers = append(subscription.Headers, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"})
+		matches = append(matches, subscription)
+	}
+	return gwapiv1.HTTPRouteRule{
+		Matches: matches,
 		Filters: filters,
 		BackendRefs: []gwapiv1.HTTPBackendRef{{
 			BackendRef: gwapiv1.BackendRef{
@@ -910,6 +924,62 @@ func (c *MCPRouteController) mcpBackendRefToHTTPRouteRule(ctx context.Context, m
 			BackendRequest: ptr.To(gwapiv1.Duration("30m")),
 		},
 	}, nil
+}
+
+// The proxy config and backend listener update independently. Derive the
+// exact matches once per route, even when it has many backend references.
+type mcpBackendRouteHeaders struct {
+	callback, subscription string
+}
+
+func mcpBackendHeaders(route *aigv1b1.MCPRoute) mcpBackendRouteHeaders {
+	return mcpBackendRouteHeaders{
+		callback:     mcpCallbackRouteHeaderValue(route),
+		subscription: mcpSubscriptionRouteHeaderValue(route),
+	}
+}
+
+func hasModernTranslationWithOAuth(route *aigv1b1.MCPRoute) bool {
+	return route.Spec.ProtocolTranslation == aigv1b1.MCPProtocolTranslationLegacyToModern &&
+		route.Spec.SecurityPolicy != nil && route.Spec.SecurityPolicy.OAuth != nil
+}
+
+// A callback can carry a user's answer across requests. Bind it to the
+// precise generation in which the interaction started.
+func mcpCallbackRouteHeaderValue(route *aigv1b1.MCPRoute) string {
+	if !route.Spec.TranslationCallbacks || !hasModernTranslationWithOAuth(route) {
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%q %d", route.UID, route.Generation)
+	// Locally translated manifests may have no UID or generation.
+	for i := range route.Spec.BackendRefs {
+		b := &route.Spec.BackendRefs[i]
+		fmt.Fprintf(h, " %q %q %q %q %d %q", ptr.Deref(b.Group, ""), ptr.Deref(b.Kind, "Service"),
+			ptr.Deref(b.Namespace, gwapiv1.Namespace(route.Namespace)), b.Name, ptr.Deref(b.Port, 0), ptr.Deref(b.Path, defaultMCPPath))
+	}
+	return fmt.Sprintf("%s@%x", mcpRouteHeaderValue(route), h.Sum(nil))
+}
+
+// Toggling callbacks bumps generation without changing the destination or
+// permissions of subscriptions/listen. Keep its match usable in both update
+// orders. Bind every other spec field and the UID to prevent cross-route reuse.
+func mcpSubscriptionRouteHeaderValue(route *aigv1b1.MCPRoute) string {
+	if !route.Spec.TranslationSubscriptions || !hasModernTranslationWithOAuth(route) {
+		return ""
+	}
+	spec := route.Spec
+	spec.TranslationCallbacks = false
+	data, err := stdjson.Marshal(&spec)
+	if err != nil {
+		// Omit the listener match. The proxy rejects an enabled subscription
+		// without a revision, so it cannot fall through to the native route.
+		return ""
+	}
+	h := sha256.New()
+	fmt.Fprintf(h, "%q ", route.UID)
+	h.Write(data)
+	return fmt.Sprintf("%s@listen-%x", mcpRouteHeaderValue(route), h.Sum(nil))
 }
 
 func mcpRouteHeaderValue(mcpRoute *aigv1b1.MCPRoute) string {
@@ -1120,7 +1190,8 @@ func validatePerBackendPrefixMode(mcpRoute *aigv1b1.MCPRoute) error {
 
 	seenTools := make(map[string]string)   // tool name → first backend name that claimed it
 	seenPrompts := make(map[string]string) // prompt name → first backend name that claimed it
-	for _, ref := range mcpRoute.Spec.BackendRefs {
+	for i := range mcpRoute.Spec.BackendRefs {
+		ref := &mcpRoute.Spec.BackendRefs[i]
 		effectiveMode := routeMode
 		if ref.PrefixMode != nil {
 			effectiveMode = *ref.PrefixMode

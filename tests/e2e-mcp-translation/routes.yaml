@@ -1,0 +1,35 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: MCPRoute
+metadata:
+  name: legacy
+spec:
+  parentRefs:
+    - name: gw
+  path: /legacy
+  protocolTranslation: ModernToLegacy
+  backendRefs:
+    - name: legacy
+      port: 8443
+      protocolVersion: "2025-11-25"
+    - name: second
+      port: 8443
+      protocolVersion: "2025-11-25"
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: MCPRoute
+metadata:
+  name: modern
+spec:
+  parentRefs:
+    - name: gw
+  path: /modern
+  protocolTranslation: LegacyToModern
+  backendRefs:
+    - name: modern
+      port: 8081
+      protocolVersion: "2026-07-28"
