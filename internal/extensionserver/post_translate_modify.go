@@ -121,24 +121,23 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 		return nil, fmt.Errorf("failed to resolve merged backend clusters: %w", err)
 	}
 
-	// The Gateways owning the snapshot, resolved once: the metadata forwarding namespaces and the forward
-	// proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is no AI cluster to modify.
+	// The Gateways owning the snapshot and their GatewayConfigs, resolved once: the metadata forwarding
+	// namespaces and the forward proxy are the Gateways', not the AIGatewayRoutes'. Empty when there is
+	// no AI cluster to modify.
 	var snapshotGateways []client.ObjectKey
 	if len(mergedClusters) > 0 || slices.ContainsFunc(req.Clusters, hasAIGatewayClusterName) {
 		snapshotGateways = s.gatewaysOfAISnapshot(req.Routes)
 	}
-
-	metadataForwardingNamespaces, err := s.metadataForwardingNamespacesForGateways(ctx, snapshotGateways)
+	gatewayConfigs, err := s.resolveSnapshotGatewayConfigs(ctx, snapshotGateways)
 	if err != nil {
-		return nil, fmt.Errorf("failed to resolve the metadata forwarding namespaces: %w", err)
+		return nil, fmt.Errorf("failed to resolve the GatewayConfigs of the snapshot: %w", err)
 	}
+	metadataForwardingNamespaces := gatewayConfigs.metadataForwardingNamespaces()
 
 	// Resolved once per snapshot from its Gateway, not from the AIGatewayRoutes on each merged cluster.
 	var mergedClusterForwardProxyAddr string
 	if len(mergedClusters) > 0 {
-		if mergedClusterForwardProxyAddr, err = s.forwardProxyAddrForSnapshot(ctx, snapshotGateways); err != nil {
-			return nil, fmt.Errorf("failed to resolve the forward proxy for merged backend clusters: %w", err)
-		}
+		mergedClusterForwardProxyAddr = s.forwardProxyAddrForSnapshot(snapshotGateways, gatewayConfigs)
 	}
 
 	// Process existing clusters - may add metadata or modify configurations.
@@ -147,7 +146,7 @@ func (s *Server) PostTranslateModify(ctx context.Context, req *egextension.PostT
 			if err = s.modifyMergedBackendCluster(cluster, usage, mergedClusterForwardProxyAddr, metadataForwardingNamespaces); err != nil {
 				return nil, fmt.Errorf("failed to modify merged backend cluster %s: %w", cluster.Name, err)
 			}
-		} else if err = s.maybeModifyCluster(ctx, cluster, snapshotGateways, metadataForwardingNamespaces); err != nil {
+		} else if err = s.maybeModifyCluster(ctx, cluster, gatewayConfigs, metadataForwardingNamespaces); err != nil {
 			return nil, fmt.Errorf("failed to modify cluster %s: %w", cluster.Name, err)
 		}
 		extProcUDSExist = extProcUDSExist || cluster.Name == extProcUDSClusterName
@@ -519,7 +518,7 @@ func (s *Server) insertUpstreamAIGatewayFilters(cluster *clusterv3.Cluster, meta
 //
 // The resulting configuration is similar to the envoy.yaml files in tests/data-plane/.
 // Only clusters with names matching the AIGatewayRoute pattern are modified.
-func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, snapshotGateways []client.ObjectKey, metadataForwardingNamespaces []string) error {
+func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Cluster, gatewayConfigs snapshotGatewayConfigs, metadataForwardingNamespaces []string) error {
 	clusterName, err := parseAIGatewayClusterName(cluster.Name)
 	if err != nil {
 		s.log.Info("non-ai-gateway cluster name", "cluster_name", cluster.Name, "error", err)
@@ -615,7 +614,7 @@ func (s *Server) maybeModifyCluster(ctx context.Context, cluster *clusterv3.Clus
 	// configures one. InferencePool clusters use in-cluster ORIGINAL_DST endpoints, so they are
 	// excluded.
 	if len(pools) == 0 {
-		if err = s.maybeWrapClusterInForwardProxy(ctx, cluster, &aigwRoute, snapshotGateways); err != nil {
+		if err = s.maybeWrapClusterInForwardProxy(cluster, &aigwRoute, gatewayConfigs); err != nil {
 			return fmt.Errorf("failed to configure forward proxy for cluster %s: %w", cluster.Name, err)
 		}
 	}
@@ -1056,23 +1055,43 @@ func (s *Server) gatewaysOfAISnapshot(routes []*routev3.RouteConfiguration) []cl
 	return gateways
 }
 
-// metadataForwardingNamespacesForGateways returns the untyped dynamic metadata namespaces Envoy
-// forwards to the external processor on the AI traffic of the snapshot owned by gateways. The
-// declaration is the Gateway's, not the routes'; under mergeGateways theirs combine.
-func (s *Server) metadataForwardingNamespacesForGateways(ctx context.Context, gateways []client.ObjectKey) ([]string, error) {
-	var namespaces []string
+// snapshotGatewayConfigs holds the GatewayConfig of each Gateway owning an xDS snapshot. It is looked
+// up once per translation because every AI cluster of the snapshot needs it, and a GatewayConfig
+// missing from the cache costs an API server read per lookup.
+//
+// A Gateway without a GatewayConfig is present with a nil value: it uses the defaults.
+type snapshotGatewayConfigs map[client.ObjectKey]*aigv1b1.GatewayConfig
+
+// resolveSnapshotGatewayConfigs looks up the GatewayConfig of each of the gateways. A failed read fails
+// the translation.
+func (s *Server) resolveSnapshotGatewayConfigs(ctx context.Context, gateways []client.ObjectKey) (snapshotGatewayConfigs, error) {
+	configs := make(snapshotGatewayConfigs, len(gateways))
 	for _, key := range gateways {
-		gatewayConfig, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
+		config, err := s.gatewayConfigForGateway(ctx, key.Name, key.Namespace)
 		if err != nil {
 			return nil, err
 		}
-		if gatewayConfig == nil || gatewayConfig.Spec.ExtProc == nil {
+		configs[key] = config
+	}
+	return configs, nil
+}
+
+// metadataForwardingNamespaces returns the untyped dynamic metadata namespaces Envoy forwards to the
+// external processor on the AI traffic of the snapshot. The declaration is the Gateway's, not the
+// routes'; under mergeGateways theirs combine.
+//
+// This covers every Gateway of a snapshot, plain HTTPRoute ones included; a missing GatewayConfig
+// forwards nothing.
+func (c snapshotGatewayConfigs) metadataForwardingNamespaces() []string {
+	var namespaces []string
+	for _, config := range c {
+		if config == nil || config.Spec.ExtProc == nil {
 			continue
 		}
-		namespaces = append(namespaces, gatewayConfig.Spec.ExtProc.MetadataForwardingNamespaces...)
+		namespaces = append(namespaces, config.Spec.ExtProc.MetadataForwardingNamespaces...)
 	}
 	slices.Sort(namespaces)
-	return slices.Compact(namespaces), nil
+	return slices.Compact(namespaces)
 }
 
 // gatewaysInSnapshot returns the Gateways owning a snapshot, without duplicates. Envoy Gateway
@@ -1111,9 +1130,14 @@ func gatewaysInSnapshot(routes []*routev3.RouteConfiguration) []client.ObjectKey
 // gatewayConfigForGateway returns the GatewayConfig named by the Gateway's
 // "aigateway.envoyproxy.io/gateway-config" annotation. It returns nil when the Gateway, the
 // annotation, or the GatewayConfig is absent.
+//
+// A Gateway or GatewayConfig missing from the cache is read from the API server: Envoy Gateway can
+// translate a Gateway before the cache sees it or its GatewayConfig, and reading that as "no
+// GatewayConfig" would leave out its forward proxy, so the provider would be dialed directly. One
+// missing from the API server too is treated as absent: the defaults apply, as in the controller.
 func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatewayNamespace string) (*aigv1b1.GatewayConfig, error) {
 	var gateway gwapiv1.Gateway
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: gatewayName, Namespace: gatewayNamespace}, &gateway, true); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}
@@ -1125,7 +1149,7 @@ func (s *Server) gatewayConfigForGateway(ctx context.Context, gatewayName, gatew
 	}
 	// The GatewayConfig must be in the same namespace as the Gateway.
 	var gatewayConfig aigv1b1.GatewayConfig
-	if err := s.k8sClient.Get(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig); err != nil {
+	if err := s.getWithAPIReaderFallback(ctx, client.ObjectKey{Name: configName, Namespace: gatewayNamespace}, &gatewayConfig, true); err != nil {
 		if apierrors.IsNotFound(err) {
 			return nil, nil
 		}

@@ -94,8 +94,31 @@ func newServerWithForwardProxy(t *testing.T, proxyAddr string) *Server {
 	return s
 }
 
+// gatewayConfigHashAnnotationKey is the controller's annotation set while a GatewayConfig exists; the
+// extension server does not read it, so a Gateway stamped with it must behave like any other.
+const gatewayConfigHashAnnotationKey = "aigateway.envoyproxy.io/gateway-config-hash"
+
 // egGatewaySnapshot is the Gateways of an xDS snapshot of the Gateway newServerWithForwardProxy creates.
 var egGatewaySnapshot = []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
+
+// gatewayConfigsOf resolves the GatewayConfigs of a snapshot of the gateways, as PostTranslateModify does.
+func gatewayConfigsOf(t *testing.T, s *Server, gateways []client.ObjectKey) snapshotGatewayConfigs {
+	t.Helper()
+	configs, err := s.resolveSnapshotGatewayConfigs(t.Context(), gateways)
+	require.NoError(t, err)
+	return configs
+}
+
+// resolveForwardProxyAddrInSnapshot resolves the forward proxy of the route in a snapshot of the
+// gateways, as PostTranslateModify does.
+func resolveForwardProxyAddrInSnapshot(t *testing.T, s *Server, route *aigv1b1.AIGatewayRoute, gateways []client.ObjectKey) (string, error) {
+	t.Helper()
+	configs, err := s.resolveSnapshotGatewayConfigs(t.Context(), gateways)
+	if err != nil {
+		return "", err
+	}
+	return s.resolveForwardProxyAddr(route, configs), nil
+}
 
 // clusterWithTLSMatch builds a 5-part AI Gateway cluster with a single TLS transport-socket match
 // and a matching load assignment (one endpoint per backendRef).
@@ -117,7 +140,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "proxy.corp:3128")
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, gatewayConfigsOf(t, s, egGatewaySnapshot), nil))
 
 		wrapper := unwrapHTTP11Proxy(t, cluster.TransportSocketMatches[0].TransportSocket)
 		requireProxyAddress(t, wrapper, "proxy.corp", 3128)
@@ -135,7 +158,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		cluster.TransportSocket = tlsTransportSocket(t, "api.openai.com")
 		cluster.TransportSocketMatches = nil
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, gatewayConfigsOf(t, s, egGatewaySnapshot), nil))
 
 		wrapper := unwrapHTTP11Proxy(t, cluster.TransportSocket)
 		requireProxyAddress(t, wrapper, "10.0.0.9", 8080)
@@ -146,7 +169,7 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "") // GatewayConfig without forwardProxy.
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, egGatewaySnapshot, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, gatewayConfigsOf(t, s, egGatewaySnapshot), nil))
 
 		require.Equal(t, tlsTransportSocketName, cluster.TransportSocketMatches[0].TransportSocket.Name)
 	})
@@ -155,7 +178,8 @@ func TestMaybeModifyCluster_forwardProxy(t *testing.T) {
 		s := newServerWithForwardProxy(t, "proxy.corp:3128")
 		cluster := clusterWithTLSMatch(t, "api.openai.com")
 
-		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster, []client.ObjectKey{{Namespace: "default", Name: "other"}}, nil))
+		require.NoError(t, s.maybeModifyCluster(t.Context(), cluster,
+			gatewayConfigsOf(t, s, []client.ObjectKey{{Namespace: "default", Name: "other"}}), nil))
 
 		require.Equal(t, tlsTransportSocketName, cluster.TransportSocketMatches[0].TransportSocket.Name)
 	})
@@ -313,15 +337,15 @@ func TestResolveForwardProxyAddr(t *testing.T) {
 			want:     "",
 		},
 		{
-			name:     "gateway without annotation",
-			objs:     []client.Object{gwGateway("eg-gateway", "")},
+			name:     "annotation to missing gatewayconfig",
+			objs:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
 			route:    routeWithParents(gwParent),
 			gateways: egSnapshot,
 			want:     "",
 		},
 		{
-			name:     "annotation to missing gatewayconfig",
-			objs:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			name:     "gateway without annotation",
+			objs:     []client.Object{gwGateway("eg-gateway", "")},
 			route:    routeWithParents(gwParent),
 			gateways: egSnapshot,
 			want:     "",
@@ -399,7 +423,7 @@ func TestResolveForwardProxyAddr(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			s := serverWithObjects(t, tc.objs...)
-			got, err := s.resolveForwardProxyAddr(t.Context(), tc.route, tc.gateways)
+			got, err := resolveForwardProxyAddrInSnapshot(t, s, tc.route, tc.gateways)
 			require.NoError(t, err)
 			require.Equal(t, tc.want, got)
 		})
@@ -416,14 +440,84 @@ func TestResolveForwardProxyAddr_getError(t *testing.T) {
 	s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
 	require.NoError(t, err)
 
-	_, err = s.resolveForwardProxyAddr(t.Context(), routeWithParents(gwapiv1.ParentReference{Name: "eg-gateway"}),
+	_, err = resolveForwardProxyAddrInSnapshot(t, s, routeWithParents(gwapiv1.ParentReference{Name: "eg-gateway"}),
 		[]client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}})
 	require.ErrorContains(t, err, "boom")
 }
 
+// TestResolveForwardProxyAddr_apiReaderFallback checks that a Gateway or GatewayConfig the cache is
+// behind on is read from the API server, so its forward proxy is not left out.
+func TestResolveForwardProxyAddr_apiReaderFallback(t *testing.T) {
+	gwParent := gwapiv1.ParentReference{Name: "eg-gateway"}
+	egSnapshot := []client.ObjectKey{{Namespace: "default", Name: "eg-gateway"}}
+	newClient := func(objs ...client.Object) client.Client {
+		return fake.NewClientBuilder().WithScheme(controller.Scheme).WithObjects(objs...).Build()
+	}
+	stampedGateway := func() *gwapiv1.Gateway {
+		g := gwGateway("eg-gateway", "gwconfig")
+		g.Annotations[gatewayConfigHashAnnotationKey] = "0123456789abcdef"
+		return g
+	}
+	for _, tc := range []struct {
+		name      string
+		cache     []client.Object
+		apiServer []client.Object
+		want      string
+	}{
+		{
+			name:      "Gateway not in the cache yet",
+			cache:     []client.Object{gwConfig("gwconfig", "proxy.corp:3128")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig"), gwConfig("gwconfig", "proxy.corp:3128")},
+			want:      "proxy.corp:3128",
+		},
+		{
+			name:      "GatewayConfig not in the cache yet",
+			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig"), gwConfig("gwconfig", "proxy.corp:3128")},
+			want:      "proxy.corp:3128",
+		},
+		{
+			name:      "stamped GatewayConfig missing from the API server too",
+			cache:     []client.Object{stampedGateway()},
+			apiServer: []client.Object{stampedGateway()},
+			want:      "",
+		},
+		{
+			name:      "GatewayConfig never applied",
+			cache:     []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			apiServer: []client.Object{gwGateway("eg-gateway", "gwconfig")},
+			want:      "",
+		},
+		{
+			name:      "Gateway missing from the API server too",
+			apiServer: []client.Object{gwConfig("gwconfig", "proxy.corp:3128")},
+			want:      "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := serverWithObjects(t, tc.cache...)
+			s.apiReader = newClient(tc.apiServer...)
+			got, err := resolveForwardProxyAddrInSnapshot(t, s, routeWithParents(gwParent), egSnapshot)
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+
+	t.Run("an API server error fails the lookup", func(t *testing.T) {
+		s := serverWithObjects(t, gwGateway("eg-gateway", "gwconfig"))
+		s.apiReader = fake.NewClientBuilder().WithScheme(controller.Scheme).WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(context.Context, client.WithWatch, client.ObjectKey, client.Object, ...client.GetOption) error {
+				return errors.New("boom")
+			},
+		}).Build()
+		_, err := resolveForwardProxyAddrInSnapshot(t, s, routeWithParents(gwParent), egSnapshot)
+		require.ErrorContains(t, err, "boom")
+	})
+}
+
 func TestMaybeModifyCluster_forwardProxyInvalidAddress(t *testing.T) {
 	s := newServerWithForwardProxy(t, "missing-port") // not host:port.
-	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), egGatewaySnapshot, nil)
+	err := s.maybeModifyCluster(t.Context(), clusterWithTLSMatch(t, "api.openai.com"), gatewayConfigsOf(t, s, egGatewaySnapshot), nil)
 	require.ErrorContains(t, err, "forward proxy")
 }
 
@@ -554,8 +648,7 @@ func TestForwardProxyAddrForSnapshot(t *testing.T) {
 		{name: "several Gateways use the first proxy, skipping a Gateway without one", gateways: gatewaysOf("gw-b", "gw-a"), want: "proxy-a.corp:3128"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got, err := s.forwardProxyAddrForSnapshot(t.Context(), tc.gateways)
-			require.NoError(t, err)
+			got := s.forwardProxyAddrForSnapshot(tc.gateways, gatewayConfigsOf(t, s, tc.gateways))
 			require.Equal(t, tc.want, got)
 		})
 	}
@@ -638,4 +731,39 @@ func TestPostTranslateModify_perRuleClusterForwardProxy(t *testing.T) {
 			requireWrappedInForwardProxy(t, cluster, tc.wantHost, 3128)
 		})
 	}
+}
+
+// A GatewayConfig the cache is behind on is read from the API server once per translation, not once per
+// AI cluster: a snapshot can have many.
+func TestPostTranslateModify_readsAMissingGatewayConfigOncePerTranslation(t *testing.T) {
+	s := newSnapshotForwardProxyServer(t)
+	gatewayConfig := &aigv1b1.GatewayConfig{}
+	require.NoError(t, s.k8sClient.Get(t.Context(), client.ObjectKey{Namespace: "ns", Name: "gw-a"}, gatewayConfig))
+	require.NoError(t, s.k8sClient.Delete(t.Context(), gatewayConfig))
+	gatewayConfig.ResourceVersion = ""
+	apiReads := 0
+	s.apiReader = fake.NewClientBuilder().WithScheme(controller.Scheme).WithObjects(gatewayConfig).
+		WithInterceptorFuncs(interceptor.Funcs{
+			Get: func(ctx context.Context, c client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				apiReads++
+				return c.Get(ctx, key, obj, opts...)
+			},
+		}).Build()
+
+	var clusters []*clusterv3.Cluster
+	for range 3 {
+		c := clusterWithTLSMatch(t, "api.openai.com")
+		c.Name = "httproute/ns/x/rule/0"
+		c.TransportSocketMatches[0].Name = c.Name + "/tls/0"
+		clusters = append(clusters, c)
+	}
+	_, err := s.PostTranslateModify(t.Context(), &egextension.PostTranslateModifyRequest{
+		Clusters: clusters,
+		Routes:   snapshotOf("gw-a"),
+	})
+	require.NoError(t, err)
+	for _, c := range clusters {
+		requireWrappedInForwardProxy(t, c, "proxy-a.corp", 3128)
+	}
+	require.Equal(t, 1, apiReads)
 }
