@@ -99,7 +99,12 @@ func (c *cmd) BeforeApply(_ *kong.Context) error {
 	c.StateHome = expandPath(c.StateHome)
 
 	if c.RuntimeDir == "" {
-		c.RuntimeDir = "/tmp/aigw-${UID}"
+		// Shells do not always export UID to child processes.
+		if os.Getenv("UID") == "" {
+			c.RuntimeDir = fmt.Sprintf("/tmp/aigw-%d", os.Getuid())
+		} else {
+			c.RuntimeDir = "/tmp/aigw-${UID}"
+		}
 	}
 	c.RuntimeDir = expandPath(c.RuntimeDir)
 
