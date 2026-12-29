@@ -31,6 +31,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/config"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 
 	"github.com/envoyproxy/ai-gateway/internal/controller"
@@ -617,7 +618,7 @@ func main() {
 	tlsEnabled := parsedFlags.extensionServerTLSCertFile != ""
 	if tlsEnabled {
 		tlsConfig, tlsErr := newExtensionServerTLSConfig(parsedFlags.extensionServerTLSCertFile, parsedFlags.extensionServerTLSKeyFile,
-			parsedFlags.extensionServerTLSClientCAFile, ctrl.Log.WithName("extension-server-tls"))
+			parsedFlags.extensionServerTLSClientCAFile, ctrl.Log.WithName("extension-server-tls"), metrics.Registry)
 		if tlsErr != nil {
 			setupLog.Error(tlsErr, "failed to configure extension server TLS")
 			os.Exit(1)
