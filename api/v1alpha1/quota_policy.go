@@ -13,7 +13,7 @@ import (
 
 // QuotaPolicy specifies token quota configuration for inference services.
 // Generates rate limit configuration and tracks quota usage.
-// Reject requests with 429 once all related quota to that request has been exceeded.
+// Reject requests with 429 once every candidate backend's quota group for that request has been exceeded.
 //
 // TODO: Waiting on next release of Envoyproxy that will support routing based on non-exceeded quotas.
 //
@@ -109,15 +109,21 @@ type QuotaDefinition struct {
 	// +optional
 	CostExpression *string `json:"costExpression,omitempty"`
 	// The "Mode" determines how quota is charged to the "DefaultBucket" and matching "BucketRules".
-	// In the "shared" mode the quota is charged to all matching "BucketRules" AND the "DefaultBucket"
-	// and request is allowed only if the quota is available in at least one matching buckets.
+	// In the "Shared" mode, quota is charged to all matching "BucketRules" AND the "DefaultBucket"
+	// within a (backend, model) quota group, and that group is allowed only if quota is available
+	// in all matching buckets (if any matching bucket is exhausted, that backend/model group is over
+	// its limit). When a route has multiple candidate backends, the rate limit service returns 429
+	// only when every candidate group is exhausted; skipping exhausted backends requires an Envoy
+	// build with the host_allowlist load-balancing policy and RLS configured with
+	// RESPONSE_DYNAMIC_METADATA=true (otherwise the data plane falls back to normal load balancing).
 	// Defaults to "Shared".
 	//
 	// +optional
 	// +kubebuilder:default=Shared
 	Mode QuotaBucketMode `json:"mode,omitempty"`
-	// Quota applicable to all traffic. This value can be overridden for specific classes of requests
-	// using the "BucketRules" configuration.
+	// Quota applicable to all traffic for this model. In "Shared" mode, this bucket is charged
+	// and enforced alongside any matching "BucketRules", so both the DefaultBucket and every
+	// matching rule bucket must have available quota for this backend/model group to allow a request.
 	//
 	// +optional
 	DefaultBucket QuotaValue `json:"defaultBucket"`

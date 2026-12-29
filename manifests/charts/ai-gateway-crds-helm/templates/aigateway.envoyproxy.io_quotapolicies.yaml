@@ -331,9 +331,7 @@ spec:
                             If no expression is specified the "total_tokens" value is used.
                           type: string
                         defaultBucket:
-                          description: |-
-                            Quota applicable to all traffic. This value can be overridden for specific classes of requests
-                            using the "BucketRules" configuration.
+                          description: Quota applicable to all traffic for this model.
                           properties:
                             duration:
                               description: 'Time window. Must be exactly one of: "1s"

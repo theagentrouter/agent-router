@@ -482,7 +482,7 @@ MCPRouteList contains a list of MCPRoute.
 
 QuotaPolicy specifies token quota configuration for inference services.
 Generates rate limit configuration and tracks quota usage.
-Reject requests with 429 once all related quota to that request has been exceeded.
+Reject requests with 429 once every candidate backend's quota group for that request has been exceeded.
 
 
 ##### Fields
@@ -2462,12 +2462,12 @@ QuotaDefinition specified expression for computing request cost and rules for ma
   type="[QuotaBucketMode](#github-com-envoyproxy-ai-gateway-api-v1alpha1-quotabucketmode)"
   required="false"
   defaultValue="Shared"
-  description="The `Mode` determines how quota is charged to the `DefaultBucket` and matching `BucketRules`.<br />In the `shared` mode the quota is charged to all matching `BucketRules` AND the `DefaultBucket`<br />and request is allowed only if the quota is available in at least one matching buckets.<br />Defaults to `Shared`."
+  description="The `Mode` determines how quota is charged to the `DefaultBucket` and matching `BucketRules`.<br />In the `Shared` mode, quota is charged to all matching `BucketRules` AND the `DefaultBucket`<br />within a (backend, model) quota group, and that group is allowed only if quota is available<br />in all matching buckets (if any matching bucket is exhausted, that backend/model group is over<br />its limit). When a route has multiple candidate backends, the rate limit service returns 429<br />only when every candidate group is exhausted; skipping exhausted backends requires an Envoy<br />build with the host_allowlist load-balancing policy and RLS configured with<br />RESPONSE_DYNAMIC_METADATA=true (otherwise the data plane falls back to normal load balancing).<br />Defaults to `Shared`."
 /><ApiField
   name="defaultBucket"
   type="[QuotaValue](#github-com-envoyproxy-ai-gateway-api-v1alpha1-quotavalue)"
   required="false"
-  description="Quota applicable to all traffic. This value can be overridden for specific classes of requests<br />using the `BucketRules` configuration."
+  description="Quota applicable to all traffic for this model. In `Shared` mode, this bucket is charged<br />and enforced alongside any matching `BucketRules`, so both the DefaultBucket and every<br />matching rule bucket must have available quota for this backend/model group to allow a request."
 /><ApiField
   name="bucketRules"
   type="[QuotaRule](#github-com-envoyproxy-ai-gateway-api-v1alpha1-quotarule) array"
