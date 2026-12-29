@@ -14,6 +14,13 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 )
 
+// streamedToolCall accumulates the fragments of one streamed tool call.
+type streamedToolCall struct {
+	id        *string
+	name      string
+	arguments strings.Builder
+}
+
 // convertSSEToJSON converts a complete SSE stream to a single JSON-encoded
 // openai.ChatCompletionResponse. This will not serialize zero values including
 // fields whose values are zero or empty, or nested objects where all fields
@@ -26,14 +33,16 @@ import (
 // in memory.
 func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.ChatCompletionResponse {
 	var (
-		firstChunk   *openai.ChatCompletionResponseChunk
-		content      strings.Builder
-		usage        *openai.Usage
-		annotations  []openai.Annotation
-		role         string
-		obfuscation  string
-		finishReason openai.ChatCompletionChoicesFinishReason
-		model        string
+		firstChunk    *openai.ChatCompletionResponseChunk
+		content       strings.Builder
+		usage         *openai.Usage
+		annotations   []openai.Annotation
+		role          string
+		obfuscation   string
+		finishReason  openai.ChatCompletionChoicesFinishReason
+		model         string
+		toolCalls     = map[int64]*streamedToolCall{}
+		toolCallOrder []int64
 	)
 
 	for _, chunk := range chunks {
@@ -63,6 +72,25 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 				}
 				if as := chunk.Choices[0].Delta.Annotations; as != nil && len(*as) > 0 {
 					annotations = append(annotations, *as...)
+				}
+				// With n > 1 each choice numbers its tool calls from zero, so only choice 0 is folded.
+				if chunk.Choices[0].Index == 0 {
+					for i := range chunk.Choices[0].Delta.ToolCalls {
+						call := &chunk.Choices[0].Delta.ToolCalls[i]
+						acc, ok := toolCalls[call.Index]
+						if !ok {
+							acc = &streamedToolCall{}
+							toolCalls[call.Index] = acc
+							toolCallOrder = append(toolCallOrder, call.Index)
+						}
+						if call.ID != nil && *call.ID != "" {
+							acc.id = call.ID
+						}
+						if call.Function.Name != "" {
+							acc.name = call.Function.Name
+						}
+						acc.arguments.WriteString(call.Function.Arguments)
+					}
 				}
 			}
 			// Capture finish_reason from any chunk that has it.
@@ -116,6 +144,16 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 		annotationsPtr = &annotations
 	}
 
+	var assembledToolCalls []openai.ChatCompletionMessageToolCallParam
+	for _, index := range toolCallOrder {
+		call := toolCalls[index]
+		assembledToolCalls = append(assembledToolCalls, openai.ChatCompletionMessageToolCallParam{
+			ID:       call.id,
+			Type:     openai.ChatCompletionMessageToolCallTypeFunction,
+			Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: call.name, Arguments: call.arguments.String()},
+		})
+	}
+
 	// Create a ChatCompletionResponse with all accumulated content.
 	response := &openai.ChatCompletionResponse{
 		ID:                firstChunk.ID,
@@ -130,6 +168,7 @@ func convertSSEToJSON(chunks []*openai.ChatCompletionResponseChunk) *openai.Chat
 				Role:        role,
 				Content:     &contentStr,
 				Annotations: annotationsPtr,
+				ToolCalls:   assembledToolCalls,
 			},
 			Index:        0,
 			FinishReason: finishReason,
