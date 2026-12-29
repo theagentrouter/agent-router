@@ -26,6 +26,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/kubernetes"
 	fake2 "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
@@ -846,6 +847,97 @@ func TestGatewayController_reconcileFilterConfigSecret_HostnameScopedModels(t *t
 		backendNames = append(backendNames, backend.Name)
 	}
 	require.Contains(t, backendNames, hiddenAliasBackendName)
+}
+
+func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	kube := fake2.NewClientset()
+	c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+		"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+	const (
+		namespace  = "ns"
+		publicID   = "gpt-6.3-astra"
+		opaqueID   = "Provider/Model:V2"
+		backendID  = "deployment-8f29ab"
+		firstHost  = "api.example.com"
+		secondHost = "other.example.com"
+	)
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "openai-backend", Namespace: namespace},
+	}))
+	matchModel := func(id, label string, typ *gwapiv1.HeaderMatchType) aigv1b1.AIGatewayRouteRuleMatch {
+		return aigv1b1.AIGatewayRouteRuleMatch{
+			Headers:          []gwapiv1.HTTPHeaderMatch{{Name: internalapi.ModelNameHeaderKeyDefault, Value: id, Type: typ}},
+			ModelDisplayName: label,
+		}
+	}
+	// A separate match for the same ID must not inherit the first match's label.
+	duplicate := matchModel(publicID, "", nil)
+	duplicate.Headers = append(duplicate.Headers, gwapiv1.HTTPHeaderMatch{Name: "x-tier", Value: "premium"})
+	routes := []aigv1b1.AIGatewayRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "astra", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames: []gwapiv1.Hostname{firstHost},
+				Rules: []aigv1b1.AIGatewayRouteRule{
+					{
+						Matches: []aigv1b1.AIGatewayRouteRuleMatch{
+							matchModel(publicID, "  GPT-6.3 Astra  ", ptr.To(gwapiv1.HeaderMatchExact)),
+							matchModel(opaqueID, "Provider V2", nil),
+							matchModel("empty-label", " \t\n ", nil),
+							matchModel("regex-.*", "Regex", ptr.To(gwapiv1.HeaderMatchRegularExpression)),
+							{
+								Headers:          []gwapiv1.HTTPHeaderMatch{{Name: "x-tier", Value: "standard"}},
+								ModelDisplayName: "No model header",
+							},
+						},
+						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+							{Name: "openai-backend", ModelNameOverride: backendID},
+						},
+					},
+					{ExcludeFromModelsEndpoint: true, Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel("excluded-model", "Excluded", nil)}},
+					{Matches: []aigv1b1.AIGatewayRouteRuleMatch{duplicate}},
+				},
+			},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "other", Namespace: namespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Hostnames: []gwapiv1.Hostname{secondHost},
+				Rules:     []aigv1b1.AIGatewayRouteRule{{Matches: []aigv1b1.AIGatewayRouteRuleMatch{matchModel(publicID, "Other App", nil)}}},
+			},
+		},
+	}
+	reconcile := func() filterapi.Config {
+		t.Helper()
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", namespace, namespace, routes, nil, "foouuid", nil, nil)
+		require.NoError(t, err)
+		require.True(t, effective)
+		return requireFilterConfigFromBundle(t, kube, namespace, "gw", namespace)
+	}
+	fc := reconcile()
+	astra := filterapi.Model{Name: publicID, DisplayName: "GPT-6.3 Astra", OwnedBy: defaultOwnedBy}
+	opaque := filterapi.Model{Name: opaqueID, DisplayName: "Provider V2", OwnedBy: defaultOwnedBy}
+	blank := filterapi.Model{Name: "empty-label", OwnedBy: defaultOwnedBy}
+	unlabeled := filterapi.Model{Name: publicID, OwnedBy: defaultOwnedBy}
+	other := filterapi.Model{Name: publicID, DisplayName: "Other App", OwnedBy: defaultOwnedBy}
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled, other}, fc.Models)
+	require.Equal(t, map[string][]filterapi.Model{firstHost: {astra, opaque, blank, unlabeled}, secondHost: {other}}, fc.ModelsByHost)
+	require.Empty(t, fc.UnscopedModels)
+	require.Len(t, fc.Backends, 1)
+	require.Equal(t, backendID, fc.Backends[0].ModelNameOverride)
+	require.Equal(t, "ns/openai-backend", fc.Backends[0].AIServiceBackendName)
+
+	// A label-only edit can update and remove labels in the same filter configuration bundle.
+	routes[0].Spec.Rules[0].Matches[0].ModelDisplayName = ""
+	routes[0].Spec.Rules[0].Matches[1].ModelDisplayName = "Updated Provider V2"
+	updated := reconcile()
+	astra.DisplayName = ""
+	opaque.DisplayName = "Updated Provider V2"
+	require.Equal(t, []filterapi.Model{astra, opaque, blank, unlabeled}, updated.ModelsByHost[firstHost])
+	require.Equal(t, fc.ModelsByHost[secondHost], updated.ModelsByHost[secondHost])
+	require.Equal(t, fc.Backends, updated.Backends)
 }
 
 // TestGatewayController_reconcileFilterConfigSecret_AllUnscopedRoutesLeaveUnscopedModelsEmpty
@@ -3520,6 +3612,10 @@ func Test_schemaToFilterAPI(t *testing.T) {
 		expected filterapi.VersionedAPISchema
 	}{
 		{
+			in:       aigv1b1.VersionedAPISchema{Name: aigv1b1.APISchemaOpenAI, ResponsesTranslation: "ChatCompletions"},
+			expected: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1", ResponsesTranslation: "ChatCompletions"},
+		},
+		{
 			in:       aigv1b1.VersionedAPISchema{Name: aigv1b1.APISchemaOpenAI},
 			expected: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "v1"},
 		},
@@ -5069,4 +5165,133 @@ func TestGatewayController_warnUndeclaredMetadataNamespaces(t *testing.T) {
 	logged = nil
 	c.warnUndeclaredMetadataNamespaces(ec, []string{"declared.ns", "missing.ns", "other-missing.ns"}, "gw", "ns")
 	require.Empty(t, logged)
+}
+
+func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *testing.T) {
+	const (
+		egNamespace = "envoy-gateway-system"
+		oldImage    = "ai-gateway-extproc:v1"
+		newImage    = "ai-gateway-extproc:v2"
+		logLevel    = "info"
+	)
+	labels := map[string]string{
+		egOwningGatewayNameLabel:      "gw",
+		egOwningGatewayNamespaceLabel: "ns",
+	}
+	ready := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue}}}
+	notReady := corev1.PodStatus{Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}}}
+	// The extproc of a pod the old controller injected exits on the new filter config and restarts.
+	crashLooping := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:                 extProcContainerName,
+			RestartCount:         3,
+			State:                corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}},
+			LastTerminationState: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	// Exited once and not restarted yet.
+	firstExit := corev1.PodStatus{
+		Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionFalse}},
+		InitContainerStatuses: []corev1.ContainerStatus{{
+			Name:  extProcContainerName,
+			State: corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 1}},
+		}},
+	}
+	newPod := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{InitContainers: []corev1.Container{
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
+	// A replica started before the cluster reached Kubernetes 1.33 injects extproc
+	// as a regular container, while this controller runs in sidecar mode.
+	crashLoopingAsContainer := corev1.PodStatus{
+		Conditions: crashLooping.Conditions,
+		ContainerStatuses: []corev1.ContainerStatus{
+			{Name: "envoy", Ready: true},
+			crashLooping.InitContainerStatuses[0],
+		},
+	}
+	newPodWithContainer := func(name, image string, status corev1.PodStatus) *corev1.Pod {
+		return &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: egNamespace, Labels: labels, UID: k8stypes.UID(name)},
+			Spec: corev1.PodSpec{Containers: []corev1.Container{
+				{Name: "envoy"},
+				{Name: extProcContainerName, Image: image, Args: []string{"-logLevel", logLevel}},
+			}},
+			Status: status,
+		}
+	}
+	// The Envoy deployment is mid-rollout: three pods, one of them updated.
+	rollingDeployment := &appsv1.Deployment{
+		ObjectMeta: metav1.ObjectMeta{Name: "envoy", Namespace: egNamespace, Labels: labels, Generation: 2},
+		Spec:       appsv1.DeploymentSpec{Replicas: ptr.To(int32(2))},
+		Status:     appsv1.DeploymentStatus{ObservedGeneration: 2, Replicas: 3, UpdatedReplicas: 1, ReadyReplicas: 2},
+	}
+
+	// deletedPods returns the names of the pods the controller asked the clientset to delete.
+	deletedPods := func(kube *fake2.Clientset) []string {
+		var names []string
+		for _, a := range kube.Actions() {
+			if del, ok := a.(k8stesting.DeleteAction); ok && a.Matches("delete", "pods") {
+				names = append(names, del.GetName())
+			}
+		}
+		return names
+	}
+
+	for _, tc := range []struct {
+		name        string
+		pod         *corev1.Pod
+		wantDeleted bool
+	}{
+		{name: "crash-looping with the old image is deleted", pod: newPod("stale", oldImage, crashLooping), wantDeleted: true},
+		{name: "exited once with the old image is deleted", pod: newPod("exited", oldImage, firstExit), wantDeleted: true},
+		{name: "starting with the old image is kept", pod: newPod("starting-old", oldImage, notReady)},
+		{name: "ready with the old image is left to the rollout", pod: newPod("serving", oldImage, ready)},
+		{name: "crash-looping with the current image is kept", pod: newPod("crashing-new", newImage, crashLooping)},
+		{name: "not ready with the current image is kept", pod: newPod("starting", newImage, notReady)},
+		{name: "crash-looping old image as a regular container is deleted", pod: newPodWithContainer("stale-container", oldImage, crashLoopingAsContainer), wantDeleted: true},
+		{name: "crash-looping current image as a regular container is kept", pod: newPodWithContainer("crashing-new-container", newImage, crashLoopingAsContainer)},
+		{name: "without an extproc container is kept", pod: &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "plain", Namespace: egNamespace, Labels: labels, UID: "plain"},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "envoy"}}},
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			kube := fake2.NewClientset()
+			c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+				newImage, logLevel, false, nil, true)
+			_, err := kube.CoreV1().Pods(egNamespace).Create(t.Context(), tc.pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*tc.pod},
+				[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+			require.NoError(t, err)
+			// A deleted pod requeues from the stale-pod branch, a kept pod from the rollout branch.
+			require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+			if tc.wantDeleted {
+				require.Equal(t, []string{tc.pod.Name}, deletedPods(kube))
+			} else {
+				require.Empty(t, deletedPods(kube))
+			}
+		})
+	}
+
+	t.Run("pod already gone is not an error", func(t *testing.T) {
+		kube := fake2.NewClientset()
+		c := newTestGatewayController(requireNewFakeClientWithIndexes(t), kube, ctrl.Log, egNamespace,
+			newImage, logLevel, false, nil, true)
+		result, err := c.annotateGatewayPods(t.Context(), []corev1.Pod{*newPod("gone", oldImage, crashLooping)},
+			[]appsv1.Deployment{*rollingDeployment}, nil, "some-uuid", true, false, newImage, "")
+		require.NoError(t, err)
+		require.Equal(t, ctrl.Result{RequeueAfter: 5 * time.Second}, result)
+
+		require.Equal(t, []string{"gone"}, deletedPods(kube))
+	})
 }

@@ -244,6 +244,8 @@ aigw run --mcp-config mcp-servers.json
 ```
 
 The gateway will be available at `http://localhost:1975/mcp`. Configure your MCP client to connect to this URL.
+The gateway adds the configured tokens to the requests it sends to the MCP servers, so it only accepts
+connections from your machine by default. See [Listen Address and Network Exposure](#listen-address-and-network-exposure).
 
 ### Using Inline JSON Configuration
 
@@ -414,6 +416,29 @@ The key derivation iterations are set with `--file-id-encryption-iterations` and
 seed stop working when the seed changes.
 
 ## Configuration
+
+### Listen Address and Network Exposure
+
+`aigw run` has no client authentication: whoever can send requests to it can use your LLM providers and
+MCP servers with the API keys and tokens in your configuration. For this reason:
+
+- The gateway listens on `127.0.0.1` by default, so only clients on your machine can reach it.
+- Requests from web pages are rejected (`403`) unless the page is served from `localhost`, `127.0.0.1`
+  or `[::1]`. Browsers send an `Origin` header with these requests; clients such as SDKs, `curl`, and
+  MCP clients do not, and are not affected. This stops a website open in your browser from calling the
+  gateway, including through [DNS rebinding](https://en.wikipedia.org/wiki/DNS_rebinding).
+- When listening on a loopback address, requests whose `Host` header is not `localhost`, `127.0.0.1`,
+  `[::1]` or the listen address are also rejected.
+
+Use `--listen-address` (or `AIGW_LISTEN_ADDRESS`) to listen on another address, for example
+`--listen-address 0.0.0.0` to accept connections from other machines. Only do this on a trusted
+network: on an address other than loopback, the gateway serves your LLM providers and the configured
+MCP servers, with the API keys and tokens of your configuration, to any client that can reach the
+port. The `Origin` check still applies, so web pages are still rejected, but the `Host` check does not,
+so clients other than browsers are accepted whatever `Host` they send. The `aigw` container image sets `AIGW_LISTEN_ADDRESS=0.0.0.0`,
+because the gateway must listen on all interfaces of the container to be reachable through published
+ports. Publish the port on the loopback address of the host (`-p 127.0.0.1:1975:1975`) unless you want
+it reachable from other machines.
 
 ### File Locations
 

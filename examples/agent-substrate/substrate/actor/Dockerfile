@@ -4,7 +4,7 @@
 # the root of the repo.
 
 # Build from examples/agent-substrate: docker build -f substrate/actor/Dockerfile .
-FROM golang:1.27.3 AS build
+FROM golang:1.27.5 AS build
 WORKDIR /src
 # Standard library only: no modules to download.
 COPY . .

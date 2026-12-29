@@ -48,6 +48,10 @@ USER nonroot:nonroot
 #   /tmp/aigw-0/                        - XDG runtime (uds.sock, admin-address.txt)
 ENV AIGW_RUN_ID=0
 
+# Inside a container the gateway must listen on all interfaces to be reachable through published
+# ports. Outside containers "aigw run" listens on loopback only by default.
+ENV AIGW_LISTEN_ADDRESS=0.0.0.0
+
 # The healthcheck subcommand performs an HTTP GET to localhost:1064/healthlthy for "aigw run".
 # NOTE: This is only for aigw in practice since this is ignored by Kubernetes.
 HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \

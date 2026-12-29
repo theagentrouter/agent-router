@@ -1041,12 +1041,13 @@ type ReasoningEffort = openai.ReasoningEffort
 
 // ReasoningEffort constants for the reasoning_effort field.
 const (
-	ReasoningEffortNone   ReasoningEffort = "none"
-	ReasoningEffortLow    ReasoningEffort = "low"
-	ReasoningEffortMedium ReasoningEffort = "medium"
-	ReasoningEffortHigh   ReasoningEffort = "high"
-	ReasoningEffortXhigh  ReasoningEffort = "xhigh"
-	ReasoningEffortMax    ReasoningEffort = "max"
+	ReasoningEffortNone    ReasoningEffort = "none"
+	ReasoningEffortMinimal ReasoningEffort = "minimal"
+	ReasoningEffortLow     ReasoningEffort = "low"
+	ReasoningEffortMedium  ReasoningEffort = "medium"
+	ReasoningEffortHigh    ReasoningEffort = "high"
+	ReasoningEffortXhigh   ReasoningEffort = "xhigh"
+	ReasoningEffortMax     ReasoningEffort = "max"
 )
 
 type ChatCompletionRequest struct {
@@ -1814,6 +1815,8 @@ type ModelList struct {
 type Model struct {
 	// ID is the model identifier, which can be referenced in the API endpoints.
 	ID string `json:"id"`
+	// Name is an optional display label provided by Agent Router.
+	Name string `json:"name,omitempty"`
 	// Created is the Unix timestamp (in seconds) when the model was created.
 	Created JSONUNIXTime `json:"created"`
 	// Object is the object type, which is always "model".

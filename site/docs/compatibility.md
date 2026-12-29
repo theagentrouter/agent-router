@@ -25,23 +25,25 @@ Other versions may work but are not officially supported.
 Please refer to our [Support Policy](https://github.com/theagentrouter/agent-router/blob/main/RELEASES.md#support-policy) for more details
 on how we manage releases and support for different versions.
 
-To upgrade to a new Agent Router version, make sure upgrade your dependencies accordingly to maintain compatibility, especially make sure that
-Envoy Gateway and Gateway API versions are up-to-date as per the compatibility matrix above. Then, upgrade the AI Gateway using the standard helm upgrade process.
+To upgrade to a new Agent Router version, first upgrade its dependencies to the versions in the compatibility matrix above, especially
+Envoy Gateway and Gateway API. Then upgrade Agent Router with the Helm commands below.
 
 ## Upgrading and Migration
 
 ### Helm Upgrade Commands
 
 ```bash
+NEW_VERSION=vX.Y.Z # the release to upgrade to
+
 # 1. Upgrade CRDs
 helm upgrade aieg-crd oci://docker.io/envoyproxy/ai-gateway-crds-helm \
-  --version \
-  envoy-ai-gateway-system < NEW_VERSION > -n
+  --version $NEW_VERSION \
+  --namespace envoy-ai-gateway-system
 
 # 2. Upgrade application
 helm upgrade aieg oci://docker.io/envoyproxy/ai-gateway-helm \
-  --version \
-  envoy-ai-gateway-system < NEW_VERSION > -n
+  --version $NEW_VERSION \
+  --namespace envoy-ai-gateway-system
 ```
 
 ### Migrating from v1alpha1 to v1beta1

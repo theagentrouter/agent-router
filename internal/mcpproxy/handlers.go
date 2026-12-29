@@ -12,6 +12,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -332,6 +333,49 @@ func upstreamResourceName(fullName string) (backendName, name string, err error)
 		return "", "", fmt.Errorf("invalid resource name: %s", fullName)
 	}
 	return fullName[:index], fullName[index+len(nameSeparator):], nil
+}
+
+// backendInstructions holds the server instructions reported by a single backend.
+type backendInstructions struct {
+	backendName  filterapi.MCPBackendName
+	instructions string
+}
+
+// aggregatingInstructionsPreamble is the gateway-level text that precedes the merged backend instructions.
+func aggregatingInstructionsPreamble(numBackends int) string {
+	return fmt.Sprintf("Agent Router — MCP proxy aggregating %d backends", numBackends)
+}
+
+// hasBackendInstructions reports whether any of the given backends reported non-empty instructions.
+func hasBackendInstructions(backends []backendInstructions) bool {
+	for _, b := range backends {
+		if strings.TrimSpace(b.instructions) != "" {
+			return true
+		}
+	}
+	return false
+}
+
+// mergeBackendInstructions merges the instructions reported by each backend into a single string.
+// Each backend's instructions are placed in their own section labeled with the backend name, after the
+// preamble. Sections are sorted by backend name so the result is stable across requests. Backends
+// without instructions are omitted.
+func mergeBackendInstructions(preamble string, backends []backendInstructions) string {
+	backends = slices.Clone(backends)
+	slices.SortFunc(backends, func(a, b backendInstructions) int { return strings.Compare(a.backendName, b.backendName) })
+	var b strings.Builder
+	b.WriteString(preamble)
+	for _, backend := range backends {
+		instructions := strings.TrimSpace(backend.instructions)
+		if instructions == "" {
+			continue
+		}
+		b.WriteString("\n\n[")
+		b.WriteString(backend.backendName)
+		b.WriteString("]\n")
+		b.WriteString(instructions)
+	}
+	return b.String()
 }
 
 // uiSchemePrefix is the URI scheme the MCP Apps extension mandates for UI resources.

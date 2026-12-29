@@ -340,7 +340,7 @@ func Test_newEnvoyMiddleware(t *testing.T) {
 			listenerPort := 1975
 
 			dirs := newTempDirectories(t)
-			middleware := newEnvoyRunMiddleware(dirs, "test-run", start, listenerPort, &stdout, &stderr)
+			middleware := newEnvoyRunMiddleware(dirs, "test-run", start, "localhost", listenerPort, &stdout, &stderr)
 			require.NotNil(t, middleware)
 
 			err := middleware(func(ctx context.Context, args []string, options ...api.RunOption) error {
@@ -645,4 +645,17 @@ func Test_fileIDSeedForRun(t *testing.T) {
 		require.Contains(t, stderr.String(), "failed to save the Files/Batch API id encryption seed")
 		require.NoFileExists(t, seedPath)
 	})
+}
+
+func TestListenerHost(t *testing.T) {
+	for address, expected := range map[string]string{
+		"127.0.0.1":   "localhost",
+		"::1":         "localhost",
+		"0.0.0.0":     "localhost",
+		"::":          "localhost",
+		"192.168.1.5": "192.168.1.5",
+		"fd00::1":     "fd00::1",
+	} {
+		require.Equal(t, expected, listenerHost(address), address)
+	}
 }

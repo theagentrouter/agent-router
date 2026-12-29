@@ -25,6 +25,53 @@ import (
 )
 
 func TestOpenAIMessagesToGeminiContents(t *testing.T) {
+	userMsg := func(text string) openai.ChatCompletionMessageParamUnion {
+		return openai.ChatCompletionMessageParamUnion{OfUser: &openai.ChatCompletionUserMessageParam{
+			Role:    openai.ChatMessageRoleUser,
+			Content: openai.StringOrUserRoleContentUnion{Value: text},
+		}}
+	}
+	assistantToolCalls := func(ids ...string) openai.ChatCompletionMessageParamUnion {
+		var calls []openai.ChatCompletionMessageToolCallParam
+		for _, id := range ids {
+			calls = append(calls, openai.ChatCompletionMessageToolCallParam{
+				ID:       ptr.To(id),
+				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: "tool_" + id, Arguments: "{}"},
+				Type:     openai.ChatCompletionMessageToolCallTypeFunction,
+			})
+		}
+		return openai.ChatCompletionMessageParamUnion{OfAssistant: &openai.ChatCompletionAssistantMessageParam{
+			Role:      openai.ChatMessageRoleAssistant,
+			ToolCalls: calls,
+		}}
+	}
+	toolMsg := func(id, output string) openai.ChatCompletionMessageParamUnion {
+		return openai.ChatCompletionMessageParamUnion{OfTool: &openai.ChatCompletionToolMessageParam{
+			ToolCallID: id,
+			Content:    openai.ContentUnion{Value: output},
+		}}
+	}
+	modelToolCalls := func(ids ...string) genai.Content {
+		var parts []*genai.Part
+		for i, id := range ids {
+			p := &genai.Part{FunctionCall: &genai.FunctionCall{Name: "tool_" + id, Args: map[string]any{}}}
+			if i == 0 {
+				p.ThoughtSignature = dummyThoughtSignature
+			}
+			parts = append(parts, p)
+		}
+		return genai.Content{Role: genai.RoleModel, Parts: parts}
+	}
+	functionResponse := func(id, output string) *genai.Part {
+		return &genai.Part{FunctionResponse: &genai.FunctionResponse{
+			Name:     "tool_" + id,
+			Response: map[string]any{"output": output},
+		}}
+	}
+	userContent := func(parts ...*genai.Part) genai.Content {
+		return genai.Content{Role: genai.RoleUser, Parts: parts}
+	}
+
 	tests := []struct {
 		name                      string
 		messages                  []openai.ChatCompletionMessageParamUnion
@@ -118,6 +165,72 @@ func TestOpenAIMessagesToGeminiContents(t *testing.T) {
 					{Text: "This is a developer message"},
 					{Text: "This is a system message"},
 				},
+			},
+		},
+		{
+			name:     "tool result followed by user message becomes two user turns",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("follow-up")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				userContent(&genai.Part{Text: "follow-up"}),
+			},
+		},
+		{
+			name:     "multiple tool results followed by user message keep the tool results in one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a", "b"), toolMsg("a", "result a"), toolMsg("b", "result b"), userMsg("follow-up")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a", "b"),
+				userContent(functionResponse("a", "result a"), functionResponse("b", "result b")),
+				userContent(&genai.Part{Text: "follow-up"}),
+			},
+		},
+		{
+			name:     "tool result followed by two user messages merges the user messages",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("first"), userMsg("second")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				userContent(&genai.Part{Text: "first"}, &genai.Part{Text: "second"}),
+			},
+		},
+		{
+			name:     "user message followed by tool result stays one turn with the function response last",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), userMsg("note"), toolMsg("a", "result a")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(&genai.Part{Text: "note"}, functionResponse("a", "result a")),
+			},
+		},
+		{
+			name:     "tool result followed by empty user message stays one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), userMsg("")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+			},
+		},
+		{
+			name:     "consecutive user messages stay one turn",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("first"), userMsg("second")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "first"}, &genai.Part{Text: "second"}),
+			},
+		},
+		{
+			name:     "tool result followed by assistant message is unchanged",
+			messages: []openai.ChatCompletionMessageParamUnion{userMsg("question"), assistantToolCalls("a"), toolMsg("a", "result a"), assistantToolCalls("b"), toolMsg("b", "result b")},
+			expectedContents: []genai.Content{
+				userContent(&genai.Part{Text: "question"}),
+				modelToolCalls("a"),
+				userContent(functionResponse("a", "result a")),
+				modelToolCalls("b"),
+				userContent(functionResponse("b", "result b")),
 			},
 		},
 	}
@@ -1922,6 +2035,19 @@ func TestOpenAIReqToGeminiGenerationConfig(t *testing.T) {
 			requestModel:         "gemini-4-hydrogen",
 		},
 		{
+			name: "xhigh reasoning effort on gemini-4-neon maps to thinking level XHIGH",
+			input: &openai.ChatCompletionRequest{
+				ReasoningEffort: openai.ReasoningEffortXhigh,
+			},
+			expectedGenerationConfig: &genai.GenerationConfig{
+				ThinkingConfig: &genai.ThinkingConfig{
+					ThinkingLevel: genai.ThinkingLevelXhigh,
+				},
+			},
+			expectedResponseMode: responseModeNone,
+			requestModel:         "gemini-4-neon",
+		},
+		{
 			name: "reasoning effort on publisher-prefixed Gemini 4 model is forwarded",
 			input: &openai.ChatCompletionRequest{
 				ReasoningEffort: openai.ReasoningEffortLow,
@@ -3305,6 +3431,24 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			expectedThinking: genai.ThinkingLevelMedium,
 		},
 		{
+			name:             "minimal effort on Flash maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-flash",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Flash-Lite Image maps to ThinkingLevelMinimal",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3.1-flash-lite-image",
+			expectedThinking: genai.ThinkingLevelMinimal,
+		},
+		{
+			name:             "minimal effort on Pro returns error",
+			reasoningEffort:  "minimal",
+			model:            "gemini-3-pro",
+			expectedErrorMsg: "reasoning effort 'minimal' is only supported for Gemini Flash models",
+		},
+		{
 			name:             "low effort maps to ThinkingLevelLow",
 			reasoningEffort:  openai.ReasoningEffortLow,
 			model:            "gemini-3-flash",
@@ -3351,6 +3495,18 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			reasoningEffort:  openai.ReasoningEffortHigh,
 			model:            "gemini-3-pro",
 			expectedThinking: genai.ThinkingLevelHigh,
+		},
+		{
+			name:             "xhigh effort on Gemini 4 Neon maps to XHIGH",
+			reasoningEffort:  openai.ReasoningEffortXhigh,
+			model:            "gemini-4-neon",
+			expectedThinking: genai.ThinkingLevelXhigh,
+		},
+		{
+			name:             "xhigh effort on Gemini 4 Hydrogen maps to XHIGH",
+			reasoningEffort:  openai.ReasoningEffortXhigh,
+			model:            "publishers/google/models/gemini-4-hydrogen",
+			expectedThinking: genai.ThinkingLevelXhigh,
 		},
 		{
 			name:             "empty effort - not supported",
@@ -3449,4 +3605,46 @@ func TestUserMsgToGeminiPartsMediaResolutionByModelVersion(t *testing.T) {
 			assert.Equal(t, tc.expected, parts[0].MediaResolution)
 		})
 	}
+}
+
+func TestBuildGCPGeminiPathSuffix(t *testing.T) {
+	tests := []struct {
+		name        string
+		model       string
+		queryParams []string
+		want        string
+		wantErr     bool
+	}{
+		{name: "publisher model", model: "gemini-3.5-flash", want: "publishers/google/models/gemini-3.5-flash:generateContent"},
+		{name: "publisher model with query params", model: "gemini-3.5-flash", queryParams: []string{"alt=sse"}, want: "publishers/google/models/gemini-3.5-flash:generateContent?alt=sse"},
+		{name: "endpoint resource", model: "endpoints/1234567890", want: "endpoints/1234567890:generateContent"},
+		{name: "endpoint resource with query params", model: "endpoints/1234567890", queryParams: []string{"alt=sse"}, want: "endpoints/1234567890:generateContent?alt=sse"},
+		{name: "missing endpoint ID", model: "endpoints/", wantErr: true},
+		{name: "endpoint ID is escaped as one path segment", model: "endpoints/1234/../../publishers/google/models/x:predict?a=b#", want: "endpoints/1234%2F..%2F..%2Fpublishers%2Fgoogle%2Fmodels%2Fx%3Apredict%3Fa=b%23:generateContent"},
+		{name: "dot endpoint ID", model: "endpoints/.", wantErr: true},
+		{name: "dot-dot endpoint ID", model: "endpoints/..", wantErr: true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := buildGCPGeminiPathSuffix(tc.model, gcpMethodGenerateContent, tc.queryParams...)
+			if tc.wantErr {
+				require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, tc.want, got)
+		})
+	}
+}
+
+// TestGCPEndpointFeatureModel pins the request features enabled for an endpoint resource, so that tightening a
+// model-name check does not silently drop them again.
+func TestGCPEndpointFeatureModel(t *testing.T) {
+	require.Equal(t, "gemini-3.5-flash", gcpFeatureModel("gemini-3.5-flash"))
+	model := gcpFeatureModel("endpoints/1234567890")
+	require.Equal(t, gcpEndpointFeatureModel, model)
+	require.True(t, reasoningEffortAvailable(model))
+	require.True(t, mediaResolutionAvailable(model))
+	require.True(t, isGeminiFlashModel(model))
+	require.True(t, supportsMediumThinkingLevel(model))
 }

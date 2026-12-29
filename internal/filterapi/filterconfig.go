@@ -87,6 +87,8 @@ func (e FileIDEncryption) LogValue() slog.Value {
 type Model struct {
 	// Name will be exported as the field of "ID" in OpenAI-compatible APIs.
 	Name string
+	// DisplayName is the optional label for this model in model listings.
+	DisplayName string `json:"displayName,omitempty"`
 	// ownedBy will be exported as the field of "OwnedBy" in OpenAI-compatible API "/models".
 	OwnedBy string
 	// createdAt will be exported as the field of "Created" in OpenAI-compatible API "/models".
@@ -165,6 +167,8 @@ type VersionedAPISchema struct {
 	Version string `json:"version,omitempty"`
 	// Prefix is the prefix of the API schema. Optional. Used for OpenAI and Anthropic schemas.
 	Prefix string `json:"prefix,omitempty"`
+	// ResponsesTranslation selects Responses or ChatCompletions for incoming Responses requests.
+	ResponsesTranslation string `json:"responsesTranslation,omitempty"`
 }
 
 // OpenAIPrefix returns the OpenAI API prefix for the VersionedAPISchema.

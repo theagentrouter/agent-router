@@ -105,6 +105,66 @@ func TestAnthropicModels_ProcessRequestHeaders(t *testing.T) {
 	}
 }
 
+func TestModelDisplayNames_Reload(t *testing.T) {
+	logger := slog.Default()
+	s, err := NewServer(logger, false)
+	require.NoError(t, err)
+	s.Register("/v1/models", NewModelsProcessor)
+	s.Register("/anthropic/v1/models", NewAnthropicModelsProcessor)
+
+	const id = "Provider/Model:V2"
+	check := func(t *testing.T, host, label string) {
+		t.Helper()
+		for _, endpoint := range []struct{ path, field, fallback string }{
+			{"/v1/models", "name", ""},
+			{"/anthropic/v1/models", "display_name", id},
+		} {
+			req := &extprocv3.ProcessingRequest{Request: &extprocv3.ProcessingRequest_RequestHeaders{
+				RequestHeaders: &extprocv3.HttpHeaders{Headers: &corev3.HeaderMap{Headers: []*corev3.HeaderValue{
+					{Key: ":path", Value: endpoint.path},
+					{Key: ":authority", Value: host},
+				}}},
+			}}
+			stream := &scriptedProcessingStream{ctx: t.Context(), reqs: []*extprocv3.ProcessingRequest{req}}
+			require.NoError(t, s.Process(stream))
+			require.Len(t, stream.sent, 1)
+			response := stream.sent[0].GetImmediateResponse()
+			require.Equal(t, typev3.StatusCode_OK, response.GetStatus().GetCode())
+			var wire struct {
+				Data []map[string]any `json:"data"`
+			}
+			require.NoError(t, json.Unmarshal(response.GetBody(), &wire))
+			if host == "unmatched.example.com" {
+				require.Empty(t, wire.Data, endpoint.path)
+				continue
+			}
+			require.Len(t, wire.Data, 1, endpoint.path)
+			require.Equal(t, id, wire.Data[0]["id"], endpoint.path)
+			want := label
+			if want == "" {
+				want = endpoint.fallback
+			}
+			if want == "" {
+				require.NotContains(t, wire.Data[0], endpoint.field, endpoint.path)
+			} else {
+				require.Equal(t, want, wire.Data[0][endpoint.field], endpoint.path)
+			}
+		}
+	}
+	const firstHost, secondHost = "api.example.com", "other.example.com"
+	for _, label := range []string{"", "Provider V2", `Updated "Provider" V2`, ""} {
+		require.NoError(t, s.LoadConfig(t.Context(), &filterapi.Config{
+			ModelsByHost: map[string][]filterapi.Model{
+				firstHost:  {{Name: id, DisplayName: label}},
+				secondHost: {{Name: id, DisplayName: "Other App"}},
+			},
+		}))
+		check(t, firstHost, label)
+		check(t, secondHost, "Other App")
+		check(t, "unmatched.example.com", "")
+	}
+}
+
 func headers(in []*corev3.HeaderValueOption) map[string]string {
 	h := make(map[string]string)
 	for _, v := range in {
