@@ -311,6 +311,10 @@ Supported header match types are `Exact`, `Distinct`, and `RegularExpression`.
 
 ### Dynamic Bucket Limits with `fromMetadata`
 
+:::note Rate Limit Service Version Requirement
+Using `fromMetadata` with multi-backend quota failover requires an `envoyproxy/ratelimit` build that includes [envoyproxy/ratelimit#1295](https://github.com/envoyproxy/ratelimit/pull/1295) (preserving quota mode on limit overrides so exhausting one backend does not return `429` while other quota groups remain eligible) and [envoyproxy/ratelimit#1340](https://github.com/envoyproxy/ratelimit/pull/1340) for `requests_per_unit: 0` suspension — for example `docker.io/envoyproxy/ratelimit:f69b44cd` or newer.
+:::
+
 `QuotaPolicy` can resolve a bucket's limit for each request from Envoy dynamic
 metadata. This is useful when an authentication or entitlement filter already
 knows the tenant's budget and should serve many tenants with one policy.
