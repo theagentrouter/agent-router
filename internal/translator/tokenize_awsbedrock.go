@@ -86,6 +86,7 @@ func (o *ToAWSBedrockV1Tokenize) tokenizeToBedrockCountTokens(tokenizeChatReq *t
 		}
 		converseInput.ToolConfig = toolConfig
 	}
+	dropUnsupportedCacheTTL(o.requestModel, converseInput.System, converseInput.Messages, converseInput.ToolConfig)
 
 	req := &awsbedrock.CountTokensConverseRequest{}
 	req.Input.Converse = &converseInput

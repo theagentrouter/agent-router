@@ -45,6 +45,7 @@ type anthropicToAnthropicTranslator struct {
 	buffered               []byte
 	streamingResponseModel internalapi.ResponseModel
 	streamingTokenUsage    metrics.TokenUsage
+	usageChange            usageChange
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -109,7 +110,7 @@ func (a *anthropicToAnthropicTranslator) ResponseBody(_ map[string]string, body 
 		a.extractUsageFromBufferEvent(span)
 		// Use stored streaming response model, fallback to request model for non-compliant backends
 		responseModel = cmp.Or(a.streamingResponseModel, a.requestModel)
-		return nil, nil, a.streamingTokenUsage, responseModel, nil
+		return nil, nil, a.usageChange.Next(a.streamingTokenUsage), responseModel, nil
 	}
 
 	// Parse the Anthropic response to extract token usage.

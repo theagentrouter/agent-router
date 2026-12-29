@@ -219,6 +219,13 @@ const (
 	APISchemaTypeSafe APISchemaName = "TypeSafe"
 )
 
+func AllAPISchemaNames() []APISchemaName {
+	return []APISchemaName{
+		APISchemaOpenAI, APISchemaCohere, APISchemaAWSBedrock, APISchemaAzureOpenAI, APISchemaGCPVertexAI,
+		APISchemaGCPAnthropic, APISchemaAnthropic, APISchemaAWSAnthropic, APISchemaAWSOpenAI, APISchemaTypeSafe,
+	}
+}
+
 // RouteRuleName is the name of the route rule.
 type RouteRuleName string
 

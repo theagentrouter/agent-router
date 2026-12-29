@@ -90,6 +90,9 @@ type MessagesRequest struct {
 
 	// TopK is the number of highest probability vocabulary tokens to keep for top-k-filtering.
 	TopK *int `json:"top_k,omitempty"`
+
+	// https://platform.claude.com/docs/en/build-with-claude/prompt-caching#automatic-caching
+	CacheControl *CacheControl `json:"cache_control,omitempty"`
 }
 
 // OutputConfig configures the format and reasoning effort of a Messages API response.
@@ -1663,9 +1666,15 @@ const (
 // NOTE: all of them are float64 in the API, although they are always integers in practice.
 // However, the documentation doesn't explicitly state that they are integers in its format,
 // so we use float64 to be able to unmarshal both 1234 and 1234.0 without errors.
+type CacheCreation struct {
+	Ephemeral5mInputTokens float64 `json:"ephemeral_5m_input_tokens"`
+	Ephemeral1hInputTokens float64 `json:"ephemeral_1h_input_tokens"`
+}
+
 type Usage struct {
 	// The number of input tokens used to create the cache entry.
-	CacheCreationInputTokens float64 `json:"cache_creation_input_tokens"`
+	CacheCreationInputTokens float64        `json:"cache_creation_input_tokens"`
+	CacheCreation            *CacheCreation `json:"cache_creation,omitempty"`
 	// The number of input tokens read from the cache.
 	CacheReadInputTokens float64 `json:"cache_read_input_tokens"`
 	// The number of input tokens which were used.

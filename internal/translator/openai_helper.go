@@ -866,6 +866,9 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 			ptr.To(int64(cacheRead)),
 			ptr.To(int64(cacheWrite)),
 		)
+		if chunk.Usage.CompletionTokensDetails != nil {
+			s.tokenUsage.SetReasoningTokens(uint32(chunk.Usage.CompletionTokensDetails.ReasoningTokens)) //nolint:gosec
+		}
 		return s.emitClosingEvents(out)
 	}
 

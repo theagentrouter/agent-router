@@ -701,14 +701,32 @@ func modelContainsAny(model internalapi.RequestModel, identifiers []string) bool
 // See: https://platform.claude.com/docs/en/build-with-claude/structured-outputs
 
 // awsOutputConfigModels lists model identifiers that support structured outputs
-// on AWS Bedrock via the InvokeModel API: Claude Opus 4.6, Claude Sonnet 4.6,
-// Claude Sonnet 4.5, Claude Opus 4.5, and Claude Haiku 4.5.
+// on AWS Bedrock via the InvokeModel and Converse APIs. Claude Mythos 5 is absent: its model card lists neither.
 var awsOutputConfigModels = []string{
 	"opus-4-5",   // Claude Opus 4.5
 	"sonnet-4-5", // Claude Sonnet 4.5
 	"haiku-4-5",  // Claude Haiku 4.5
 	"opus-4-6",   // Claude Opus 4.6
 	"sonnet-4-6", // Claude Sonnet 4.6
+	"opus-4-7",   // Claude Opus 4.7
+	"opus-4-8",   // Claude Opus 4.8
+	"opus-5",     // Claude Opus 5, 5.5 and 5.6
+	"sonnet-5",   // Claude Sonnet 5, 5.5 and 5.6
+	"haiku-5-5",  // Claude Haiku 5.5
+	"fable-5",    // Claude Fable 5, 5.1 and 5.2
+	"mythos-5-1", // Claude Mythos 5.1
+	"mythos-5-2", // Claude Mythos 5.2
+}
+
+// See: https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html
+var awsAutomaticCacheModels = []string{
+	"haiku-4-5",  // Claude Haiku 4.5
+	"sonnet-4-6", // Claude Sonnet 4.6
+	"opus-4-7",   // Claude Opus 4.7
+	"opus-4-8",   // Claude Opus 4.8
+	"opus-5",     // Claude Opus 5 and 5.5
+	"sonnet-5",   // Claude Sonnet 5 and 5.5
+	"haiku-5-5",  // Claude Haiku 5.5
 }
 
 // gcpOutputConfigModels lists model identifiers that support structured outputs
@@ -738,7 +756,7 @@ func outputConfigAvailable(apiSchema filterapi.APISchemaName, model internalapi.
 	switch apiSchema {
 	case filterapi.APISchemaGCPAnthropic:
 		return modelContainsAny(model, gcpOutputConfigModels)
-	case filterapi.APISchemaAWSAnthropic:
+	case filterapi.APISchemaAWSAnthropic, filterapi.APISchemaAWSBedrock:
 		return modelContainsAny(model, awsOutputConfigModels)
 	default:
 		return false
@@ -939,6 +957,7 @@ type anthropicStreamParser struct {
 	activeToolCalls    map[int64]*streamingToolCall
 	toolIndex          int64
 	tokenUsage         metrics.TokenUsage
+	usageChange        usageChange
 	stopReason         anthropic.StopReason
 	refusalExplanation string
 	refusalCategory    string
@@ -1168,7 +1187,7 @@ func (p *anthropicStreamParser) Process(body io.Reader, endOfStream bool, span t
 		newBody = append(newBody, sseDoneMessage...)
 		newBody = append(newBody, '\n', '\n')
 	}
-	tokenUsage = p.tokenUsage
+	tokenUsage = p.usageChange.Next(p.tokenUsage)
 	return
 }
 
