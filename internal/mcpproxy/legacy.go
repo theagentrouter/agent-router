@@ -790,6 +790,12 @@ func (m *mcpRequestContext) proxyResponseBody(ctx context.Context, s *session, w
 		// using the already-read body bytes since resp.Body is now drained.
 		m.l.Info("response Content-Type is application/json but body is not valid JSON-RPC, falling back to SSE parsing",
 			slog.String("backend", backend.Name))
+		// The headers copied from the backend describe the original JSON body, not the
+		// re-encoded SSE events written below. Drop the stale Content-Length before anything
+		// is committed; otherwise the announced length truncates the rewritten response
+		// (Go's server refuses writes past it and closes early when fewer bytes are written).
+		w.Header().Del("Content-Length")
+		w.Header().Set("Content-Type", "text/event-stream")
 		sseReader = bytes.NewReader(body)
 	}
 
