@@ -61,6 +61,20 @@ const (
 	processingBodyModeAnnotation = "aigateway.envoyproxy.io/processing-body-mode"
 	// allowModeOverrideAnnotation is the annotation key for configuring allow mode override
 	allowModeOverrideAnnotation = "aigateway.envoyproxy.io/allow-mode-override"
+	// endpointPickerKeepaliveAnnotation is the annotation key for enabling HTTP/2 keepalive
+	// (periodic PING frames) on the connections from Envoy to the endpoint picker.
+	endpointPickerKeepaliveAnnotation = "aigateway.envoyproxy.io/endpoint-picker-http2-keepalive"
+	// endpointPickerKeepaliveInterval is how often Envoy sends an HTTP/2 PING to the endpoint picker
+	// when keepalive is enabled. Envoy adds a random jitter (15% by default) that only makes the
+	// interval longer, so it never drops below the 10s minimum that an endpoint picker with a gRPC
+	// keepalive enforcement policy may require.
+	endpointPickerKeepaliveInterval = 15 * time.Second
+	// endpointPickerKeepaliveTimeout is how long Envoy waits for a PING response before closing the
+	// connection, so that requests stop going to an endpoint picker that is no longer reachable.
+	endpointPickerKeepaliveTimeout = 5 * time.Second
+	// endpointPickerKeepaliveMetadataPrefix precedes the appProtocol segment in the encoded metadata
+	// of a pool with endpoint picker keepalive enabled.
+	endpointPickerKeepaliveMetadataPrefix = "Keepalive/"
 )
 
 func (s *Server) constructInferencePoolsFrom(extensionResources []*egextension.ExtensionResource) []*gwaiev1.InferencePool {
@@ -169,12 +183,17 @@ func getInferencePoolsByMetadata(meta *corev3.Metadata) []*gwaiev1.InferencePool
 // buildEPPMetadata as "namespace/name/serviceName/port/bodyMode/allowModeOverride/appProtocol".
 // The appProtocol segment is last because its value can itself contain "/" (e.g.
 // "kubernetes.io/h2c"), and is empty when the pool doesn't set one.
+//
+// A pool with endpoint picker keepalive enabled has "Keepalive/" in front of the appProtocol
+// segment, which no appProtocol value starts with. Every other pool keeps the format above, so
+// its metadata is unchanged.
 func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
 	result := strings.SplitN(metadata, "/", 7)
 	if len(result) != 7 {
 		return nil
 	}
-	appProtocol := gwaiev1.AppProtocol(result[6])
+	lastSegment, endpointPickerKeepalive := strings.CutPrefix(result[6], endpointPickerKeepaliveMetadataPrefix)
+	appProtocol := gwaiev1.AppProtocol(lastSegment)
 	ns := result[0]
 	name := result[1]
 	serviceName := result[2]
@@ -189,8 +208,9 @@ func parseInferencePoolMetadataString(metadata string) *gwaiev1.InferencePool {
 			Name:      name,
 			Namespace: ns,
 			Annotations: map[string]string{
-				processingBodyModeAnnotation: processingBodyMode,
-				allowModeOverrideAnnotation:  allowModeOverride,
+				processingBodyModeAnnotation:      processingBodyMode,
+				allowModeOverrideAnnotation:       allowModeOverride,
+				endpointPickerKeepaliveAnnotation: strconv.FormatBool(endpointPickerKeepalive),
 			},
 		},
 		Spec: gwaiev1.InferencePoolSpec{
@@ -246,6 +266,11 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 		processingBodyMode := getProcessingBodyModeStringFromAnnotations(inferencePool)
 		// Read allow mode override from annotations, default to false
 		allowModeOverride := getAllowModeOverrideStringFromAnnotations(inferencePool)
+		appProtocol := string(inferencePool.Spec.AppProtocol)
+		if getEndpointPickerKeepaliveFromAnnotations(inferencePool) {
+			// The endpoint picker's cluster is built from this metadata alone.
+			appProtocol = endpointPickerKeepaliveMetadataPrefix + appProtocol
+		}
 		values = append(values, structpb.NewStringValue(
 			clusterRefInferencePool(
 				inferencePool.Namespace,
@@ -254,7 +279,7 @@ func buildEPPMetadata(metadata *corev3.Metadata, inferencePools []*gwaiev1.Infer
 				portForInferencePool(inferencePool),
 				processingBodyMode,
 				allowModeOverride,
-				string(inferencePool.Spec.AppProtocol),
+				appProtocol,
 			),
 		))
 	}
@@ -335,11 +360,22 @@ func buildExtProcClusterForInferencePoolEndpointPicker(pool *gwaiev1.InferencePo
 		},
 	}
 
+	http2ProtocolOptions := &corev3.Http2ProtocolOptions{}
+	if getEndpointPickerKeepaliveFromAnnotations(pool) {
+		// Send periodic HTTP/2 PINGs and close the connection when a PING isn't answered in time.
+		// Without this, Envoy can't tell that the endpoint picker went away without closing the
+		// connection (e.g. its node failed), and requests keep waiting on the dead connection.
+		http2ProtocolOptions.ConnectionKeepalive = &corev3.KeepaliveSettings{
+			Interval: durationpb.New(endpointPickerKeepaliveInterval),
+			Timeout:  durationpb.New(endpointPickerKeepaliveTimeout),
+		}
+	}
+
 	http2Opts := &upstreamsv3.HttpProtocolOptions{
 		UpstreamProtocolOptions: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_{
 			ExplicitHttpConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig{
 				ProtocolConfig: &upstreamsv3.HttpProtocolOptions_ExplicitHttpConfig_Http2ProtocolOptions{
-					Http2ProtocolOptions: &corev3.Http2ProtocolOptions{},
+					Http2ProtocolOptions: http2ProtocolOptions,
 				},
 			},
 		},
@@ -540,6 +576,33 @@ func getAllowModeOverrideStringFromAnnotations(pool *gwaiev1.InferencePool) stri
 		return "true"
 	}
 	return "false"
+}
+
+// getEndpointPickerKeepaliveFromAnnotations reads whether HTTP/2 keepalive to the endpoint picker
+// is enabled from InferencePool annotations.
+// Returns true for "true" and false for "false". Keepalive is disabled by default.
+// Unlike allowModeOverride, "false" is handled as its own case so that the default can later be
+// switched to enabled while "false" keeps meaning disabled.
+func getEndpointPickerKeepaliveFromAnnotations(pool *gwaiev1.InferencePool) bool {
+	annotations := pool.GetAnnotations()
+	if annotations == nil {
+		return false // default to disabled
+	}
+
+	value, exists := annotations[endpointPickerKeepaliveAnnotation]
+	if !exists {
+		return false // default to disabled
+	}
+
+	switch value {
+	case "true":
+		return true
+	case "false":
+		return false
+	default:
+		// Invalid value, default to disabled
+		return false
+	}
 }
 
 // authorityForInferencePool formats the gRPC authority based on the given InferencePool.

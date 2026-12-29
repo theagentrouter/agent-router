@@ -3691,6 +3691,107 @@ func TestSetEndpointMetadataUpstreamHost(t *testing.T) {
 	})
 }
 
+// http2OptionsOfEndpointPickerCluster returns the HTTP/2 protocol options of the given endpoint picker cluster.
+func http2OptionsOfEndpointPickerCluster(t *testing.T, cluster *clusterv3.Cluster) *corev3.Http2ProtocolOptions {
+	t.Helper()
+	anyOptions, ok := cluster.TypedExtensionProtocolOptions[httpProtocolOptionsKey]
+	require.True(t, ok)
+	options := &httpv3.HttpProtocolOptions{}
+	require.NoError(t, anyOptions.UnmarshalTo(options))
+	return options.GetExplicitHttpConfig().GetHttp2ProtocolOptions()
+}
+
+// TestGetEndpointPickerKeepaliveFromAnnotations tests reading the endpoint picker keepalive annotation.
+func TestGetEndpointPickerKeepaliveFromAnnotations(t *testing.T) {
+	tests := []struct {
+		name        string
+		annotations map[string]string
+		want        bool
+	}{
+		{
+			name:        "no annotations",
+			annotations: nil,
+			want:        false,
+		},
+		{
+			name:        "annotation set to true",
+			annotations: map[string]string{"aigateway.envoyproxy.io/endpoint-picker-http2-keepalive": "true"},
+			want:        true,
+		},
+		{
+			name:        "annotation set to false",
+			annotations: map[string]string{"aigateway.envoyproxy.io/endpoint-picker-http2-keepalive": "false"},
+			want:        false,
+		},
+		{
+			// Values are case-sensitive, like the other InferencePool annotations.
+			name:        "annotation set to invalid value",
+			annotations: map[string]string{"aigateway.envoyproxy.io/endpoint-picker-http2-keepalive": "True"},
+			want:        false,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := &gwaiev1.InferencePool{
+				ObjectMeta: metav1.ObjectMeta{
+					Name:        "test-pool",
+					Namespace:   "test-ns",
+					Annotations: tc.annotations,
+				},
+			}
+			require.Equal(t, tc.want, getEndpointPickerKeepaliveFromAnnotations(pool))
+		})
+	}
+}
+
+// TestBuildExtProcClusterForInferencePoolEndpointPicker_Keepalive tests that the keepalive annotation
+// controls HTTP/2 keepalive on the endpoint picker cluster, and that keepalive is off without it.
+func TestBuildExtProcClusterForInferencePoolEndpointPicker_Keepalive(t *testing.T) {
+	newPool := func(annotations map[string]string) *gwaiev1.InferencePool {
+		return &gwaiev1.InferencePool{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:        "test-pool",
+				Namespace:   "test-ns",
+				Annotations: annotations,
+			},
+			Spec: gwaiev1.InferencePoolSpec{
+				TargetPorts:       []gwaiev1.Port{{Number: 8080}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp"},
+			},
+		}
+	}
+
+	t.Run("disabled by default", func(t *testing.T) {
+		cluster, err := buildExtProcClusterForInferencePoolEndpointPicker(newPool(nil))
+		require.NoError(t, err)
+		http2Options := http2OptionsOfEndpointPickerCluster(t, cluster)
+		require.NotNil(t, http2Options)
+		require.Nil(t, http2Options.GetConnectionKeepalive())
+	})
+
+	t.Run("disabled by annotation", func(t *testing.T) {
+		cluster, err := buildExtProcClusterForInferencePoolEndpointPicker(newPool(map[string]string{
+			"aigateway.envoyproxy.io/endpoint-picker-http2-keepalive": "false",
+		}))
+		require.NoError(t, err)
+		require.Nil(t, http2OptionsOfEndpointPickerCluster(t, cluster).GetConnectionKeepalive())
+	})
+
+	t.Run("enabled by annotation", func(t *testing.T) {
+		cluster, err := buildExtProcClusterForInferencePoolEndpointPicker(newPool(map[string]string{
+			"aigateway.envoyproxy.io/endpoint-picker-http2-keepalive": "true",
+		}))
+		require.NoError(t, err)
+		keepalive := http2OptionsOfEndpointPickerCluster(t, cluster).GetConnectionKeepalive()
+		require.NotNil(t, keepalive)
+		require.Equal(t, 15*time.Second, keepalive.GetInterval().AsDuration())
+		require.Equal(t, 5*time.Second, keepalive.GetTimeout().AsDuration())
+		require.Nil(t, keepalive.GetIntervalJitter())
+		require.Nil(t, keepalive.GetConnectionIdleInterval())
+	})
+}
+
 func TestApplyLegacyBackendRefPriority(t *testing.T) {
 	var buf bytes.Buffer
 	s, err := New(newFakeClient(), nil, logr.FromSlogHandler(slog.NewTextHandler(&buf, &slog.HandlerOptions{})), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
