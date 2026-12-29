@@ -180,6 +180,42 @@ func TestChatCompletionRecorder_RecordResponseChunks(t *testing.T) {
 	}, actualSpan.Events)
 }
 
+func TestChatCompletionRecorder_RecordResponseChunks_ToolCalls(t *testing.T) {
+	recorder := NewChatCompletionRecorderFromEnv()
+	chunks := []*openai.ChatCompletionResponseChunk{
+		{Model: "test", Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			Role: "assistant",
+			ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{
+				Index: 0, ID: ptr("call_1"),
+				Function: openai.ChatCompletionMessageToolCallFunctionParam{Name: "get_weather"},
+			}},
+		}}}},
+		{Model: "test", Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{
+				Index: 0, Function: openai.ChatCompletionMessageToolCallFunctionParam{Arguments: `{"city":`},
+			}},
+		}}}},
+		{Model: "test", Choices: []openai.ChatCompletionResponseChunkChoice{{Delta: &openai.ChatCompletionResponseChunkChoiceDelta{
+			ToolCalls: []openai.ChatCompletionChunkChoiceDeltaToolCall{{
+				Index: 0, Function: openai.ChatCompletionMessageToolCallFunctionParam{Arguments: `"Paris"}`},
+			}},
+		}, FinishReason: openai.ChatCompletionChoicesFinishReasonToolCalls}}},
+	}
+
+	actualSpan := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+		recorder.RecordResponseChunks(span, chunks)
+		return false
+	})
+
+	attrs := map[string]string{}
+	for _, kv := range actualSpan.Attributes {
+		attrs[string(kv.Key)] = kv.Value.Emit()
+	}
+	require.Equal(t, "call_1", attrs[openinference.OutputMessageToolCallAttribute(0, 0, openinference.ToolCallID)])
+	require.Equal(t, "get_weather", attrs[openinference.OutputMessageToolCallAttribute(0, 0, openinference.ToolCallFunctionName)])
+	require.JSONEq(t, `{"city":"Paris"}`, attrs[openinference.OutputMessageToolCallAttribute(0, 0, openinference.ToolCallFunctionArguments)])
+}
+
 func mustJSON(v any) []byte {
 	data, err := json.Marshal(v)
 	if err != nil {
