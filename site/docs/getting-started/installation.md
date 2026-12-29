@@ -72,6 +72,30 @@ helm upgrade -i aieg oci://docker.io/envoyproxy/ai-gateway-helm --version v${var
 
 :::
 
+:::note Webhook certificate from older installs
+
+Without cert-manager, the Agent Router chart generates the certificate for its pod webhook on the first install and keeps it on later upgrades. Charts from v0.4 to v1.3 made it valid for one year. Once it expires, Kubernetes rejects new Envoy Gateway proxy pods. Pods that are already running are not affected.
+
+Check when yours expires:
+
+```shell
+kubectl get secret self-signed-cert-for-mutating-webhook -n envoy-ai-gateway-system \
+  -o jsonpath='{.data.tls\.crt}' | openssl base64 -d -A | openssl x509 -noout -enddate
+```
+
+To replace it, delete the Secret, run the `helm upgrade` command from Step 2 again with your own values and a chart newer than v1.3, then restart the controller:
+
+```shell
+kubectl delete secret self-signed-cert-for-mutating-webhook -n envoy-ai-gateway-system
+# Run helm upgrade here.
+kubectl rollout restart deployment/ai-gateway-controller -n envoy-ai-gateway-system
+kubectl rollout status deployment/ai-gateway-controller -n envoy-ai-gateway-system
+```
+
+New proxy pods can still be rejected until the rollout finishes. For production, install cert-manager and set `controller.mutatingWebhook.certManager.enable=true` so that it issues and renews the certificate.
+
+:::
+
 ## Next Steps
 
 After completing the installation:

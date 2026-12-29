@@ -449,6 +449,7 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--extensionServerTLSCertFile"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "--extensionServerTLSCertFile=/extension-server-tls/tls.crt"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.extensionServer.tls.secretName=ext-tls | grep -q -- "port: 1065"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/admission_webhook.yaml | awk '$$1 == "tls.crt:" {print $$2}' | openssl base64 -d -A | openssl x509 -noout -checkend 283824000 >/dev/null
 
 # This pushes the helm chart to the OCI registry, requiring the access to the registry endpoint.
 .PHONY: helm-push
