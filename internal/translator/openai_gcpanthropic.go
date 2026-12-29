@@ -47,8 +47,8 @@ type openAIToGCPAnthropicTranslatorV1ChatCompletion struct {
 	modelNameOverride internalapi.ModelNameOverride
 	streamParser      *anthropicStreamParser
 	requestModel      internalapi.RequestModel
-	// automaticCachePoints adds prompt cache breakpoints to requests that do not set any.
-	automaticCachePoints bool
+	// cachePoints says what to do with the prompt cache breakpoints of a request.
+	cachePoints filterapi.CachePointsMode
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -63,8 +63,8 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, o
 	if err != nil {
 		return
 	}
-	if o.automaticCachePoints {
-		addAutomaticCachePoints(params)
+	if o.cachePoints == filterapi.CachePointsModeAdd {
+		addCachePoints(params)
 	}
 
 	body, err := json.Marshal(params)
@@ -108,9 +108,9 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, o
 	return
 }
 
-// SetAutomaticCachePoints implements [CachePointSetter].
-func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) SetAutomaticCachePoints(enabled bool) {
-	o.automaticCachePoints = enabled
+// SetCachePoints implements [CachePointSetter].
+func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) SetCachePoints(mode filterapi.CachePointsMode) {
+	o.cachePoints = mode
 }
 
 // ResponseError implements [OpenAIChatCompletionTranslator.ResponseError].

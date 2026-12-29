@@ -26,7 +26,7 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Usage
 
-Clients choose what to cache by adding `cache_control` to content blocks, which needs no gateway-side configuration. The gateway can also place the breakpoints itself, see [Automatic Cache Points](#automatic-cache-points).
+Clients choose what to cache by adding `cache_control` to content blocks, which needs no gateway-side configuration. The gateway can also place the breakpoints itself, see [Cache Points Added by the Gateway](#cache-points-added-by-the-gateway).
 
 ### Basic Example: System Prompt Caching
 
@@ -126,29 +126,35 @@ Cache complex tool schemas that remain the same across requests:
 }
 ```
 
-### Automatic Cache Points
+### Cache Points Added by the Gateway
 
-OpenAI clients usually do not set `cache_control`. For chat completion requests to a `GCPAnthropic` or `AWSAnthropic` backend, the gateway can place the breakpoints:
+OpenAI clients usually do not set `cache_control`. For chat completions and responses requests to a `GCPAnthropic` or `AWSAnthropic` backend, the gateway can place the breakpoints. The setting belongs to the backend reference of a route rule:
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
-kind: AIServiceBackend
+kind: AIGatewayRoute
 metadata:
-  name: my-bedrock-claude
+  name: claude
 spec:
-  schema:
-    name: AWSAnthropic
-  backendRef:
-    name: my-bedrock-backend
-    kind: Backend
-    group: gateway.envoyproxy.io
-  promptCaching:
-    cachePoints: Automatic
+  parentRefs:
+    - name: my-gateway
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: claude-sonnet-4-5
+      backendRefs:
+        - name: my-bedrock-claude
+          promptCaching:
+            cachePoints: Add
 ```
 
-A request without any `cache_control` then gets a breakpoint at the end of its tools, at the end of its system prompt, and on the last content block of its last user turn. A request that already has a breakpoint is forwarded unchanged. The default is `None`, which adds no breakpoints.
+A request without any `cache_control` then gets a breakpoint at the end of its tools, at the end of its system prompt, and at the end of each of its last two user turns. A request that already has a breakpoint is forwarded unchanged. The default is `None`, which adds no breakpoints.
 
-Cache writes cost more than regular input tokens. Use `Automatic` for models that support prompt caching and requests that repeat a long prefix, such as multi-turn conversations and agent loops.
+Cache writes cost more than regular input tokens. Use `Add` for models that support prompt caching and requests that repeat a long prefix, such as multi-turn conversations and agent loops. For other traffic to the same model, add a second rule, matched by a header or another model name, that sends to the same backend without the setting.
 
 ## Response Format
 

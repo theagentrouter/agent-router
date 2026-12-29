@@ -4,17 +4,17 @@
 # the root of the repo.
 
 apiVersion: aigateway.envoyproxy.io/v1beta1
-kind: AIServiceBackend
+kind: AIGatewayRoute
 metadata:
-  name: dog-backend
+  name: apple
   namespace: default
 spec:
-  schema:
-    name: AWSAnthropic
-  backendRef:
-    name: dog-service
-    kind: Backend
-    group: gateway.envoyproxy.io
-    port: 80
-  promptCaching:
-    cachePoints: None
+  parentRefs:
+    - name: some-gateway
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - backendRefs:
+        - name: claude
+          promptCaching:
+            cachePoints: Always

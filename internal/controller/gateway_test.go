@@ -407,7 +407,7 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 				Rules: []aigv1b1.AIGatewayRouteRule{
 					{
 						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
-							{Name: "apple"},
+							{Name: "apple", PromptCaching: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeAdd}},
 							{Name: "invalid-bsp-backend"},  // This should be ignored as the BSP is invalid.
 							{Name: "non-existent-backend"}, // This should be ignored as the backend does not exist.
 						},
@@ -436,7 +436,7 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "route2", Namespace: gwNamespace},
 			Spec: aigv1b1.AIGatewayRouteSpec{
 				Rules: []aigv1b1.AIGatewayRouteRule{
-					{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "orange"}}},
+					{BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "orange"}, {Name: "apple"}}},
 				},
 				LLMRequestCosts: []aigv1b1.LLMRequestCost{
 					{MetadataKey: "foo", Type: aigv1b1.LLMRequestCostTypeInputToken}, // Same metadataKey as route1; scoped to this route in filter config.
@@ -455,7 +455,6 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 					// Header name should be normalized to lowercase in the filter config.
 					{Name: "X-Foo", Value: "foo"},
 				}, Remove: []string{"x-Bar"}},
-				PromptCaching: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeAutomatic},
 			},
 		},
 		{
@@ -561,7 +560,11 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 		require.Equal(t, "x-foo", fc.Backends[0].HeaderMutation.Set[0].Name)
 		require.Equal(t, "foo", fc.Backends[0].HeaderMutation.Set[0].Value)
 		require.Equal(t, "x-bar", fc.Backends[0].HeaderMutation.Remove[0])
-		require.True(t, fc.Backends[0].AutomaticCachePoints)
+		require.Equal(t, filterapi.CachePointsModeAdd, fc.Backends[0].CachePoints)
+		// Prompt caching belongs to the reference: route2 sends to the same backend without it.
+		require.Len(t, fc.Backends, 3)
+		require.Equal(t, fc.Backends[0].AIServiceBackendName, fc.Backends[2].AIServiceBackendName)
+		require.Empty(t, fc.Backends[2].CachePoints)
 	}
 }
 
@@ -3751,19 +3754,19 @@ func Test_headerValueFiltersToFilterAPI(t *testing.T) {
 	}
 }
 
-func Test_automaticCachePoints(t *testing.T) {
+func Test_cachePointsToFilterAPI(t *testing.T) {
 	for _, tc := range []struct {
 		name     string
 		in       *aigv1b1.PromptCaching
-		expected bool
+		expected filterapi.CachePointsMode
 	}{
-		{name: "nil", in: nil, expected: false},
-		{name: "empty mode", in: &aigv1b1.PromptCaching{}, expected: false},
-		{name: "none", in: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeNone}, expected: false},
-		{name: "automatic", in: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeAutomatic}, expected: true},
+		{name: "nil", in: nil, expected: ""},
+		{name: "empty mode", in: &aigv1b1.PromptCaching{}, expected: ""},
+		{name: "none", in: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeNone}, expected: filterapi.CachePointsModeNone},
+		{name: "add", in: &aigv1b1.PromptCaching{CachePoints: aigv1b1.PromptCachePointsModeAdd}, expected: filterapi.CachePointsModeAdd},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.expected, automaticCachePoints(tc.in))
+			require.Equal(t, tc.expected, cachePointsToFilterAPI(tc.in))
 		})
 	}
 }

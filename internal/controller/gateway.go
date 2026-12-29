@@ -248,9 +248,12 @@ func headerValueFiltersToFilterAPI(filters []aigv1b1.HTTPHeaderValueFilter) []fi
 	return ret
 }
 
-// automaticCachePoints reports whether the backend asks the gateway to add prompt cache breakpoints.
-func automaticCachePoints(p *aigv1b1.PromptCaching) bool {
-	return p != nil && p.CachePoints == aigv1b1.PromptCachePointsModeAutomatic
+// cachePointsToFilterAPI returns the cache breakpoint mode of an aigv1b1.PromptCaching as a filterapi.CachePointsMode.
+func cachePointsToFilterAPI(p *aigv1b1.PromptCaching) filterapi.CachePointsMode {
+	if p == nil {
+		return ""
+	}
+	return filterapi.CachePointsMode(p.CachePoints)
 }
 
 // bodyMutationToFilterAPI converts an aigv1b1.HTTPBodyMutation to filterapi.HTTPBodyMutation.
@@ -585,7 +588,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 
 					b.Schema = schemaToFilterAPI(backendObj.Spec.APISchema)
 					b.HeaderValueFilters = headerValueFiltersToFilterAPI(backendObj.Spec.HeaderValueFilters)
-					b.AutomaticCachePoints = automaticCachePoints(backendObj.Spec.PromptCaching)
+					b.CachePoints = cachePointsToFilterAPI(backendRef.PromptCaching)
 				}
 
 				if bsp != nil {

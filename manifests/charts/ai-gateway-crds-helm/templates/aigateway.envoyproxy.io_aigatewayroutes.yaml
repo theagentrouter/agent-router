@@ -328,6 +328,22 @@ spec:
                             maximum: 128
                             minimum: 0
                             type: integer
+                          promptCaching:
+                            description: |-
+                              PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this
+                              rule sends to this backend.
+                            properties:
+                              cachePoints:
+                                default: None
+                                description: |-
+                                  CachePoints selects what the gateway does with cache breakpoints. Defaults to None.
+
+                                  With None, requests are forwarded with only the breakpoints the client set.
+                                enum:
+                                - None
+                                - Add
+                                type: string
+                            type: object
                           weight:
                             default: 1
                             description: |-
@@ -858,6 +874,22 @@ spec:
                             maximum: 128
                             minimum: 0
                             type: integer
+                          promptCaching:
+                            description: |-
+                              PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this
+                              rule sends to this backend.
+                            properties:
+                              cachePoints:
+                                default: None
+                                description: |-
+                                  CachePoints selects what the gateway does with cache breakpoints. Defaults to None.
+
+                                  With None, requests are forwarded with only the breakpoints the client set.
+                                enum:
+                                - None
+                                - Add
+                                type: string
+                            type: object
                           weight:
                             default: 1
                             description: |-

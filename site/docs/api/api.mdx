@@ -611,6 +611,8 @@ QuotaPolicyList contains a list of QuotaPolicy
 - [MCPRouteStatus](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcproutestatus)
 - [MCPToolFilter](#github-com-envoyproxy-ai-gateway-api-v1alpha1-mcptoolfilter)
 - [PerModelQuota](#github-com-envoyproxy-ai-gateway-api-v1alpha1-permodelquota)
+- [PromptCachePointsMode](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcachepointsmode)
+- [PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcaching)
 - [ProtectedResourceMetadata](#github-com-envoyproxy-ai-gateway-api-v1alpha1-protectedresourcemetadata)
 - [QuotaBucketMode](#github-com-envoyproxy-ai-gateway-api-v1alpha1-quotabucketmode)
 - [QuotaDefinition](#github-com-envoyproxy-ai-gateway-api-v1alpha1-quotadefinition)
@@ -730,6 +732,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpbodymutation)"
   required="false"
   description="BodyMutation defines the request body mutation to be applied to this backend.<br />This allows modification of JSON fields in the request body before sending to the backend.<br />When both route-level and backend-level BodyMutation are defined,<br />route-level takes precedence over backend-level for conflicting operations.<br />This field is ignored when referencing InferencePool resources."
+/><ApiField
+  name="promptCaching"
+  type="[PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcaching)"
+  required="false"
+  description="PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this<br />rule sends to this backend.<br />Only GCPAnthropic and AWSAnthropic backends honor this, for requests in the OpenAI chat<br />completions and responses formats. It has no effect on backends with any other schema.<br />This field is ignored when referencing InferencePool resources."
 /><ApiField
   name="weight"
   type="integer"
@@ -2369,6 +2376,52 @@ a tool must match an include rule AND not match any exclude rule to be allowed.
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcachepointsmode">PromptCachePointsMode</a>
+
+**Underlying type:** string
+
+**Appears in:**
+- [PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcaching)
+
+PromptCachePointsMode specifies what the gateway does with prompt cache breakpoints.
+
+
+
+##### Possible Values
+
+<ApiField
+  name="None"
+  type="enum"
+  required="false"
+  description="PromptCachePointsModeNone adds no breakpoints. Breakpoints set by the client are forwarded.<br />"
+/><ApiField
+  name="Add"
+  type="enum"
+  required="false"
+  description="PromptCachePointsModeAdd adds breakpoints to requests that do not set any.<br />"
+/>
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcaching">PromptCaching</a>
+
+
+
+**Appears in:**
+- [AIGatewayRouteRuleBackendRef](#github-com-envoyproxy-ai-gateway-api-v1alpha1-aigatewayrouterulebackendref)
+
+PromptCaching configures how the gateway marks prompt cache breakpoints in requests to a backend.
+
+##### Fields
+
+
+
+<ApiField
+  name="cachePoints"
+  type="[PromptCachePointsMode](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcachepointsmode)"
+  required="false"
+  defaultValue="None"
+  description="CachePoints selects what the gateway does with cache breakpoints. Defaults to None.<br />With None, requests are forwarded with only the breakpoints the client set.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />Cache writes are billed above the regular input token price, so Add pays off when<br />requests repeat a long prefix, as multi-turn conversations and agent loops do."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-protectedresourcemetadata">ProtectedResourceMetadata</a>
 
 
@@ -3356,6 +3409,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   required="false"
   description="BodyMutation defines the request body mutation to be applied to this backend.<br />This allows modification of JSON fields in the request body before sending to the backend.<br />When both route-level and backend-level BodyMutation are defined,<br />route-level takes precedence over backend-level for conflicting operations.<br />This field is ignored when referencing InferencePool resources."
 /><ApiField
+  name="promptCaching"
+  type="[PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1beta1-promptcaching)"
+  required="false"
+  description="PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this<br />rule sends to this backend.<br />Only GCPAnthropic and AWSAnthropic backends honor this, for requests in the OpenAI chat<br />completions and responses formats. It has no effect on backends with any other schema.<br />This field is ignored when referencing InferencePool resources."
+/><ApiField
   name="weight"
   type="integer"
   required="false"
@@ -3491,11 +3549,6 @@ AIServiceBackendSpec details the AIServiceBackend configuration.
   type="[HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter) array"
   required="false"
   description="HeaderValueFilters filter individual values out of multi-valued request headers before sending<br />the request to this backend, so that one value an upstream provider does not accept does not<br />fail the whole request. At most one filter per header name.<br />Only GCPAnthropic and AWSAnthropic backends honor this, and today only for the<br />`anthropic-beta` header — a filter naming any other header is accepted but has no effect.<br />Setting it on a backend with any other schema is rejected.<br />On AWSAnthropic backends, filter values are matched after Anthropic-API-only flag names are<br />rewritten to their Bedrock equivalents (e.g. `advanced-tool-use-2025-11-20` becomes<br />`tool-search-tool-2025-10-19`), so filters must name the Bedrock value. When no `anthropic-beta`<br />filter is configured, AWSAnthropic backends fall back to a built-in list of flags known to be<br />accepted by Bedrock. This fallback is deprecated and will be removed in a future release;<br />configure an `anthropic-beta` filter to opt out of it now."
-/><ApiField
-  name="promptCaching"
-  type="[PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1beta1-promptcaching)"
-  required="false"
-  description="PromptCaching configures how the gateway marks prompt cache breakpoints in requests sent to<br />this backend.<br />Only GCPAnthropic and AWSAnthropic backends honor this, and today only for requests in the<br />OpenAI chat completions format. Setting it on a backend with any other schema is rejected."
 />
 
 
@@ -5401,7 +5454,7 @@ https://developers.openai.com/api/reference/workload-identity-federation
 **Appears in:**
 - [PromptCaching](#github-com-envoyproxy-ai-gateway-api-v1beta1-promptcaching)
 
-PromptCachePointsMode specifies whether the gateway adds prompt cache breakpoints to requests.
+PromptCachePointsMode specifies what the gateway does with prompt cache breakpoints.
 
 
 
@@ -5413,17 +5466,17 @@ PromptCachePointsMode specifies whether the gateway adds prompt cache breakpoint
   required="false"
   description="PromptCachePointsModeNone adds no breakpoints. Breakpoints set by the client are forwarded.<br />"
 /><ApiField
-  name="Automatic"
+  name="Add"
   type="enum"
   required="false"
-  description="PromptCachePointsModeAutomatic adds breakpoints to requests that do not set any.<br />"
+  description="PromptCachePointsModeAdd adds breakpoints to requests that do not set any.<br />"
 />
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-promptcaching">PromptCaching</a>
 
 
 
 **Appears in:**
-- [AIServiceBackendSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-aiservicebackendspec)
+- [AIGatewayRouteRuleBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-aigatewayrouterulebackendref)
 
 PromptCaching configures how the gateway marks prompt cache breakpoints in requests to a backend.
 
@@ -5436,7 +5489,7 @@ PromptCaching configures how the gateway marks prompt cache breakpoints in reque
   type="[PromptCachePointsMode](#github-com-envoyproxy-ai-gateway-api-v1beta1-promptcachepointsmode)"
   required="false"
   defaultValue="None"
-  description="CachePoints selects whether the gateway adds cache breakpoints to requests. Defaults to None.<br />With None, requests are forwarded with only the breakpoints the client set.<br />With Automatic, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and on the last content block of the last user turn, skipping any of the three the<br />request does not have. That is at most three breakpoints, within the provider's limit of four.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />Cache writes are billed above the regular input token price, so Automatic pays off when<br />requests repeat a long prefix, as multi-turn conversations and agent loops do."
+  description="CachePoints selects what the gateway does with cache breakpoints. Defaults to None.<br />With None, requests are forwarded with only the breakpoints the client set.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />Cache writes are billed above the regular input token price, so Add pays off when<br />requests repeat a long prefix, as multi-turn conversations and agent loops do."
 />
 
 

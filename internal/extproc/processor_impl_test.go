@@ -99,6 +99,8 @@ type (
 	chatCompletionProcessorUpstreamFilter = upstreamProcessor[openai.ChatCompletionRequest, openai.ChatCompletionResponse, openai.ChatCompletionResponseChunk, endpointspec.ChatCompletionsEndpointSpec]
 	transcriptionProcessorRouterFilter    = routerProcessor[openai.TranscriptionRequest, openai.TranscriptionResponse, openai.TranscriptionStreamEvent, endpointspec.TranscriptionEndpointSpec]
 	transcriptionProcessorUpstreamFilter  = upstreamProcessor[openai.TranscriptionRequest, openai.TranscriptionResponse, openai.TranscriptionStreamEvent, endpointspec.TranscriptionEndpointSpec]
+	responsesProcessorRouterFilter        = routerProcessor[openai.ResponseRequest, openai.Response, openai.ResponseStreamEventUnion, endpointspec.ResponsesEndpointSpec]
+	responsesProcessorUpstreamFilter      = upstreamProcessor[openai.ResponseRequest, openai.Response, openai.ResponseStreamEventUnion, endpointspec.ResponsesEndpointSpec]
 	messagesProcessorRouterFilter         = routerProcessor[anthropicschema.MessagesRequest, anthropicschema.MessagesResponse, anthropicschema.MessagesStreamChunk, endpointspec.MessagesEndpointSpec]
 	messagesProcessorUpstreamFilter       = upstreamProcessor[anthropicschema.MessagesRequest, anthropicschema.MessagesResponse, anthropicschema.MessagesStreamChunk, endpointspec.MessagesEndpointSpec]
 )
@@ -869,6 +871,57 @@ func Test_chatCompletionProcessorUpstreamFilter_SetBackend_unsupportedSchema_noR
 	resp, err = r.ProcessResponseBody(t.Context(), &extprocv3.HttpBody{Body: []byte("error"), EndOfStream: true})
 	require.NoError(t, err)
 	require.NotNil(t, resp)
+}
+
+// Test_upstreamProcessor_SetBackend_cachePoints checks that the prompt cache setting of a backend reaches
+// the request body on both OpenAI endpoints that are translated to Anthropic requests.
+func Test_upstreamProcessor_SetBackend_cachePoints(t *testing.T) {
+	endpoints := map[string]func(t *testing.T, backend *filterapi.RuntimeBackend) ([]byte, error){
+		"chat completions": func(t *testing.T, backend *filterapi.RuntimeBackend) ([]byte, error) {
+			raw := []byte(`{"model":"claude-sonnet-4-5","messages":[{"role":"user","content":"hi"}]}`)
+			var req openai.ChatCompletionRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			p := &chatCompletionProcessorUpstreamFilter{requestHeaders: map[string]string{}, metrics: &mockMetrics{}, logger: slog.Default()}
+			require.NoError(t, p.SetBackend(t.Context(), backend, "", &chatCompletionProcessorRouterFilter{}))
+			_, body, err := p.translator.RequestBody(raw, &req, true)
+			return body, err
+		},
+		"responses": func(t *testing.T, backend *filterapi.RuntimeBackend) ([]byte, error) {
+			raw := []byte(`{"model":"claude-sonnet-4-5","input":"hi"}`)
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal(raw, &req))
+			p := &responsesProcessorUpstreamFilter{requestHeaders: map[string]string{}, metrics: &mockMetrics{}, logger: slog.Default()}
+			require.NoError(t, p.SetBackend(t.Context(), backend, "", &responsesProcessorRouterFilter{}))
+			_, body, err := p.translator.RequestBody(raw, &req, true)
+			return body, err
+		},
+	}
+	for _, tc := range []struct {
+		name   string
+		schema filterapi.VersionedAPISchema
+		mode   filterapi.CachePointsMode
+		want   bool
+	}{
+		{name: "AWSAnthropic, Add", schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}, mode: filterapi.CachePointsModeAdd, want: true},
+		{name: "GCPAnthropic, Add", schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaGCPAnthropic}, mode: filterapi.CachePointsModeAdd, want: true},
+		{name: "AWSAnthropic, None", schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}, mode: filterapi.CachePointsModeNone},
+		{name: "AWSAnthropic, not set", schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaAWSAnthropic}},
+		{
+			name:   "OpenAI, Add has no effect",
+			schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, ResponsesTranslation: "ChatCompletions"},
+			mode:   filterapi.CachePointsModeAdd,
+		},
+	} {
+		for endpoint, requestBody := range endpoints {
+			t.Run(endpoint+"/"+tc.name, func(t *testing.T) {
+				backend := &filterapi.Backend{Name: "some-backend", Schema: tc.schema, CachePoints: tc.mode}
+				body, err := requestBody(t, &filterapi.RuntimeBackend{Backend: backend})
+				require.NoError(t, err)
+				require.NotEmpty(t, body)
+				require.Equal(t, tc.want, strings.Contains(string(body), `"cache_control"`), string(body))
+			})
+		}
+	}
 }
 
 func Test_chatCompletionProcessorUpstreamFilter_ProcessRequestHeaders(t *testing.T) {

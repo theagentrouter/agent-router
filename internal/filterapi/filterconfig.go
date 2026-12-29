@@ -242,10 +242,19 @@ type Backend struct {
 	// HeaderValueFilters filter individual values out of multi-valued request headers before sending
 	// the request to the backend. Optional.
 	HeaderValueFilters []HTTPHeaderValueFilter `json:"headerValueFilters,omitempty"`
-	// AutomaticCachePoints adds prompt cache breakpoints to requests that do not set any. It
-	// corresponds to PromptCaching.CachePoints set to Automatic in api/v1beta1. Optional.
-	AutomaticCachePoints bool `json:"automaticCachePoints,omitempty"`
+	// CachePoints says what to do with the prompt cache breakpoints of a request. Optional.
+	CachePoints CachePointsMode `json:"cachePoints,omitempty"`
 }
+
+// CachePointsMode corresponds to PromptCachePointsMode in api/v1beta1. Empty means None.
+type CachePointsMode string
+
+const (
+	// CachePointsModeNone forwards a request with only the breakpoints the client set.
+	CachePointsModeNone CachePointsMode = "None"
+	// CachePointsModeAdd adds breakpoints to a request that does not set any.
+	CachePointsModeAdd CachePointsMode = "Add"
+)
 
 // BackendAuth corresponds partially to BackendSecurityPolicy in api/v1alpha1/api.go.
 type BackendAuth struct {

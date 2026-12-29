@@ -157,6 +157,11 @@ func (in *AIGatewayRouteRuleBackendRef) DeepCopyInto(out *AIGatewayRouteRuleBack
 		*out = new(HTTPBodyMutation)
 		(*in).DeepCopyInto(*out)
 	}
+	if in.PromptCaching != nil {
+		in, out := &in.PromptCaching, &out.PromptCaching
+		*out = new(PromptCaching)
+		**out = **in
+	}
 	if in.Weight != nil {
 		in, out := &in.Weight, &out.Weight
 		*out = new(int32)
@@ -344,11 +349,6 @@ func (in *AIServiceBackendSpec) DeepCopyInto(out *AIServiceBackendSpec) {
 		for i := range *in {
 			(*in)[i].DeepCopyInto(&(*out)[i])
 		}
-	}
-	if in.PromptCaching != nil {
-		in, out := &in.PromptCaching, &out.PromptCaching
-		*out = new(PromptCaching)
-		**out = **in
 	}
 }
 

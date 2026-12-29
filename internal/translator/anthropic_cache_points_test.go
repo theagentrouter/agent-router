@@ -16,10 +16,11 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
-func TestAddAutomaticCachePoints(t *testing.T) {
+func TestAddCachePoints(t *testing.T) {
 	tool := func(name string) anthropic.ToolUnionParam {
 		return anthropic.ToolUnionParam{OfTool: &anthropic.ToolParam{Name: name}}
 	}
@@ -49,6 +50,7 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 				},
 			},
 			wantPaths: []string{
+				"messages.0.content.0.cache_control",
 				"messages.2.content.1.cache_control",
 				"system.1.cache_control",
 				"tools.1.cache_control",
@@ -68,7 +70,18 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 					user(anthropic.NewToolResultBlock("t1", "r1", false), anthropic.NewToolResultBlock("t2", "r2", false)),
 				},
 			},
-			wantPaths: []string{"messages.2.content.1.cache_control"},
+			wantPaths: []string{"messages.0.content.0.cache_control", "messages.2.content.1.cache_control"},
+		},
+		{
+			name: "adjacent user messages are one turn",
+			params: anthropic.MessageNewParams{
+				Messages: []anthropic.MessageParam{
+					user(text("q1")), user(text("q1b")),
+					assistant(anthropic.NewToolUseBlock("t1", map[string]any{}, "a")),
+					user(anthropic.NewToolResultBlock("t1", "r1", false)), user(text("q2")),
+				},
+			},
+			wantPaths: []string{"messages.1.content.0.cache_control", "messages.4.content.0.cache_control"},
 		},
 		{
 			name: "assistant prefill after the last user turn",
@@ -83,7 +96,7 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 				System:   []anthropic.TextBlockParam{{Text: "s1"}},
 				Messages: []anthropic.MessageParam{user(text("q1")), assistant(text("a1")), user()},
 			},
-			wantPaths: []string{"system.0.cache_control"},
+			wantPaths: []string{"messages.0.content.0.cache_control", "system.0.cache_control"},
 		},
 		{
 			name: "no messages",
@@ -94,8 +107,8 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 			wantPaths: []string{"system.0.cache_control", "tools.0.cache_control"},
 		},
 		{
-			// Three positions, one breakpoint each, however many tools, system blocks and turns
-			// there are, which keeps the request under Anthropic's limit of four.
+			// Four positions, one breakpoint each, however many tools, system blocks and turns
+			// there are, which keeps the request within Anthropic's limit of four.
 			name: "one breakpoint per position",
 			params: anthropic.MessageNewParams{
 				Tools:  []anthropic.ToolUnionParam{tool("a"), tool("b"), tool("c"), tool("d"), tool("e")},
@@ -108,6 +121,7 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 				},
 			},
 			wantPaths: []string{
+				"messages.4.content.0.cache_control",
 				"messages.6.content.2.cache_control",
 				"system.2.cache_control",
 				"tools.4.cache_control",
@@ -163,7 +177,7 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			addAutomaticCachePoints(&tc.params)
+			addCachePoints(&tc.params)
 			body, err := json.Marshal(tc.params)
 			require.NoError(t, err)
 			paths := cacheControlPaths(body)
@@ -176,7 +190,40 @@ func TestAddAutomaticCachePoints(t *testing.T) {
 	}
 }
 
-func TestOpenAIToAnthropicTranslators_AutomaticCachePoints(t *testing.T) {
+// A request writes a cache entry where its last user turn ends. The next request of the conversation
+// has to mark that place again, because Anthropic looks back only 20 blocks from a breakpoint and the
+// turn in between can have more.
+func TestAddCachePoints_marksWhereThePreviousRequestEnded(t *testing.T) {
+	// Every round has 25 parallel tool calls. The blocks are built again for each request, since
+	// addCachePoints changes them in place.
+	const toolCalls = 25
+	newRequest := func(rounds int) *anthropic.MessageNewParams {
+		params := &anthropic.MessageNewParams{Messages: []anthropic.MessageParam{anthropic.NewUserMessage(anthropic.NewTextBlock("q"))}}
+		for range rounds {
+			var calls, results []anthropic.ContentBlockParamUnion
+			for i := range toolCalls {
+				id := "t" + strconv.Itoa(i)
+				calls = append(calls, anthropic.NewToolUseBlock(id, map[string]any{}, "a"))
+				results = append(results, anthropic.NewToolResultBlock(id, "r", false))
+			}
+			params.Messages = append(params.Messages, anthropic.NewAssistantMessage(calls...), anthropic.NewUserMessage(results...))
+		}
+		return params
+	}
+
+	previousEnd := "messages.0.content.0.cache_control"
+	for rounds := 1; rounds <= 3; rounds++ {
+		params := newRequest(rounds)
+		addCachePoints(params)
+		body, err := json.Marshal(params)
+		require.NoError(t, err)
+		end := "messages." + strconv.Itoa(2*rounds) + ".content." + strconv.Itoa(toolCalls-1) + ".cache_control"
+		require.ElementsMatch(t, []string{previousEnd, end}, cacheControlPaths(body))
+		previousEnd = end
+	}
+}
+
+func TestOpenAIToAnthropicTranslators_CachePoints(t *testing.T) {
 	newRequest := func(systemContent any) *openai.ChatCompletionRequest {
 		return &openai.ChatCompletionRequest{
 			Model:     "claude-sonnet-4-5",
@@ -226,30 +273,36 @@ func TestOpenAIToAnthropicTranslators_AutomaticCachePoints(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for _, tc := range []struct {
 				name      string
-				enabled   bool
+				mode      filterapi.CachePointsMode
 				req       *openai.ChatCompletionRequest
 				wantPaths []string
 			}{
 				{
-					name:    "enabled",
-					enabled: true,
-					req:     newRequest("You are a helpful assistant."),
+					name: "Add",
+					mode: filterapi.CachePointsModeAdd,
+					req:  newRequest("You are a helpful assistant."),
 					// The tool message becomes the last user turn, a tool_result block.
 					wantPaths: []string{
+						"messages.0.content.0.cache_control",
 						"messages.2.content.0.cache_control",
 						"system.0.cache_control",
 						"tools.1.cache_control",
 					},
 				},
 				{
-					name:      "disabled",
-					enabled:   false,
+					name:      "None",
+					mode:      filterapi.CachePointsModeNone,
 					req:       newRequest("You are a helpful assistant."),
 					wantPaths: nil,
 				},
 				{
-					name:      "enabled, request already has a breakpoint",
-					enabled:   true,
+					name:      "not set",
+					req:       newRequest("You are a helpful assistant."),
+					wantPaths: nil,
+				},
+				{
+					name:      "Add, request already has a breakpoint",
+					mode:      filterapi.CachePointsModeAdd,
 					req:       newRequest(cachedSystem),
 					wantPaths: []string{"system.0.cache_control"},
 				},
@@ -258,7 +311,7 @@ func TestOpenAIToAnthropicTranslators_AutomaticCachePoints(t *testing.T) {
 					tr := newTranslator()
 					setter, ok := tr.(CachePointSetter)
 					require.True(t, ok)
-					setter.SetAutomaticCachePoints(tc.enabled)
+					setter.SetCachePoints(tc.mode)
 					_, body, err := tr.RequestBody(nil, tc.req, false)
 					require.NoError(t, err)
 					require.Equal(t, tc.wantPaths, cacheControlPaths(body))

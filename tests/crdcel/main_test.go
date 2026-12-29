@@ -75,6 +75,11 @@ func TestAIGatewayRoutes(t *testing.T) {
 			name:   "priority_too_large.yaml",
 			expErr: "spec.rules[0].backendRefs[1].priority: Invalid value: 129: spec.rules[0].backendRefs[1].priority in body should be less than or equal to 128",
 		},
+		{name: "prompt_caching.yaml"},
+		{
+			name:   "prompt_caching_unknown_mode.yaml",
+			expErr: `spec.rules[0].backendRefs[0].promptCaching.cachePoints: Unsupported value: "Always"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/aigatewayroutes", tc.name))
@@ -117,16 +122,6 @@ func TestAIServiceBackends(t *testing.T) {
 		{
 			name:   "header-value-filters-unsupported-schema.yaml",
 			expErr: "headerValueFilters is only honored by GCPAnthropic and AWSAnthropic backends",
-		},
-		{name: "prompt-caching-gcpanthropic.yaml"},
-		{name: "prompt-caching-awsanthropic.yaml"},
-		{
-			name:   "prompt-caching-unsupported-schema.yaml",
-			expErr: "promptCaching is only honored by GCPAnthropic and AWSAnthropic backends",
-		},
-		{
-			name:   "prompt-caching-unknown-mode.yaml",
-			expErr: `spec.promptCaching.cachePoints: Unsupported value: "Always"`,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

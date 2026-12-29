@@ -851,7 +851,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	}
 
 	if cachePointSetter, ok := u.translator.(translator.CachePointSetter); ok {
-		cachePointSetter.SetAutomaticCachePoints(backend.Backend.AutomaticCachePoints)
+		cachePointSetter.SetCachePoints(backend.Backend.CachePoints)
 	}
 
 	switch redactor := u.translator.(type) {

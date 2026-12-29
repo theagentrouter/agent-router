@@ -17,6 +17,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai/tokenize"
 	typesafeschema "github.com/envoyproxy/ai-gateway/internal/apischema/typesafe"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
@@ -149,11 +150,11 @@ type HeaderValueFilterSetter interface {
 	SetHeaderValueFilter(name, mode string, values []string)
 }
 
-// CachePointSetter is an optional interface for translators that can add prompt cache breakpoints
-// to a request that does not set any. It is called with the backend's setting once the backend is
-// selected, before RequestBody.
+// CachePointSetter is an optional interface for translators that can change the prompt cache
+// breakpoints of a request. It is called with the backend's setting once the backend is selected,
+// before RequestBody. A translator that wraps another one passes the setting on.
 type CachePointSetter interface {
-	SetAutomaticCachePoints(enabled bool)
+	SetCachePoints(mode filterapi.CachePointsMode)
 }
 
 // ResponseRedactor is an optional interface that translators can implement

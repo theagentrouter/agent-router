@@ -48,13 +48,13 @@ type openAIToAWSAnthropicTranslatorV1ChatCompletion struct {
 	streamParser      *anthropicStreamParser
 	requestModel      internalapi.RequestModel
 	bufferedBody      []byte
-	// automaticCachePoints adds prompt cache breakpoints to requests that do not set any.
-	automaticCachePoints bool
+	// cachePoints says what to do with the prompt cache breakpoints of a request.
+	cachePoints filterapi.CachePointsMode
 }
 
-// SetAutomaticCachePoints implements [CachePointSetter].
-func (o *openAIToAWSAnthropicTranslatorV1ChatCompletion) SetAutomaticCachePoints(enabled bool) {
-	o.automaticCachePoints = enabled
+// SetCachePoints implements [CachePointSetter].
+func (o *openAIToAWSAnthropicTranslatorV1ChatCompletion) SetCachePoints(mode filterapi.CachePointsMode) {
+	o.cachePoints = mode
 }
 
 // RequestBody implements [OpenAIChatCompletionTranslator.RequestBody] for AWS Anthropic.
@@ -84,8 +84,8 @@ func (o *openAIToAWSAnthropicTranslatorV1ChatCompletion) RequestBody(_ []byte, o
 	if err != nil {
 		return
 	}
-	if o.automaticCachePoints {
-		addAutomaticCachePoints(params)
+	if o.cachePoints == filterapi.CachePointsModeAdd {
+		addCachePoints(params)
 	}
 
 	body, err := json.Marshal(params)
