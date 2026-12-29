@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -25,6 +26,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/protobuf/types/known/structpb"
 
+	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
 	"github.com/envoyproxy/ai-gateway/internal/backendauth"
 	"github.com/envoyproxy/ai-gateway/internal/bodymutator"
 	"github.com/envoyproxy/ai-gateway/internal/endpointspec"
@@ -138,7 +140,8 @@ type (
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
 		unsupportedBackendErr error
 		// cost is the cost of the request that is accumulated during the processing of the response.
-		costs metrics.TokenUsage
+		costs    metrics.TokenUsage
+		estimate *costEstimate
 		// metrics tracking.
 		metrics metrics.Metrics
 	}
@@ -231,6 +234,11 @@ type userFacingErrorDetail struct {
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
 	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	// Envoy keeps an earlier attempt's estimate across retries and only the router sees the final response,
+	// so the local reply zeroes the charge.
+	if hasRequestCosts(u.parent.config) {
+		resp.DynamicMetadata = u.dropCostEstimate()
+	}
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
@@ -266,9 +274,9 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
-	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
+	costConfigured := hasRequestCosts(r.config)
 	contentType := r.requestHeaders["content-type"]
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+	if isMultipart(contentType) {
 		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseMultipartBody(rawBody.Body, contentType, costConfigured)
 	} else {
 		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseBody(rawBody.Body, costConfigured)
@@ -484,6 +492,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}
 
+	costMetadata := u.startCostEstimate()
+
 	// Client headers listed by the translator are dropped, including copies the header mutator restores
 	// on a retry. Only a value the gateway sets on purpose (backend auth, or the route's own set list)
 	// is kept.
@@ -509,19 +519,19 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 					},
 				},
 			},
+			// Cost keys are user-chosen, so they go first and cannot shadow the gateway's own keys.
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
+				mergeDynamicMetadata(costMetadata, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault])),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
 			),
 		}, nil
 	}
 
-	var dm *structpb.Struct
-	if bm := bodyMutation.GetBody(); bm != nil {
-		dm = buildContentLengthDynamicMetadataOnRequest(len(bm))
-	}
-	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
+	dm := mergeDynamicMetadata(costMetadata, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
+	if bm := bodyMutation.GetBody(); bm != nil {
+		dm = mergeDynamicMetadata(dm, buildContentLengthDynamicMetadataOnRequest(len(bm)))
+	}
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
@@ -570,6 +580,27 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	if err != nil {
 		return nil, fmt.Errorf("failed to transform response headers: %w", err)
 	}
+	code, _ := strconv.Atoi(u.responseHeaders[":status"])
+	var dm *structpb.Struct
+	if u.estimate != nil && !isGoodStatusCode(code) {
+		dm = u.dropCostEstimate()
+	}
+	// A header-only error never reaches ProcessResponseBody, so it is translated here.
+	if !isGoodStatusCode(code) && u.responseHeaders["content-length"] == "0" {
+		if errHeaders, errBody, errErr := u.translator.ResponseError(u.responseHeaders, bytes.NewReader(nil)); errErr == nil && len(errBody) > 0 {
+			headerMutation, bodyMutation := mutationsFromTranslationResult(errHeaders, errBody)
+			headerMutation = removeContentEncodingIfNeeded(headerMutation, bodyMutation, u.responseHeaders["content-encoding"] != "")
+			if u.parent.span != nil {
+				u.parent.span.EndSpanOnError(code, errBody)
+			}
+			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
+				ResponseHeaders: &extprocv3.HeadersResponse{
+					Response: &extprocv3.CommonResponse{HeaderMutation: headerMutation, BodyMutation: bodyMutation, Status: extprocv3.CommonResponse_CONTINUE_AND_REPLACE},
+				},
+			}, DynamicMetadata: dm}, nil
+		}
+	}
 	var mode *extprocv3http.ProcessingMode
 	if u.parent.stream && u.responseHeaders[":status"] == "200" {
 		// We only stream the response if the status code is 200 and the response is a stream.
@@ -588,7 +619,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		ResponseHeaders: &extprocv3.HeadersResponse{
 			Response: &extprocv3.CommonResponse{HeaderMutation: headerMutation},
 		},
-	}, ModeOverride: mode}, nil
+	}, ModeOverride: mode, DynamicMetadata: dm}, nil
 }
 
 // ProcessResponseBody implements [Processor.ProcessResponseBody].
@@ -688,6 +719,20 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 				code, _ := strconv.Atoi(u.responseHeaders[":status"])
 				u.parent.span.EndSpanOnError(code, newBody)
 			}
+			// The batch carrying the error may also carry the first output, so observe it first.
+			// No later callback runs, so this batch publishes the final charge.
+			var dm *structpb.Struct
+			u.costs.Override(tokenUsage)
+			if u.estimate != nil {
+				u.estimate.observe(&u.costs, newBody)
+			}
+			if u.estimate.unused(&u.costs) {
+				dm = u.dropCostEstimate()
+			} else if hasRequestCosts(u.parent.config) {
+				if dm, err = u.chargedCostMetadata(responseModel, false); err != nil {
+					u.logger.Warn("skipping cost metadata", slog.String("error", err.Error()))
+				}
+			}
 			return &extprocv3.ProcessingResponse{
 				Response: &extprocv3.ProcessingResponse_ResponseBody{
 					ResponseBody: &extprocv3.BodyResponse{
@@ -697,6 +742,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 						},
 					},
 				},
+				DynamicMetadata: dm,
 			}, nil
 		}
 		return nil, fmt.Errorf("failed to transform response: %w", err)
@@ -719,6 +765,20 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 
 	// Translator reports the latest cumulative token usage which we use to override existing costs.
 	u.costs.Override(tokenUsage)
+	if u.parent.stream && u.estimate != nil {
+		if counter, ok := any(u.translator).(translator.StreamedTextCounter); ok {
+			u.estimate.observeText(&u.costs, counter.StreamedTextBytes())
+		} else {
+			streamed := newBody
+			if streamed == nil {
+				streamed = body.Body
+				if u.responseEncoding != "" {
+					streamed = decodingResult.decoded
+				}
+			}
+			u.estimate.observe(&u.costs, streamed)
+		}
+	}
 
 	// Set the response model for metrics
 	u.metrics.SetResponseModel(responseModel)
@@ -741,17 +801,13 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// the usage payload), not only at end-of-stream. This ensures the access log still captures usage
 	// even if the downstream client disconnects right after the terminal chunk, before EndOfStream
 	// is observed by the extproc. The EndOfStream write below remains as the final refresh.
-	if (body.EndOfStream || !tokenUsage.IsZero()) && (len(u.parent.config.GlobalRequestCosts) > 0 || len(u.parent.config.RequestCosts) > 0) {
-		identity := resolveAIServiceBackendName(u.aiServiceBackendName, u.backendName)
-		metadata, err := buildDynamicMetadataWithBackendIdentity(u.parent.config.GlobalRequestCosts, u.parent.config.RequestCosts, &u.costs, u.requestHeaders, u.backendName, identity, u.routeName, responseModel)
-		if err != nil {
-			return nil, fmt.Errorf("failed to build dynamic metadata: %w", err)
+	if !body.EndOfStream && u.costs.Final() && u.estimate.unused(&u.costs) {
+		// The stream failed before any output, and the client may leave before EndOfStream.
+		resp.DynamicMetadata = u.dropCostEstimate()
+	} else if (body.EndOfStream || !tokenUsage.IsZero() || u.estimate.due()) && hasRequestCosts(u.parent.config) {
+		if resp.DynamicMetadata, err = u.chargedCostMetadata(responseModel, body.EndOfStream); err != nil {
+			return nil, err
 		}
-		if u.parent.stream {
-			// Adding token latency information to metadata.
-			u.mergeWithTokenLatencyMetadata(metadata)
-		}
-		resp.DynamicMetadata = metadata
 	}
 
 	if body.EndOfStream && u.parent.span != nil {
@@ -780,7 +836,382 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 	}
 	newData := allDecompressed[u.decompressedOffset:]
 	u.decompressedOffset = len(allDecompressed)
-	return contentDecodingResult{reader: bytes.NewReader(newData), isEncoded: true}, nil
+	return contentDecodingResult{reader: bytes.NewReader(newData), isEncoded: true, decoded: newData}, nil
+}
+
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) chargedCostMetadata(responseModel string, endOfStream bool) (*structpb.Struct, error) {
+	usage, estimated := u.costs, false
+	if !endOfStream && u.estimate != nil {
+		usage, estimated = u.estimate.charge(u.costs)
+	}
+	metadata, err := u.costMetadata(&usage, responseModel)
+	switch {
+	case err != nil && !estimated:
+		return nil, fmt.Errorf("failed to build dynamic metadata: %w", err)
+	case err != nil:
+		u.logger.Warn("skipping estimated cost metadata", slog.String("error", err.Error()))
+		return nil, nil
+	}
+	if u.parent.stream {
+		u.mergeWithTokenLatencyMetadata(metadata)
+	}
+	return metadata, nil
+}
+
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) costMetadata(usage *metrics.TokenUsage, responseModel string) (*structpb.Struct, error) {
+	identity := resolveAIServiceBackendName(u.aiServiceBackendName, u.backendName)
+	return buildDynamicMetadataWithBackendIdentity(u.parent.config.GlobalRequestCosts, u.parent.config.RequestCosts, usage, u.requestHeaders, u.backendName, identity, u.routeName, responseModel)
+}
+
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) startCostEstimate() *structpb.Struct {
+	// Multipart bodies carry binary uploads, which a bytes-per-token estimate does not fit.
+	if !hasRequestCosts(u.parent.config) || isMultipart(u.parent.requestHeaders["content-type"]) {
+		return nil
+	}
+	u.estimate = newCostEstimate(u.parent.originalRequestBodyRaw, u.parent.originalRequestBody)
+	usage, _ := u.estimate.charge(u.costs)
+	metadata, err := u.costMetadata(&usage, "")
+	if err != nil {
+		u.logger.Warn("skipping estimated cost metadata", slog.String("error", err.Error()))
+		// Envoy still holds the previous attempt's charge and backend identity, so replace both.
+		metadata, _ = u.costMetadata(nil, "")
+	}
+	return metadata
+}
+
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) dropCostEstimate() *structpb.Struct {
+	u.estimate = nil
+	// A nil usage is never evaluated, so the reset cannot fail.
+	metadata, _ := u.costMetadata(nil, "")
+	return metadata
+}
+
+func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
+	return config != nil && (len(config.RequestCosts) > 0 || len(config.GlobalRequestCosts) > 0)
+}
+
+func isMultipart(contentType string) bool {
+	return strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data")
+}
+
+const (
+	estimatedBytesPerToken = 4
+	costEstimateStep       = 64
+	// costEstimateSampleInterval: later chunks are scanned this often, the rest scale by the scanned text share.
+	costEstimateSampleInterval = 16
+	// minInlineBinary: a shorter base64-looking string may be an identifier or a long word.
+	minInlineBinary = 1024
+)
+
+func estimatedTokens(bytes int) uint32 {
+	return uint32((bytes + estimatedBytesPerToken - 1) / estimatedBytesPerToken) // #nosec G115
+}
+
+// newCostEstimate leaves output to the upstream count when the stream echoes the prompt as generated text.
+func newCostEstimate(body []byte, req any) *costEstimate {
+	c, ok := req.(*openai.CompletionRequest)
+	return &costEstimate{inputTokens: estimatedTokens(len(body) - inlineBinaryBytes(body)), outputReported: ok && c.Echo}
+}
+
+// inlineBinaryBytes returns the size of the base64 strings in a JSON body. Providers do not bill
+// images, audio and documents by their encoded size, so those bytes say nothing about tokens.
+func inlineBinaryBytes(body []byte) (n int) {
+	for len(body) >= minInlineBinary {
+		q := bytes.IndexByte(body, '"')
+		if q < 0 {
+			return n
+		}
+		value, rest, ok := cutJSONString(body[q+1:])
+		if !ok {
+			return n
+		}
+		if len(value) >= minInlineBinary && isBase64(value) {
+			n += len(value)
+		}
+		body = rest
+	}
+	return n
+}
+
+// isBase64 accepts a raw or data URL payload in either alphabet, with line breaks and JSON escapes.
+func isBase64(value []byte) bool {
+	if bytes.HasPrefix(value, []byte("data:")) {
+		value = value[bytes.IndexByte(value, ',')+1:]
+	}
+	for i, c := range value {
+		if !isBase64Char(rune(c)) && (c != '\\' || !isBase64Escape(value[i+1:])) {
+			return false
+		}
+	}
+	return true
+}
+
+func isBase64Char(c rune) bool {
+	return c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+		c == '+' || c == '/' || c == '-' || c == '_' || c == '='
+}
+
+// isBase64Escape takes what follows the backslash of a JSON escape.
+func isBase64Escape(escape []byte) bool {
+	switch {
+	case len(escape) == 0:
+		return false
+	case escape[0] == '/', escape[0] == 'n', escape[0] == 'r':
+		return true
+	case escape[0] != 'u' || len(escape) < 5:
+		return false
+	}
+	c, err := strconv.ParseUint(string(escape[1:5]), 16, 16)
+	return err == nil && (isBase64Char(rune(c)) || c == '\n' || c == '\r')
+}
+
+type costEstimate struct {
+	inputTokens                              uint32
+	chunks                                   uint32
+	streamedBytes, sampledBytes, sampledText uint32
+	writtenOutput, reportedOutput            uint32
+	// outputReported: upstream reported output after text was estimated, or the streamed text is not all output.
+	outputReported bool
+	// midLine, skipping and skipLine track SSE framing across chunks.
+	midLine, skipping, skipLine bool
+	pending, scratch            []byte
+}
+
+// maxPendingLine bounds the carried partial line; a longer one is scanned as if it started fresh.
+const maxPendingLine = 64 << 10
+
+func (e *costEstimate) outputTokens() uint32 {
+	if e.sampledBytes == 0 {
+		return 0
+	}
+	return estimatedTokens(int(uint64(e.sampledText) * uint64(e.streamedBytes) / uint64(e.sampledBytes))) // #nosec G115
+}
+
+// unused reports that the upstream neither reported input nor streamed any text, so nothing is owed.
+func (e *costEstimate) unused(reported *metrics.TokenUsage) bool {
+	if e == nil {
+		return false
+	}
+	_, ok := reported.InputTokens()
+	return !ok && e.outputTokens() == 0
+}
+
+// settle takes the upstream's output count over the estimate once it covers the streamed text.
+func (e *costEstimate) settle(reported *metrics.TokenUsage) (changed bool) {
+	if e.outputReported {
+		return false
+	}
+	output, ok := reported.OutputTokens()
+	changed = output != e.reportedOutput
+	e.reportedOutput = output
+	// A final count includes whatever text came with it. A failure can be final without a count.
+	e.outputReported = (reported.Final() && ok) || (changed && e.outputTokens() > 0)
+	return changed
+}
+
+// observeText takes the size of all text streamed so far from a translator that decodes the stream.
+func (e *costEstimate) observeText(reported *metrics.TokenUsage, textBytes int) {
+	if e.settle(reported); !e.outputReported {
+		n := uint32(textBytes) // #nosec G115
+		e.streamedBytes, e.sampledBytes, e.sampledText = n, n, n
+	}
+}
+
+func (e *costEstimate) observe(reported *metrics.TokenUsage, streamed []byte) {
+	changed := e.settle(reported)
+	if e.outputReported || len(streamed) == 0 {
+		return
+	}
+	e.chunks++
+	kept := e.dropUncounted(streamed)
+	defer e.carryLine(kept)
+	if len(kept) == 0 {
+		return
+	}
+	warmup := e.sampledText == 0
+	if warmup || e.chunks%costEstimateSampleInterval == 0 {
+		lines := kept
+		if len(e.pending) > 0 {
+			e.scratch = append(append(e.scratch[:0], e.pending...), kept...)
+			lines = e.scratch
+		}
+		lines = lines[:bytes.LastIndexByte(lines, '\n')+1]
+		text, textEnd := scanStreamedText(lines)
+		// A scanned chunk without text is known to add nothing, so it must not dilute the text share.
+		if warmup && text == 0 {
+			return
+		}
+		e.sampledBytes += uint32(len(lines)) // #nosec G115
+		e.sampledText += uint32(text)        // #nosec G115
+		// Usage that follows the text is the final count; usage ahead of it (Anthropic message_start) is a floor.
+		if changed && text > 0 && bytes.LastIndex(lines, []byte(`"usage`)) > textEnd {
+			e.outputReported = true
+		}
+	}
+	e.streamedBytes += uint32(len(kept)) // #nosec G115
+}
+
+func (e *costEstimate) carryLine(kept []byte) {
+	if i := bytes.LastIndexByte(kept, '\n'); i >= 0 {
+		e.pending = append(e.pending[:0], kept[i+1:]...)
+	} else {
+		e.pending = append(e.pending, kept...)
+	}
+	if len(e.pending) > maxPendingLine {
+		e.pending = e.pending[:0]
+	}
+}
+
+var (
+	opaqueMarkers    = [][]byte{[]byte(`"signature_delta"`), []byte(`"redacted_thinking"`)}
+	uncountedMarkers = append([][]byte{[]byte(".done"), []byte("response.completed"), []byte("response.incomplete"), []byte("response.failed")}, opaqueMarkers...)
+)
+
+func containsAny(b []byte, markers [][]byte) bool {
+	return slices.ContainsFunc(markers, func(m []byte) bool { return bytes.Contains(b, m) })
+}
+
+func isSnapshotEvent(name []byte) bool {
+	switch string(name) {
+	case "response.completed", "response.incomplete", "response.failed":
+		return true
+	}
+	return bytes.HasSuffix(name, []byte(".done"))
+}
+
+// isOpaqueLine checks only the head of a data line, where the Anthropic block type sits.
+func isOpaqueLine(line []byte) bool {
+	return containsAny(line[:min(len(line), 256)], opaqueMarkers)
+}
+
+// dropUncounted drops Responses snapshot events and opaque Anthropic blobs, which would double count or skew the estimate.
+func (e *costEstimate) dropUncounted(streamed []byte) []byte {
+	if !e.skipping && !e.skipLine && !containsAny(streamed, uncountedMarkers) {
+		e.midLine = streamed[len(streamed)-1] != '\n'
+		return streamed
+	}
+	kept := streamed[:0:0]
+	for b := streamed; len(b) > 0; {
+		seg := b
+		if i := bytes.IndexByte(b, '\n'); i >= 0 {
+			seg = b[:i+1]
+		}
+		b = b[len(seg):]
+		if !e.midLine {
+			line := bytes.TrimRight(seg, "\r\n")
+			switch {
+			case len(line) == 0:
+				e.skipLine, e.skipping = e.skipping, false
+			case bytes.HasPrefix(line, []byte("event:")):
+				e.skipping = isSnapshotEvent(bytes.TrimSpace(line[len("event:"):]))
+				e.skipLine = e.skipping
+			default:
+				e.skipLine = e.skipping || isOpaqueLine(line)
+			}
+		}
+		if !e.skipLine {
+			kept = append(kept, seg...)
+		}
+		e.midLine = seg[len(seg)-1] != '\n'
+	}
+	return kept
+}
+
+func (e *costEstimate) due() bool {
+	return e != nil && !e.outputReported && e.outputTokens() >= e.writtenOutput+costEstimateStep
+}
+
+// charge prefers reported counts, but an output count reported before text (Anthropic message_start) is a floor.
+func (e *costEstimate) charge(reported metrics.TokenUsage) (metrics.TokenUsage, bool) {
+	usage, estimated := reported, false
+	input, ok := reported.InputTokens()
+	if !ok {
+		input = e.inputTokens
+		usage.SetInputTokens(input)
+		estimated = true
+	}
+	output, _ := reported.OutputTokens()
+	e.writtenOutput = e.outputTokens()
+	if !e.outputReported && e.writtenOutput > output {
+		output = e.writtenOutput
+		usage.SetOutputTokens(output)
+		estimated = true
+	}
+	if estimated {
+		usage.SetTotalTokens(input + output)
+	}
+	return usage, estimated
+}
+
+func streamedTextBytes(b []byte) int {
+	n, _ := scanStreamedText(b)
+	return n
+}
+
+func scanStreamedText(b []byte) (n, end int) {
+	full := len(b)
+	for {
+		q := bytes.IndexByte(b, '"')
+		if q < 0 {
+			return n, end
+		}
+		key, rest, ok := cutJSONString(b[q+1:])
+		if !ok {
+			return n, end
+		}
+		rest = trimJSONSpace(rest)
+		if len(rest) == 0 || rest[0] != ':' {
+			b = rest
+			continue
+		}
+		rest = trimJSONSpace(rest[1:])
+		if len(rest) == 0 || rest[0] != '"' {
+			b = rest
+			continue
+		}
+		value, rest, ok := cutJSONString(rest[1:])
+		if isGeneratedTextKey(key) {
+			n += len(value)
+			end = full - len(rest)
+		}
+		if !ok {
+			return n, end
+		}
+		b = rest
+	}
+}
+
+func cutJSONString(s []byte) (value, rest []byte, ok bool) {
+	for i := 0; ; {
+		j := bytes.IndexByte(s[i:], '"')
+		if j < 0 {
+			return s, nil, false
+		}
+		j += i
+		k := j
+		for k > 0 && s[k-1] == '\\' {
+			k--
+		}
+		if (j-k)%2 == 0 {
+			return s[:j], s[j+1:], true
+		}
+		i = j + 1
+	}
+}
+
+func trimJSONSpace(b []byte) []byte {
+	for len(b) > 0 && (b[0] == ' ' || b[0] == '\t' || b[0] == '\r' || b[0] == '\n') {
+		b = b[1:]
+	}
+	return b
+}
+
+func isGeneratedTextKey(key []byte) bool {
+	switch string(key) {
+	case "content", "text", "delta", "arguments", "partial_json", "thinking", "reasoning_content", "reasoning", "refusal":
+		return true
+	}
+	return false
 }
 
 // SetBackend implements [Processor.SetBackend].
@@ -981,6 +1412,10 @@ func mergeDynamicMetadata(base, extra *structpb.Struct) *structpb.Struct {
 
 // evalCost is a helper function that computes the cost value based on the cost type and CEL program.
 func evalCost(costType filterapi.LLMRequestCostType, celProg cel.Program, costs *metrics.TokenUsage, requestHeaders map[string]string, backendName, routeName string) (uint64, error) {
+	// A nil usage is an uncharged response; a CEL rule need not be defined at zero usage.
+	if costs == nil {
+		return 0, nil
+	}
 	var cost uint64
 	switch costType {
 	case filterapi.LLMRequestCostTypeInputToken:

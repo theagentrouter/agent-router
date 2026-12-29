@@ -199,6 +199,10 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 		if u.OutputTokens >= 0 {
 			a.streamingTokenUsage.SetOutputTokens(uint32(u.OutputTokens)) //nolint:gosec
 		}
+		// Zero may mean the delta carried no usage.
+		if u.OutputTokens > 0 {
+			a.streamingTokenUsage.SetFinal()
+		}
 		// Merge the input/cache counts per field rather than replacing the whole usage snapshot:
 		// a delta may report only the fields that apply (the rest arrive as zero), so overwriting
 		// every field would clobber values already set on message_start. We can only treat a field

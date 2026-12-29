@@ -230,9 +230,14 @@ data: {"type":"message_stop"       }`
 	require.NoError(t, err)
 	require.Nil(t, headerMutation)
 	require.Nil(t, bodyMutation)
-	expected = tokenUsageFrom(10, 1, 0, 16, 26, -1)
+	expected = finalUsage(tokenUsageFrom(10, 1, 0, 16, 26, -1))
 	require.Equal(t, expected, tokenUsage)
 	require.Equal(t, "claude-sonnet-4-5-20250929", responseModel)
+}
+
+func finalUsage(u metrics.TokenUsage) metrics.TokenUsage {
+	u.SetFinal()
+	return u
 }
 
 func TestAnthropicToAnthropic_ResponseBody_streaming_usageOnMessageDelta(t *testing.T) {
@@ -256,7 +261,7 @@ data: {"type":"message_stop"}`
 		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), false, nil)
 		require.NoError(t, err)
 		// Total input = input_tokens(4522) + cache_creation_input_tokens(4511) = 9033; total = 9033 + 5 = 9038.
-		require.Equal(t, tokenUsageFrom(9033, 0, 4511, 5, 9038, -1), tokenUsage)
+		require.Equal(t, finalUsage(tokenUsageFrom(9033, 0, 4511, 5, 9038, -1)), tokenUsage)
 	})
 
 	t.Run("cache read tokens", func(t *testing.T) {
@@ -276,7 +281,7 @@ data: {"type":"message_stop"}`
 		_, _, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(responseBody), false, nil)
 		require.NoError(t, err)
 		// Total input = input_tokens(4522) + cache_read_input_tokens(4511) = 9033; total = 9033 + 5 = 9038.
-		require.Equal(t, tokenUsageFrom(9033, 4511, 0, 5, 9038, -1), tokenUsage)
+		require.Equal(t, finalUsage(tokenUsageFrom(9033, 4511, 0, 5, 9038, -1)), tokenUsage)
 	})
 
 	t.Run("partial fields on message_delta do not clobber message_start", func(t *testing.T) {
@@ -300,7 +305,7 @@ data: {"type":"message_stop"}`
 		require.NoError(t, err)
 		// message_start raw input(1000) is preserved; delta adds cache_read(500).
 		// Total input = 1000 + 500 = 1500; total = 1500 + 10 = 1510.
-		require.Equal(t, tokenUsageFrom(1500, 500, 0, 10, 1510, -1), tokenUsage)
+		require.Equal(t, finalUsage(tokenUsageFrom(1500, 500, 0, 10, 1510, -1)), tokenUsage)
 	})
 }
 
@@ -366,7 +371,7 @@ data:{"type":"message_stop"}`
 
 	_, _, tokenUsage, responseModel, err := translator.ResponseBody(nil, strings.NewReader(response), true, nil)
 	require.NoError(t, err)
-	require.Equal(t, tokenUsageFrom(10, 1, 0, 16, 26, -1), tokenUsage)
+	require.Equal(t, finalUsage(tokenUsageFrom(10, 1, 0, 16, 26, -1)), tokenUsage)
 	require.Equal(t, "claude-sonnet-4-5-20250929", responseModel)
 }
 

@@ -209,6 +209,10 @@ func (o *openAIToOpenAITranslatorV1Responses) extractUsageFromBufferEvent(span t
 				// generation started; pre-generation failures leave it nil.
 				setTokenUsageFromResponse(&tokenUsage, &eventUnion.OfResponseFailed.Response)
 			}
+			// Every terminal event reports the whole count, so nothing is left to estimate.
+			if t := eventUnion.GetEventType(); t == "response.completed" || t == "response.incomplete" || t == "response.failed" {
+				tokenUsage.SetFinal()
+			}
 			// Record streaming chunk to span if tracing is enabled.
 			if span != nil {
 				span.RecordResponseChunk(&eventUnion)

@@ -7,9 +7,13 @@ package translator
 
 import (
 	"bytes"
+	"io"
+	"net/http"
 	"strings"
 	"testing"
 
+	anthropicsdk "github.com/anthropics/anthropic-sdk-go"
+	"github.com/anthropics/anthropic-sdk-go/packages/ssestream"
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2128,4 +2132,305 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func writeEventStreamFrame(t *testing.T, buf *bytes.Buffer, headers map[string]string, payload []byte) {
+	t.Helper()
+	var hs eventstream.Headers
+	for name, value := range headers {
+		hs = append(hs, eventstream.Header{Name: name, Value: eventstream.StringValue(value)})
+	}
+	var msgBuf bytes.Buffer
+	require.NoError(t, eventstream.NewEncoder().Encode(&msgBuf, eventstream.Message{Headers: hs, Payload: payload}))
+	buf.Write(msgBuf.Bytes())
+}
+
+// An overload maps to overloaded_error, anything else to a stream error.
+func requireStreamFailure(t *testing.T, err error, errType string) {
+	t.Helper()
+	if errType == "overloaded_error" {
+		var overloaded *StreamOverloadedError
+		require.ErrorAs(t, err, &overloaded)
+		return
+	}
+	var failed *StreamResponseError
+	require.ErrorAs(t, err, &failed)
+}
+
+func writeEventStreamException(t *testing.T, buf *bytes.Buffer, exceptionType string, payload []byte) {
+	t.Helper()
+	writeEventStreamFrame(t, buf, map[string]string{
+		":message-type":   "exception",
+		":exception-type": exceptionType,
+		":content-type":   "application/json",
+	}, payload)
+}
+
+func parseSSE(t *testing.T, body []byte) []sseEvent {
+	t.Helper()
+	return parseSSEEventsFromBytes(body)
+}
+
+func sseData(t *testing.T, e sseEvent) map[string]any {
+	t.Helper()
+	var data map[string]any
+	require.NoError(t, json.Unmarshal([]byte(e.data), &data))
+	return data
+}
+
+func newStreamingBedrockTranslator(t *testing.T) AnthropicMessagesTranslator {
+	t.Helper()
+	translator := NewAnthropicToAWSBedrockTranslator("")
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 100,
+		Stream:    true,
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Hi"}},
+		},
+	}
+	rawBody, _ := json.Marshal(req)
+	_, _, err := translator.RequestBody(rawBody, req, false)
+	require.NoError(t, err)
+	_, err = translator.ResponseHeaders(map[string]string{
+		"content-type":     "application/vnd.amazon.eventstream",
+		"x-amzn-requestid": "stream-req-123",
+	})
+	require.NoError(t, err)
+	return translator
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptions(t *testing.T) {
+	tests := []struct {
+		exceptionType string
+		payload       string
+		wantType      string
+		wantMessage   string
+	}{
+		{"throttlingException", `{"message":"Too many requests"}`, "rate_limit_error", "Too many requests"},
+		{"validationException", `{"message":"bad input"}`, "invalid_request_error", "bad input"},
+		{"serviceUnavailableException", `{"message":"try later"}`, "overloaded_error", "try later"},
+		{"internalServerException", `{"message":"boom"}`, "api_error", "boom"},
+		{"modelStreamErrorException", `{"message":"stream failed","originalStatusCode":500,"originalMessage":"upstream detail"}`, "api_error", "stream failed"},
+		{"modelTimeoutException", `{"message":"too slow"}`, "timeout_error", "too slow"},
+		{"accessDeniedException", `{"message":"denied"}`, "permission_error", "denied"},
+		{"resourceNotFoundException", `{"message":"no such model"}`, "not_found_error", "no such model"},
+		{"someFutureException", `{"message":"new failure"}`, "api_error", "new failure"},
+		{"internalServerException", `{}`, "api_error", "internalServerException"},
+		{"throttlingException", ``, "rate_limit_error", "throttlingException"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.exceptionType+"/"+tc.wantMessage, func(t *testing.T) {
+			translator := newStreamingBedrockTranslator(t)
+
+			var stream bytes.Buffer
+			writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+			writeEventStreamMessage(t, &stream, "contentBlockStart", []byte(`{"contentBlockIndex":0}`))
+			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"partial"}}`))
+			writeEventStreamException(t, &stream, tc.exceptionType, []byte(tc.payload))
+			writeEventStreamMessage(t, &stream, "contentBlockDelta", []byte(`{"contentBlockIndex":0,"delta":{"text":"after-exception"}}`))
+			writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+
+			_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+			requireStreamFailure(t, err, tc.wantType)
+
+			events := parseSSE(t, body)
+			require.Equal(t, []string{"message_start", "content_block_start", "content_block_delta", "error"}, sseNames(events))
+			errEvent := sseData(t, events[len(events)-1])
+			assert.Equal(t, "error", errEvent["type"])
+			assert.Equal(t, map[string]any{"type": tc.wantType, "message": tc.wantMessage}, errEvent["error"])
+			assert.Equal(t, "stream-req-123", errEvent["request_id"])
+			assert.NotContains(t, string(body), "after-exception")
+		})
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionFirstFrame(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	requireStreamFailure(t, err, "rate_limit_error")
+	events := parseSSE(t, body)
+	require.Len(t, events, 1)
+	assert.Equal(t, "error", events[0].eventType)
+}
+
+// The stop frame is held until the metadata frame decides whether the stream finished or failed.
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingStopHeldUntilMetadata(t *testing.T) {
+	stop := func(buf *bytes.Buffer) {
+		writeEventStreamMessage(t, buf, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	}
+	types := func(body []byte) (out []string) {
+		for _, e := range parseSSE(t, body) {
+			out = append(out, e.eventType)
+		}
+		return out
+	}
+
+	t.Run("exception before metadata is the only terminal event", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+		_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+		requireStreamFailure(t, err, "api_error")
+		require.Equal(t, []string{"error"}, types(body))
+	})
+
+	t.Run("metadata releases the stop with the reported usage", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		_, body, usage, _, err := translator.ResponseBody(nil, &stream, false, nil)
+		require.NoError(t, err)
+		require.Empty(t, body)
+		require.False(t, usage.Final())
+		stream.Reset()
+		writeEventStreamMessage(t, &stream, "metadata", []byte(`{"usage":{"inputTokens":3,"outputTokens":7,"totalTokens":10}}`))
+		_, body, usage, _, err = translator.ResponseBody(nil, &stream, true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"message_delta", "message_stop"}, types(body))
+		require.True(t, usage.Final())
+		require.Contains(t, string(body), `"output_tokens":7`)
+	})
+
+	t.Run("a stream that ends without metadata still finishes", func(t *testing.T) {
+		translator := newStreamingBedrockTranslator(t)
+		var stream bytes.Buffer
+		stop(&stream)
+		_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+		require.NoError(t, err)
+		require.Equal(t, []string{"message_delta", "message_stop"}, types(body))
+	})
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSplitAcrossChunks(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+	raw := stream.Bytes()
+	cut := len(raw) - 10
+
+	_, first, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[:cut]), false, nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"message_start"}, sseNames(parseSSE(t, first)))
+
+	_, second, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[cut:]), true, nil)
+	requireStreamFailure(t, err, "api_error")
+	assert.Equal(t, []string{"error"}, sseNames(parseSSE(t, second)))
+
+	var late bytes.Buffer
+	writeEventStreamMessage(t, &late, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	_, third, _, _, err := translator.ResponseBody(nil, &late, true, nil)
+	require.NoError(t, err)
+	assert.Empty(t, third)
+}
+
+// An exception after messageStop and before metadata is the only terminal event, wherever the chunk boundary falls.
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionAfterMessageStopEverySplit(t *testing.T) {
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamMessage(t, &stream, "messageStop", []byte(`{"stopReason":"end_turn"}`))
+	writeEventStreamException(t, &stream, "modelStreamErrorException", []byte(`{"message":"stream failed"}`))
+	raw := stream.Bytes()
+
+	for cut := 0; cut <= len(raw); cut++ {
+		translator := newStreamingBedrockTranslator(t)
+		var names []string
+		_, first, _, _, err := translator.ResponseBody(nil, bytes.NewReader(raw[:cut]), false, nil)
+		names = append(names, sseNames(parseSSE(t, first))...)
+		if err == nil {
+			var second []byte
+			_, second, _, _, err = translator.ResponseBody(nil, bytes.NewReader(raw[cut:]), true, nil)
+			names = append(names, sseNames(parseSSE(t, second))...)
+		}
+		requireStreamFailure(t, err, "api_error")
+		require.Equal(t, []string{"message_start", "error"}, names, "cut %d", cut)
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingErrorFrame(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamFrame(t, &stream, map[string]string{
+		":message-type":  "error",
+		":error-code":    "InternalFailure",
+		":error-message": "something broke",
+	}, nil)
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	requireStreamFailure(t, err, "")
+	events := parseSSE(t, body)
+	require.Equal(t, []string{"message_start", "error"}, sseNames(events))
+	assert.Equal(t, map[string]any{"type": "api_error", "message": "something broke"}, sseData(t, events[1])["error"])
+}
+
+func sseNames(events []sseEvent) []string {
+	names := make([]string, 0, len(events))
+	for _, e := range events {
+		names = append(names, e.eventType)
+	}
+	return names
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_StreamingExceptionSurfacesInSDK(t *testing.T) {
+	translator := newStreamingBedrockTranslator(t)
+	var stream bytes.Buffer
+	writeEventStreamMessage(t, &stream, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamException(t, &stream, "throttlingException", []byte(`{"message":"slow down"}`))
+
+	_, body, _, _, err := translator.ResponseBody(nil, &stream, true, nil)
+	requireStreamFailure(t, err, "rate_limit_error")
+
+	resp := &http.Response{
+		Header: http.Header{"Content-Type": []string{"text/event-stream"}},
+		Body:   io.NopCloser(bytes.NewReader(body)),
+	}
+	sdkStream := ssestream.NewStream[anthropicsdk.MessageStreamEventUnion](ssestream.NewDecoder(resp), nil)
+	for sdkStream.Next() {
+	}
+	require.Error(t, sdkStream.Err())
+	assert.Contains(t, sdkStream.Err().Error(), "slow down")
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseError_EmptyBodyHasDetail(t *testing.T) {
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").ResponseError(
+		map[string]string{
+			statusHeaderName:      "422",
+			contentTypeHeaderName: "application/json",
+		}, strings.NewReader(""),
+	)
+	require.NoError(t, err)
+
+	var got anthropicschema.ErrorResponse
+	require.NoError(t, json.Unmarshal(body, &got))
+	assert.NotEmpty(t, got.Error.Message)
+	assert.Contains(t, got.Error.Message, "empty error response")
+}
+
+// An empty 429 (Content-Length: 0) must still carry a message to the client, on Converse and on InvokeModel.
+func TestAnthropicAWSBedrockTranslators_ResponseError_EmptyBody(t *testing.T) {
+	for name, tr := range map[string]AnthropicMessagesTranslator{
+		"converse": NewAnthropicToAWSBedrockTranslator(""),
+		"invoke":   NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", ""),
+	} {
+		for _, contentType := range []string{"", "application/json"} {
+			t.Run(name+"/"+contentType, func(t *testing.T) {
+				headers := map[string]string{statusHeaderName: "429", "content-length": "0"}
+				if contentType != "" {
+					headers[contentTypeHeaderName] = contentType
+				}
+				_, body, err := tr.ResponseError(headers, strings.NewReader(""))
+				require.NoError(t, err)
+				var got anthropicschema.ErrorResponse
+				require.NoError(t, json.Unmarshal(body, &got))
+				assert.Equal(t, "rate_limit_error", got.Error.Type)
+				assert.NotEmpty(t, got.Error.Message)
+			})
+		}
+	}
 }

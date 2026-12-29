@@ -38,7 +38,11 @@ type converseToAWSBedrockTranslator struct {
 	stream            bool
 	buffered          []byte
 	undecodable       bool
+	textBytes         int
 }
+
+// StreamedTextBytes implements [StreamedTextCounter].
+func (c *converseToAWSBedrockTranslator) StreamedTextBytes() int { return c.textBytes }
 
 // RemovedRequestHeaders implements [RequestHeadersRemover].
 //
@@ -113,6 +117,9 @@ func (c *converseToAWSBedrockTranslator) consumeEvents(span tracingapi.ConverseS
 			return tokenUsage
 		}
 		event, ok := converseStreamEvent(msg)
+		if ok && event.Delta != nil {
+			c.textBytes += converseDeltaTextBytes(event.Delta)
+		}
 		if !ok || (event.Usage == nil && event.StopReason == nil) {
 			// The span keeps every chunk until it ends and the recorders only read usage and the stop
 			// reason, so content events are not handed over.
@@ -123,6 +130,7 @@ func (c *converseToAWSBedrockTranslator) consumeEvents(span tracingapi.ConverseS
 		}
 		if event.EventType == awsbedrock.ConverseStreamEventTypeMetadata.String() && event.Usage != nil {
 			tokenUsage = converseTokenUsage(event.Usage)
+			tokenUsage.SetFinal()
 		}
 	}
 }
@@ -167,6 +175,19 @@ func converseStreamEvent(msg eventstream.Message) (event awsbedrock.ConverseStre
 		event.EventType = et.String()
 	}
 	return event, json.Unmarshal(msg.Payload, &event) == nil
+}
+
+func converseDeltaTextBytes(d *awsbedrock.ConverseStreamEventContentBlockDelta) (n int) {
+	if d.Text != nil {
+		n += len(*d.Text)
+	}
+	if d.ToolUse != nil {
+		n += len(d.ToolUse.Input)
+	}
+	if d.ReasoningContent != nil {
+		n += len(d.ReasoningContent.Text)
+	}
+	return n
 }
 
 func converseTokenUsage(u *awsbedrock.TokenUsage) metrics.TokenUsage {
