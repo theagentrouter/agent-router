@@ -135,6 +135,9 @@ func (a *anthropicToAnthropicTranslator) ResponseBody(_ map[string]string, body 
 			ptr.To(int64(usage.CacheReadInputTokens)),
 			ptr.To(int64(usage.CacheCreationInputTokens)),
 		)
+		if details := usage.OutputTokensDetails; details != nil {
+			tokenUsage.SetReasoningTokens(uint32(details.ThinkingTokens)) //nolint:gosec
+		}
 	}
 	if span != nil {
 		span.RecordResponse(anthropicResp)
@@ -198,6 +201,9 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 		// output_tokens is always the final value on message_delta, so take it unconditionally.
 		if u.OutputTokens >= 0 {
 			a.streamingTokenUsage.SetOutputTokens(uint32(u.OutputTokens)) //nolint:gosec
+		}
+		if details := u.OutputTokensDetails; details != nil {
+			a.streamingTokenUsage.SetReasoningTokens(uint32(details.ThinkingTokens)) //nolint:gosec
 		}
 		// Merge the input/cache counts per field rather than replacing the whole usage snapshot:
 		// a delta may report only the fields that apply (the rest arrive as zero), so overwriting

@@ -1672,6 +1672,14 @@ type Usage struct {
 	InputTokens float64 `json:"input_tokens"`
 	// The number of output tokens which were used.
 	OutputTokens float64 `json:"output_tokens"`
+	// Breakdown of the output tokens. The tokens it reports are already included in OutputTokens.
+	OutputTokensDetails *OutputTokensDetails `json:"output_tokens_details,omitempty"`
+}
+
+// OutputTokensDetails is the breakdown of output tokens by category.
+type OutputTokensDetails struct {
+	// The number of output tokens the model generated as internal reasoning.
+	ThinkingTokens float64 `json:"thinking_tokens"`
 }
 
 // MessagesStreamChunk represents a single event in the streaming response from the Anthropic Messages API.

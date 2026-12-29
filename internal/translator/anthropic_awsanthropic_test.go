@@ -675,6 +675,25 @@ event: message_stop
 data: {"type":"message_stop","amazon-bedrock-invocationMetrics":{"inputTokenCount":10,"outputTokenCount":15,"invocationLatency":1798,"firstByteLatency":1507}}
 
 `, string(results))
+
+	t.Run("total tokens before end of stream", func(t *testing.T) {
+		// Envoy may deliver end of stream in a later, empty body chunk. Dynamic metadata is also
+		// built from the usage of the chunk that carried message_delta, so the total must be
+		// accurate there and not stay at the value from message_start.
+		tr := NewAnthropicToAWSAnthropicTranslator("bedrock-2023-05-31", "")
+		tr.(*anthropicToAWSAnthropicTranslator).stream = true
+		_, _, usage, _, err := tr.ResponseBody(nil, bytes.NewReader(chunkBytes), false, nil)
+		require.NoError(t, err)
+		totalTokens, ok := usage.TotalTokens()
+		require.True(t, ok)
+		require.Equal(t, uint32(25), totalTokens)
+
+		_, _, usage, _, err = tr.ResponseBody(nil, bytes.NewReader(nil), true, nil)
+		require.NoError(t, err)
+		totalTokens, ok = usage.TotalTokens()
+		require.True(t, ok)
+		require.Equal(t, uint32(25), totalTokens)
+	})
 }
 
 // The validation and missing messages bodies are what Bedrock returned for those requests on 2026-11-06.
