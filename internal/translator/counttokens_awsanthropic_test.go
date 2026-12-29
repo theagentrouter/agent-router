@@ -117,10 +117,7 @@ func TestCountTokensToAWSAnthropic_ResponseBody(t *testing.T) {
 	hdrs, body, tokenUsage, _, err := translator.ResponseBody(nil, strings.NewReader(respBody), false, nil)
 	require.NoError(t, err)
 
-	// Check token usage metrics.
-	inputTokens, ok := tokenUsage.InputTokens()
-	require.True(t, ok)
-	assert.Equal(t, uint32(99), inputTokens)
+	require.True(t, tokenUsage.IsZero(), "counting tokens must not be reported as usage")
 
 	// Check response body is converted to Anthropic format.
 	require.NotNil(t, body)

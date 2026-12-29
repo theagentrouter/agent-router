@@ -95,8 +95,5 @@ func TestResponsesInputTokensOpenAIToOpenAI_ResponseBody(t *testing.T) {
 	respBody := `{"input_tokens": 100}`
 	_, _, tokenUsage, _, err := tr.ResponseBody(nil, strings.NewReader(respBody), false, nil)
 	require.NoError(t, err)
-
-	inputTokens, ok := tokenUsage.InputTokens()
-	require.True(t, ok)
-	assert.Equal(t, uint32(100), inputTokens)
+	require.True(t, tokenUsage.IsZero(), "counting tokens must not be reported as usage")
 }

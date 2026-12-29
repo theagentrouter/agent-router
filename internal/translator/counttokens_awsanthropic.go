@@ -99,6 +99,8 @@ func (t *countTokensToAWSAnthropicTranslator) ResponseHeaders(_ map[string]strin
 // ResponseBody implements [AnthropicCountTokensTranslator.ResponseBody].
 // The Bedrock CountTokens API returns {"inputTokens": N} which we convert to
 // Anthropic format {"input_tokens": N}.
+// It reports no token usage: the count is only an answer to the client and no inference ran, so it must
+// not be recorded as consumed input or charged through llmRequestCosts.
 func (t *countTokensToAWSAnthropicTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.CountTokensSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
@@ -112,7 +114,6 @@ func (t *countTokensToAWSAnthropicTranslator) ResponseBody(_ map[string]string, 
 	if span != nil {
 		span.RecordResponse(anthropicResp)
 	}
-	tokenUsage.SetInputTokens(uint32(resp.InputTokens)) //nolint:gosec
 
 	// Return the Anthropic-format response body.
 	newBody, err = json.Marshal(anthropicResp)

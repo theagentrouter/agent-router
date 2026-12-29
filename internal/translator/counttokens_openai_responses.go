@@ -61,6 +61,8 @@ func (t *responsesInputTokensToOpenAITranslator) ResponseHeaders(_ map[string]st
 }
 
 // ResponseBody implements [OpenAIResponsesInputTokensTranslator.ResponseBody].
+// It reports no token usage: the count is only an answer to the client and no inference ran, so it must
+// not be recorded as consumed input or charged through llmRequestCosts.
 func (t *responsesInputTokensToOpenAITranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.ResponsesInputTokensSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
@@ -71,7 +73,6 @@ func (t *responsesInputTokensToOpenAITranslator) ResponseBody(_ map[string]strin
 	if span != nil {
 		span.RecordResponse(resp)
 	}
-	tokenUsage.SetInputTokens(uint32(resp.InputTokens)) //nolint:gosec
 	return nil, nil, tokenUsage, "", nil
 }
 

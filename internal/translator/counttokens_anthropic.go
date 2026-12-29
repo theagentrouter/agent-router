@@ -76,6 +76,8 @@ func (t *countTokensToAnthropicTranslator) ResponseHeaders(_ map[string]string) 
 }
 
 // ResponseBody implements [AnthropicCountTokensTranslator.ResponseBody].
+// It reports no token usage: the count is only an answer to the client and no inference ran, so it must
+// not be recorded as consumed input or charged through llmRequestCosts.
 func (t *countTokensToAnthropicTranslator) ResponseBody(_ map[string]string, body io.Reader, _ bool, span tracingapi.CountTokensSpan) (
 	newHeaders []internalapi.Header, newBody []byte, tokenUsage metrics.TokenUsage, responseModel internalapi.ResponseModel, err error,
 ) {
@@ -86,7 +88,6 @@ func (t *countTokensToAnthropicTranslator) ResponseBody(_ map[string]string, bod
 	if span != nil {
 		span.RecordResponse(resp)
 	}
-	tokenUsage.SetInputTokens(uint32(resp.InputTokens)) //nolint:gosec
 	return nil, nil, tokenUsage, "", nil
 }
 
