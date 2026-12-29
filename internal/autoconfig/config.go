@@ -128,6 +128,9 @@ func parseURL(baseURL string) (*parsedURL, error) {
 		if err != nil {
 			return nil, fmt.Errorf("invalid port in base URL: %w", err)
 		}
+		if port < 1 || port > 65535 {
+			return nil, fmt.Errorf("invalid port %d in base URL: must be between 1 and 65535", port)
+		}
 	}
 
 	// Extract version from path
