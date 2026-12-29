@@ -441,9 +441,9 @@ type AIGatewayRouteRuleMatch struct {
 
 // PromptCaching configures how the gateway marks prompt cache breakpoints in requests to a backend.
 type PromptCaching struct {
-	// CachePoints selects what the gateway does with cache breakpoints. Defaults to None.
-	//
-	// With None, requests are forwarded with only the breakpoints the client set.
+	// CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+	// more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+	// nothing.
 	//
 	// With Add, a request that has no `cache_control` on any tool, system prompt or message
 	// content gets an ephemeral breakpoint at the end of the tools, at the end of the system
@@ -451,8 +451,7 @@ type PromptCaching struct {
 	// request does not have. Four is the most the provider accepts in a request.
 	// A request that already sets a breakpoint anywhere is forwarded unchanged.
 	//
-	// Cache writes are billed above the regular input token price, so Add pays off when
-	// requests repeat a long prefix, as multi-turn conversations and agent loops do.
+	// With None, requests are forwarded with only the breakpoints the client set.
 	//
 	// +optional
 	// +kubebuilder:default=None

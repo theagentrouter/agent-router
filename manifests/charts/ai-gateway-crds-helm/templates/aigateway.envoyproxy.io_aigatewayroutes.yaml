@@ -336,9 +336,9 @@ spec:
                               cachePoints:
                                 default: None
                                 description: |-
-                                  CachePoints selects what the gateway does with cache breakpoints. Defaults to None.
-
-                                  With None, requests are forwarded with only the breakpoints the client set.
+                                  CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+                                  more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+                                  nothing.
                                 enum:
                                 - None
                                 - Add
@@ -882,9 +882,9 @@ spec:
                               cachePoints:
                                 default: None
                                 description: |-
-                                  CachePoints selects what the gateway does with cache breakpoints. Defaults to None.
-
-                                  With None, requests are forwarded with only the breakpoints the client set.
+                                  CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+                                  more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+                                  nothing.
                                 enum:
                                 - None
                                 - Add

@@ -2418,7 +2418,7 @@ PromptCaching configures how the gateway marks prompt cache breakpoints in reque
   type="[PromptCachePointsMode](#github-com-envoyproxy-ai-gateway-api-v1alpha1-promptcachepointsmode)"
   required="false"
   defaultValue="None"
-  description="CachePoints selects what the gateway does with cache breakpoints. Defaults to None.<br />With None, requests are forwarded with only the breakpoints the client set.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />Cache writes are billed above the regular input token price, so Add pays off when<br />requests repeat a long prefix, as multi-turn conversations and agent loops do."
+  description="CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost<br />more than regular input, so it pays off when a long prefix repeats. None, the default, adds<br />nothing.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />With None, requests are forwarded with only the breakpoints the client set."
 />
 
 
@@ -5489,7 +5489,7 @@ PromptCaching configures how the gateway marks prompt cache breakpoints in reque
   type="[PromptCachePointsMode](#github-com-envoyproxy-ai-gateway-api-v1beta1-promptcachepointsmode)"
   required="false"
   defaultValue="None"
-  description="CachePoints selects what the gateway does with cache breakpoints. Defaults to None.<br />With None, requests are forwarded with only the breakpoints the client set.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />Cache writes are billed above the regular input token price, so Add pays off when<br />requests repeat a long prefix, as multi-turn conversations and agent loops do."
+  description="CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost<br />more than regular input, so it pays off when a long prefix repeats. None, the default, adds<br />nothing.<br />With Add, a request that has no `cache_control` on any tool, system prompt or message<br />content gets an ephemeral breakpoint at the end of the tools, at the end of the system<br />prompt and at the end of each of the last two user turns, skipping any of the four the<br />request does not have. Four is the most the provider accepts in a request.<br />A request that already sets a breakpoint anywhere is forwarded unchanged.<br />With None, requests are forwarded with only the breakpoints the client set."
 />
 
 
