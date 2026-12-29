@@ -864,7 +864,7 @@ func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
 	}
 
 	s := &Server{log: testr.New(t), k8sClient: c}
-	got := s.resolveMCPMainHTTPRoutes(t.Context(),
+	got, missingRoutes := s.resolveMCPMainHTTPRoutes(t.Context(),
 		routeConfigOf(
 			&routev3.Route{Name: ruleName(owned.Name)},
 			&routev3.Route{Name: ruleName(mainName("unowned"))},
@@ -880,6 +880,7 @@ func TestServer_resolveMCPMainHTTPRoutes(t *testing.T) {
 		),
 	)
 	require.Equal(t, sets.New(owned), got)
+	require.Empty(t, missingRoutes)
 }
 
 // TestServer_resolveMCPMainHTTPRoutes_getError checks that a failed lookup leaves the route out
@@ -898,11 +899,12 @@ func TestServer_resolveMCPMainHTTPRoutes_getError(t *testing.T) {
 	}).Build()
 
 	s := &Server{log: testr.New(t), k8sClient: c}
-	got := s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
+	got, missingRoutes := s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
 		&routev3.Route{Name: "httproute/ns/" + owned.Name + "/rule/0/match/0/*"},
 		&routev3.Route{Name: "httproute/broken/" + broken.Name + "/rule/0/match/0/*"},
 	))
 	require.Equal(t, sets.New(owned), got)
+	require.Empty(t, missingRoutes)
 }
 
 // TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback checks that a route the cache is behind on is
@@ -946,11 +948,15 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallback(t *testing.T) {
 	)
 
 	s := &Server{log: testr.New(t), k8sClient: cache, apiReader: apiServer}
-	require.Equal(t, sets.New(newHTTPRoute, recreated), s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+	got, missingRoutes := s.resolveMCPMainHTTPRoutes(t.Context(), routes)
+	require.Equal(t, sets.New(newHTTPRoute, recreated), got)
+	require.Empty(t, missingRoutes)
 
 	// Without an apiReader, only the cache is read.
 	s = &Server{log: testr.New(t), k8sClient: cache}
-	require.Empty(t, s.resolveMCPMainHTTPRoutes(t.Context(), routes))
+	got, missingRoutes = s.resolveMCPMainHTTPRoutes(t.Context(), routes)
+	require.Empty(t, got)
+	require.Empty(t, missingRoutes)
 }
 
 // TestServer_resolveMCPMainHTTPRoutes_apiReaderFallbackWindow checks that the API server is not read when
@@ -989,10 +995,12 @@ func TestServer_resolveMCPMainHTTPRoutes_apiReaderFallbackWindow(t *testing.T) {
 	}}))
 
 	s := &Server{log: testr.New(t), k8sClient: cache, apiReader: apiReader}
-	require.Empty(t, s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
+	got, missingRoutes := s.resolveMCPMainHTTPRoutes(t.Context(), routeConfigOf(
 		&routev3.Route{Name: "httproute/" + ns + "/" + missing.Name + "/rule/0/match/0/*"},
 		&routev3.Route{Name: "httproute/" + ns + "/" + mismatched.Name + "/rule/0/match/0/*"},
-	)))
+	))
+	require.Empty(t, got)
+	require.Empty(t, missingRoutes)
 	require.Zero(t, apiServerReads)
 }
 

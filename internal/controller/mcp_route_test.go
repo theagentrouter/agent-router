@@ -17,6 +17,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	fakekube "k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -1343,6 +1344,119 @@ func TestMCPRouteController_Reconcile_GatewayNotFound(t *testing.T) {
 	require.Len(t, current.Status.Conditions, 1)
 	require.Equal(t, aigv1b1.ConditionTypeAccepted, current.Status.Conditions[0].Type)
 	require.Contains(t, current.Status.Conditions[0].Message, "reconciled successfully")
+}
+
+func TestMCPRouteController_WithdrawMainHTTPRoute(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		changeRef      func(*metav1.OwnerReference)
+		extraOwner     bool
+		extraFinalizer string
+		wantDelete     bool
+	}{
+		{name: "owned", wantDelete: true},
+		{name: "additional owner", extraOwner: true},
+		{name: "another parent finalizer", extraFinalizer: "example.org/other"},
+		{name: "orphan dependents", extraFinalizer: metav1.FinalizerOrphanDependents},
+		{name: "missing owner UID", changeRef: func(r *metav1.OwnerReference) { r.UID = "" }},
+		{name: "different UID", changeRef: func(r *metav1.OwnerReference) { r.UID = "prior" }},
+		{name: "different name", changeRef: func(r *metav1.OwnerReference) { r.Name = "other" }},
+		{name: "different kind", changeRef: func(r *metav1.OwnerReference) { r.Kind = "Other" }},
+		{name: "different group", changeRef: func(r *metav1.OwnerReference) { r.APIVersion = "example.org/v1" }},
+		{name: "not a controller", changeRef: func(r *metav1.OwnerReference) { r.Controller = nil }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			route := &aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{
+				Name: "mixed", Namespace: "default", UID: "current",
+				DeletionTimestamp: ptr.To(metav1.Now()), Finalizers: []string{aiGatewayControllerFinalizer},
+			}}
+			if tc.extraFinalizer != "" {
+				route.Finalizers = append(route.Finalizers, tc.extraFinalizer)
+			}
+			owner := metav1.NewControllerRef(route, aigv1b1.SchemeGroupVersion.WithKind("MCPRoute"))
+			if tc.changeRef != nil {
+				tc.changeRef(owner)
+			}
+			main := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+				Name: internalapi.MCPMainHTTPRoutePrefix + route.Name, Namespace: route.Namespace,
+				UID: "child", ResourceVersion: "42", OwnerReferences: []metav1.OwnerReference{*owner},
+			}}
+			builder := fake.NewClientBuilder().WithScheme(Scheme)
+			if tc.extraOwner {
+				other := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{
+					Name: "resident", Namespace: route.Namespace, UID: "other",
+				}}
+				builder.WithObjects(other)
+				main.OwnerReferences = append(main.OwnerReferences, metav1.OwnerReference{
+					APIVersion: gwapiv1.GroupVersion.String(), Kind: "Gateway", Name: other.Name, UID: other.UID,
+				})
+			}
+			key := client.ObjectKeyFromObject(route)
+			cl := builder.WithObjects(route, main).WithInterceptorFuncs(interceptor.Funcs{
+				Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+					require.True(t, tc.wantDelete, "unexpected early delete of %s", obj.GetName())
+					// The owner must still exist when its main route is withdrawn.
+					var current aigv1b1.MCPRoute
+					require.NoError(t, c.Get(ctx, key, &current))
+					require.Contains(t, current.Finalizers, aiGatewayControllerFinalizer)
+					require.Equal(t, client.ObjectKeyFromObject(main), client.ObjectKeyFromObject(obj))
+					require.Equal(t, &metav1.Preconditions{UID: &main.UID, ResourceVersion: &main.ResourceVersion},
+						(&client.DeleteOptions{}).ApplyOptions(opts).Preconditions)
+					return c.Delete(ctx, obj, opts...)
+				},
+			}).Build()
+			c := NewMCPRouteController(cl, nil, logr.Discard(), nil)
+			_, err := c.Reconcile(ctx, reconcile.Request{NamespacedName: key})
+			require.NoError(t, err)
+			var current aigv1b1.MCPRoute
+			if tc.extraFinalizer != "" {
+				require.NoError(t, cl.Get(ctx, key, &current))
+				require.Equal(t, []string{tc.extraFinalizer}, current.Finalizers)
+			} else {
+				require.True(t, apierrors.IsNotFound(cl.Get(ctx, key, &current)))
+			}
+			err = cl.Get(ctx, client.ObjectKeyFromObject(main), &gwapiv1.HTTPRoute{})
+			if tc.wantDelete {
+				require.True(t, apierrors.IsNotFound(err), "the generated main HTTPRoute survived its owner")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestMCPRouteController_WithdrawMainHTTPRouteConflict(t *testing.T) {
+	ctx := t.Context()
+	gw := &gwapiv1.Gateway{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "gw"}}
+	route := &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: gw.Namespace, Name: "mixed", UID: "owner", DeletionTimestamp: ptr.To(metav1.Now())},
+		Spec:       aigv1b1.MCPRouteSpec{ParentRefs: []gwapiv1.ParentReference{{Name: gwapiv1.ObjectName(gw.Name)}}},
+	}
+	main := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{
+		Namespace: gw.Namespace, Name: internalapi.MCPMainHTTPRoutePrefix + route.Name, UID: "child",
+		OwnerReferences: []metav1.OwnerReference{*metav1.NewControllerRef(route, aigv1b1.SchemeGroupVersion.WithKind("MCPRoute"))},
+	}}
+	backend := &egv1a1.Backend{ObjectMeta: metav1.ObjectMeta{
+		Namespace: gw.Namespace, Name: internalapi.MCPProxyBackendName, Labels: map[string]string{managedByLabel: managedByValue},
+	}}
+	resource := schema.GroupResource{Group: gwapiv1.GroupVersion.Group, Resource: "httproutes"}
+	conflict := apierrors.NewConflict(resource, main.Name, errors.New("ownership changed"))
+	cl := fake.NewClientBuilder().WithScheme(Scheme).WithObjects(gw, main, backend).WithInterceptorFuncs(interceptor.Funcs{
+		Delete: func(ctx context.Context, c client.WithWatch, obj client.Object, opts ...client.DeleteOption) error {
+			if _, ok := obj.(*gwapiv1.HTTPRoute); ok {
+				return conflict
+			}
+			return c.Delete(ctx, obj, opts...)
+		},
+	}).Build()
+	events := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
+	c := NewMCPRouteController(cl, nil, logr.Discard(), events.Ch)
+	// The finalizer has only one chance to notify the Gateway and remove the last shared Backend.
+	require.ErrorIs(t, c.onMCPRouteDeleted(ctx, route), conflict)
+	require.Equal(t, gw.Name, events.RequireItemsEventually(t, 1)[0].Name)
+	require.NoError(t, cl.Get(ctx, client.ObjectKeyFromObject(main), &gwapiv1.HTTPRoute{}))
+	require.True(t, apierrors.IsNotFound(cl.Get(ctx, client.ObjectKeyFromObject(backend), &egv1a1.Backend{})))
 }
 
 func TestMCPRouteController_Reconcile_DeletionWithMissingGateway(t *testing.T) {
