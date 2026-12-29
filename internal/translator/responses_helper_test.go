@@ -1078,7 +1078,7 @@ func TestResponsesViaChatCompletion_Buffering(t *testing.T) {
 }
 
 func TestResponsesViaChatCompletion_Termination(t *testing.T) {
-	for _, reason := range []openai.ChatCompletionChoicesFinishReason{openai.ChatCompletionChoicesFinishReasonLength, openai.ChatCompletionChoicesFinishReasonContentFilter, openai.ChatCompletionChoicesFinishReasonError} {
+	for _, reason := range []openai.ChatCompletionChoicesFinishReason{"model_length", openai.ChatCompletionChoicesFinishReasonLength, openai.ChatCompletionChoicesFinishReasonContentFilter, openai.ChatCompletionChoicesFinishReasonError} {
 		t.Run(string(reason), func(t *testing.T) {
 			response := chatCompletionToResponse(&openai.ChatCompletionResponse{Choices: []openai.ChatCompletionResponseChoice{{
 				FinishReason: reason,

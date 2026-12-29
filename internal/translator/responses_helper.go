@@ -167,7 +167,7 @@ func responsesReasoningItem(id, text, status string) openai.ResponseOutputItemUn
 
 func responsesIncompleteReason(reason openai.ChatCompletionChoicesFinishReason) string {
 	switch reason {
-	case openai.ChatCompletionChoicesFinishReasonLength, openai.ChatCompletionChoicesFinishReasonContextWindowExceeded:
+	case openai.ChatCompletionChoicesFinishReasonLength, openai.ChatCompletionChoicesFinishReasonContextWindowExceeded, openai.ChatCompletionChoicesFinishReasonModelLength:
 		return "max_output_tokens"
 	case openai.ChatCompletionChoicesFinishReasonContentFilter, openai.ChatCompletionChoicesFinishReasonRecitation:
 		return "content_filter"
