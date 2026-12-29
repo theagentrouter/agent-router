@@ -190,15 +190,15 @@ For a local try with both paths, point `aigw run` at a YAML config that declares
 
 ## At a glance
 
-|                     | Classic (session)                       | Stateless (`2026-07-28`)                                 |
-| ------------------- | --------------------------------------- | -------------------------------------------------------- |
-| Start               | `initialize` + session ID               | `server/discover`                                        |
-| Later calls         | Carry `Mcp-Session-Id`                  | Self-describing `_meta` + `Mcp-*` headers                |
-| Session management  | Handshake, tokens, expiry, reconnect    | Self-describing requests on the modern path              |
-| Scalability         | Sticky routing or a shared session store | Plain round-robin; any MCP server replica can answer     |
-| Fault tolerance     | Pod loss drops in-memory sessions       | Next request goes to a healthy MCP server replica        |
-| Allowed backends    | Legacy + dual-era                       | Modern + dual-era                                        |
-| If something fails  | Reconnect and start over                | Retry an idempotent call, or dedupe writes in the app    |
+|                    | Classic (session)                        | Stateless (`2026-07-28`)                              |
+| ------------------ | ---------------------------------------- | ----------------------------------------------------- |
+| Start              | `initialize` + session ID                | `server/discover`                                     |
+| Later calls        | Carry `Mcp-Session-Id`                   | Self-describing `_meta` + `Mcp-*` headers             |
+| Session management | Handshake, tokens, expiry, reconnect     | Self-describing requests on the modern path           |
+| Scalability        | Sticky routing or a shared session store | Plain round-robin; any MCP server replica can answer  |
+| Fault tolerance    | Pod loss drops in-memory sessions        | Next request goes to a healthy MCP server replica     |
+| Allowed backends   | Legacy + dual-era                        | Modern + dual-era                                     |
+| If something fails | Reconnect and start over                 | Retry an idempotent call, or dedupe writes in the app |
 
 ## Wrapping up
 
