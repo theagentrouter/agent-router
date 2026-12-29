@@ -32,6 +32,7 @@ func TestServer_ExistingCassette(t *testing.T) {
 	// Make the same request as in chat-basic cassette.
 	req, err := NewRequest(t.Context(), server.URL(), CassetteChatBasic)
 	require.NoError(t, err)
+	require.Equal(t, "localhost", req.URL.Hostname())
 
 	resp, err := http.DefaultClient.Do(req)
 	require.NoError(t, err)
