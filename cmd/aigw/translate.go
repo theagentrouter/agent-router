@@ -160,7 +160,12 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 		case "AIGatewayRoute":
 			mustExtractAndAppend(obj, &aigwRoutes)
 		case "MCPRoute":
-			mustExtractAndAppend(obj, &mcpRoutes)
+			route, decodeErr := decodeMCPRoute(obj)
+			if decodeErr != nil {
+				err = fmt.Errorf("invalid %s: %w", key, decodeErr)
+				return
+			}
+			mcpRoutes = append(mcpRoutes, route)
 		case "AIServiceBackend":
 			mustExtractAndAppend(obj, &aigwBackends)
 		case "BackendSecurityPolicy":
@@ -198,6 +203,80 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			mustWriteObj(nil, obj, out)
 		}
 	}
+}
+
+// run and translate use a fake client, so neither goes through CRD admission.
+// Check the translation constraints for both served versions. Keep field
+// presence separate from the Go zero value to reject explicit empty strings.
+func decodeMCPRoute(obj *unstructured.Unstructured) (*aigv1b1.MCPRoute, error) {
+	spec, _ := obj.Object["spec"].(map[string]any)
+	direction, optedIn := spec["protocolTranslation"]
+	for _, option := range []string{"translationCallbacks", "translationSubscriptions"} {
+		value, present := spec[option]
+		if !present {
+			continue
+		}
+		enabled, ok := value.(bool)
+		if !ok {
+			return nil, fmt.Errorf("%s must be a boolean", option)
+		}
+		policy, _ := spec["securityPolicy"].(map[string]any)
+		oauth, _ := policy["oauth"].(map[string]any)
+		issuer, _ := oauth["issuer"].(string)
+		if enabled && (!optedIn || issuer == "") {
+			return nil, fmt.Errorf("%s requires protocolTranslation and securityPolicy.oauth with an issuer", option)
+		}
+		if metadata, ok := oauth["protectedResourceMetadata"].(map[string]any); enabled && (!ok || metadata == nil) {
+			return nil, fmt.Errorf("%s requires securityPolicy.oauth.protectedResourceMetadata to be an object", option)
+		}
+	}
+	refs, _ := spec["backendRefs"].([]any)
+	if optedIn {
+		switch direction {
+		case string(aigv1b1.MCPProtocolTranslationLegacyToModern), string(aigv1b1.MCPProtocolTranslationModernToLegacy):
+		default:
+			return nil, errors.New("unsupported protocolTranslation, expected LegacyToModern or ModernToLegacy")
+		}
+		if len(refs) == 0 {
+			return nil, errors.New("protocolTranslation requires backendRefs")
+		}
+	}
+	seen := make(map[string]bool)
+	for i, ref := range refs {
+		backend, _ := ref.(map[string]any)
+		name, _ := backend["name"].(string)
+		version, set := backend["protocolVersion"]
+		if !optedIn {
+			if set {
+				return nil, fmt.Errorf("backend %q: protocolVersion requires protocolTranslation", name)
+			}
+			continue
+		}
+		if name == "" || seen[name] {
+			return nil, fmt.Errorf("backendRefs[%d]: missing or duplicate backend name %q", i, name)
+		}
+		seen[name] = true
+		if direction == string(aigv1b1.MCPProtocolTranslationLegacyToModern) {
+			if version != "2026-07-28" {
+				return nil, fmt.Errorf("backend %q: LegacyToModern requires protocolVersion 2026-07-28", name)
+			}
+			continue
+		}
+		if version != "2025-06-18" && version != "2025-11-25" {
+			return nil, fmt.Errorf("backend %q: ModernToLegacy requires protocolVersion 2025-06-18 or 2025-11-25", name)
+		}
+		group, kind, ns := backend["group"], backend["kind"], backend["namespace"]
+		port, _ := backend["port"].(int64)
+		if (group != nil && group != "") || (kind != nil && kind != "Service") || (ns != nil && ns != obj.GetNamespace()) ||
+			port < 1 || port > 65535 || backend["securityPolicy"] != nil {
+			return nil, fmt.Errorf("backend %q: ModernToLegacy requires a local Service with an explicit port and no backend securityPolicy", name)
+		}
+	}
+	var route aigv1b1.MCPRoute
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.Object, &route); err != nil {
+		return nil, err
+	}
+	return &route, nil
 }
 
 // translateCustomResourceObjects translates the AI Gateway custom resources to Envoy Gateway and Kubernetes objects.

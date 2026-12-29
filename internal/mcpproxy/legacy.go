@@ -138,6 +138,16 @@ func (m *mcpRequestContext) serveGET(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("invalid session ID: %v", err), sessionErrorStatus(err))
 		return
 	}
+	if s.legacyToModern {
+		if m.routes[s.route].modernListen {
+			m.httpRequest = r
+			m.serveModernGET(w, r, s)
+			return
+		}
+		w.Header().Set("Allow", "POST, DELETE")
+		http.Error(w, "subscriptions not supported for translated sessions", http.StatusMethodNotAllowed)
+		return
+	}
 	if m.l.Enabled(r.Context(), slog.LevelDebug) {
 		m.l.Debug("Received MCP GET request",
 			slog.String("mcp_session_id", sessionID),
@@ -172,6 +182,21 @@ func (m *mcpRequestContext) serverDELETE(w http.ResponseWriter, r *http.Request)
 		http.Error(w, fmt.Sprintf("invalid session ID: %v", err), sessionErrorStatus(err))
 		return
 	}
+	if s.legacyToModern && m.routes[s.route].modernListen {
+		if len(r.Header.Values(sessionIDHeader)) != 1 {
+			http.Error(w, "ambiguous session", http.StatusBadRequest)
+			return
+		}
+		m.httpRequest = r
+		for name := range s.perBackendSessions {
+			if a, accessErr := m.translatedBackendAccess(s, name); accessErr == nil {
+				m.cancelSessionSubscriptions(a, string(s.id))
+			}
+		}
+	}
+	if s.legacyToModern && m.routes[s.route].modernCallbacks {
+		m.cancelCallbacks(s, nil)
+	}
 	_ = s.Close() // Ignore error as it's not recoverable here. Errors per backend are logged in Close().
 	w.WriteHeader(http.StatusOK)
 }
@@ -188,7 +213,7 @@ func doNotForwardResponseToBackends(msg *jsonrpc.Response) bool {
 // serveLegacyPOST handles legacy (pre-2026-07-28) POST requests. The raw JSON-RPC
 // message has already been decoded by servePOST. Session resolution stays here so
 // the era-neutral dispatcher does not need to know about Mcp-Session-Id.
-func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Request, rawMsg jsonrpc.Message, startAt time.Time) {
+func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Request, rawMsg jsonrpc.Message, body []byte, startAt time.Time) {
 	var s *session
 	var (
 		ctx           = r.Context()
@@ -226,6 +251,18 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 
 	switch msg := rawMsg.(type) {
 	case *jsonrpc.Response:
+		if s != nil && s.legacyToModern {
+			if m.routes[s.route].modernCallbacks && m.acceptCallback(ctx, s, msg, body) {
+				m.perBackendMetricsRecorded = true
+				w.Header().Set(sessionIDHeader, string(s.id))
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			errType = metrics.MCPErrorUnsupportedResponse
+			err = errors.New("unexpected client response")
+			onLegacyErrorResponse(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		// For legacy path, we do require a Session ID. If it is not present, a 400 Bad Request response should be returned:
 		// https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management
 		if s == nil {
@@ -243,6 +280,80 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 		}
 	case *jsonrpc.Request:
 		requestMethod = msg.Method
+		if s != nil && s.legacyToModern {
+			if !msg.ID.IsValid() {
+				cfg := m.routes[s.route]
+				if msg.Method == "notifications/cancelled" && (cfg.modernCallbacks || cfg.modernListen) {
+					var cancel struct {
+						ID json.RawMessage `json:"requestId"`
+					}
+					if json.Unmarshal(msg.Params, &cancel) == nil {
+						if id, idErr := exactRPCID(cancel.ID); idErr == nil {
+							if cfg.modernListen && len(r.Header.Values(sessionIDHeader)) == 1 {
+								m.cancelPendingListen(s, id)
+							}
+							if cfg.modernCallbacks {
+								m.cancelCallbacks(s, id)
+							}
+						}
+					}
+				}
+				// Translated sessions have no upstream notification channel.
+				m.perBackendMetricsRecorded = true
+				w.WriteHeader(http.StatusAccepted)
+				return
+			}
+			switch msg.Method {
+			case "ping":
+			case "resources/subscribe", "resources/unsubscribe":
+				if !m.routes[s.route].modernListen {
+					errType = metrics.MCPErrorUnsupportedMethod
+					err = errors.New("method unavailable on translated session")
+					onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Error(), msg.ID)
+					return
+				}
+				var wire continuationEnvelope
+				if json.Unmarshal(body, &wire) != nil || wire.Method != msg.Method || wire.Params == nil {
+					errType = metrics.MCPErrorInvalidParam
+					err = errSubscriptionEvent
+					onErrorResponse(w, http.StatusBadRequest, "invalid subscription")
+					return
+				}
+				if _, idErr := exactRPCID(wire.ID); idErr != nil {
+					errType = metrics.MCPErrorInvalidJSONRPC
+					err = idErr
+					onErrorResponse(w, http.StatusBadRequest, "invalid subscription ID")
+					return
+				}
+				w = &callbackWriter{ResponseWriter: w, id: wire.ID}
+				fallthrough
+			case "tools/list", "tools/call", "resources/list", "resources/templates/list",
+				"resources/read", "prompts/list", "prompts/get", "completion/complete":
+				if m.routes[s.route].modernCallbacks {
+					w, err = prepareCallbackWriter(w, msg, body)
+					if err != nil {
+						errType = metrics.MCPErrorInvalidJSONRPC
+						onErrorResponse(w, http.StatusBadRequest, "invalid translated request")
+						return
+					}
+				}
+				// Capture the CEL view before tracing or routing modifies any
+				// fields. The same input bytes are used to build the backend call.
+				if route := m.routes[s.route]; route != nil && route.authorization.hasCEL() && len(msg.Params) > 0 {
+					m.translatedClientParams, err = translatedCELParams(msg.Params)
+					if err != nil {
+						errType = metrics.MCPErrorInvalidParam
+						onLegacyErrorResponse(w, http.StatusBadRequest, "invalid params")
+						return
+					}
+				}
+			default:
+				errType = metrics.MCPErrorUnsupportedMethod
+				err = errors.New("method unavailable on translated session")
+				onRequestError(w, http.StatusOK, errCodeMethodNotFound, err.Error(), msg.ID)
+				return
+			}
+		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
 			m.l.Debug("Decoded MCP request",
 				slog.Any("id", msg.ID), slog.String("method", msg.Method), slog.String("params", string(msg.Params)))
@@ -288,7 +399,11 @@ func (m *mcpRequestContext) serveLegacyPOST(w http.ResponseWriter, r *http.Reque
 			}
 			result, err = m.handleClientToServerNotificationsProgress(ctx, s, w, msg, params.(*mcp.ProgressNotificationParams), span)
 		case "initialize":
-			// The very first request from the client to establish a session.
+			// Take capabilities from the wire before tracing re-encodes the
+			// SDK params (which may add a default roots capability).
+			if cfg := m.routes[extractRoute(r)]; cfg != nil && cfg.legacyToModern && cfg.modernCallbacks {
+				m.clientCallbacks = clientCallbackProfile(msg.Params)
+			}
 			params = &mcp.InitializeParams{}
 			span, err = parseParamsAndMaybeStartSpan(ctx, m, msg, params, r.Header)
 			if err != nil {
@@ -459,6 +574,9 @@ func errorType(err error) metrics.MCPErrorType {
 	}
 
 	// Check for specific error types
+	if errors.Is(err, errLegacyUnsupported) {
+		return metrics.MCPErrorUnsupportedMethod
+	}
 	if errors.Is(err, errBackendNotFound) || errors.Is(err, errSessionNotFound) ||
 		errors.Is(err, errInvalidToolName) || errors.Is(err, errInvalidPromptName) ||
 		errors.Is(err, errInvalidResourceURI) {
@@ -488,7 +606,7 @@ func errorType(err error) metrics.MCPErrorType {
 func (m *mcpRequestContext) handleInitializeRequest(ctx context.Context, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.InitializeParams, route, subject string, span tracingapi.MCPSpan, startAt time.Time) error {
 	// Mark that per-backend metrics will be recorded to avoid duplicate recording in defer.
 	// This must be set early to handle any early returns that might occur.
-	// Note: mcp_request_duration and mcp_method_count are already recorded per-backend in initializeSession().
+	// Both the native and translated handshake record their own backend metrics.
 	m.perBackendMetricsRecorded = true
 
 	m.metrics.RecordClientCapabilities(ctx, p.Capabilities, p)
@@ -695,14 +813,15 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 			httpPath = r.URL.Path
 		}
 		allowed, requiredScopes := m.authorizeRequest(route.authorization, &authorizationRequest{
-			Headers:    r.Header,
-			HTTPMethod: r.Method,
-			Host:       r.Host,
-			HTTPPath:   httpPath,
-			MCPMethod:  req.Method,
-			Backend:    backendName,
-			Tool:       toolName,
-			Params:     p,
+			Headers:      r.Header,
+			HTTPMethod:   r.Method,
+			Host:         r.Host,
+			HTTPPath:     httpPath,
+			MCPMethod:    req.Method,
+			Backend:      backendName,
+			Tool:         toolName,
+			Params:       p,
+			clientParams: m.translatedClientParams,
 		})
 		if !allowed {
 			m.setInsufficientScopeChallenge(w, r, route, requiredScopes)
@@ -721,6 +840,12 @@ func (m *mcpRequestContext) handleToolCallRequest(ctx context.Context, s *sessio
 
 	// Send the request to the MCP backend listener.
 	p.Name = toolName
+	if cse.modern {
+		if span != nil {
+			span.RecordRouteToBackend(backend.Name, "", false)
+		}
+		return result, m.translatedCall(ctx, w, s, backend, req, p, span)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("tool", p.Name), slog.Any("session", cse))
@@ -1086,6 +1211,9 @@ func (m *mcpRequestContext) handleResourceReadRequest(ctx context.Context, s *se
 	}
 	// Send the request to the MCP backend listener.
 	p.URI = resourceName
+	if sess.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, p, nil)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("method", req.Method), slog.Any("session_", sess),
@@ -1139,6 +1267,10 @@ func (m *mcpRequestContext) handleResourcesSubscriptionRequest(ctx context.Conte
 		// session; treat it as an authorization decision rather than a malformed request.
 		onLegacyErrorResponse(w, http.StatusForbidden, fmt.Sprintf("no MCP session found for backend %s", backendName))
 		return result, fmt.Errorf("%w: no MCP session found for backend %s", errSessionNotFound, backendName)
+	}
+
+	if s.legacyToModern {
+		return result, m.changeModernSubscription(ctx, w, s, req, uri, backendName, resourceName, cse.capabilities)
 	}
 
 	// update the resource name in params to the downstream name.
@@ -1249,6 +1381,9 @@ func (m *mcpRequestContext) handlePromptGetRequest(ctx context.Context, s *sessi
 	}
 	// Send the request to the MCP backend listener.
 	p.Name = promptName
+	if cse.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, p, nil)
+	}
 	param, _ := json.Marshal(p)
 	if m.l.Enabled(ctx, slog.LevelDebug) {
 		logger := m.l.With(slog.String("method", req.Method), slog.String("backend", backend.Name), slog.Any("session", cse),
@@ -1290,9 +1425,6 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 	}
 	result := handlerResult{backendName: backendName}
 
-	encodedParam, _ := json.Marshal(param)
-	req.Params = encodedParam
-
 	backend, err := m.getBackendForRoute(s.route, backendName)
 	if err != nil {
 		onLegacyErrorResponse(w, http.StatusNotFound, fmt.Sprintf("unknown backend %s", backendName))
@@ -1318,6 +1450,10 @@ func (m *mcpRequestContext) handleCompletionComplete(ctx context.Context, s *ses
 	if span != nil {
 		span.RecordRouteToBackend(backend.Name, string(cse.sessionID), false)
 	}
+	if cse.modern {
+		return result, m.translatedCall(ctx, w, s, backend, req, param, span)
+	}
+	req.Params, _ = json.Marshal(param)
 	return result, m.invokeAndProxyResponse(ctx, s, w, backend, cse, req, param, nil)
 }
 
@@ -1571,6 +1707,10 @@ func sendToAllBackendsAndAggregateResponsesImpl[responseType any, paramsType mcp
 //
 // This aggregates and returns the list of tools from all backends.
 func (m *mcpRequestContext) handleToolsListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListToolsParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeToolsList, "tools",
+			func(r *mcp.ListToolsResult) *[]*mcp.Tool { return &r.Tools })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeToolsList, span,
 		func(cse *compositeSessionEntry) bool { return cse.capabilities != nil && cse.capabilities.Tools != nil })
@@ -1579,6 +1719,10 @@ func (m *mcpRequestContext) handleToolsListRequest(ctx context.Context, s *sessi
 // handleResourceListRequest handles the "resources/list" JSON-RPC method.
 // This aggregates and returns the list of resources from all backends.
 func (m *mcpRequestContext) handleResourceListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListResourcesParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeResourceList, "resources",
+			func(r *mcp.ListResourcesResult) *[]*mcp.Resource { return &r.Resources })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeResourceList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1588,6 +1732,10 @@ func (m *mcpRequestContext) handleResourceListRequest(ctx context.Context, s *se
 
 // handleResourcesTemplatesListRequest handles the "resources/templates/list" JSON-RPC method.
 func (m *mcpRequestContext) handleResourcesTemplatesListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListResourceTemplatesParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergeResourcesTemplateList, "resourceTemplates",
+			func(r *mcp.ListResourceTemplatesResult) *[]*mcp.ResourceTemplate { return &r.ResourceTemplates })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergeResourcesTemplateList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1598,6 +1746,10 @@ func (m *mcpRequestContext) handleResourcesTemplatesListRequest(ctx context.Cont
 // handlePromptListRequest handles the "prompts/list" JSON-RPC method.
 // This aggregates and returns the list of prompts from all backends.
 func (m *mcpRequestContext) handlePromptListRequest(ctx context.Context, s *session, w http.ResponseWriter, req *jsonrpc.Request, p *mcp.ListPromptsParams, span tracingapi.MCPSpan) error {
+	if s.legacyToModern {
+		return translatedList(ctx, m, w, s, req, p, span, m.mergePromptsList, "prompts",
+			func(r *mcp.ListPromptsResult) *[]*mcp.Prompt { return &r.Prompts })
+	}
 	// TODO: use cursor for pagination, but in spec it's "SHOULD" not "MUST".
 	return sendToAllBackendsAndAggregateResponses(ctx, m, w, s, req, p, m.mergePromptsList, span,
 		func(cse *compositeSessionEntry) bool {
@@ -1643,6 +1795,9 @@ func extractSubject(r *http.Request) string {
 // authenticated but is not the subject the session was created for), so it is reported as 401
 // rather than the generic 400 used for malformed/undecryptable session IDs.
 func sessionErrorStatus(err error) int {
+	if errors.Is(err, errSessionProtocolChanged) {
+		return http.StatusNotFound
+	}
 	if errors.Is(err, errSessionSubjectMismatch) {
 		return http.StatusUnauthorized
 	}
@@ -1661,6 +1816,11 @@ func parseParamsAndMaybeStartSpan[paramType mcp.Params](ctx context.Context, m *
 	}
 
 	span := m.tracer.StartSpanAndInjectMeta(ctx, req, p, headers)
+	if m.translatedHeaders != nil {
+		// Translation overlays the traced metadata and resolved target on the
+		// original JSON, preserving extension fields and large integers.
+		return span, nil
+	}
 	// StartSpanAndInjectMeta mutates p's _meta in place. Write it back onto the
 	// request so outbound forwarding (especially the modern path, which used to
 	// re-parse the original req.Params bytes) carries the gateway's traceparent
