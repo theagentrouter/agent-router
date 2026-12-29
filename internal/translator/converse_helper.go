@@ -13,6 +13,7 @@ package translator
 import (
 	"fmt"
 	"io"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -24,6 +25,43 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
+
+// applyBedrockToolRestrictions applies the two tool restrictions that Converse has no field for: tool choice
+// "none" and disabled parallel tool use. Claude takes both as its own tool_choice through
+// additionalModelRequestFields. Other models can only honor "none" before any tool use, and are otherwise left
+// unrestricted rather than rejected, because clients send these by default. req.ToolConfig must be set.
+func applyBedrockToolRestrictions(req *awsbedrock.ConverseInput, model string, none, disableParallel bool) {
+	if !none && !disableParallel {
+		return
+	}
+	// An ARN that does not name the model counts as another model, which could reject Claude's field.
+	if !strings.Contains(model, "claude") {
+		// Leaving the tools out also forbids calls, but Converse requires them once the conversation used one.
+		if none && !slices.ContainsFunc(req.Messages, hasToolBlock) {
+			req.ToolConfig = nil
+		}
+		return
+	}
+
+	choice := map[string]any{"type": "none"}
+	if !none {
+		choice = map[string]any{"disable_parallel_tool_use": true}
+		// Converse rejects a type here next to toolConfig.toolChoice, and Claude requires one without it.
+		if req.ToolConfig.ToolChoice == nil {
+			choice["type"] = "auto"
+		}
+	}
+	if req.AdditionalModelRequestFields == nil {
+		req.AdditionalModelRequestFields = make(map[string]any)
+	}
+	req.AdditionalModelRequestFields["tool_choice"] = choice
+}
+
+func hasToolBlock(msg *awsbedrock.Message) bool {
+	return slices.ContainsFunc(msg.Content, func(block *awsbedrock.ContentBlock) bool {
+		return block.ToolUse != nil || block.ToolResult != nil
+	})
+}
 
 // openAIToolsToBedrockToolConfig converts openai ChatCompletion tools (and optional
 // tool_choice) into an aws bedrock tool configuration. toolChoice may be nil.
@@ -69,9 +107,7 @@ func openAIToolsToBedrockToolConfig(tools []openai.Tool, toolChoice *openai.Chat
 					Any: &awsbedrock.AnyToolChoice{},
 				}
 			case "none":
-				// Bedrock has no "none" tool choice, so send none rather than a forced call to a tool named "none".
-				// The tools stay in the request because Bedrock requires a tool configuration while the conversation
-				// holds toolUse or toolResult blocks.
+				// Not a tool named "none"; applyBedrockToolRestrictions enforces it.
 			default:
 				// Anthropic Claude supports tool_choice parameter with three options.
 				// * `auto` allows Claude to decide whether to call any provided tools or not.
