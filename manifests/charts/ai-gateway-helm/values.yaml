@@ -117,7 +117,7 @@ controller:
   metricsRequestHeaderAttributes: ""
 
   # Bucket boundaries of the histogram metrics, keyed by metric name. They apply to all Gateways.
-  # Boundaries replace the defaults of that metric and must be strictly increasing.
+  # Boundaries replace the defaults of that metric and must be strictly increasing, with at most 64 per metric.
   # Metrics not listed keep their defaults. Changing this rolls the Gateway pods.
   # Example:
   #   metricsHistogramBuckets:

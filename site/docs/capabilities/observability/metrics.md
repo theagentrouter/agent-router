@@ -78,7 +78,7 @@ Metrics that are not listed keep their defaults:
 | `mcp.request.duration`                | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
 | `mcp.initialization.duration`         | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
 
-Boundaries replace the defaults of that metric rather than extending them, and must be strictly increasing. The `+Inf` bucket is added automatically. They apply to both the Prometheus endpoint and OTLP export.
+Boundaries replace the defaults of that metric rather than extending them, and must be strictly increasing, with at most 64 per metric. The `+Inf` bucket is added automatically. They apply to both the Prometheus endpoint and OTLP export.
 
 With `aigw run`, use the `OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS` environment variable described in [aigw run](../../cli/run.md).
 

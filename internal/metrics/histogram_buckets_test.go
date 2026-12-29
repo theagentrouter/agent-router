@@ -7,6 +7,8 @@ package metrics
 
 import (
 	"io"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -17,6 +19,17 @@ import (
 )
 
 func TestParseHistogramBuckets(t *testing.T) {
+	// nBoundaries returns the JSON config with the boundaries 0 to n-1, along with its parsed form.
+	nBoundaries := func(n int) (string, map[string][]float64) {
+		strs, floats := make([]string, n), make([]float64, n)
+		for i := range n {
+			strs[i], floats[i] = strconv.Itoa(i), float64(i)
+		}
+		return `{"mcp.request.duration":[` + strings.Join(strs, ",") + `]}`, map[string][]float64{"mcp.request.duration": floats}
+	}
+	maxInput, maxWant := nBoundaries(maxHistogramBoundaries)
+	tooManyInput, _ := nBoundaries(maxHistogramBoundaries + 1)
+
 	for _, tc := range []struct {
 		name, input string
 		want        map[string][]float64
@@ -35,6 +48,12 @@ func TestParseHistogramBuckets(t *testing.T) {
 		{name: "wrong type", input: `{"mcp.request.duration":["1"]}`, expErr: "invalid histogram buckets JSON"},
 		{name: "unknown metric", input: `{"foo":[1]}`, expErr: `unknown histogram "foo"`},
 		{name: "no boundaries", input: `{"mcp.request.duration":[]}`, expErr: "at least one bucket boundary"},
+		{name: "null boundaries", input: `{"mcp.request.duration":null}`, expErr: "at least one bucket boundary"},
+		{name: "only null", input: `{"mcp.request.duration":[null]}`, expErr: "null bucket boundary at index 0"},
+		{name: "leading null", input: `{"mcp.request.duration":[null,1]}`, expErr: "null bucket boundary at index 0"},
+		{name: "null in the middle", input: `{"mcp.request.duration":[1,null,2]}`, expErr: "null bucket boundary at index 1"},
+		{name: "maximum boundaries", input: maxInput, want: maxWant},
+		{name: "too many boundaries", input: tooManyInput, expErr: "has 65 bucket boundaries, the maximum is 64"},
 		{name: "negative", input: `{"mcp.request.duration":[-1,1]}`, expErr: "negative bucket boundary"},
 		{name: "decreasing", input: `{"mcp.request.duration":[2,1]}`, expErr: "strictly increasing"},
 		{name: "duplicate", input: `{"mcp.request.duration":[1,1.0]}`, expErr: "strictly increasing"},
