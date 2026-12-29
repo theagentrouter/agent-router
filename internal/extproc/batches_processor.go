@@ -504,6 +504,13 @@ func (p *batchesProcessor) reEncodeList(body []byte) ([]byte, error) {
 	return body, nil
 }
 
+// useRuntimeConfig implements [runtimeConfigUser]. config is the configuration the request's
+// backend is in, and SetBackend checks the backend's route rule in it.
+func (p *batchesProcessor) useRuntimeConfig(config *filterapi.RuntimeConfig) error {
+	p.config = config
+	return nil
+}
+
 // SetBackend implements [Processor.SetBackend]. It enforces the single-backend restriction,
 // verifies that a backend decoded from a request id matches the selected backend, records the
 // backend used to encode response ids, and resolves the translator. On a retry the last backend wins.

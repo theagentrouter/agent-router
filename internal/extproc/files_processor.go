@@ -561,6 +561,13 @@ func (p *filesProcessor) reEncodeListResponse(raw []byte) *extprocv3.ProcessingR
 	return bodyMutationResponse(newBody)
 }
 
+// useRuntimeConfig implements [runtimeConfigUser]. config is the configuration the request's
+// backend is in, and SetBackend checks the backend's route rule in it.
+func (p *filesProcessor) useRuntimeConfig(config *filterapi.RuntimeConfig) error {
+	p.config = config
+	return nil
+}
+
 // SetBackend implements [Processor.SetBackend]. It is called on the upstream filter instance
 // with the LB-selected backend and a reference to the router instance. It enforces the
 // single-backend restriction, verifies that a backend decoded from a request id matches the

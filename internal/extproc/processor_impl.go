@@ -98,6 +98,9 @@ type (
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
+		// receivedRequestBody is the request body as the router filter received it. originalRequestBodyRaw is this
+		// body, or a copy changed to ask for usage.
+		receivedRequestBody []byte
 		// tracer is the tracer used for requests.
 		tracer tracingapi.RequestTracer[ReqT, RespT, RespChunkT]
 		// span is the tracing span for this request, created in ProcessRequestBody.
@@ -109,9 +112,13 @@ type (
 		// ImmediateResponse. Envoy sends that local reply back through the response path,
 		// where it would otherwise be handled as if it came from the upstream.
 		localReplyEmitted bool
-		stream            bool
-		debugLogEnabled   bool
-		enableRedaction   bool
+		// finishLocalReply records the completion and ends the span for a local reply that Envoy can still replace
+		// with another attempt. It runs once the reply comes back through the response path, and is nil for any other
+		// reply.
+		finishLocalReply func(context.Context)
+		stream           bool
+		debugLogEnabled  bool
+		enableRedaction  bool
 	}
 	// upstreamProcessor implements [Processor] for the upstream filter for the standard LLM endpoints.
 	//
@@ -167,6 +174,9 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 	reqHeader map[string]string, metrics metrics.Metrics,
 	logger *slog.Logger,
 ) *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT] {
+	// The backend lookup comes before ProcessRequestHeaders. It can wait for a config reload, which counts toward the
+	// request's duration, and it can end the request.
+	metrics.StartRequest(reqHeader)
 	return &upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]{
 		requestHeaders: reqHeader,
 		metrics:        metrics,
@@ -174,8 +184,58 @@ func newUpstreamProcessor[ReqT, RespT, RespChunkT any, EndpointSpecT endpointspe
 	}
 }
 
+// useRuntimeConfig implements [runtimeConfigUser]. config is the configuration the request's backend is in. When it
+// differs from this processor's on whether requests are priced, the body is parsed again, so that a streamed request
+// asks for usage exactly when config prices it. The response is priced with config's costs.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) useRuntimeConfig(config *filterapi.RuntimeConfig) error {
+	if config == r.config {
+		return nil
+	}
+	if r.receivedRequestBody != nil && hasRequestCosts(config) != hasRequestCosts(r.config) {
+		_, body, _, mutatedOriginalBody, err := r.parseRequestBody(hasRequestCosts(config))
+		if err != nil {
+			return fmt.Errorf("failed to parse the request body again: %w", err)
+		}
+		r.setRequestBody(body, mutatedOriginalBody)
+	}
+	r.config = config
+	return nil
+}
+
+// parseRequestBody parses the request body as the router filter received it. When costConfigured is true, a
+// streamed request that does not ask for usage comes back with a copy of the body changed to ask for it.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) parseRequestBody(costConfigured bool) (
+	internalapi.OriginalModel, *ReqT, bool, []byte, error,
+) {
+	contentType := r.requestHeaders["content-type"]
+	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
+		return r.eh.ParseMultipartBody(r.receivedRequestBody, contentType, costConfigured)
+	}
+	return r.eh.ParseBody(r.receivedRequestBody, costConfigured)
+}
+
+// setRequestBody keeps the parsed request and the body the upstream filter sends: the received one, or the copy
+// changed to ask for usage, which the upstream filter then always sends.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) setRequestBody(body *ReqT, mutatedOriginalBody []byte) {
+	r.originalRequestBody = body
+	r.originalRequestBodyRaw = r.receivedRequestBody
+	r.forceBodyMutation = mutatedOriginalBody != nil
+	if mutatedOriginalBody != nil {
+		r.originalRequestBodyRaw = mutatedOriginalBody
+	}
+}
+
+// hasRequestCosts reports whether config prices requests, in which case streamed requests have to ask for usage.
+func hasRequestCosts(config *filterapi.RuntimeConfig) bool {
+	return len(config.RequestCosts) > 0 || len(config.GlobalRequestCosts) > 0
+}
+
 // ProcessResponseHeaders implements [Processor.ProcessResponseHeaders].
 func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessResponseHeaders(ctx context.Context, headerMap *corev3.HeaderMap) (*extprocv3.ProcessingResponse, error) {
+	if finish := r.finishLocalReply; finish != nil {
+		r.finishLocalReply = nil
+		finish(ctx)
+	}
 	// If the request failed to route and/or immediate response was returned before the upstream filter was set,
 	// r.upstreamFilter can be nil.
 	if r.upstreamFilter != nil { // See the comment on the "upstreamFilter" field.
@@ -229,13 +289,31 @@ type userFacingErrorDetail struct {
 // response path. It records that on the parent so [upstreamProcessor.ProcessResponseBody] can
 // skip it, and ends the span here because the response path no longer will.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
-	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
+	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
 		u.parent.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
 	}
 	return resp
+}
+
+// localReply implements [localReplier]. The reply is passed through the response path unchanged, although that path
+// can still go through the upstream filter of an earlier attempt. Envoy can also send another attempt instead, so the
+// completion is recorded and the span ends only once the reply is there, with the metrics of the attempt it answers.
+func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) localReply(attempt Processor, statusCode int, resp *extprocv3.ProcessingResponse) {
+	u, ok := attempt.(*upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT])
+	if !ok {
+		panic(fmt.Sprintf("BUG: expected attempt to be of type *upstreamProcessor[%T], got %T", u, attempt))
+	}
+	u.setMetricsModels(r.originalModel)
+	r.localReplyEmitted = true
+	r.finishLocalReply = func(ctx context.Context) {
+		u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+		if r.span != nil {
+			r.span.EndSpanOnError(statusCode, resp.GetImmediateResponse().GetBody())
+		}
+	}
 }
 
 // createUserFacingErrorResponse creates an ImmediateResponse for user-facing errors with JSON body.
@@ -266,13 +344,8 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
-	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
-	contentType := r.requestHeaders["content-type"]
-	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseMultipartBody(rawBody.Body, contentType, costConfigured)
-	} else {
-		originalModel, body, stream, mutatedOriginalBody, err = r.eh.ParseBody(rawBody.Body, costConfigured)
-	}
+	r.receivedRequestBody = rawBody.Body
+	originalModel, body, stream, mutatedOriginalBody, err = r.parseRequestBody(hasRequestCosts(r.config))
 	if err != nil {
 		if userFacingErr := internalapi.GetUserFacingError(err); userFacingErr != nil {
 			// return to user as 400 -  e.g., "malformed request: failed to parse JSON for /v1/chat/completions"
@@ -311,12 +384,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		}
 	}
 
-	if mutatedOriginalBody != nil {
-		r.originalRequestBodyRaw = mutatedOriginalBody
-		r.forceBodyMutation = true
-	} else {
-		r.originalRequestBodyRaw = rawBody.Body
-	}
+	r.setRequestBody(body, mutatedOriginalBody)
 
 	r.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = originalModel
 
@@ -338,7 +406,6 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		Header:       &corev3.HeaderValue{Key: originalPathHeader, RawValue: []byte(originalPath)},
 	})
 	r.originalModel = originalModel
-	r.originalRequestBody = body
 	r.stream = stream
 
 	// Tracing may need to inject headers, so create a header mutation here.
@@ -374,6 +441,14 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 	return u.parent.upstreamFilterCount > 1
 }
 
+// setMetricsModels sets the models that the request's metrics are recorded for.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) setMetricsModels(originalModel internalapi.OriginalModel) {
+	// Set the original model from the request body before any overrides
+	u.metrics.SetOriginalModel(originalModel)
+	// Set the request model for metrics from the original model or override if applied.
+	u.metrics.SetRequestModel(cmp.Or(u.requestHeaders[internalapi.ModelNameHeaderKeyDefault], originalModel))
+}
+
 // ProcessRequestHeaders implements [Processor.ProcessRequestHeaders].
 //
 // At the upstream filter, we already have the original request body at request headers phase.
@@ -387,13 +462,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}()
 
-	// Start tracking metrics for this request.
-	u.metrics.StartRequest(u.requestHeaders)
-	// Set the original model from the request body before any overrides
-	u.metrics.SetOriginalModel(u.parent.originalModel)
-	// Set the request model for metrics from the original model or override if applied.
-	reqModel := cmp.Or(u.requestHeaders[internalapi.ModelNameHeaderKeyDefault], u.parent.originalModel)
-	u.metrics.SetRequestModel(reqModel)
+	u.setMetricsModels(u.parent.originalModel)
 
 	if u.unsupportedBackendErr != nil {
 		return u.respondLocally(ctx, 422, "UnprocessableEntity", u.unsupportedBackendErr.Error()), nil
@@ -795,6 +864,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 		panic(fmt.Sprintf("BUG: expected routeProcessor to be of type *routerProcessor[%T], got %T", rp, routeProcessor))
 	}
 	rp.upstreamFilterCount++
+	// Envoy sent another attempt, so a local reply to an earlier one did not become the response to the request.
+	rp.localReplyEmitted = false
+	rp.finishLocalReply = nil
 	u.metrics.SetBackend(backend.Backend)
 	// Some semantic conventions record the provider, which is only known now
 	// that routing has resolved a backend.
