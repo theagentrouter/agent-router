@@ -603,3 +603,5 @@ type ResponseModel = string
 // Aliased from aigv1b1.AIGatewayFilterMetadataNamespace to avoid making ExtProc directly depend
 // on the control plane API which is not a concern of ExtProc.
 const AIGatewayFilterMetadataNamespace = aigv1b1.AIGatewayFilterMetadataNamespace
+
+const QuotaModelMetadataNamespace = AIGatewayFilterMetadataNamespace + ".quota_model"

@@ -1215,7 +1215,7 @@ func (s *Server) insertRouterLevelAIGatewayExtProc(listener *listenerv3.Listener
 			},
 			MetadataOptions: &extprocv3.MetadataOptions{
 				ReceivingNamespaces: &extprocv3.MetadataOptions_MetadataNamespaces{
-					Untyped: []string{aigv1b1.AIGatewayFilterMetadataNamespace},
+					Untyped: []string{aigv1b1.AIGatewayFilterMetadataNamespace, internalapi.QuotaModelMetadataNamespace},
 				},
 			},
 			ProcessingMode: &extprocv3.ProcessingMode{

@@ -2130,6 +2130,25 @@ func Test_buildDynamicMetadata(t *testing.T) {
 		require.Equal(t, "gpt-4", inner.Fields["model_name_override"].GetStringValue())
 	})
 
+	t.Run("writes the per-model marker without colliding with cost keys", func(t *testing.T) {
+		headers := map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-4"}
+		globalCosts := []filterapi.RuntimeGlobalRequestCost{
+			{GlobalLLMRequestCost: &filterapi.GlobalLLMRequestCost{Type: filterapi.LLMRequestCostTypeInputToken, MetadataKey: "quota_model_gpt-4"}},
+			{GlobalLLMRequestCost: &filterapi.GlobalLLMRequestCost{Type: filterapi.LLMRequestCostTypeOutputToken, MetadataKey: "gpt-4"}},
+		}
+		costs := &metrics.TokenUsage{}
+		costs.SetInputTokens(7)
+		costs.SetOutputTokens(3)
+		md, err := buildDynamicMetadata(globalCosts, nil, costs, headers, "", "", "")
+		require.NoError(t, err)
+		inner := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue()
+		require.InDelta(t, 7, inner.Fields["quota_model_gpt-4"].GetNumberValue(), 0)
+		require.InDelta(t, 3, inner.Fields["gpt-4"].GetNumberValue(), 0)
+		markers := md.Fields[internalapi.QuotaModelMetadataNamespace].GetStructValue()
+		require.Len(t, markers.Fields, 1)
+		require.Equal(t, "gpt-4", markers.Fields["gpt-4"].GetStringValue())
+	})
+
 	t.Run("model_name_override reflects actual model after backend override", func(t *testing.T) {
 		costs := &metrics.TokenUsage{}
 		// After backend override, the header contains the backend-specific model name.
