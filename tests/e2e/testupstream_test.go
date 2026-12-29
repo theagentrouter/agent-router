@@ -79,6 +79,8 @@ func TestWithTestUpstream(t *testing.T) {
 			nonexpectedHeaders []string
 			// reqHeaders are the headers to be included in the request to the AI Gateway.
 			reqHeaders map[string]string
+			// expHeaders are extra "key:value" headers the testupstream server must receive.
+			expHeaders []string
 		}{
 			{
 				name:              "openai",
@@ -115,6 +117,18 @@ func TestWithTestUpstream(t *testing.T) {
 				reqHeaders:         map[string]string{"x-remove-header": "remove-me"},
 				expStatus:          200,
 			},
+			{
+				name:               "openai-header-value-from",
+				modelName:          "some-cool-model",
+				expTestUpstreamID:  "primary",
+				expPath:            "/v1/chat/completions",
+				expHost:            "testupstream.default.svc.cluster.local",
+				fakeResponseBody:   `{"choices":[{"message":{"content":"This is a test."}}]}`,
+				reqHeaders:         map[string]string{"x-correlation-id": "e2e-correlation-id"},
+				expHeaders:         []string{"x-request-id:e2e-correlation-id"},
+				nonexpectedHeaders: []string{"x-correlation-id"},
+				expStatus:          200,
+			},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				require.Eventually(t, func() bool {
@@ -133,8 +147,9 @@ func TestWithTestUpstream(t *testing.T) {
 						req.Header.Set(k, v)
 					}
 					if tc.modelName == "some-cool-model" {
+						expHeaders := append([]string{"Authorization:Bearer " + dummyToken}, tc.expHeaders...)
 						req.Header.Set(testupstreamlib.ExpectedHeadersKey,
-							base64.StdEncoding.EncodeToString([]byte("Authorization:Bearer "+dummyToken)))
+							base64.StdEncoding.EncodeToString([]byte(strings.Join(expHeaders, ","))))
 					}
 
 					if len(tc.nonexpectedHeaders) > 0 {

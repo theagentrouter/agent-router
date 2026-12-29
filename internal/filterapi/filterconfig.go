@@ -421,6 +421,8 @@ type HTTPHeader struct {
 	Name string `json:"name"`
 	// Value is the value of HTTP Header to be matched.
 	Value string `json:"value"`
+	// ValueFromRequestHeader, when set, is the lower-cased request header to copy instead of Value.
+	ValueFromRequestHeader string `json:"valueFromRequestHeader,omitempty"`
 }
 
 // LogValue implements slog.LogValuer for HTTPHeader to redact sensitive information.

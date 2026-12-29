@@ -118,6 +118,9 @@ func TestAIServiceBackends(t *testing.T) {
 			name:   "header-value-filters-unsupported-schema.yaml",
 			expErr: "headerValueFilters is only honored by GCPAnthropic and AWSAnthropic backends",
 		},
+		{name: "header-mutation-value-from.yaml"},
+		{name: "header-mutation-value-and-value-from.yaml", expErr: "exactly one of value or valueFrom must be set"},
+		{name: "header-mutation-no-value.yaml", expErr: "exactly one of value or valueFrom must be set"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/aiservicebackends", tc.name))
