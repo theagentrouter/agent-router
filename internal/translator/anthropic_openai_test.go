@@ -980,10 +980,30 @@ func TestAnthropicToOpenAITranslator_RequestBody_ThinkingConfig(t *testing.T) {
 
 	var req map[string]any
 	require.NoError(t, json.Unmarshal(newBody, &req))
-	thinking, ok := req["thinking"].(map[string]any)
-	require.True(t, ok, "expected thinking config in request body")
-	assert.Equal(t, "enabled", thinking["type"])
-	assert.Equal(t, float64(4096), thinking["budget_tokens"])
+	// Chat Completions has no thinking parameter; OpenAI rejects the request with
+	// 400 "Unknown parameter: 'thinking'". The budget is carried as reasoning_effort.
+	assert.NotContains(t, req, "thinking")
+	assert.Equal(t, "medium", req["reasoning_effort"])
+}
+
+func TestAnthropicToOpenAITranslator_RequestBody_ThinkingPassthrough(t *testing.T) {
+	translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+	setter, ok := translator.(ThinkingPassthroughSetter)
+	require.True(t, ok)
+	setter.SetThinkingPassthrough(true)
+	body := &anthropic.MessagesRequest{
+		Model:     "claude-3",
+		MaxTokens: 8192,
+		Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Think"}}},
+		Thinking:  &anthropic.Thinking{Enabled: &anthropic.ThinkingEnabled{Type: "enabled", BudgetTokens: 4096}},
+	}
+	_, newBody, err := translator.RequestBody(nil, body, false)
+	require.NoError(t, err)
+
+	var req map[string]any
+	require.NoError(t, json.Unmarshal(newBody, &req))
+	assert.Equal(t, map[string]any{"type": "enabled", "budget_tokens": float64(4096)}, req["thinking"])
+	assert.NotContains(t, req, "reasoning_effort")
 }
 
 func TestAnthropicToOpenAITranslator_RequestBody_MultiTurnWithThinking(t *testing.T) {

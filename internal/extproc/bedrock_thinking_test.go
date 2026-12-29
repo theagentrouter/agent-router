@@ -52,7 +52,7 @@ func TestBedrockThinkingOnChatCompletions(t *testing.T) {
 		{"Runtime host with OpenAI schema", "/v1/messages", runtime, filterapi.APISchemaOpenAI, messages, adaptive, enabled, true},
 		{"Mantle host with OpenAI schema", "/v1/messages", mantle, filterapi.APISchemaOpenAI, messages, adaptive, enabled, true},
 		{"Bedrock host without replacement", "/v1/chat/completions", runtime, filterapi.APISchemaOpenAI, chat, adaptive, "", false},
-		{"generic OpenAI", "/v1/messages", "example.org", filterapi.APISchemaOpenAI, messages, adaptive, `{"type":"adaptive"}`, true},
+		{"generic OpenAI", "/v1/messages", "example.org", filterapi.APISchemaOpenAI, messages, adaptive, "", true},
 		{"explicit budget", "/v1/messages", "", filterapi.APISchemaAWSOpenAI, messages, withBudget, withBudget, true},
 		{"disabled", "/v1/messages", "", filterapi.APISchemaAWSOpenAI, messages, disabled, disabled, true},
 		{"unset", "/v1/messages", "", filterapi.APISchemaAWSOpenAI, messages, "", "", true},
@@ -96,6 +96,51 @@ func TestBedrockThinkingOnChatCompletions(t *testing.T) {
 				require.False(t, thinking.Exists())
 			} else {
 				require.JSONEq(t, tc.wantThinking, thinking.Raw)
+			}
+		})
+	}
+}
+
+// TestThinkingMappingPerBackendAttempt checks that a translated Messages request keeps thinking
+// for Bedrock and maps it to reasoning_effort for other OpenAI backends, decided again on every
+// attempt when a retry switches between them.
+func TestThinkingMappingPerBackendAttempt(t *testing.T) {
+	const (
+		bedrock = "bedrock-runtime.us-east-1.amazonaws.com"
+		generic = "example.org"
+		body    = `{"model":"alias","max_tokens":8192,"messages":[{"role":"user","content":"Hello"}],"thinking":{"type":"enabled","budget_tokens":4096}}`
+	)
+	messages := NewFactory(&mockMetricsFactory{}, tracingapi.NoopMessageTracer{}, endpointspec.MessagesEndpointSpec{})
+	for _, hosts := range [][]string{{bedrock, generic, bedrock}, {generic, bedrock, generic}} {
+		t.Run(hosts[0]+" first", func(t *testing.T) {
+			cfg := &filterapi.RuntimeConfig{}
+			headers := map[string]string{":path": "/v1/messages", ":method": "POST", "content-type": "application/json"}
+			router, err := messages(cfg, headers, slog.Default(), false, false)
+			require.NoError(t, err)
+			resp, err := router.ProcessRequestBody(t.Context(), &extprocv3.HttpBody{Body: []byte(body), EndOfStream: true})
+			require.NoError(t, err)
+			require.Nil(t, resp.GetImmediateResponse())
+
+			for i, host := range hosts {
+				headers = map[string]string{":path": "/v1/messages", ":method": "POST", internalapi.UpstreamHostHeader: host}
+				upstream, err := messages(cfg, headers, slog.Default(), true, false)
+				require.NoError(t, err)
+				backend := &filterapi.RuntimeBackend{Backend: &filterapi.Backend{
+					Name:   "upstream",
+					Schema: filterapi.VersionedAPISchema{Name: filterapi.APISchemaOpenAI, Prefix: "/openai/v1"},
+				}}
+				require.NoError(t, upstream.SetBackend(t.Context(), backend, "route", router))
+				resp, err = upstream.ProcessRequestHeaders(t.Context(), nil)
+				require.NoError(t, err)
+				out := resp.GetRequestHeaders().GetResponse().GetBodyMutation().GetBody()
+				require.NotNil(t, out, "attempt %d", i)
+				if host == bedrock {
+					require.JSONEq(t, `{"type":"enabled","budget_tokens":4096}`, gjson.GetBytes(out, "thinking").Raw, "attempt %d", i)
+					require.False(t, gjson.GetBytes(out, "reasoning_effort").Exists(), "attempt %d", i)
+				} else {
+					require.False(t, gjson.GetBytes(out, "thinking").Exists(), "attempt %d", i)
+					require.Equal(t, "medium", gjson.GetBytes(out, "reasoning_effort").String(), "attempt %d", i)
+				}
 			}
 		})
 	}

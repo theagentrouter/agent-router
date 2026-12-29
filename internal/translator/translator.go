@@ -133,6 +133,12 @@ type RequestHeadersSetter interface {
 	SetRequestHeaders(headers map[string]string)
 }
 
+// ThinkingPassthroughSetter is an optional interface for translators that forward the Anthropic
+// thinking config as is when the upstream accepts it, instead of mapping it to reasoning_effort.
+type ThinkingPassthroughSetter interface {
+	SetThinkingPassthrough(passthrough bool)
+}
+
 // RequestHeadersRemover is implemented by translators that need client request headers dropped
 // before the request goes upstream.
 type RequestHeadersRemover interface {
