@@ -66,6 +66,10 @@ const (
 
 // MCPRoute is the route configuration for routing to each MCP backend based on the tool name.
 type MCPRoute struct {
+	// LegacyToModern adapts legacy clients to a route of 2026-07-28
+	// backends. The default leaves both same-era paths unchanged.
+	LegacyToModern bool `json:"legacyToModern,omitempty"`
+
 	// Name is the fully qualified identifier of a MCPRoute.
 	// This name is set in [internalapi.MCPRouteHeader] header to identify the route.
 	Name MCPRouteName `json:"name"`
