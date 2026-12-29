@@ -1614,3 +1614,36 @@ func TestCollectPartsFromMessages(t *testing.T) {
 		})
 	}
 }
+
+func TestPredictEmbeddingTitles(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		task, itemTask openai.EmbeddingTaskType
+		title, want    string
+	}{
+		{"query override clears document title", "RETRIEVAL_QUERY", "RETRIEVAL_DOCUMENT", "", ""},
+		{"document override keeps item title", "RETRIEVAL_DOCUMENT", "", "", "item"},
+		{"global title skips queries", "", "RETRIEVAL_QUERY", "global", ""},
+		{"global title overrides document title", "", "RETRIEVAL_DOCUMENT", "global", "global"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := &openai.EmbeddingRequest{
+				EmbeddingBaseRequest: openai.EmbeddingBaseRequest{
+					GCPVertexAIEmbeddingVendorFields: &openai.GCPVertexAIEmbeddingVendorFields{TaskType: tc.task, Title: tc.title},
+				},
+				OfCompletion: &openai.EmbeddingCompletionRequest{
+					Input: openai.EmbeddingRequestInput{Value: openai.EmbeddingInputItem{
+						Content:  openai.EmbeddingContent{Value: []string{"one", "two"}},
+						TaskType: tc.itemTask, Title: "item",
+					}},
+				},
+			}
+			got, err := openAIEmbeddingToGeminiMessage(req)
+			require.NoError(t, err)
+			require.Len(t, got.Instances, 2)
+			for _, instance := range got.Instances {
+				require.Equal(t, tc.want, instance.Title)
+			}
+		})
+	}
+}

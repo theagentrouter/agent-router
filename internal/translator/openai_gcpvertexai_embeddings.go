@@ -57,30 +57,15 @@ type openAIToGCPVertexAITranslatorV1Embedding struct {
 // including task_type and title metadata for optimized embedding generation.
 // When content is an array of strings, each string becomes a separate instance with the same task_type.
 func createInstancesFromEmbeddingInputItem(item openai.EmbeddingInputItem, instances []*gcp.Instance) []*gcp.Instance {
+	add := func(text string) {
+		instances = append(instances, &gcp.Instance{Content: text, TaskType: item.TaskType, Title: item.Title})
+	}
 	switch v := item.Content.Value.(type) {
 	case string:
-		instance := &gcp.Instance{Content: v}
-		if item.TaskType != "" {
-			instance.TaskType = item.TaskType
-		}
-		// Title is only valid with task_type=RETRIEVAL_DOCUMENT.
-		// See: https://cloud.google.com/vertex-ai/generative-ai/docs/embeddings/task-types
-		if item.TaskType == openai.EmbeddingTaskTypeRetrievalDocument && item.Title != "" {
-			instance.Title = item.Title
-		}
-		instances = append(instances, instance)
+		add(v)
 	case []string:
-		// Multiple strings with the same task_type - each becomes a separate instance
 		for _, text := range v {
-			instance := &gcp.Instance{Content: text}
-			if item.TaskType != "" {
-				instance.TaskType = item.TaskType
-			}
-			// Title is only valid with task_type=RETRIEVAL_DOCUMENT.
-			if item.TaskType == openai.EmbeddingTaskTypeRetrievalDocument && item.Title != "" {
-				instance.Title = item.Title
-			}
-			instances = append(instances, instance)
+			add(text)
 		}
 	}
 	return instances
@@ -142,19 +127,20 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 		if openAIReq.AutoTruncate != nil {
 			parameters.AutoTruncate = *openAIReq.AutoTruncate
 		}
+	}
 
-		// Apply global task type to all instances if specified.
-		// This overrides any task_type set on individual input items.
-		if openAIReq.TaskType != "" {
-			for _, instance := range instances {
-				instance.TaskType = openAIReq.TaskType
+	for _, instance := range instances {
+		if fields := openAIReq.GCPVertexAIEmbeddingVendorFields; fields != nil {
+			if fields.TaskType != "" {
+				instance.TaskType = fields.TaskType
+			}
+			if fields.Title != "" {
+				instance.Title = fields.Title
 			}
 		}
-		// Apply global title to all instances if specified.
-		if openAIReq.Title != "" {
-			for _, instance := range instances {
-				instance.Title = openAIReq.Title
-			}
+		// Vertex accepts a title only for the effective task after request-level overrides.
+		if instance.TaskType != openai.EmbeddingTaskTypeRetrievalDocument {
+			instance.Title = ""
 		}
 	}
 
