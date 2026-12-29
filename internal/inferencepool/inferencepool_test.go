@@ -6,10 +6,12 @@
 package inferencepool
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/require"
 	"k8s.io/utils/ptr"
+	gwaiev1 "sigs.k8s.io/gateway-api-inference-extension/api/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 )
 
@@ -31,4 +33,24 @@ func TestIsBackendRef(t *testing.T) {
 			require.Equal(t, tc.want, IsBackendRef(ref))
 		})
 	}
+}
+
+func TestFailsOpen(t *testing.T) {
+	pool := &gwaiev1.InferencePool{}
+	require.False(t, FailsOpen(pool)) // No endpoint picker.
+	pool.Spec.EndpointPickerRef = &gwaiev1.EndpointPickerRef{Name: "epp"}
+	require.False(t, FailsOpen(pool)) // An unset failureMode is FailClose.
+	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailClose
+	require.False(t, FailsOpen(pool))
+	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailOpen
+	require.True(t, FailsOpen(pool))
+}
+
+func TestFallbackServiceName(t *testing.T) {
+	require.Equal(t, "vllm-pool-epp-fallback", FallbackServiceName("vllm-pool"))
+	// Pool names that don't make a valid Service name are replaced by a hash.
+	for _, poolName := range []string{strings.Repeat("a", 60), "pool.v1"} {
+		require.Regexp(t, `^epp-fallback-[0-9a-f]{16}$`, FallbackServiceName(poolName))
+	}
+	require.NotEqual(t, FallbackServiceName("pool.a"), FallbackServiceName("pool.b"))
 }

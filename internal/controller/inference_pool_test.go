@@ -1812,3 +1812,89 @@ func TestInferencePoolController_UpdateInferencePoolStatus_ExtensionRefError(t *
 	require.Equal(t, "ResolvedRefs", resolvedRefsCondition.Reason)
 	require.Contains(t, resolvedRefsCondition.Message, extRefErrorMessage)
 }
+
+// fallbackServiceTestPool returns an InferencePool whose endpoint picker has the given failureMode.
+func fallbackServiceTestPool(failureMode gwaiev1.EndpointPickerFailureMode) *gwaiev1.InferencePool {
+	return &gwaiev1.InferencePool{
+		ObjectMeta: metav1.ObjectMeta{Name: "test-pool", Namespace: "default", UID: "test-pool-uid"},
+		Spec: gwaiev1.InferencePoolSpec{
+			Selector:          gwaiev1.LabelSelector{MatchLabels: map[gwaiev1.LabelKey]gwaiev1.LabelValue{"app": "model"}},
+			TargetPorts:       []gwaiev1.Port{{Number: 8000}, {Number: 8001}},
+			EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "test-epp", FailureMode: failureMode},
+		},
+	}
+}
+
+func TestInferencePoolController_SyncFallbackService(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexesAndInferencePool(t)
+	c := NewInferencePoolController(fakeClient, kubefake.NewSimpleClientset(), ctrl.Log, make(chan event.GenericEvent), make(chan event.GenericEvent, 100))
+	key := client.ObjectKey{Namespace: "default", Name: "test-pool-epp-fallback"}
+	getService := func() (*corev1.Service, error) {
+		service := &corev1.Service{}
+		return service, fakeClient.Get(t.Context(), key, service)
+	}
+
+	// Nothing is created for a pool that doesn't fail open.
+	pool := fallbackServiceTestPool(gwaiev1.EndpointPickerFailClose)
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	_, err := getService()
+	require.True(t, apierrors.IsNotFound(err))
+
+	// A FailOpen pool gets a headless Service that selects its Pods and that it controls.
+	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailOpen
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	service, err := getService()
+	require.NoError(t, err)
+	require.Equal(t, corev1.ClusterIPNone, service.Spec.ClusterIP)
+	require.Equal(t, map[string]string{"app": "model"}, service.Spec.Selector)
+	require.Len(t, service.Spec.Ports, 2)
+	require.True(t, metav1.IsControlledBy(service, pool))
+
+	// The Service is not updated if it already matches the pool.
+	service.Spec.Ports[0].Protocol = corev1.ProtocolTCP
+	require.NoError(t, fakeClient.Update(t.Context(), service))
+	defaulted, err := getService()
+	require.NoError(t, err)
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	service, err = getService()
+	require.NoError(t, err)
+	require.Equal(t, defaulted.ResourceVersion, service.ResourceVersion)
+
+	// The Service follows the pool.
+	pool.Spec.TargetPorts = []gwaiev1.Port{{Number: 9000}}
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	service, err = getService()
+	require.NoError(t, err)
+	require.Len(t, service.Spec.Ports, 1)
+	require.Equal(t, int32(9000), service.Spec.Ports[0].Port)
+
+	// It is deleted when the pool no longer fails open.
+	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailClose
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	_, err = getService()
+	require.True(t, apierrors.IsNotFound(err))
+
+	// A Service of that name that the pool doesn't control is neither deleted nor used.
+	require.NoError(t, fakeClient.Create(t.Context(), &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: key.Name, Namespace: key.Namespace}}))
+	require.NoError(t, c.syncFallbackService(t.Context(), pool))
+	pool.Spec.EndpointPickerRef.FailureMode = gwaiev1.EndpointPickerFailOpen
+	err = c.syncFallbackService(t.Context(), pool)
+	require.ErrorContains(t, err, "is not controlled by InferencePool test-pool")
+	// The status message says how to resolve the conflict.
+	require.ErrorContains(t, err, "rename or delete that Service")
+	service, err = getService()
+	require.NoError(t, err)
+	require.Empty(t, service.Spec.Selector)
+}
+
+// A FailOpen pool must be served without its endpoint picker, so its fallback Service is created
+// even when the endpoint picker's Service doesn't exist.
+func TestInferencePoolController_Reconcile_FailOpenWithoutEndpointPickerService(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexesAndInferencePool(t)
+	c := NewInferencePoolController(fakeClient, kubefake.NewSimpleClientset(), ctrl.Log, make(chan event.GenericEvent), make(chan event.GenericEvent, 100))
+	require.NoError(t, fakeClient.Create(t.Context(), fallbackServiceTestPool(gwaiev1.EndpointPickerFailOpen)))
+
+	_, err := c.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Name: "test-pool", Namespace: "default"}})
+	require.ErrorContains(t, err, "ExtensionReference service test-epp not found")
+	require.NoError(t, fakeClient.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: "test-pool-epp-fallback"}, &corev1.Service{}))
+}
