@@ -31,6 +31,8 @@ static_resources:
                         json_format:
                           used_token: "%DYNAMIC_METADATA(io.envoy.ai_gateway:used_token)%"
                           some_cel: "%DYNAMIC_METADATA(io.envoy.ai_gateway:some_cel)%"
+                          backend_name: "%DYNAMIC_METADATA(io.envoy.ai_gateway:backend_name)%"
+                          model_name_override: "%DYNAMIC_METADATA(io.envoy.ai_gateway:model_name_override)%"
                   - name: default
                     typed_config:
                       "@type": type.googleapis.com/envoy.extensions.access_loggers.stream.v3.StderrAccessLog
