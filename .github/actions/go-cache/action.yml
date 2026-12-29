@@ -1,0 +1,24 @@
+name: Go cache
+description: Restore the Go cache on pull requests to main and allow saves on other runs.
+inputs:
+  path:
+    description: Paths to cache
+    required: true
+  key:
+    description: Cache key
+    required: true
+runs:
+  using: composite
+  steps:
+    # Caches saved on a pull request are scoped to its merge ref. Leave space for
+    # caches from main that other pull requests can restore.
+    - if: github.event_name == 'pull_request' && github.base_ref == 'main'
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
+    - if: github.event_name != 'pull_request' || github.base_ref != 'main'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+      with:
+        path: ${{ inputs.path }}
+        key: ${{ inputs.key }}
