@@ -215,6 +215,12 @@ spec:
         - name: envoy-ai-gateway-basic-gcp
 ```
 
+## Context Caching
+
+Gemini models on GCP Vertex AI support gateway-managed context caching through
+`cache_control` markers. It needs a Redis store; see
+[Prompt Caching: GCP Vertex AI Gemini](../../capabilities/llm-integrations/prompt-caching.md#gcp-vertex-ai-gemini).
+
 ## Tuned Gemini Models
 
 A tuned Gemini model is served from a Vertex AI endpoint instead of a publisher model. To route chat completions to it, set `modelNameOverride` to `endpoints/<ENDPOINT_ID>` on the backend reference:
