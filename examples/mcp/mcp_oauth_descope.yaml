@@ -1,0 +1,110 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+# This example protects an MCPRoute with Descope as the OAuth authorization server, and uses the
+# scopes in the access token to decide which tools the caller can see and call.
+#
+# Set DESCOPE_ISSUER to the issuer URL of your Descope MCP Server before running it. See the
+# README in this directory for the setup steps.
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: MCPRoute
+metadata:
+  name: mcp-route
+  namespace: default
+spec:
+  parentRefs:
+    - name: aigw-run
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  securityPolicy:
+    oauth:
+      # The JWKS URI is not set because the gateway discovers it from the issuer's metadata.
+      issuer: "${DESCOPE_ISSUER}"
+      # Descope sets the "aud" claim to the MCP Server URL configured in the Descope Console, so
+      # that URL, the audience and the resource must all be the same.
+      audiences:
+        - "http://127.0.0.1:1975/mcp"
+      protectedResourceMetadata:
+        resource: "http://127.0.0.1:1975/mcp"
+        scopesSupported:
+          - "flights:search"
+    authorization:
+      defaultAction: Deny
+      rules:
+        # Only tokens carrying the "flights:search" scope can list and call the search-flight tool.
+        # Every other tool is hidden from the caller, and calls to it are rejected.
+        - action: Allow
+          source:
+            jwt:
+              scopes: ["flights:search"]
+          target:
+            tools:
+              - backend: kiwi
+                tool: search-flight
+  backendRefs:
+    - name: kiwi
+      kind: Backend
+      group: gateway.envoyproxy.io
+      path: "/"
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: kiwi
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: mcp.kiwi.com
+        port: 443
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: BackendTLSPolicy
+metadata:
+  name: kiwi-tls
+  namespace: default
+spec:
+  targetRefs:
+    - group: "gateway.envoyproxy.io"
+      kind: Backend
+      name: kiwi
+  validation:
+    wellKnownCACertificates: "System"
+    hostname: mcp.kiwi.com
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: aigw-run
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: aigw-run
+  namespace: default
+spec:
+  gatewayClassName: aigw-run
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 1975
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: envoy-ai-gateway
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-ai-gateway
+  namespace: default
+spec:
+  logging:
+    level:
+      default: error
