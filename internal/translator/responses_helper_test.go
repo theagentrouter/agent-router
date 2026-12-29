@@ -68,14 +68,13 @@ func TestResponsesViaChatCompletion_UnsupportedRequests(t *testing.T) {
 		{"conversation object", `{"conversation":{"id":"conv_1"},"input":"Continue"}`},
 		{"background", `{"background":true}`},
 		{"safety identifier", `{"safety_identifier":"user-hash"}`},
-		{"prompt cache key", `{"prompt_cache_key":"cache-bucket"}`},
 		{"prompt cache retention", `{"prompt_cache_retention":"24h"}`},
 		{"stream obfuscation", `{"stream":true,"stream_options":{"include_obfuscation":true}}`},
 		{"stored prompt", `{"prompt":{"id":"pmpt_1","variables":{"name":"Sam"}},"input":"Hello"}`},
 		{"response storage", `{"store":true,"input":"Hello"}`},
 		{"automatic truncation", `{"truncation":"auto"}`},
 		{"context management", `{"context_management":[{"type":"compaction","compact_threshold":1000}]}`},
-		{"reasoning summary", `{"reasoning":{"summary":"auto"}}`},
+		{"reasoning summary", `{"reasoning":{"summary":"detailed"}}`},
 		{"legacy reasoning summary", `{"reasoning":{"generate_summary":"detailed"}}`},
 		{"assistant image", `{"input":[{"role":"assistant","content":[{"type":"input_image","image_url":"https://example.com/image.png"}]}]}`},
 		{"system image", `{"input":[{"role":"system","content":[{"type":"input_image","image_url":"https://example.com/image.png"}]}]}`},
@@ -83,10 +82,13 @@ func TestResponsesViaChatCompletion_UnsupportedRequests(t *testing.T) {
 		{"top logprobs", `{"top_logprobs":5}`},
 		{"zero top logprobs", `{"top_logprobs":0}`},
 		{"included logprobs", `{"include":["message.output_text.logprobs"]}`},
-		{"encrypted reasoning include", `{"include":["reasoning.encrypted_content"]}`},
+		{"mixed include", `{"include":["reasoning.encrypted_content","message.output_text.logprobs"]}`},
 		{"reasoning item", `{"input":[{"type":"reasoning","id":"rs_1","summary":[],"encrypted_content":"encrypted"}]}`},
 		{"item reference", `{"input":[{"type":"item_reference","id":"msg_1"}]}`},
 		{"web search", `{"tools":[{"type":"web_search"}]}`},
+		{"tool search", `{"tools":[{"type":"tool_search","execution":"client"}]}`},
+		{"deferred namespace tool", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"read_file","defer_loading":true}]}]}`},
+		{"namespace tool collision", `{"tools":[{"type":"function","name":"workspace__read_file"},{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"read_file"}]}]}`},
 		{"file search", `{"tools":[{"type":"file_search","vector_store_ids":["vs_1"]}]}`},
 		{"mixed tools", `{"tools":[{"type":"function","name":"weather"},{"type":"web_search"}]}`},
 		{"file only", `{"input":[{"role":"user","content":[{"type":"input_file","file_id":"file_1"}]}]}`},
@@ -603,7 +605,7 @@ func requireReplayableResponsesOutput(t *testing.T, output []openai.ResponseOutp
 			}})
 		}
 	}
-	chat, err := responsesRequestToChatCompletionRequest(&openai.ResponseRequest{Input: openai.ResponseNewParamsInputUnion{OfInputItemList: input}}, "model")
+	chat, err := responsesRequestToChatCompletionRequest(&openai.ResponseRequest{Input: openai.ResponseNewParamsInputUnion{OfInputItemList: input}}, "model", make(responsesChatTools))
 	require.NoError(t, err)
 	require.Len(t, chat.Messages, len(calls)+1)
 	require.NotNil(t, chat.Messages[0].OfAssistant)
@@ -1230,7 +1232,7 @@ func TestResponsesRequestToChatCompletionRequest_ConversationWithTools(t *testin
 		}},
 	}
 
-	chatReq, err := responsesRequestToChatCompletionRequest(req, "backend-model")
+	chatReq, err := responsesRequestToChatCompletionRequest(req, "backend-model", make(responsesChatTools))
 	require.NoError(t, err)
 	require.Equal(t, "backend-model", chatReq.Model)
 	require.Len(t, chatReq.Messages, 4)
@@ -1285,7 +1287,7 @@ func TestResponsesRequestToChatCompletionRequest_MessageRoles(t *testing.T) {
 		}},
 	}
 
-	chatReq, err := responsesRequestToChatCompletionRequest(req, "backend-model")
+	chatReq, err := responsesRequestToChatCompletionRequest(req, "backend-model", make(responsesChatTools))
 	require.NoError(t, err)
 	require.Len(t, chatReq.Messages, 5)
 	require.Equal(t, "Follow the rules\n\nKeep it short", chatReq.Messages[0].OfSystem.Content.Value)

@@ -8,6 +8,7 @@ package translator
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"testing"
@@ -270,7 +271,7 @@ func TestResponsesBridge_RequestControls(t *testing.T) {
 	}`), &request))
 	original, err := json.Marshal(request)
 	require.NoError(t, err)
-	chat, err := responsesRequestToChatCompletionRequest(&request, "backend")
+	chat, err := responsesRequestToChatCompletionRequest(&request, "backend", make(responsesChatTools))
 	require.NoError(t, err)
 	require.Equal(t, "backend", chat.Model)
 	require.EqualValues(t, 128, *chat.MaxCompletionTokens)
@@ -297,7 +298,7 @@ func TestResponsesBridge_RequestControls(t *testing.T) {
 	} {
 		var invalid openai.ResponseRequest
 		require.NoError(t, json.Unmarshal([]byte(unsupported), &invalid))
-		_, requestErr := responsesRequestToChatCompletionRequest(&invalid, "model")
+		_, requestErr := responsesRequestToChatCompletionRequest(&invalid, "model", make(responsesChatTools))
 		require.ErrorIs(t, requestErr, internalapi.ErrInvalidRequestBody)
 	}
 }
@@ -353,7 +354,7 @@ func TestResponsesBridge_ReasoningHistory(t *testing.T) {
 			]}`), &request))
 			original, err := json.Marshal(request)
 			require.NoError(t, err)
-			chat, err := responsesRequestToChatCompletionRequest(&request, "model")
+			chat, err := responsesRequestToChatCompletionRequest(&request, "model", make(responsesChatTools))
 			require.NoError(t, err)
 			require.Len(t, chat.Messages, 4)
 			require.Equal(t, "question", chat.Messages[0].OfUser.Content.Value)
@@ -383,10 +384,396 @@ func TestResponsesBridge_ProtectedHistory(t *testing.T) {
 		t.Run(item, func(t *testing.T) {
 			var request openai.ResponseRequest
 			require.NoError(t, json.Unmarshal([]byte(`{"input":[{"role":"user","content":"question"},`+item+`]}`), &request))
-			_, err := responsesRequestToChatCompletionRequest(&request, "model")
+			_, err := responsesRequestToChatCompletionRequest(&request, "model", make(responsesChatTools))
 			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
 		})
 	}
+}
+
+func TestResponsesBridge_CodexToolTurn(t *testing.T) {
+	const request = `{
+		"model":"backend","stream":true,"store":false,"prompt_cache_key":"codex-session",
+		"include":["reasoning.encrypted_content"],"reasoning":{"summary":"auto","effort":"medium"},
+		"tool_choice":"auto","input":[{"role":"user","content":"Use a tool"}],
+		"tools":[
+			{"type":"custom","name":"apply_patch","description":"Apply a patch",
+			 "format":{"type":"grammar","syntax":"lark","definition":"start: /.+/"}},
+			{"type":"namespace","name":"workspace","description":"Workspace tools","tools":[
+				{"name":"read_file","parameters":{"type":"object"}}
+			]}
+		]
+	}`
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(request), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, body, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	var chat openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(body, &chat))
+	require.Equal(t, openai.ReasoningEffortMedium, chat.ReasoningEffort)
+	require.NotContains(t, string(body), "prompt_cache_key")
+	require.NotContains(t, string(body), "encrypted_content")
+	require.Len(t, chat.Tools, 2)
+	require.Equal(t, "apply_patch", chat.Tools[0].Function.Name)
+	require.Contains(t, chat.Tools[0].Function.Description, "start: /.+/")
+	require.Equal(t, "workspace__read_file", chat.Tools[1].Function.Name)
+	require.Contains(t, chat.Tools[1].Function.Description, "Workspace tools")
+
+	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_patch","function":{"arguments":"{\"input\":"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":1,"id":"call_read","function":{"name":"workspace__read_file","arguments":"{}"}}]}}]}
+
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"apply_patch","arguments":"\"patch text\\n\"}"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}
+
+`
+	span := &responsesRecordingSpan{}
+	_, body, _, _, err = tr.ResponseBody(nil, strings.NewReader(stream), true, span)
+	require.NoError(t, err)
+	require.Contains(t, string(body), "event: response.custom_tool_call_input.done")
+	require.NotContains(t, string(body), `"delta":"{\"input\":`)
+	var added []int64
+	for _, event := range span.events {
+		if item := event.OfResponseOutputItemAdded; item != nil {
+			added = append(added, item.OutputIndex)
+		}
+		if args := event.OfResponseFunctionCallArgumentsDelta; args != nil {
+			require.Less(t, args.OutputIndex, int64(len(added)))
+		}
+	}
+	require.Equal(t, []int64{0, 1}, added)
+	completed := span.events[len(span.events)-1].OfResponseCompleted
+	require.NotNil(t, completed)
+	require.NotNil(t, completed.Response.Usage)
+	require.Equal(t, int64(11), completed.Response.Usage.TotalTokens)
+	require.Equal(t, "function", completed.Response.Tools[1].OfNamespace.Tools[0].OfFunction.Type)
+	output := completed.Response.Output
+	require.Len(t, output, 2)
+	require.Equal(t, &openai.ResponseCustomToolCall{ID: "call_patch", CallID: "call_patch", Name: "apply_patch", Input: "patch text\n", Type: "custom_tool_call"}, output[1].OfCustomToolCall)
+	require.Equal(t, "workspace", output[0].OfFunctionCall.Namespace)
+	require.Equal(t, "read_file", output[0].OfFunctionCall.Name)
+
+	var replay []openai.ResponseInputItemUnionParam
+	items, err := json.Marshal(output)
+	require.NoError(t, err)
+	require.NoError(t, json.Unmarshal(items, &replay))
+	var results []openai.ResponseInputItemUnionParam
+	require.NoError(t, json.Unmarshal([]byte(`[
+		{"type":"custom_tool_call_output","call_id":"call_patch","output":[{"type":"input_text","text":"patch result"}]},
+		{"type":"function_call_output","call_id":"call_read","output":"file result"}
+	]`), &results))
+	req.Input.OfInputItemList = append(req.Input.OfInputItemList, append(replay, results...)...)
+	_, body, err = newResponsesChatCompletionTestTranslator().RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	requireJSONFields(t, `{"messages":[
+		{"role":"user","content":"Use a tool"},
+		{"role":"assistant","content":null,"tool_calls":[
+			{"id":"call_read","type":"function","function":{"name":"workspace__read_file","arguments":"{}"}},
+			{"id":"call_patch","type":"function","function":{"name":"apply_patch","arguments":"{\"input\":\"patch text\\n\"}"}}
+		]},
+		{"role":"tool","tool_call_id":"call_patch","content":"patch result"},
+		{"role":"tool","tool_call_id":"call_read","content":"file result"}
+	]}`, body)
+}
+
+func TestResponsesBridge_NamespacedToolAliases(t *testing.T) {
+	t.Run("long name", func(t *testing.T) {
+		prefix := strings.Repeat("workspace_", 9)
+		alias := roundTripNamespacedTool(t, prefix+".read", prefix+".write")
+		require.Regexp(t, `^[a-zA-Z0-9_-]{64}$`, alias)
+	})
+	t.Run("short name with invalid character", func(t *testing.T) {
+		alias := roundTripNamespacedTool(t, "a.b", "a_b")
+		require.Regexp(t, `^mcp__codex_apps__a_b_[0-9a-f]{16}$`, alias)
+	})
+}
+
+func roundTripNamespacedTool(t *testing.T, original, other string) string {
+	t.Helper()
+	const namespace = "mcp__codex_apps__"
+	request := fmt.Sprintf(`{
+		"tools":[{"type":"namespace","name":%q,"tools":[
+			{"name":"read","parameters":{"type":"object"}},
+			{"type":"function","name":%q,"parameters":{"type":"object"}},
+			{"type":"function","name":%q,"parameters":{"type":"object"}}
+		]}],
+		"input":[{"type":"function_call","call_id":"old_call","namespace":%q,"name":%q,"arguments":"{}"},
+			{"type":"function_call_output","call_id":"old_call","output":"ok"}]
+	}`, namespace, original, other, namespace, original)
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(request), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, body, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	var chat openai.ChatCompletionRequest
+	require.NoError(t, json.Unmarshal(body, &chat))
+	require.Len(t, chat.Tools, 3)
+	require.Equal(t, openai.ToolTypeFunction, chat.Tools[0].Type)
+	require.Equal(t, "mcp__codex_apps__read", chat.Tools[0].Function.Name)
+	name := chat.Tools[1].Function.Name
+	require.NotEqual(t, name, chat.Tools[2].Function.Name)
+	require.Equal(t, name, chat.Messages[0].OfAssistant.ToolCalls[0].Function.Name)
+
+	upstream := fmt.Sprintf(`{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","id":"new_call","function":{"name":%q,"arguments":"{}"}}]}}]}`, name)
+	_, body, _, _, err = tr.ResponseBody(nil, strings.NewReader(upstream), true, nil)
+	require.NoError(t, err)
+	var resp openai.Response
+	require.NoError(t, json.Unmarshal(body, &resp))
+	require.Equal(t, "function", resp.Tools[0].OfNamespace.Tools[0].OfFunction.Type)
+	require.Len(t, resp.Output, 1)
+	call := resp.Output[0].OfFunctionCall
+	require.NotNil(t, call)
+	require.Equal(t, namespace, call.Namespace)
+	require.Equal(t, original, call.Name)
+	return name
+}
+
+func TestResponsesBridge_CustomToolArguments(t *testing.T) {
+	for _, tc := range []struct {
+		arguments, want string
+		malformed       bool
+	}{
+		{`{"input":"text"}`, "text", false},
+		{`{"input":""}`, "", false},
+		{`{"input":42}`, "", true},
+		{`{}`, "", true},
+		{`{"input":`, "", true},
+	} {
+		t.Run(tc.arguments, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"tools":[{"type":"custom","name":"freeform"}],"tool_choice":{"type":"custom","name":"freeform"}}`), &req))
+			tr := newResponsesChatCompletionTestTranslator()
+			_, body, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			requireJSONFields(t, `{"tool_choice":{"type":"function","function":{"name":"freeform"}}}`, body)
+			upstream := fmt.Sprintf(`{"choices":[{"finish_reason":"tool_calls","message":{"tool_calls":[{"type":"function","id":"call_1","function":{"name":"freeform","arguments":%q}}]}}]}`, tc.arguments)
+			_, response, _, _, err := tr.ResponseBody(nil, strings.NewReader(upstream), true, nil)
+			require.NoError(t, err)
+			var resp openai.Response
+			require.NoError(t, json.Unmarshal(response, &resp))
+			if tc.malformed {
+				require.Equal(t, "failed", resp.Status)
+				require.Equal(t, "server_error", resp.Error.Code)
+				require.Contains(t, resp.Error.Message, "arguments must contain a string input")
+				require.Empty(t, resp.Output)
+				return
+			}
+			require.Len(t, resp.Output, 1)
+			require.NotNil(t, resp.Output[0].OfCustomToolCall)
+			require.Equal(t, tc.want, resp.Output[0].OfCustomToolCall.Input)
+		})
+	}
+}
+
+func TestResponsesBridge_IncompleteNamespacedCallSkipsDoneEvents(t *testing.T) {
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"read"}]}]}`), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, _, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"workspace__read","arguments":"{\"path\":"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+`
+	span := &responsesRecordingSpan{}
+	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(stream), true, span)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "event: response.function_call_arguments.done")
+	require.NotContains(t, string(body), "event: response.output_item.done")
+	incomplete := span.events[len(span.events)-1].OfResponseIncomplete
+	require.NotNil(t, incomplete)
+	require.Len(t, incomplete.Response.Output, 1)
+	call := incomplete.Response.Output[0].OfFunctionCall
+	require.NotNil(t, call)
+	require.Equal(t, "workspace", call.Namespace)
+	require.Equal(t, "incomplete", call.Status)
+	require.Equal(t, `{"path":`, call.Arguments)
+}
+
+func TestResponsesBridge_TruncatedMixedCallsKeepItemIDs(t *testing.T) {
+	const custom = `"id":"call_custom","function":{"name":"freeform","arguments":"{\"input\":"}`
+	const read = `"id":"call_read","function":{"name":"workspace__read","arguments":"{\"path\":"}`
+	for _, tc := range []struct {
+		name, first, second string
+		readIndex           int64
+	}{
+		{"custom first", custom, read, 1},
+		{"namespace first", read, custom, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"},
+				{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"read"}]}]}`), &req))
+			tr := newResponsesChatCompletionTestTranslator()
+			_, _, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			stream := fmt.Sprintf(`data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,%s},{"index":1,%s}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+`, tc.first, tc.second)
+			span := &responsesRecordingSpan{}
+			_, _, _, _, err = tr.ResponseBody(nil, strings.NewReader(stream), true, span)
+			require.NoError(t, err)
+			var addedID, deltaID string
+			for _, event := range span.events {
+				if added := event.OfResponseOutputItemAdded; added != nil && added.Item.OfFunctionCall != nil {
+					require.Equal(t, tc.readIndex, added.OutputIndex)
+					addedID = added.Item.OfFunctionCall.ID
+				}
+				if delta := event.OfResponseFunctionCallArgumentsDelta; delta != nil {
+					require.Equal(t, tc.readIndex, delta.OutputIndex)
+					deltaID = delta.ItemID
+				}
+			}
+			incomplete := span.events[len(span.events)-1].OfResponseIncomplete
+			require.NotNil(t, incomplete)
+			require.Len(t, incomplete.Response.Output, 1)
+			call := incomplete.Response.Output[0].OfFunctionCall
+			require.NotNil(t, call)
+			require.Equal(t, "call_read", call.CallID)
+			require.NotEmpty(t, call.ID)
+			require.Equal(t, call.ID, addedID)
+			require.Equal(t, call.ID, deltaID)
+		})
+	}
+}
+
+func TestResponsesBridge_IncompleteCustomToolIsNotEmitted(t *testing.T) {
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"}]}`), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, _, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	const stream = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform","arguments":"{\"input\":"}},{"index":1,"id":"call_2","function":{"arguments":"{"}}]}}]}
+
+data: {"choices":[{"delta":{"content":"Partial text"},"finish_reason":"length"}]}
+
+data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}
+
+`
+	span := &responsesRecordingSpan{}
+	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(stream), true, span)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "event: response.custom_tool_call_input.")
+	for _, event := range span.events {
+		if done := event.OfResponseOutputItemDone; done != nil {
+			require.EqualValues(t, 1, done.OutputIndex)
+			require.NotNil(t, done.Item.OfOutputMessage)
+		}
+	}
+	incomplete := span.events[len(span.events)-1].OfResponseIncomplete
+	require.NotNil(t, incomplete)
+	require.Equal(t, "max_output_tokens", incomplete.Response.IncompleteDetails.Reason)
+	require.EqualValues(t, 11, incomplete.Response.Usage.TotalTokens)
+	require.Len(t, incomplete.Response.Output, 1)
+	require.NotNil(t, incomplete.Response.Output[0].OfOutputMessage)
+
+	req.Stream = false
+	tr = newResponsesChatCompletionTestTranslator()
+	_, _, err = tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	const response = `{"choices":[{"finish_reason":"length","message":{"content":"Partial text","tool_calls":[{"type":"function","id":"call_1","function":{"name":"freeform","arguments":"{\"input\":"}}]}}]}`
+	_, body, _, _, err = tr.ResponseBody(nil, strings.NewReader(response), true, nil)
+	require.NoError(t, err)
+	var resp openai.Response
+	require.NoError(t, json.Unmarshal(body, &resp))
+	require.Equal(t, "incomplete", resp.Status)
+	require.Equal(t, "max_output_tokens", resp.IncompleteDetails.Reason)
+	require.Len(t, resp.Output, 1)
+	require.NotNil(t, resp.Output[0].OfOutputMessage)
+}
+
+func TestResponsesBridge_InvalidToolRequests(t *testing.T) {
+	for _, tc := range []struct{ name, request, want string }{
+		{"duplicate functions", `{"tools":[{"type":"function","name":"lookup"},{"type":"function","name":"lookup"}]}`, `duplicate translated tool name "lookup"`},
+		{"duplicate custom tool", `{"tools":[{"type":"function","name":"lookup"},{"type":"custom","name":"lookup"}]}`, `duplicate translated tool name "lookup"`},
+		{"unnamed custom tool", `{"tools":[{"type":"custom"}]}`, "a custom tool must have a name"},
+		{"unnamed namespace", `{"tools":[{"type":"namespace","tools":[{"type":"function","name":"lookup"}]}]}`, "a namespace must have a name"},
+		{"unknown namespace member", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"unknown","name":"lookup"}]}]}`, "must contain eager function tools"},
+		{"deferred namespace member", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"name":"lookup","defer_loading":true}]}]}`, "must contain eager function tools"},
+		{"non-object parameters", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":[]}]}]}`, `parameters for tool "workspace__lookup" must be an object`},
+		{"deep namespace schema", `{"tools":[{"type":"namespace","name":"workspace","tools":[{"type":"function","name":"lookup","parameters":` + strings.Repeat(`{"items":`, 101) + `{}` + strings.Repeat(`}`, 101) + `}]}]}`, "invalid function parameters"},
+		{"image tool output", `{"input":[{"type":"custom_tool_call_output","call_id":"call_1","output":[{"type":"input_image","image_url":"https://example.com/image.png","detail":"auto"}]}]}`, "only text custom tool outputs are supported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(tc.request), &req))
+			_, _, err := newResponsesChatCompletionTestTranslator().RequestBody(nil, &req, false)
+			require.ErrorIs(t, err, internalapi.ErrInvalidRequestBody)
+			require.ErrorContains(t, err, tc.want)
+		})
+	}
+}
+
+func TestResponsesBridge_CustomToolInputRequiredForAnthropic(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		inner OpenAIChatCompletionTranslator
+	}{
+		{"AWSAnthropic", NewChatCompletionOpenAIToAWSAnthropicTranslator("", "")},
+		{"GCPAnthropic", NewChatCompletionOpenAIToGCPAnthropicTranslator("", "")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"claude-sonnet-4-6","input":"Hi","tools":[{"type":"custom","name":"freeform"}]}`), &req))
+			tr := NewResponsesViaChatCompletionTranslator(tc.inner)
+			_, body, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			requireJSONFields(t, `{"tools":[{"name":"freeform","description":"","strict":true,"input_schema":{"type":"object","required":["input"],"properties":{"input":{"type":"string"}},"additionalProperties":false}}]}`, body)
+		})
+	}
+}
+
+func TestResponsesBridge_InvalidStreamedTools(t *testing.T) {
+	for _, tc := range []struct{ name, chunks, want string }{
+		{"missing name", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, "missing tool name"},
+		{"changed name", `data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform"}}]}}]}
+data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"other","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`, `tool name changed from "freeform" to "other"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var req openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"}]}`), &req))
+			tr := newResponsesChatCompletionTestTranslator()
+			_, _, err := tr.RequestBody(nil, &req, false)
+			require.NoError(t, err)
+			_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(tc.chunks+"\n\n"), true, nil)
+			require.ErrorContains(t, err, tc.want)
+			require.NotContains(t, string(body), "event: response.custom_tool_call_input.done")
+			require.NotContains(t, string(body), "event: response.completed")
+		})
+	}
+}
+
+func TestResponsesBridge_MalformedStreamedCustomTool(t *testing.T) {
+	var req openai.ResponseRequest
+	require.NoError(t, json.Unmarshal([]byte(`{"stream":true,"tools":[{"type":"custom","name":"freeform"}]}`), &req))
+	tr := newResponsesChatCompletionTestTranslator()
+	_, _, err := tr.RequestBody(nil, &req, false)
+	require.NoError(t, err)
+	const finish = `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"freeform","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}`
+	span := &responsesRecordingSpan{}
+	_, body, _, _, err := tr.ResponseBody(nil, strings.NewReader(finish+"\n\n"), false, span)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "event: response.output_item.done")
+	require.NotContains(t, string(body), "event: response.custom_tool_call_input.")
+	const usage = `data: {"choices":[],"usage":{"prompt_tokens":8,"completion_tokens":3,"total_tokens":11}}`
+	_, body, _, _, err = tr.ResponseBody(nil, strings.NewReader(usage+"\n\n"), true, span)
+	require.NoError(t, err)
+	require.NotContains(t, string(body), "event: response.completed")
+	require.Equal(t, 1, strings.Count(string(body), "event: response.failed"))
+	failed := span.events[len(span.events)-1].OfResponseFailed
+	require.NotNil(t, failed)
+	require.Equal(t, "failed", failed.Response.Status)
+	require.Equal(t, "server_error", failed.Response.Error.Code)
+	require.Contains(t, failed.Response.Error.Message, "arguments must contain a string input")
+	require.Empty(t, failed.Response.Output)
+	require.NotNil(t, failed.Response.Usage)
+	require.EqualValues(t, 11, failed.Response.Usage.TotalTokens)
 }
 
 func TestResponsesBridge_SkipsUnsupportedHistory(t *testing.T) {
@@ -408,7 +795,7 @@ func TestResponsesBridge_SkipsUnsupportedHistory(t *testing.T) {
 			]}`), &request))
 			original, err := json.Marshal(request)
 			require.NoError(t, err)
-			chat, err := responsesRequestToChatCompletionRequest(&request, "model")
+			chat, err := responsesRequestToChatCompletionRequest(&request, "model", make(responsesChatTools))
 			require.NoError(t, err)
 			require.Len(t, chat.Messages, 4)
 			require.Equal(t, "question", chat.Messages[0].OfUser.Content.Value)
