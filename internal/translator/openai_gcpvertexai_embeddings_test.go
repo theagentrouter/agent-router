@@ -20,6 +20,25 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
+func TestVertexPredictAutoTruncate(t *testing.T) {
+	for _, tt := range []struct{ name, field, parameters string }{
+		{"omitted", "", `{}`},
+		{"disabled", `,"auto_truncate":false`, `{"autoTruncate":false}`},
+		{"enabled", `,"auto_truncate":true`, `{"autoTruncate":true}`},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			body := []byte(`{"model":"text-embedding-004","input":"hello"` + tt.field + `}`)
+			var req openai.EmbeddingRequest
+			require.NoError(t, json.Unmarshal(body, &req))
+			tr := NewEmbeddingOpenAIToGCPVertexAITranslator(req.Model, "")
+			headers, got, err := tr.RequestBody(body, &req, false)
+			require.NoError(t, err)
+			require.Equal(t, "publishers/google/models/text-embedding-004:predict", headers[0].Value())
+			require.JSONEq(t, `{"instances":[{"content":"hello"}],"parameters":`+tt.parameters+`}`, string(got))
+		})
+	}
+}
+
 func TestOpenAIToGCPVertexAITranslatorV1Embedding_RequestBody(t *testing.T) {
 	tests := []struct {
 		name               string
@@ -168,25 +187,6 @@ func TestOpenAIToGCPVertexAITranslatorV1Embedding_RequestBody(t *testing.T) {
 				`"parameters"`,
 			},
 			wantBodyNotContain: []string{`"This title should not appear"`, `"title"`},
-		},
-		{
-			name: "embedding request with auto_truncate vendor field",
-			input: openai.EmbeddingRequest{
-				EmbeddingBaseRequest: openai.EmbeddingBaseRequest{Model: "text-embedding-004", GCPVertexAIEmbeddingVendorFields: &openai.GCPVertexAIEmbeddingVendorFields{AutoTruncate: &[]bool{true}[0]}},
-				OfCompletion: &openai.EmbeddingCompletionRequest{
-					EmbeddingBaseRequest: openai.EmbeddingBaseRequest{Model: "text-embedding-004", GCPVertexAIEmbeddingVendorFields: &openai.GCPVertexAIEmbeddingVendorFields{AutoTruncate: &[]bool{true}[0]}},
-					Input: openai.EmbeddingRequestInput{
-						Value: "Test text for auto truncate",
-					},
-				},
-			},
-			wantPath: "publishers/google/models/text-embedding-004:predict",
-			wantBodyContains: []string{
-				`"instances"`,
-				`"content":"Test text for auto truncate"`,
-				`"parameters"`,
-				`"auto_truncate":true`,
-			},
 		},
 		{
 			name: "embedding request with global task_type overriding individual task_type",

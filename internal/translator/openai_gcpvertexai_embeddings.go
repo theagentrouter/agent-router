@@ -138,10 +138,7 @@ func openAIEmbeddingToGeminiMessage(openAIReq *openai.EmbeddingRequest) (*gcp.Pr
 
 	// Apply vendor-specific fields if present.
 	if openAIReq.GCPVertexAIEmbeddingVendorFields != nil {
-		// Set auto truncate if specified.
-		if openAIReq.AutoTruncate != nil {
-			parameters.AutoTruncate = *openAIReq.AutoTruncate
-		}
+		parameters.AutoTruncate = openAIReq.AutoTruncate
 
 		// Apply global task type to all instances if specified.
 		// This overrides any task_type set on individual input items.

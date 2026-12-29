@@ -58,7 +58,7 @@ type Instance struct {
 // https://docs.cloud.google.com/vertex-ai/generative-ai/docs/model-reference/text-embeddings-api#parameter-list
 type Parameters struct {
 	// When set to true, input text will be truncated. When set to false, an error is returned if the input text is longer than the maximum length supported by the model. Defaults to true.
-	AutoTruncate bool `json:"auto_truncate,omitempty"`
+	AutoTruncate *bool `json:"autoTruncate,omitempty"`
 
 	// Used to specify output embedding size. If set, output embeddings will be truncated to the size specified.
 	OutputDimensionality int `json:"outputDimensionality,omitempty"`
