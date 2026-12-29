@@ -420,6 +420,13 @@ type AIGatewayRouteRuleMatch struct {
 	// +optional
 	// +kubebuilder:validation:MaxItems=16
 	Headers []gwapiv1.HTTPHeaderMatch `json:"headers,omitempty"`
+
+	// ModelDisplayName is the optional label for the model listed by this match.
+	// It only applies to exact x-ai-eg-model header matches and does not affect routing.
+	// Blank labels are ignored.
+	//
+	// +optional
+	ModelDisplayName string `json:"modelDisplayName,omitempty"`
 }
 
 // HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request

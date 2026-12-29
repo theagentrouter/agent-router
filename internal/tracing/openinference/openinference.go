@@ -51,6 +51,8 @@ const (
 	LLMSystemCohere = "cohere"
 	// LLMSystemAnthropic for Anthropic systems.
 	LLMSystemAnthropic = "anthropic"
+	// LLMSystemAmazon for Amazon Bedrock native systems.
+	LLMSystemAmazon = "amazon"
 	// LLMSystemTypeSafe for TypeSafe AI systems.
 	LLMSystemTypeSafe = "typesafe"
 )
