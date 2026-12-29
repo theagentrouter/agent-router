@@ -192,9 +192,6 @@ func forceStreamOptionsIncludeUsage(body []byte) ([]byte, error) {
 
 	mutatedBody, err = sjson.SetRawBytesOptions(mutatedBody, "stream_options", []byte(streamOptions), &sjson.Options{
 		Optimistic: true,
-		// Note: it is safe to do in-place replacement since this route level processor is executed once per request,
-		// and the result can be safely shared among possible multiple retries.
-		ReplaceInPlace: true,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to set stream_options.include_usage: %w", err)

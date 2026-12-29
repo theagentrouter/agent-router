@@ -13,6 +13,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	anthropicschema "github.com/envoyproxy/ai-gateway/internal/apischema/anthropic"
@@ -2128,4 +2129,13 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.NoError(t, err)
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
+}
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_OmitsToolConfigWithoutTranslatedTools(t *testing.T) {
+	raw := []byte(`{"model":"anthropic.claude-3-sonnet-20240229-v1:0","max_tokens":16,"messages":[{"role":"user","content":"hi"}],"tools":[{"type":"function","function":{"name":"lost","parameters":{"type":"object"}}}]}`)
+	var req anthropicschema.MessagesRequest
+	require.NoError(t, json.Unmarshal(raw, &req))
+	_, body, err := NewAnthropicToAWSBedrockTranslator("").RequestBody(raw, &req, false)
+	require.NoError(t, err)
+	require.False(t, gjson.GetBytes(body, "toolConfig").Exists(), string(body))
 }

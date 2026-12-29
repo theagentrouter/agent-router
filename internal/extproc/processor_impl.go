@@ -42,6 +42,14 @@ import (
 // This is configured at the startup of the extproc server.
 var LogRequestHeaderAttributes map[string]string
 
+// FieldCoverage is one of the internalapi.FieldCoverage* modes.
+// This is configured at the startup of the extproc server.
+var FieldCoverage = internalapi.FieldCoverageOff
+
+// UpstreamRequestSummary enables the upstream_request_summary dynamic metadata.
+// This is configured at the startup of the extproc server.
+var UpstreamRequestSummary bool
+
 // NewFactory creates a ProcessorFactory with the given parameters.
 //
 // Type Parameters:
@@ -95,6 +103,7 @@ type (
 		// This is used to perform the transformation of the request body on the original input
 		// when the request is retried.
 		originalRequestBody    *ReqT
+		clientRequestBodyRaw   []byte
 		originalRequestBodyRaw []byte
 		originalModel          internalapi.OriginalModel
 		forceBodyMutation      bool
@@ -134,6 +143,8 @@ type (
 		aiServiceBackendName     string
 		bedrockOpenAI            bool
 		routeName                string
+		coverageSchema           filterapi.VersionedAPISchema
+		ignoredFields            []string
 		handler                  filterapi.BackendAuthHandler
 		// unsupportedBackendErr is set by SetBackend and answered as a 422 in ProcessRequestHeaders.
 		unsupportedBackendErr error
@@ -266,6 +277,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		mutatedOriginalBody []byte
 		err                 error
 	)
+	clientRequestBodyRaw := rawBody.Body
 	costConfigured := len(r.config.RequestCosts) > 0 || len(r.config.GlobalRequestCosts) > 0
 	contentType := r.requestHeaders["content-type"]
 	if strings.HasPrefix(strings.ToLower(contentType), "multipart/form-data") {
@@ -311,6 +323,7 @@ func (r *routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequest
 		}
 	}
 
+	r.clientRequestBodyRaw = clientRequestBodyRaw
 	if mutatedOriginalBody != nil {
 		r.originalRequestBodyRaw = mutatedOriginalBody
 		r.forceBodyMutation = true
@@ -397,6 +410,20 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 
 	if u.unsupportedBackendErr != nil {
 		return u.respondLocally(ctx, 422, "UnprocessableEntity", u.unsupportedBackendErr.Error()), nil
+	}
+
+	if provider, ok := any(u.parent.eh).(endpointspec.FieldCoverageProvider); ok && FieldCoverage != internalapi.FieldCoverageOff {
+		if coverage, found := provider.FieldCoverage(u.coverageSchema); found {
+			assessment, coverageErr := endpointspec.AssessFieldCoverage(u.parent.clientRequestBodyRaw, coverage, reqModel, FieldCoverage == internalapi.FieldCoverageStrict)
+			if coverageErr != nil {
+				return nil, fmt.Errorf("failed to assess request field coverage: %w", coverageErr)
+			}
+			if len(assessment.Rejected) > 0 {
+				return u.respondLocally(ctx, 400, "unsupported_field",
+					fmt.Sprintf("unsupported field %q for backend schema %s", assessment.Rejected[0], u.coverageSchema.Name)), nil
+			}
+			u.ignoredFields = assessment.Ignored
+		}
 	}
 
 	// We force the body mutation in the following cases:
@@ -509,9 +536,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 					},
 				},
 			},
-			DynamicMetadata: mergeDynamicMetadata(
+			DynamicMetadata: mergeDynamicMetadata(mergeDynamicMetadata(mergeDynamicMetadata(
 				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
 				buildRequestHeaderDynamicMetadata(u.requestHeaders),
+			), buildIgnoredFieldsDynamicMetadata(u.ignoredFields)),
+				buildUpstreamRequestSummaryDynamicMetadata(nil, u.requestHeaders[":path"]),
 			),
 		}, nil
 	}
@@ -522,6 +551,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	}
 	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
+	dm = mergeDynamicMetadata(dm, buildIgnoredFieldsDynamicMetadata(u.ignoredFields))
+	dm = mergeDynamicMetadata(dm, buildUpstreamRequestSummaryDynamicMetadata(bodyMutation.GetBody(), u.requestHeaders[":path"]))
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
@@ -576,6 +607,9 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		mode = &extprocv3http.ProcessingMode{ResponseBodyMode: extprocv3http.ProcessingMode_STREAMED}
 	}
 	headerMutation, _ := mutationsFromTranslationResult(newHeaders, nil)
+	if len(u.ignoredFields) > 0 {
+		setHeader(headerMutation, IgnoredFieldsHeader, formatIgnoredFieldHeader(u.ignoredFields))
+	}
 	// When switching to streamed mode, remove content-length so Envoy does
 	// not truncate the response to the first body chunk. The upstream may
 	// include content-length (e.g. computed by a prior hop's HTTP/2 codec
@@ -806,6 +840,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	}
 	u.modelNameOverride = backend.Backend.ModelNameOverride
 	u.backendName = backend.Backend.Name
+	u.coverageSchema = backend.Backend.Schema
 	u.aiServiceBackendName = resolveAIServiceBackendName(
 		backend.Backend.AIServiceBackendName, u.backendName,
 	)

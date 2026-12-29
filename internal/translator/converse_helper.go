@@ -11,6 +11,7 @@ package translator
 // Bedrock message/tool conversion logic in both translators.
 
 import (
+	"encoding/base64"
 	"fmt"
 	"io"
 	"strconv"
@@ -178,6 +179,15 @@ func unmarshalToolCallArguments(arguments string) (map[string]any, error) {
 	return input, nil
 }
 
+func hasInlineThinking(parts []openai.ChatCompletionAssistantMessageParamContent) bool {
+	for i := range parts {
+		if parts[i].Type == openai.ChatCompletionAssistantMessageParamContentTypeThinking || parts[i].Type == openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking {
+			return true
+		}
+	}
+	return false
+}
+
 // openAIMessageToBedrockMessageRoleAssistant converts openai assistant role message
 // The tool content is appended to the bedrock message content list if tool_call is in openai message.
 func openAIMessageToBedrockMessageRoleAssistant(
@@ -187,11 +197,28 @@ func openAIMessageToBedrockMessageRoleAssistant(
 	contentBlocks := make([]*awsbedrock.ContentBlock, 0)
 
 	var contentParts []openai.ChatCompletionAssistantMessageParamContent
+	var inline []openai.ChatCompletionAssistantMessageParamContent
 	switch content := openAiMessage.Content.Value.(type) {
-	case nil, string:
-		// With string or omitted content, signed reasoning is carried separately in thinking_blocks.
+	case openai.ChatCompletionAssistantMessageParamContent:
+		inline = []openai.ChatCompletionAssistantMessageParamContent{content}
+	case []openai.ChatCompletionAssistantMessageParamContent:
+		inline = content
+	}
+	if !hasInlineThinking(inline) {
+		// Signed reasoning is carried separately in thinking_blocks unless the content holds it.
 		for i := range openAiMessage.ThinkingBlocks {
 			block := &openAiMessage.ThinkingBlocks[i]
+			if block.Type == "redacted_thinking" && block.Data != "" {
+				data, err := base64.StdEncoding.DecodeString(block.Data)
+				if err != nil {
+					return nil, fmt.Errorf("%w: thinking_blocks redacted_thinking data must be base64", internalapi.ErrInvalidRequestBody)
+				}
+				contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
+					Type:            openai.ChatCompletionAssistantMessageParamContentTypeRedactedThinking,
+					RedactedContent: &openai.RedactedContentUnion{Value: data},
+				})
+				continue
+			}
 			if block.Type == "thinking" && block.Signature != "" {
 				text := block.Thinking
 				// A streamed message can carry the text separately from its signature.
@@ -209,16 +236,13 @@ func openAIMessageToBedrockMessageRoleAssistant(
 				})
 			}
 		}
-		if text, ok := content.(string); ok && text != "" {
-			contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
-				Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
-				Text: &text,
-			})
-		}
-	case openai.ChatCompletionAssistantMessageParamContent:
-		contentParts = append(contentParts, content)
-	case []openai.ChatCompletionAssistantMessageParamContent:
-		contentParts = content
+	}
+	contentParts = append(contentParts, inline...)
+	if text, ok := openAiMessage.Content.Value.(string); ok && text != "" {
+		contentParts = append(contentParts, openai.ChatCompletionAssistantMessageParamContent{
+			Type: openai.ChatCompletionAssistantMessageParamContentTypeText,
+			Text: &text,
+		})
 	}
 
 	for _, content := range contentParts {
@@ -301,6 +325,9 @@ func openAIMessageToBedrockMessageRoleAssistant(
 		toolCall := &openAiMessage.ToolCalls[i]
 		if toolCall.ID == nil {
 			return nil, fmt.Errorf("%w: tool_call at index %d is missing required field 'id'", internalapi.ErrInvalidRequestBody, i)
+		}
+		if toolCall.Type != "" && toolCall.Type != openai.ChatCompletionMessageToolCallTypeFunction {
+			return nil, fmt.Errorf("%w: tool_call at index %d has unsupported type %q", internalapi.ErrInvalidRequestBody, i, toolCall.Type)
 		}
 		input, err := unmarshalToolCallArguments(toolCall.Function.Arguments)
 		if err != nil {

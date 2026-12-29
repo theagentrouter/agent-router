@@ -458,6 +458,10 @@ func (a *anthropicToAWSBedrockTranslator) convertTools(body *anthropicschema.Mes
 			}
 		}
 	}
+	if len(tools) == 0 {
+		bedrockReq.ToolConfig = nil
+		return
+	}
 	bedrockReq.ToolConfig.Tools = tools
 
 	if body.ToolChoice != nil {

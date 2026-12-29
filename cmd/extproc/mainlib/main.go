@@ -54,6 +54,8 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
+	fieldCoverage                          string        // how request fields the backend translation does not support are handled: "off", "report" or "strict".
+	upstreamRequestSummary                 bool          // emit the upstream_request_summary dynamic metadata.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -135,6 +137,10 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
+	fs.StringVar(&flags.fieldCoverage, "fieldCoverage", internalapi.FieldCoverageOff,
+		`How to handle request fields the backend translation does not support: "off", "report" (list them in the ignored_fields dynamic metadata and the x-ai-eg-ignored-fields response header) or "strict" (also reject unsupported content and output-contract fields with 400).`)
+	fs.BoolVar(&flags.upstreamRequestSummary, "upstreamRequestSummary", false,
+		"Emit a content-free summary of the translated upstream request.")
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
@@ -198,6 +204,9 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		errs = append(errs, fmt.Errorf("failed to unmarshal log level: %w", err))
 	}
 	if err := internalapi.ValidateLogFormat(flags.logFormat); err != nil {
+		errs = append(errs, err)
+	}
+	if err := internalapi.ValidateFieldCoverage(flags.fieldCoverage); err != nil {
 		errs = append(errs, err)
 	}
 	if flags.requestHeaderAttributes != nil && *flags.requestHeaderAttributes != "" {
@@ -346,6 +355,8 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes)
 
 	extproc.LogRequestHeaderAttributes = logRequestHeaderAttributes
+	extproc.FieldCoverage = flags.fieldCoverage
+	extproc.UpstreamRequestSummary = flags.upstreamRequestSummary
 
 	server, err := extproc.NewServer(l, flags.enableRedaction)
 	if err != nil {
