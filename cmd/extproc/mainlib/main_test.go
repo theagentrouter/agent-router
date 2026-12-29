@@ -445,6 +445,16 @@ func TestExtProcNotReadyBeforeFirstConfigLoad(t *testing.T) {
 	require.Equal(t, http.StatusInternalServerError, healthStatus)
 	require.Contains(t, healthBody, "NOT_SERVING")
 
+	metricsResp, err := http.Get(fmt.Sprintf("http://127.0.0.1:%d/metrics", adminPort))
+	require.NoError(t, err)
+	defer func() { _ = metricsResp.Body.Close() }()
+	metricsBody, err := io.ReadAll(metricsResp.Body)
+	require.NoError(t, err)
+	for _, receiver := range []string{"extproc", "mcp"} {
+		require.Regexp(t, `filter_config_loads_total\{.*receiver="`+receiver+`",result="error"\}`, string(metricsBody))
+	}
+	require.NotContains(t, string(metricsBody), "filter_config_last_successful_load")
+
 	mcpClient := &http.Client{Transport: &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		var d net.Dialer
 		return d.DialContext(ctx, "unix", mcpSocketPath)

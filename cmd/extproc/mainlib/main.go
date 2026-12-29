@@ -407,7 +407,8 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 
 	// Create and register gRPC server with ExternalProcessorServer (the service Envoy calls).
 	serverConfigReceiver := newFileIDSeedWarner(server, l, flags.fileIDEncryptionSeed)
-	if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, serverConfigReceiver, l, time.Second*5); err != nil {
+	if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, serverConfigReceiver, l, time.Second*5,
+		metrics.NewFilterConfigLoad(meter, metrics.FilterConfigReceiverExtProc)); err != nil {
 		return fmt.Errorf("failed to start config watcher: %w", err)
 	}
 
@@ -435,7 +436,8 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 			return fmt.Errorf("failed to create MCP proxy: %w", err)
 		}
 		mcpConfigReceiver := newMCPSeedWarner(mcpProxyConfig, l, flags.mcpSessionEncryptionSeed)
-		if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, mcpConfigReceiver, l, time.Second*5); err != nil {
+		if err = filterapi.StartConfigBundleWatcher(ctx, flags.configBundlePath, mcpConfigReceiver, l, time.Second*5,
+			metrics.NewFilterConfigLoad(meter, metrics.FilterConfigReceiverMCP)); err != nil {
 			return fmt.Errorf("failed to start config watcher: %w", err)
 		}
 

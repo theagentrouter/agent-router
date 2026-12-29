@@ -7,6 +7,7 @@ package mainlib
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -14,13 +15,26 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
 	prometheusmodel "github.com/prometheus/client_model/go"
+	"github.com/prometheus/common/expfmt"
+	"github.com/prometheus/common/model"
 	"github.com/stretchr/testify/require"
+	otelprom "go.opentelemetry.io/otel/exporters/prometheus"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/health/grpc_health_v1"
 	"google.golang.org/protobuf/proto"
+
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
 func TestStartAdminServer_Metrics(t *testing.T) {
@@ -147,6 +161,120 @@ gen_ai_server_request_duration_seconds_count{gen_ai_operation_name="chat",gen_ai
 			require.Equal(t, tt.expectedBody, rr.Body.String())
 		})
 	}
+}
+
+// erringConfigReceiver is a [filterapi.ConfigReceiver] whose loads fail while failing is set.
+type erringConfigReceiver struct{ failing atomic.Bool }
+
+func (r *erringConfigReceiver) LoadConfig(context.Context, *filterapi.Config) error {
+	if r.failing.Load() {
+		return errors.New("rejected")
+	}
+	return nil
+}
+
+func TestStartAdminServer_FilterConfigMetrics(t *testing.T) {
+	promRegistry := prometheus.NewRegistry()
+	promReader, err := otelprom.New(otelprom.WithRegisterer(promRegistry))
+	require.NoError(t, err)
+	t.Setenv("OTEL_SDK_DISABLED", "true")
+	meter, metricsShutdown, err := metrics.NewMeterFromEnv(t.Context(), io.Discard, promReader)
+	require.NoError(t, err)
+	defer metricsShutdown(context.Background()) //nolint:errcheck
+
+	lis, err := listen(t.Context(), t.Name(), "tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := startAdminServer(lis, slog.New(slog.DiscardHandler), promRegistry, &mockHealthClient{})
+	defer s.Shutdown(context.Background()) //nolint:errcheck
+
+	// scrape returns the value of every filter config series by name, receiver and result.
+	scrape := func(t *testing.T) map[string]float64 {
+		t.Helper()
+		rr := httptest.NewRecorder()
+		s.Handler.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+		require.Equal(t, http.StatusOK, rr.Code)
+		parser := expfmt.NewTextParser(model.UTF8Validation)
+		families, parseErr := parser.TextToMetricFamilies(rr.Body)
+		require.NoError(t, parseErr)
+		series := map[string]float64{}
+		for name, family := range families {
+			if !strings.HasPrefix(name, "filter_config_") {
+				continue
+			}
+			for _, m := range family.Metric {
+				key := name
+				for _, l := range m.Label {
+					if l.GetName() == "receiver" || l.GetName() == "result" {
+						key += " " + l.GetValue()
+					}
+				}
+				series[key] = m.GetCounter().GetValue() + m.GetGauge().GetValue()
+			}
+		}
+		return series
+	}
+
+	synctest.Test(t, func(t *testing.T) {
+		const tick = 5 * time.Second
+		bundleDir := t.TempDir()
+		publish := func() {
+			raw := []byte("version: dev\n")
+			index, indexErr := filterapi.MarshalConfigBundleIndex(&filterapi.ConfigBundleIndex{
+				Checksum: filterapi.ConfigBundleChecksum(raw),
+				Parts:    []filterapi.ConfigBundlePart{{Name: "part", Path: "part"}},
+			})
+			require.NoError(t, indexErr)
+			for name, content := range map[string][]byte{"part": raw, filterapi.ConfigBundleIndexFileName: index} {
+				path := filepath.Join(bundleDir, name)
+				require.NoError(t, os.WriteFile(path, content, 0o600))
+				require.NoError(t, os.Chtimes(path, time.Now(), time.Now()))
+			}
+		}
+		// The clock is the fake one of the synctest bubble, so this does not wait and runs exactly one tick.
+		nextTick := func() {
+			time.Sleep(tick)
+			synctest.Wait()
+		}
+
+		publish()
+		start := float64(time.Now().Unix())
+		extprocReceiver, mcpReceiver := &erringConfigReceiver{}, &erringConfigReceiver{}
+		l := slog.New(slog.DiscardHandler)
+		require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), bundleDir, extprocReceiver, l, tick,
+			metrics.NewFilterConfigLoad(meter, metrics.FilterConfigReceiverExtProc)))
+		require.NoError(t, filterapi.StartConfigBundleWatcher(t.Context(), bundleDir, mcpReceiver, l, tick,
+			metrics.NewFilterConfigLoad(meter, metrics.FilterConfigReceiverMCP)))
+
+		const (
+			loads       = "filter_config_loads_total"
+			lastSuccess = "filter_config_last_successful_load_timestamp_seconds"
+		)
+		expected := map[string]float64{
+			loads + " extproc success": 1,
+			loads + " mcp success":     1,
+			lastSuccess + " extproc":   start,
+			lastSuccess + " mcp":       start,
+		}
+		require.Equal(t, expected, scrape(t))
+		nextTick()
+		require.Equal(t, expected, scrape(t), "an unchanged config")
+
+		// Only the extproc rejects the new config, on two ticks.
+		extprocReceiver.failing.Store(true)
+		publish()
+		nextTick()
+		nextTick()
+		expected[loads+" extproc error"] = 2
+		expected[loads+" mcp success"] = 2
+		expected[lastSuccess+" mcp"] = start + 2*tick.Seconds()
+		require.Equal(t, expected, scrape(t), "a config that the extproc rejects")
+
+		extprocReceiver.failing.Store(false)
+		nextTick()
+		expected[loads+" extproc success"] = 2
+		expected[lastSuccess+" extproc"] = start + 4*tick.Seconds()
+		require.Equal(t, expected, scrape(t), "the recovery")
+	})
 }
 
 func TestStartAdminServer_Health(t *testing.T) {
