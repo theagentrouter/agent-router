@@ -1328,6 +1328,162 @@ func TestMergeBackendInstructions(t *testing.T) {
 	}
 }
 
+func TestMergeLists_DeterministicBackendOrder(t *testing.T) {
+	proxy := &mcpRequestContext{
+		metrics: stubMetrics{},
+		ProxyConfig: &ProxyConfig{
+			mcpProxyConfig: &mcpProxyConfig{
+				routes: map[filterapi.MCPRouteName]*mcpProxyConfigRoute{
+					"test-route": {
+						backends: map[filterapi.MCPBackendName]filterapi.MCPBackend{
+							"backend1": {Name: "backend1"},
+							"backend2": {Name: "backend2"},
+						},
+					},
+				},
+			},
+			l: slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		},
+	}
+	s := &session{route: "test-route"}
+
+	t.Run("mergeToolsList", func(t *testing.T) {
+		newResponses := func(reversed bool) []broadCastResponse[mcp.ListToolsResult] {
+			b1 := broadCastResponse[mcp.ListToolsResult]{
+				backendName: "backend1",
+				res:         mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "z"}, {Name: "a"}}},
+			}
+			b2 := broadCastResponse[mcp.ListToolsResult]{
+				backendName: "backend2",
+				res:         mcp.ListToolsResult{Tools: []*mcp.Tool{{Name: "z"}, {Name: "a"}}},
+			}
+			if reversed {
+				return []broadCastResponse[mcp.ListToolsResult]{b2, b1}
+			}
+			return []broadCastResponse[mcp.ListToolsResult]{b1, b2}
+		}
+
+		reversed := newResponses(true)
+		gotForward := proxy.mergeToolsList(s, newResponses(false))
+		gotReversed := proxy.mergeToolsList(s, reversed)
+
+		want := []string{"backend1__z", "backend1__a", "backend2__z", "backend2__a"}
+		for _, res := range []mcp.ListToolsResult{gotForward, gotReversed} {
+			names := make([]string, len(res.Tools))
+			for i, tool := range res.Tools {
+				names[i] = tool.Name
+			}
+			require.Equal(t, want, names)
+		}
+		require.Equal(t, "backend2", reversed[0].backendName, "caller slice must not be mutated")
+	})
+
+	t.Run("mergeResourceList", func(t *testing.T) {
+		newResponses := func(reversed bool) []broadCastResponse[mcp.ListResourcesResult] {
+			b1 := broadCastResponse[mcp.ListResourcesResult]{
+				backendName: "backend1",
+				res: mcp.ListResourcesResult{Resources: []*mcp.Resource{
+					{Name: "z", URI: "file:///z"},
+					{Name: "a", URI: "file:///a"},
+				}},
+			}
+			b2 := broadCastResponse[mcp.ListResourcesResult]{
+				backendName: "backend2",
+				res: mcp.ListResourcesResult{Resources: []*mcp.Resource{
+					{Name: "z", URI: "file:///z"},
+					{Name: "a", URI: "file:///a"},
+				}},
+			}
+			if reversed {
+				return []broadCastResponse[mcp.ListResourcesResult]{b2, b1}
+			}
+			return []broadCastResponse[mcp.ListResourcesResult]{b1, b2}
+		}
+
+		reversed := newResponses(true)
+		gotForward := proxy.mergeResourceList(s, newResponses(false))
+		gotReversed := proxy.mergeResourceList(s, reversed)
+
+		want := []string{"backend1__z", "backend1__a", "backend2__z", "backend2__a"}
+		for _, res := range []mcp.ListResourcesResult{gotForward, gotReversed} {
+			names := make([]string, len(res.Resources))
+			for i, r := range res.Resources {
+				names[i] = r.Name
+			}
+			require.Equal(t, want, names)
+		}
+		require.Equal(t, "backend2", reversed[0].backendName, "caller slice must not be mutated")
+	})
+
+	t.Run("mergeResourcesTemplateList", func(t *testing.T) {
+		newResponses := func(reversed bool) []broadCastResponse[mcp.ListResourceTemplatesResult] {
+			b1 := broadCastResponse[mcp.ListResourceTemplatesResult]{
+				backendName: "backend1",
+				res: mcp.ListResourceTemplatesResult{ResourceTemplates: []*mcp.ResourceTemplate{
+					{Name: "z", URITemplate: "file:///{z}"},
+					{Name: "a", URITemplate: "file:///{a}"},
+				}},
+			}
+			b2 := broadCastResponse[mcp.ListResourceTemplatesResult]{
+				backendName: "backend2",
+				res: mcp.ListResourceTemplatesResult{ResourceTemplates: []*mcp.ResourceTemplate{
+					{Name: "z", URITemplate: "file:///{z}"},
+					{Name: "a", URITemplate: "file:///{a}"},
+				}},
+			}
+			if reversed {
+				return []broadCastResponse[mcp.ListResourceTemplatesResult]{b2, b1}
+			}
+			return []broadCastResponse[mcp.ListResourceTemplatesResult]{b1, b2}
+		}
+
+		reversed := newResponses(true)
+		gotForward := proxy.mergeResourcesTemplateList(s, newResponses(false))
+		gotReversed := proxy.mergeResourcesTemplateList(s, reversed)
+
+		want := []string{"backend1__z", "backend1__a", "backend2__z", "backend2__a"}
+		for _, res := range []mcp.ListResourceTemplatesResult{gotForward, gotReversed} {
+			names := make([]string, len(res.ResourceTemplates))
+			for i, r := range res.ResourceTemplates {
+				names[i] = r.Name
+			}
+			require.Equal(t, want, names)
+		}
+		require.Equal(t, "backend2", reversed[0].backendName, "caller slice must not be mutated")
+	})
+
+	t.Run("mergePromptsList", func(t *testing.T) {
+		newResponses := func(reversed bool) []broadCastResponse[mcp.ListPromptsResult] {
+			b1 := broadCastResponse[mcp.ListPromptsResult]{
+				backendName: "backend1",
+				res:         mcp.ListPromptsResult{Prompts: []*mcp.Prompt{{Name: "z"}, {Name: "a"}}},
+			}
+			b2 := broadCastResponse[mcp.ListPromptsResult]{
+				backendName: "backend2",
+				res:         mcp.ListPromptsResult{Prompts: []*mcp.Prompt{{Name: "z"}, {Name: "a"}}},
+			}
+			if reversed {
+				return []broadCastResponse[mcp.ListPromptsResult]{b2, b1}
+			}
+			return []broadCastResponse[mcp.ListPromptsResult]{b1, b2}
+		}
+
+		reversed := newResponses(true)
+		gotForward := proxy.mergePromptsList(s, newResponses(false))
+		gotReversed := proxy.mergePromptsList(s, reversed)
+
+		want := []string{"backend1__z", "backend1__a", "backend2__z", "backend2__a"}
+		for _, res := range []mcp.ListPromptsResult{gotForward, gotReversed} {
+			names := make([]string, len(res.Prompts))
+			for i, p := range res.Prompts {
+				names[i] = p.Name
+			}
+			require.Equal(t, want, names)
+		}
+		require.Equal(t, "backend2", reversed[0].backendName, "caller slice must not be mutated")
+	})
+}
+
 func TestSessionMergedInstructions(t *testing.T) {
 	t.Run("empty when no backend reports instructions", func(t *testing.T) {
 		s := &session{perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{
