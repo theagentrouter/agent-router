@@ -835,6 +835,14 @@ type (
 	broadCastResponseMergeFn[T any] func(*session, []broadCastResponse[T]) T
 )
 
+func sortBroadCastResponses[T any](responses []broadCastResponse[T]) []broadCastResponse[T] {
+	out := slices.Clone(responses)
+	slices.SortFunc(out, func(a, b broadCastResponse[T]) int {
+		return strings.Compare(a.backendName, b.backendName)
+	})
+	return out
+}
+
 // mergeToolsList merges the list of tools from all backends and prepare the response message to be sent back to the client.
 func (m *mcpRequestContext) mergeToolsList(s *session, responses []broadCastResponse[mcp.ListToolsResult]) mcp.ListToolsResult {
 	// Use a non-nil empty slice so JSON encodes as [] not null; some clients reject tools:null.
@@ -844,6 +852,7 @@ func (m *mcpRequestContext) mergeToolsList(s *session, responses []broadCastResp
 		// This should never happen as the route must have been validated when the session is created.
 		return resp
 	}
+	responses = sortBroadCastResponses(responses)
 
 	// Aggregate tools from all backends. Per-backend PrefixMode controls whether a backend's
 	// tools are prefixed with "<backendName>__" (Always) or exposed as bare names (Never).
@@ -900,6 +909,7 @@ func (m *mcpRequestContext) mergeResourceList(s *session, responses []broadCastR
 	// TODO: do we need a more sophisticated merging logic here?
 	// TODO: how to handle NextCursor?
 	resp := mcp.ListResourcesResult{Resources: make([]*mcp.Resource, 0)}
+	responses = sortBroadCastResponses(responses)
 	for _, r := range responses {
 		for _, res := range r.res.Resources {
 			res.Name = downstreamResourceName(res.Name, r.backendName)
@@ -915,6 +925,7 @@ func (m *mcpRequestContext) mergeResourceList(s *session, responses []broadCastR
 // mergeResourcesTemplateList merges the list of resource templates from all backends and prepare the response message to be sent back to the client.
 func (m *mcpRequestContext) mergeResourcesTemplateList(s *session, responses []broadCastResponse[mcp.ListResourceTemplatesResult]) mcp.ListResourceTemplatesResult {
 	resp := mcp.ListResourceTemplatesResult{ResourceTemplates: make([]*mcp.ResourceTemplate, 0)}
+	responses = sortBroadCastResponses(responses)
 	for _, r := range responses {
 		for _, res := range r.res.ResourceTemplates {
 			res.Name = downstreamResourceName(res.Name, r.backendName)
@@ -932,6 +943,7 @@ func (m *mcpRequestContext) mergePromptsList(s *session, responses []broadCastRe
 	// Aggregate the resources from all responses with some logic to match the actual proxy behavior.
 	aggregatedResponse := mcp.ListPromptsResult{Prompts: make([]*mcp.Prompt, 0)}
 	route := m.routes[s.route]
+	responses = sortBroadCastResponses(responses)
 	for _, r := range responses {
 		backendMode := filterapi.PrefixModeAlways
 		var selector *toolSelector
