@@ -379,6 +379,11 @@ func TestResponsesBridge_ProtectedHistory(t *testing.T) {
 		`{"type":"compaction_trigger"}`,
 		`{"type":"agent_reasoning","encrypted_content":"encrypted"}`,
 		`{"type":"agent_reasoning","encrypted_content":123}`,
+		`{"type":"video_read_call","id":"vr_1","call_id":"call_1","status":"completed"}`,
+		`{"type":"video_read_call_output","call_id":"call_1","output":{"frames":[]}}`,
+		`{"type":"video_metadata_call_output","call_id":"call_2","output":{"duration_seconds":12.5}}`,
+		`{"role":"user","content":[{"type":"input_audio","file_id":"file-abc123"}]}`,
+		`{"type":"function_call_output","call_id":"call_3","output":[{"type":"input_audio","file_id":"file-abc123"}]}`,
 	} {
 		t.Run(item, func(t *testing.T) {
 			var request openai.ResponseRequest
