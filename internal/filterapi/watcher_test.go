@@ -7,9 +7,11 @@ package filterapi
 
 import (
 	"context"
+	"errors"
 	"log/slog"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -74,7 +76,7 @@ func TestStartConfigBundleWatcher(t *testing.T) {
 
 		writeBundle("version: dev\nbackends:\n- name: first\n")
 		logger, buf := newTestLoggerWithBuffer()
-		err := StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tickInterval)
+		err := StartConfigBundleWatcher(t.Context(), bundleDir, rcv, logger, tickInterval, &recordingLoadMetrics{})
 		require.NoError(t, err)
 
 		require.Eventually(t, func() bool {
@@ -95,6 +97,91 @@ func TestStartConfigBundleWatcher(t *testing.T) {
 		require.Eventually(t, func() bool {
 			return strings.Contains(buf.String(), "failed to update bundled config")
 		}, time.Second, tickInterval, buf.String())
+	})
+}
+
+// recordingLoadMetrics is a [ConfigLoadMetrics] that keeps the result of every recorded load.
+type recordingLoadMetrics struct {
+	results []bool
+	mux     sync.Mutex
+}
+
+// RecordConfigLoad implements [ConfigLoadMetrics.RecordConfigLoad].
+func (r *recordingLoadMetrics) RecordConfigLoad(_ context.Context, success bool) {
+	r.mux.Lock()
+	defer r.mux.Unlock()
+	r.results = append(r.results, success)
+}
+
+func (r *recordingLoadMetrics) getResults() []bool {
+	r.mux.Lock()
+	defer r.mux.Unlock()
+	return slices.Clone(r.results)
+}
+
+// failingReceiver is a [ConfigReceiver] that rejects every config after the first one.
+type failingReceiver struct{ loaded bool }
+
+// LoadConfig implements [ConfigReceiver.LoadConfig].
+func (f *failingReceiver) LoadConfig(context.Context, *Config) error {
+	if f.loaded {
+		return errors.New("rejected")
+	}
+	f.loaded = true
+	return nil
+}
+
+func TestStartConfigBundleWatcher_loadMetrics(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const tickInterval = time.Second
+		bundleDir := t.TempDir()
+		partPath, indexPath := filepath.Join(bundleDir, "part"), filepath.Join(bundleDir, ConfigBundleIndexFileName)
+		writeBundle := func(cfg string) {
+			idx, err := MarshalConfigBundleIndex(&ConfigBundleIndex{
+				Checksum: ConfigBundleChecksum([]byte(cfg)),
+				Parts:    []ConfigBundlePart{{Name: "part", Path: "part"}},
+			})
+			require.NoError(t, err)
+			require.NoError(t, os.WriteFile(partPath, []byte(cfg), 0o600))
+			require.NoError(t, os.WriteFile(indexPath, idx, 0o600))
+			for _, f := range []string{partPath, indexPath} {
+				require.NoError(t, os.Chtimes(f, time.Now(), time.Now()))
+			}
+		}
+		// The clock is the fake one of the synctest bubble, so this does not wait and runs exactly one tick.
+		nextTick := func() {
+			time.Sleep(tickInterval)
+			synctest.Wait()
+		}
+
+		writeBundle("version: dev\n")
+		logger, _ := newTestLoggerWithBuffer()
+		m, failing := &recordingLoadMetrics{}, &recordingLoadMetrics{}
+		require.NoError(t, StartConfigBundleWatcher(t.Context(), bundleDir, &mockReceiver{}, logger, tickInterval, m))
+		require.NoError(t, StartConfigBundleWatcher(t.Context(), bundleDir, &failingReceiver{}, logger, tickInterval, failing))
+		require.Equal(t, []bool{true}, m.getResults(), "the first load")
+
+		nextTick()
+		require.Equal(t, []bool{true}, m.getResults(), "an unchanged config must not be counted")
+
+		writeBundle("version: some-new-version\n")
+		nextTick()
+		require.Equal(t, []bool{true, false}, m.getResults(), "a version mismatch")
+		nextTick()
+		require.Equal(t, []bool{true, false, false}, m.getResults(), "the same failure counts on every tick")
+
+		require.NoError(t, os.Remove(indexPath))
+		nextTick()
+		require.Equal(t, []bool{true, false, false, false}, m.getResults(), "an unreadable bundle")
+
+		writeBundle("version: dev\n")
+		nextTick()
+		require.Equal(t, []bool{true, false, false, false, true}, m.getResults(), "the recovery")
+		nextTick()
+		require.Equal(t, []bool{true, false, false, false, true}, m.getResults(), "unchanged after the recovery")
+
+		// The other receiver rejects the config that the first one accepts, and keeps failing.
+		require.Equal(t, []bool{true, false, false, false, false, false}, failing.getResults())
 	})
 }
 

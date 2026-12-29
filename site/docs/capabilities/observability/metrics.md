@@ -56,6 +56,25 @@ You can enrich the metrics with custom labels extracted from HTTP request header
 
 :::
 
+## Filter Config Load Metrics
+
+When the external processor cannot load a new filter config, it keeps serving the last one that it loaded, and its health check stays green. These metrics, on the same endpoint as the metrics above, show when that happens:
+
+| Metric                                                 | Type    | Labels               | Description                                                                                                                                         |
+| ------------------------------------------------------ | ------- | -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `filter_config_loads_total`                            | Counter | `receiver`, `result` | Attempts to load a changed config. `result` is `success` or `error`. A config that keeps failing is counted on every try, which is every 5 seconds. |
+| `filter_config_last_successful_load_timestamp_seconds` | Gauge   | `receiver`           | Unix timestamp of the last successful load. It is absent until the first one.                                                                       |
+
+`receiver` is `extproc` for the LLM routes or `mcp` for the MCP proxy, because each of them loads the config separately. Checks that find no change are not counted.
+
+For example, this query returns the replicas that failed to load a config in the last 5 minutes:
+
+```text
+rate(filter_config_loads_total{result="error"}[5m]) > 0
+```
+
+A single error can be normal while a new config is being written or during a rolling update, so alert only when the errors continue.
+
 ## Trying it out
 
 Before you begin, you'll need to complete the basic setup from the [Basic Usage](/docs/getting-started/basic-usage) guide.

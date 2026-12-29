@@ -191,6 +191,7 @@ func (o *OTLPCollector) DrainMetrics() *metricsv1.ResourceMetrics {
 }
 
 // TakeMetrics collects metrics until the expected count is reached or a timeout occurs.
+// The filter config metrics are returned but not counted, because they are exported at startup, before any request.
 func (o *OTLPCollector) TakeMetrics(expectedCount int) []*metricsv1.ResourceMetrics {
 	var metrics []*metricsv1.ResourceMetrics
 	deadline := time.After(otlpTimeout)
@@ -200,7 +201,11 @@ func (o *OTLPCollector) TakeMetrics(expectedCount int) []*metricsv1.ResourceMetr
 		total := 0
 		for _, rm := range metrics {
 			for _, sm := range rm.ScopeMetrics {
-				total += len(sm.Metrics)
+				for _, m := range sm.Metrics {
+					if !strings.HasPrefix(m.Name, "filter_config.") {
+						total++
+					}
+				}
 			}
 		}
 		return total

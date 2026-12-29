@@ -19,6 +19,13 @@ import (
 
 var errBundlePartNotFound = errors.New("bundle part not found")
 
+// ConfigLoadMetrics records the attempts to load a changed config.
+type ConfigLoadMetrics interface {
+	// RecordConfigLoad records one attempt. It is not called when the config has not changed since the last
+	// successful load. A config that keeps failing is recorded each time it is tried.
+	RecordConfigLoad(ctx context.Context, success bool)
+}
+
 // ConfigReceiver is an interface that can receive *Config updates.
 // This is mostly for decoupling and testing purposes.
 type ConfigReceiver interface {
@@ -30,13 +37,14 @@ type bundleConfigWatcher struct {
 	lastMod    time.Time
 	path       string
 	rcv        ConfigReceiver
+	metrics    ConfigLoadMetrics
 	l          *slog.Logger
 	versionStr string
 }
 
 // StartConfigBundleWatcher starts a watcher for the sharded bundle directory.
-func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv ConfigReceiver, l *slog.Logger, tick time.Duration) error {
-	cw := &bundleConfigWatcher{rcv: rcv, l: l, path: bundlePath, versionStr: version.Parse()}
+func StartConfigBundleWatcher(ctx context.Context, bundlePath string, rcv ConfigReceiver, l *slog.Logger, tick time.Duration, m ConfigLoadMetrics) error {
+	cw := &bundleConfigWatcher{rcv: rcv, l: l, path: bundlePath, versionStr: version.Parse(), metrics: m}
 
 	if err := cw.loadConfig(ctx); err != nil {
 		// The initial load of the bundle may fail because of race condition
@@ -70,7 +78,13 @@ func (cw *bundleConfigWatcher) watch(ctx context.Context, tick time.Duration) {
 	}
 }
 
-func (cw *bundleConfigWatcher) loadConfig(ctx context.Context) error {
+func (cw *bundleConfigWatcher) loadConfig(ctx context.Context) (err error) {
+	defer func() {
+		if err != nil {
+			cw.metrics.RecordConfigLoad(ctx, false)
+		}
+	}()
+
 	indexPath := filepath.Join(cw.path, ConfigBundleIndexFileName)
 	indexRaw, err := os.ReadFile(indexPath)
 	if err != nil {
@@ -124,6 +138,7 @@ func (cw *bundleConfigWatcher) loadConfig(ctx context.Context) error {
 	if err = cw.rcv.LoadConfig(ctx, cfg); err != nil {
 		return fmt.Errorf("failed to load config: %w", err)
 	}
+	cw.metrics.RecordConfigLoad(ctx, true)
 	cw.lastMod = maxMod
 	return nil
 }
