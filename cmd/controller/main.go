@@ -36,6 +36,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/controller"
 	"github.com/envoyproxy/ai-gateway/internal/extensionserver"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/pprof"
 	"github.com/envoyproxy/ai-gateway/internal/ratelimit/runner"
 )
@@ -62,6 +63,7 @@ type flags struct {
 	requestHeaderAttributes        *string
 	spanRequestHeaderAttributes    *string
 	metricsRequestHeaderAttributes *string
+	metricsHistogramBuckets        string
 	logRequestHeaderAttributes     *string
 	endpointPrefixes               string
 	rootPrefix                     string
@@ -274,6 +276,10 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		"Comma-separated key-value pairs for mapping HTTP request headers to Otel metric attributes. Format: x-tenant-id:tenant.id,x-tenant-id:tenant.id.",
 		setOptionalString(&metricsRequestHeaderAttributes),
 	)
+	metricsHistogramBuckets := fs.String("metricsHistogramBuckets",
+		"",
+		`JSON object mapping histogram metric names to their bucket boundaries. Histograms not listed keep their defaults. Format: {"gen_ai.server.time_to_first_token":[0.1,1,10,60,300]}.`,
+	)
 	var logRequestHeaderAttributes *string
 	fs.Func("logRequestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to access log attributes. Format: agent-session-id:session.id,x-tenant-id:tenant.id. Default: agent-session-id:session.id (when unset). Set to empty to disable.",
@@ -428,6 +434,11 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		}
 	}
 
+	// Validate histogram buckets here so that a bad value fails the controller rather than the data plane.
+	if _, err := metrics.ParseHistogramBuckets(*metricsHistogramBuckets); err != nil {
+		return nil, fmt.Errorf("invalid metrics histogram buckets: %w", err)
+	}
+
 	// Validate access log header attributes if provided.
 	if logRequestHeaderAttributes != nil && *logRequestHeaderAttributes != "" {
 		_, err := internalapi.ParseRequestHeaderAttributeMapping(*logRequestHeaderAttributes)
@@ -516,6 +527,7 @@ func parseAndValidateFlags(args []string) (*flags, error) {
 		requestHeaderAttributes:                requestHeaderAttributes,
 		spanRequestHeaderAttributes:            spanRequestHeaderAttributes,
 		metricsRequestHeaderAttributes:         metricsRequestHeaderAttributes,
+		metricsHistogramBuckets:                *metricsHistogramBuckets,
 		logRequestHeaderAttributes:             logRequestHeaderAttributes,
 		endpointPrefixes:                       *endpointPrefixes,
 		rootPrefix:                             *rootPrefix,
@@ -565,7 +577,8 @@ func main() {
 
 	parsedFlags, err := parseAndValidateFlags(os.Args[1:])
 	if err != nil {
-		setupLog.Error(err, "failed to parse and validate flags")
+		// The logger is configured from the flags, so it is not set up yet and would drop the error.
+		fmt.Fprintf(os.Stderr, "failed to parse and validate flags: %v\n", err)
 		os.Exit(1)
 	}
 
@@ -674,6 +687,7 @@ func main() {
 		RequestHeaderAttributes:                parsedFlags.requestHeaderAttributes,
 		TracingRequestHeaderAttributes:         parsedFlags.spanRequestHeaderAttributes,
 		MetricsRequestHeaderAttributes:         parsedFlags.metricsRequestHeaderAttributes,
+		MetricsHistogramBuckets:                parsedFlags.metricsHistogramBuckets,
 		LogRequestHeaderAttributes:             parsedFlags.logRequestHeaderAttributes,
 		EndpointPrefixes:                       parsedFlags.endpointPrefixes,
 		RootPrefix:                             parsedFlags.rootPrefix,

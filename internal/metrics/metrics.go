@@ -32,10 +32,12 @@ import (
 //   - OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: Enables OTLP if set.
 //
 // Prometheus is always enabled via the provided promReader; other exporters are added conditionally.
-func NewMeterFromEnv(ctx context.Context, stdout io.Writer, promReader sdkmetric.Reader) (metric.Meter, func(context.Context) error, error) {
+//
+// histogramBuckets overrides the default bucket boundaries by metric name for all exporters. See ParseHistogramBuckets.
+func NewMeterFromEnv(ctx context.Context, stdout io.Writer, promReader sdkmetric.Reader, histogramBuckets map[string][]float64) (metric.Meter, func(context.Context) error, error) {
 	// Initialize options for the MeterProvider, starting with the required Prometheus reader.
 	var options []sdkmetric.Option
-	options = append(options, sdkmetric.WithReader(promReader))
+	options = append(options, sdkmetric.WithReader(promReader), sdkmetric.WithView(histogramBucketViews(histogramBuckets)...))
 
 	// Add OTEL exporters only if the SDK is not disabled.
 	if os.Getenv("OTEL_SDK_DISABLED") != "true" {

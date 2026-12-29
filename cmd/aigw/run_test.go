@@ -203,6 +203,7 @@ func Test_mustStartExtProc_defaultHeaderAttributes(t *testing.T) {
 
 	require.NotContains(t, capturedArgs, "-requestHeaderAttributes")
 	require.NotContains(t, capturedArgs, "-metricsRequestHeaderAttributes")
+	require.NotContains(t, capturedArgs, "-metricsHistogramBuckets")
 	require.NotContains(t, capturedArgs, "-spanRequestHeaderAttributes")
 	require.NotContains(t, capturedArgs, "-logRequestHeaderAttributes")
 }
@@ -241,6 +242,29 @@ func Test_mustStartExtProc_withHeaderAttributes(t *testing.T) {
 	require.Contains(t, capturedArgs, "-logRequestHeaderAttributes")
 	logValue := findFlagValue(capturedArgs, "-logRequestHeaderAttributes")
 	require.Equal(t, "x-forwarded-proto:url.scheme", logValue)
+}
+
+func Test_mustStartExtProc_withHistogramBuckets(t *testing.T) {
+	internaltesting.ClearTestEnv(t)
+	const buckets = `{"gen_ai.server.time_to_first_token":[0.1,1,10]}`
+	t.Setenv("OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS", buckets)
+
+	var capturedArgs []string
+	runCtx := &runCmdContext{
+		stderrLogger: slog.New(slog.DiscardHandler),
+		stderr:       io.Discard,
+		tmpdir:       t.TempDir(),
+		adminPort:    1064,
+		extProcLauncher: func(_ context.Context, args []string, _ io.Writer) error {
+			capturedArgs = args
+			return errors.New("mock error") // Return error to stop execution
+		},
+	}
+
+	<-runCtx.mustStartExtProc(t.Context(), &filterapi.Config{Version: version.Parse()})
+
+	require.Contains(t, capturedArgs, "-metricsHistogramBuckets")
+	require.JSONEq(t, buckets, findFlagValue(capturedArgs, "-metricsHistogramBuckets"))
 }
 
 func Test_mustStartExtProc_emptyHeaderAttributesClearsDefaults(t *testing.T) {

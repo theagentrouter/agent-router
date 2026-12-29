@@ -58,6 +58,7 @@ type extProcFlags struct {
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
 	metricsRequestHeaderAttributes         *string       // comma-separated key-value pairs for mapping HTTP request headers to otel metric attributes.
+	metricsHistogramBuckets                string        // JSON object mapping histogram metric names to their bucket boundaries.
 	logRequestHeaderAttributes             *string       // comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
 	mcpAddr                                string        // address for the MCP proxy server which can be either tcp or unix domain socket.
 	mcpSessionEncryptionSeed               string        // Seed for deriving the key for encrypting MCP sessions.
@@ -148,6 +149,11 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel metric attributes. Format: x-tenant-id:tenant.id,x-tenant-id:tenant.id.",
 		setOptionalString(&flags.metricsRequestHeaderAttributes),
 	)
+	fs.StringVar(&flags.metricsHistogramBuckets,
+		"metricsHistogramBuckets",
+		"",
+		`JSON object mapping histogram metric names to their bucket boundaries. Histograms not listed keep their defaults. Format: {"gen_ai.server.time_to_first_token":[0.1,1,10,60,300]}.`,
+	)
 	fs.Func("logRequestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to access log attributes. Format: agent-session-id:session.id,x-tenant-id:tenant.id. Default: agent-session-id:session.id (when unset). Set to empty to disable.",
 		setOptionalString(&flags.logRequestHeaderAttributes),
@@ -214,6 +220,9 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 		if _, err := internalapi.ParseRequestHeaderAttributeMapping(*flags.metricsRequestHeaderAttributes); err != nil {
 			errs = append(errs, fmt.Errorf("failed to parse metrics header mapping: %w", err))
 		}
+	}
+	if _, err := metrics.ParseHistogramBuckets(flags.metricsHistogramBuckets); err != nil {
+		errs = append(errs, fmt.Errorf("failed to parse metrics histogram buckets: %w", err))
 	}
 	if flags.logRequestHeaderAttributes != nil && *flags.logRequestHeaderAttributes != "" {
 		if _, err := internalapi.ParseRequestHeaderAttributeMapping(*flags.logRequestHeaderAttributes); err != nil {
@@ -322,8 +331,13 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		return fmt.Errorf("failed to create prometheus reader: %w", err)
 	}
 
+	histogramBuckets, err := metrics.ParseHistogramBuckets(flags.metricsHistogramBuckets)
+	if err != nil {
+		return fmt.Errorf("failed to parse metrics histogram buckets: %w", err)
+	}
+
 	// Create meter with Prometheus + optionally OTEL.
-	meter, metricsShutdown, err := metrics.NewMeterFromEnv(ctx, os.Stdout, promReader)
+	meter, metricsShutdown, err := metrics.NewMeterFromEnv(ctx, os.Stdout, promReader, histogramBuckets)
 	if err != nil {
 		return fmt.Errorf("failed to create metrics: %w", err)
 	}

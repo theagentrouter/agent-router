@@ -86,7 +86,7 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	input := extProcContainerInput{}
 	baseHash := base.extProcContainerHash(input)
 	require.NotEmpty(t, baseHash)
-	require.Equal(t, 25, reflect.TypeOf(extProcBuilder{}).NumField(),
+	require.Equal(t, 26, reflect.TypeOf(extProcBuilder{}).NumField(),
 		"update drift coverage when extProcBuilder fields change")
 
 	// Helper: mutate a copy of the builder, recompute, expect a different hash.
@@ -175,6 +175,11 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 		b := newTestBuilder()
 		s := "x-metric-id:metric.id"
 		b.metricsRequestHeaderAttributes = &s
+		return b
+	}())
+	assertDrifts("metricsHistogramBuckets", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.metricsHistogramBuckets = `{"mcp.request.duration":[1,2]}`
 		return b
 	}())
 	assertDrifts("logRequestHeaderAttributes", func() *extProcBuilder {
@@ -305,6 +310,15 @@ func TestBuildExtProcBaseArgs_LogFormat(t *testing.T) {
 		args := b.buildExtProcBaseArgs(false)
 		require.Equal(t, []string{"-logFormat", internalapi.LogFormatJSON}, args[len(args)-2:])
 	})
+}
+
+func TestBuildExtProcBaseArgs_MetricsHistogramBuckets(t *testing.T) {
+	require.NotContains(t, newTestBuilder().buildExtProcBaseArgs(false), "-metricsHistogramBuckets")
+
+	const buckets = `{"gen_ai.server.time_to_first_token":[0.1,1,10]}`
+	b := newExtProcBuilder(&Options{MetricsHistogramBuckets: buckets}, false, logr.Discard())
+	args := b.buildExtProcBaseArgs(false)
+	require.Equal(t, []string{"-metricsHistogramBuckets", buckets}, args[len(args)-2:])
 }
 
 // TestNewExtProcBuilder_MalformedInput covers the defensive parse-error log

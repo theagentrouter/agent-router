@@ -176,6 +176,18 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				enableRedaction:  false,
 			},
 			{
+				name: "with metrics histogram buckets",
+				args: []string{
+					"-configBundlePath", "/path/to/config-bundle",
+					"-metricsHistogramBuckets", `{"gen_ai.server.time_to_first_token":[0.1,1,10]}`,
+				},
+				configBundlePath: "/path/to/config-bundle",
+				rootPrefix:       "/",
+				addr:             ":1063",
+				logLevel:         slog.LevelInfo,
+				enableRedaction:  false,
+			},
+			{
 				name: "with base header mapping",
 				args: []string{
 					"-configBundlePath", "/path/to/config-bundle",
@@ -265,6 +277,11 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				name:          "invalid endpoint prefixes - missing colon",
 				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-endpointPrefixes", "openai"},
 				expectedError: "failed to parse endpoint prefixes: invalid endpointPrefixes pair at position 1: \"openai\" (expected format: key:value)",
+			},
+			{
+				name:          "invalid metrics histogram buckets",
+				args:          []string{"-configBundlePath", "/path/to/config-bundle", "-metricsHistogramBuckets", `{"mcp.request.duration":[2,1]}`},
+				expectedError: `failed to parse metrics histogram buckets: histogram "mcp.request.duration" bucket boundaries must be strictly increasing: [2 1]`,
 			},
 			{
 				name:          "invalid tracing header attributes - missing colon",

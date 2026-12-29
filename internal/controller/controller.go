@@ -91,6 +91,9 @@ type Options struct {
 	TracingRequestHeaderAttributes *string
 	// MetricsRequestHeaderAttributes is the comma-separated key-value pairs for mapping HTTP request headers to Otel metric attributes.
 	MetricsRequestHeaderAttributes *string
+	// MetricsHistogramBuckets is a JSON object mapping histogram metric names to their bucket boundaries.
+	// Empty keeps the default boundaries.
+	MetricsHistogramBuckets string
 	// LogRequestHeaderAttributes is the comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
 	LogRequestHeaderAttributes *string
 	// RootPrefix is the root prefix for all the routes handled by the AI Gateway.

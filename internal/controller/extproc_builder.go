@@ -64,6 +64,7 @@ func newExtProcBuilder(options *Options, extProcAsSideCar bool, logger logr.Logg
 		requestHeaderAttributes:                options.RequestHeaderAttributes,
 		spanRequestHeaderAttributes:            options.TracingRequestHeaderAttributes,
 		metricsRequestHeaderAttributes:         options.MetricsRequestHeaderAttributes,
+		metricsHistogramBuckets:                options.MetricsHistogramBuckets,
 		logRequestHeaderAttributes:             options.LogRequestHeaderAttributes,
 		rootPrefix:                             options.RootPrefix,
 		endpointPrefixes:                       options.EndpointPrefixes,
@@ -96,6 +97,7 @@ type extProcBuilder struct {
 	requestHeaderAttributes        *string
 	spanRequestHeaderAttributes    *string
 	metricsRequestHeaderAttributes *string
+	metricsHistogramBuckets        string
 	logRequestHeaderAttributes     *string
 
 	rootPrefix       string
@@ -298,6 +300,8 @@ type extProcConfigDigest struct {
 	// fixed at creation, so a change must roll the pods or writes beyond the old count are
 	// invisible to them. Omitted at the default so existing deployments keep their hash.
 	BundleMaxSlots int `json:",omitempty"`
+	// MetricsHistogramBuckets is omitted when unset, so existing deployments keep their hash.
+	MetricsHistogramBuckets string `json:",omitempty"`
 }
 
 // extProcContainerHash returns a stable hash of the extproc injection inputs.
@@ -322,6 +326,7 @@ func (b *extProcBuilder) extProcContainerHash(input extProcContainerInput) strin
 		NeedMCP:                        input.needMCP,
 		GatewayConfigExtProc:           extProcSpecFromInput(input),
 		BundleMaxSlots:                 b.nonDefaultBundleMaxSlots(),
+		MetricsHistogramBuckets:        b.metricsHistogramBuckets,
 	}
 	marshaled, _ := stdjson.Marshal(digest)
 	sum := sha256.Sum256(marshaled)
@@ -381,6 +386,9 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 	}
 	if b.metricsRequestHeaderAttributes != nil {
 		args = append(args, "-metricsRequestHeaderAttributes", *b.metricsRequestHeaderAttributes)
+	}
+	if b.metricsHistogramBuckets != "" {
+		args = append(args, "-metricsHistogramBuckets", b.metricsHistogramBuckets)
 	}
 	if b.logRequestHeaderAttributes != nil {
 		args = append(args, "-logRequestHeaderAttributes", *b.logRequestHeaderAttributes)

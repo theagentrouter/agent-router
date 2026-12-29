@@ -116,6 +116,14 @@ controller:
   # Example: "x-tenant-id:tenant.id,x-tenant-id:tenant.id"
   metricsRequestHeaderAttributes: ""
 
+  # Bucket boundaries of the histogram metrics, keyed by metric name. They apply to all Gateways.
+  # Boundaries replace the defaults of that metric and must be strictly increasing, with at most 64 per metric.
+  # Metrics not listed keep their defaults. Changing this rolls the Gateway pods.
+  # Example:
+  #   metricsHistogramBuckets:
+  #     gen_ai.server.time_to_first_token: [0.1, 0.5, 1, 5, 30, 60, 120, 300, 600]
+  metricsHistogramBuckets: {}
+
   # Comma-separated key-value pairs for mapping HTTP request headers to access log attributes.
   # Format: "header1:attribute1,header2:attribute2"
   # Defaults to "agent-session-id:session.id" when unset.

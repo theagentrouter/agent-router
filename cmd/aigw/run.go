@@ -575,6 +575,9 @@ func (runCtx *runCmdContext) mustStartExtProc(
 	if value, ok := os.LookupEnv("OTEL_AIGW_METRICS_REQUEST_HEADER_ATTRIBUTES"); ok {
 		args = append(args, "-metricsRequestHeaderAttributes", value)
 	}
+	if value, ok := os.LookupEnv("OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS"); ok {
+		args = append(args, "-metricsHistogramBuckets", value)
+	}
 	if value, ok := os.LookupEnv("OTEL_AIGW_LOG_REQUEST_HEADER_ATTRIBUTES"); ok {
 		args = append(args, "-logRequestHeaderAttributes", value)
 	}

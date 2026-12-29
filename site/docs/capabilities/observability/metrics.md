@@ -56,6 +56,36 @@ You can enrich the metrics with custom labels extracted from HTTP request header
 
 :::
 
+## Customizing histogram buckets
+
+The metrics above are histograms. When the default bucket boundaries do not match your workload, for example when long-context requests take minutes to return a first token and all land in the `+Inf` bucket, override them with the `controller.metricsHistogramBuckets` Helm value:
+
+```yaml
+controller:
+  metricsHistogramBuckets:
+    gen_ai.server.time_to_first_token: [0.1, 0.5, 1, 5, 30, 60, 120, 300, 600]
+    gen_ai.client.token.usage: [256, 4096, 65536, 1048576]
+```
+
+Metrics that are not listed keep their defaults:
+
+| Name                                  | Unit    | Default buckets                                                                                          |
+| ------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------- |
+| `gen_ai.client.token.usage`           | tokens  | 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864                |
+| `gen_ai.server.request.duration`      | seconds | 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92                   |
+| `gen_ai.server.time_to_first_token`   | seconds | 0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 15, 20, 30, 45, 60 |
+| `gen_ai.server.time_per_output_token` | seconds | 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5                                    |
+| `mcp.request.duration`                | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
+| `mcp.initialization.duration`         | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
+
+Boundaries replace the defaults of that metric rather than extending them, and must be strictly increasing, with at most 64 per metric. The `+Inf` bucket is added automatically. They apply to both the Prometheus endpoint and OTLP export.
+
+With `aigw run`, use the `OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS` environment variable described in [aigw run](../../cli/run.md).
+
+:::note
+The setting applies to all Gateways managed by the controller, and changing it rolls their pods. Each additional bucket adds a Prometheus time series per label combination.
+:::
+
 ## Trying it out
 
 Before you begin, you'll need to complete the basic setup from the [Basic Usage](/docs/getting-started/basic-usage) guide.
