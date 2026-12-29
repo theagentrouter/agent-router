@@ -425,6 +425,15 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.logFormat=json --set extProc.logFormat=json | grep -q -- "extProcLogFormat=json"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "startupProbe:"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "failureThreshold: 75"
+	# A 49-character controller name leaves exactly enough room for the xDS suffix.
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/service.yaml \
+		--set controller.fullnameOverride=ai-gateway-controller-with-a-long-shared-prefix-1 \
+		| grep -q '^  name: ai-gateway-controller-with-a-long-shared-prefix-1-ratelimit-xds$$'
+	# Truncating this name to 49 characters and appending the suffix would recreate the controller name.
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --show-only templates/service.yaml \
+		--set controller.fullnameOverride=ai-gateway-controller-with-a-long-shared-prefix-1-ratelimit-xds \
+		--set controller.mcp.sessionEncryption.existingSecret=session,controller.fileIDEncryption.existingSecret=files \
+		| awk '/^  name: / { names[++n] = $$2 } END { exit !(n == 2 && names[1] != names[2] && length(names[2]) <= 63) }'
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: ai-gateway-controller-mcp-session-encryption"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: MCP_SESSION_ENCRYPTION_SEED"
 	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "--mcpSessionEncryptionSeed"
