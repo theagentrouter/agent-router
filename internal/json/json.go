@@ -20,6 +20,8 @@ var (
 	Unmarshal = config.Unmarshal
 	// Marshal is equivalent to encoding/json.Marshal.
 	Marshal = config.Marshal
+	// MarshalSorted orders map keys for comparing configuration snapshots.
+	MarshalSorted = sonicjson.Config{CaseSensitive: true, SortMapKeys: true}.Froze().Marshal
 	// NewEncoder is equivalent to encoding/json.NewEncoder.
 	NewEncoder = config.NewEncoder
 	// NewDecoder is equivalent to encoding/json.NewDecoder.
