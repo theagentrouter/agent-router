@@ -248,6 +248,14 @@ func headerValueFiltersToFilterAPI(filters []aigv1b1.HTTPHeaderValueFilter) []fi
 	return ret
 }
 
+// cachePointsToFilterAPI returns the cache breakpoint mode of an aigv1b1.PromptCaching as a filterapi.CachePointsMode.
+func cachePointsToFilterAPI(p *aigv1b1.PromptCaching) filterapi.CachePointsMode {
+	if p == nil {
+		return ""
+	}
+	return filterapi.CachePointsMode(p.CachePoints)
+}
+
 // bodyMutationToFilterAPI converts an aigv1b1.HTTPBodyMutation to filterapi.HTTPBodyMutation.
 func bodyMutationToFilterAPI(m *aigv1b1.HTTPBodyMutation) *filterapi.HTTPBodyMutation {
 	if m == nil {
@@ -580,6 +588,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 
 					b.Schema = schemaToFilterAPI(backendObj.Spec.APISchema)
 					b.HeaderValueFilters = headerValueFiltersToFilterAPI(backendObj.Spec.HeaderValueFilters)
+					b.CachePoints = cachePointsToFilterAPI(backendRef.PromptCaching)
 				}
 
 				if bsp != nil {

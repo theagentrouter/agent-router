@@ -21,6 +21,7 @@ import (
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
+	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
@@ -1100,6 +1101,14 @@ type responsesViaChatCompletionTranslator struct {
 	buffered        []byte
 	streamConverter chatCompletionStreamToResponsesConverter
 	tokenUsage      metrics.TokenUsage
+}
+
+// SetCachePoints implements [CachePointSetter]. It passes the mode on to the chat completion translator,
+// if that one takes it.
+func (t *responsesViaChatCompletionTranslator) SetCachePoints(mode filterapi.CachePointsMode) {
+	if setter, ok := t.inner.(CachePointSetter); ok {
+		setter.SetCachePoints(mode)
+	}
 }
 
 func (t *responsesViaChatCompletionTranslator) RequestBody(_ []byte, req *openai.ResponseRequest, _ bool) (

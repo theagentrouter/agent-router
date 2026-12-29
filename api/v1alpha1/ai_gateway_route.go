@@ -384,6 +384,16 @@ type AIGatewayRouteRuleBackendRef struct {
 	// +optional
 	BodyMutation *HTTPBodyMutation `json:"bodyMutation,omitempty"`
 
+	// PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this
+	// rule sends to this backend.
+	//
+	// Only GCPAnthropic and AWSAnthropic backends honor this, for requests in the OpenAI chat
+	// completions and responses formats. It has no effect on backends with any other schema.
+	// This field is ignored when referencing InferencePool resources.
+	//
+	// +optional
+	PromptCaching *PromptCaching `json:"promptCaching,omitempty"`
+
 	// Weight is the weight of the backend. This is exactly the same as the weight in
 	// the BackendRef in the Gateway API. See for the details:
 	// https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.BackendRef
@@ -428,6 +438,37 @@ type AIGatewayRouteRuleMatch struct {
 	// +optional
 	ModelDisplayName string `json:"modelDisplayName,omitempty"`
 }
+
+// PromptCaching configures how the gateway marks prompt cache breakpoints in requests to a backend.
+type PromptCaching struct {
+	// CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+	// more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+	// nothing.
+	//
+	// With Add, a request that has no `cache_control` on any tool, system prompt or message
+	// content gets an ephemeral breakpoint at the end of the tools, at the end of the system
+	// prompt and at the end of each of the last two user turns, skipping any of the four the
+	// request does not have. Four is the most the provider accepts in a request.
+	// A request that already sets a breakpoint anywhere is forwarded unchanged.
+	//
+	// With None, requests are forwarded with only the breakpoints the client set.
+	//
+	// +optional
+	// +kubebuilder:default=None
+	CachePoints PromptCachePointsMode `json:"cachePoints,omitempty"`
+}
+
+// PromptCachePointsMode specifies what the gateway does with prompt cache breakpoints.
+//
+// +kubebuilder:validation:Enum=None;Add
+type PromptCachePointsMode string
+
+const (
+	// PromptCachePointsModeNone adds no breakpoints. Breakpoints set by the client are forwarded.
+	PromptCachePointsModeNone PromptCachePointsMode = "None"
+	// PromptCachePointsModeAdd adds breakpoints to requests that do not set any.
+	PromptCachePointsModeAdd PromptCachePointsMode = "Add"
+)
 
 // HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
 type HTTPBodyMutation struct {

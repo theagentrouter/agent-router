@@ -75,6 +75,11 @@ func TestAIGatewayRoutes(t *testing.T) {
 			name:   "priority_too_large.yaml",
 			expErr: "spec.rules[0].backendRefs[1].priority: Invalid value: 129: spec.rules[0].backendRefs[1].priority in body should be less than or equal to 128",
 		},
+		{name: "prompt_caching.yaml"},
+		{
+			name:   "prompt_caching_unknown_mode.yaml",
+			expErr: `spec.rules[0].backendRefs[0].promptCaching.cachePoints: Unsupported value: "Always"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/aigatewayroutes", tc.name))

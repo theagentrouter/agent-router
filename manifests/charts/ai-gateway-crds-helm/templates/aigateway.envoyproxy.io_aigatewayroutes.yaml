@@ -328,6 +328,22 @@ spec:
                             maximum: 128
                             minimum: 0
                             type: integer
+                          promptCaching:
+                            description: |-
+                              PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this
+                              rule sends to this backend.
+                            properties:
+                              cachePoints:
+                                default: None
+                                description: |-
+                                  CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+                                  more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+                                  nothing.
+                                enum:
+                                - None
+                                - Add
+                                type: string
+                            type: object
                           weight:
                             default: 1
                             description: |-
@@ -858,6 +874,22 @@ spec:
                             maximum: 128
                             minimum: 0
                             type: integer
+                          promptCaching:
+                            description: |-
+                              PromptCaching configures how the gateway marks prompt cache breakpoints in the requests this
+                              rule sends to this backend.
+                            properties:
+                              cachePoints:
+                                default: None
+                                description: |-
+                                  CachePoints set to Add puts cache breakpoints into requests that have none. Cache writes cost
+                                  more than regular input, so it pays off when a long prefix repeats. None, the default, adds
+                                  nothing.
+                                enum:
+                                - None
+                                - Add
+                                type: string
+                            type: object
                           weight:
                             default: 1
                             description: |-

@@ -10,11 +10,11 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Supported Providers
 
-| Provider               | API Schema            | Cache Support |
-| ---------------------- | --------------------- | ------------- |
-| Anthropic (Direct)     | `Anthropic`           | Native        |
-| GCP Vertex AI (Claude) | `GCPAnthropic`        | Translated    |
-| AWS Bedrock (Claude)   | `AWSBedrockAnthropic` | Translated    |
+| Provider               | API Schema     | Cache Support |
+| ---------------------- | -------------- | ------------- |
+| Anthropic (Direct)     | `Anthropic`    | Native        |
+| GCP Vertex AI (Claude) | `GCPAnthropic` | Translated    |
+| AWS Bedrock (Claude)   | `AWSAnthropic` | Translated    |
 
 ## How It Works
 
@@ -26,7 +26,7 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Usage
 
-No gateway-side configuration is needed. Caching is controlled entirely at the request level by adding `cache_control` to the content blocks you want cached.
+Clients choose what to cache by adding `cache_control` to content blocks, which needs no gateway-side configuration. The gateway can also place the breakpoints itself, see [Cache Points Added by the Gateway](#cache-points-added-by-the-gateway).
 
 ### Basic Example: System Prompt Caching
 
@@ -125,6 +125,36 @@ Cache complex tool schemas that remain the same across requests:
   ]
 }
 ```
+
+### Cache Points Added by the Gateway
+
+OpenAI clients usually do not set `cache_control`. For chat completions and responses requests to a `GCPAnthropic` or `AWSAnthropic` backend, the gateway can place the breakpoints. The setting belongs to the backend reference of a route rule:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: claude
+spec:
+  parentRefs:
+    - name: my-gateway
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: claude-sonnet-4-5
+      backendRefs:
+        - name: my-bedrock-claude
+          promptCaching:
+            cachePoints: Add
+```
+
+A request without any `cache_control` then gets a breakpoint at the end of its tools, at the end of its system prompt, and at the end of each of its last two user turns. A request that already has a breakpoint is forwarded unchanged. The default is `None`, which adds no breakpoints.
+
+Cache writes cost more than regular input tokens. Use `Add` for models that support prompt caching and requests that repeat a long prefix, such as multi-turn conversations and agent loops. For other traffic to the same model, add a second rule, matched by a header or another model name, that sends to the same backend without the setting.
 
 ## Response Format
 
