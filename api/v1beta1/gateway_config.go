@@ -109,6 +109,65 @@ type GatewayConfigExtProc struct {
 	// +kubebuilder:validation:items:MaxLength=256
 	// +kubebuilder:validation:XValidation:rule="self.all(n, n.matches('^[A-Za-z0-9._/-]+$'))",message="metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'"
 	MetadataForwardingNamespaces []string `json:"metadataForwardingNamespaces,omitempty"`
+
+	// Metrics configures the metrics emitted by the external processor.
+	//
+	// Changing this rolls the pods of the Gateways referencing this GatewayConfig.
+	//
+	// +optional
+	Metrics *GatewayConfigMetrics `json:"metrics,omitempty"`
+}
+
+// GatewayConfigMetrics configures the metrics emitted by the external processor.
+type GatewayConfigMetrics struct {
+	// Histograms overrides the bucket boundaries of individual histogram metrics.
+	// Histograms not listed here keep their default boundaries.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	Histograms []HistogramConfig `json:"histograms,omitempty"`
+}
+
+// HistogramMetricName is the OpenTelemetry name of a histogram metric emitted by the external processor.
+//
+// +kubebuilder:validation:Enum=gen_ai.client.token.usage;gen_ai.server.request.duration;gen_ai.server.time_to_first_token;gen_ai.server.time_per_output_token;mcp.request.duration;mcp.initialization.duration
+type HistogramMetricName string
+
+const (
+	// HistogramMetricNameGenAITokenUsage is the number of tokens processed.
+	HistogramMetricNameGenAITokenUsage HistogramMetricName = "gen_ai.client.token.usage" //nolint:gosec // metric name, not credential
+	// HistogramMetricNameGenAIRequestDuration is the total request duration in seconds.
+	HistogramMetricNameGenAIRequestDuration HistogramMetricName = "gen_ai.server.request.duration"
+	// HistogramMetricNameGenAITimeToFirstToken is the time to receive the first token in seconds.
+	HistogramMetricNameGenAITimeToFirstToken HistogramMetricName = "gen_ai.server.time_to_first_token" //nolint:gosec // metric name, not credential
+	// HistogramMetricNameGenAITimePerOutputToken is the time per output token after the first in seconds.
+	HistogramMetricNameGenAITimePerOutputToken HistogramMetricName = "gen_ai.server.time_per_output_token" //nolint:gosec // metric name, not credential
+	// HistogramMetricNameMCPRequestDuration is the MCP request duration in seconds.
+	HistogramMetricNameMCPRequestDuration HistogramMetricName = "mcp.request.duration"
+	// HistogramMetricNameMCPInitializationDuration is the MCP initialization duration in seconds.
+	HistogramMetricNameMCPInitializationDuration HistogramMetricName = "mcp.initialization.duration"
+)
+
+// HistogramConfig configures a single histogram metric.
+type HistogramConfig struct {
+	// Name is the OpenTelemetry name of the histogram metric, e.g. "gen_ai.server.time_to_first_token".
+	//
+	// +kubebuilder:validation:Required
+	Name HistogramMetricName `json:"name"`
+
+	// Buckets are the strictly increasing upper bounds as decimal strings, e.g. "0.5".
+	// The unit is tokens for "gen_ai.client.token.usage" and seconds for all others.
+	// +Inf is added implicitly.
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinItems=1
+	// +kubebuilder:validation:MaxItems=64
+	// +kubebuilder:validation:items:MaxLength=20
+	// +kubebuilder:validation:items:Pattern=`^(0|[1-9][0-9]*)(\.[0-9]+)?$`
+	// +kubebuilder:validation:XValidation:rule="self.map(b, double(b)).isSorted() && self.all(x, self.exists_one(y, double(x) == double(y)))",message="buckets must be in strictly increasing order"
+	Buckets []string `json:"buckets"`
 }
 
 // GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream egress.

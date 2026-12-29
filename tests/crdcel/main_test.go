@@ -196,6 +196,23 @@ func TestGatewayConfigs(t *testing.T) {
 			name:   "bad_metadata_forwarding_namespace.yaml",
 			expErr: "metadata namespaces may only contain letters, digits, '.', '_', '/' and '-'",
 		},
+		{name: "histogram_buckets.yaml"},
+		{
+			name:   "bad_histogram_buckets_order.yaml",
+			expErr: "buckets must be in strictly increasing order",
+		},
+		{
+			name:   "bad_histogram_buckets_duplicate.yaml",
+			expErr: "buckets must be in strictly increasing order",
+		},
+		{
+			name:   "bad_histogram_buckets_format.yaml",
+			expErr: "spec.extProc.metrics.histograms[0].buckets[1]",
+		},
+		{
+			name:   "bad_histogram_name.yaml",
+			expErr: `Unsupported value: "foo.duration"`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			data, err := testdata.ReadFile(path.Join("testdata/gatewayconfigs", tc.name))

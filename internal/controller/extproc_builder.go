@@ -11,6 +11,7 @@ import (
 	stdjson "encoding/json" //nolint: depguard // the webhook and reconciler need byte-stable hashing; sonic does not guarantee stable field order.
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
@@ -198,7 +199,7 @@ func (b *extProcBuilder) buildExtProcContainer(input extProcContainerInput) core
 		Ports: []corev1.ContainerPort{
 			{Name: "aigw-admin", ContainerPort: extProcAdminPort},
 		},
-		Args: b.buildExtProcBaseArgs(input.needMCP),
+		Args: append(b.buildExtProcBaseArgs(input.needMCP), histogramBucketArgs(extProcSpec)...),
 		Env:  envVars,
 		VolumeMounts: []corev1.VolumeMount{
 			{
@@ -392,6 +393,38 @@ func (b *extProcBuilder) buildExtProcBaseArgs(needMCP bool) []string {
 		args = append(args, "-enableRedaction")
 	}
 	return args
+}
+
+// histogramBucketArgs returns the extproc arguments carrying the histogram bucket overrides of the
+// GatewayConfig, or nil when there are none. The overrides are part of the drift hash through
+// extProcConfigDigest.GatewayConfigExtProc.
+func histogramBucketArgs(spec *aigv1b1.GatewayConfigExtProc) []string {
+	if spec == nil || spec.Metrics == nil {
+		return nil
+	}
+	buckets := make(map[string][]float64, len(spec.Metrics.Histograms))
+	for _, h := range spec.Metrics.Histograms {
+		boundaries := make([]float64, 0, len(h.Buckets))
+		for _, s := range h.Buckets {
+			f, err := strconv.ParseFloat(s, 64)
+			if err != nil {
+				// The CRD validation rejects these. Should one get here anyway, keep the default
+				// buckets rather than passing an argument that prevents the extproc from starting.
+				boundaries = nil
+				break
+			}
+			boundaries = append(boundaries, f)
+		}
+		if len(boundaries) > 0 {
+			buckets[string(h.Name)] = boundaries
+		}
+	}
+	if len(buckets) == 0 {
+		return nil
+	}
+	// Map keys are sorted by encoding/json, so the argument is stable.
+	marshaled, _ := stdjson.Marshal(buckets)
+	return []string{"-metricsHistogramBuckets", string(marshaled)}
 }
 
 // extProcUDSVolumeName is the name of the volume backing the extproc UDS socket,

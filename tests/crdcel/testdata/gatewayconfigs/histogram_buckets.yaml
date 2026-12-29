@@ -1,0 +1,26 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: histogram-buckets
+  namespace: default
+spec:
+  extProc:
+    metrics:
+      histograms:
+        - name: gen_ai.server.time_to_first_token
+          buckets: ["0", "0.5", "2", "10", "300"]
+        - name: gen_ai.client.token.usage
+          buckets: ["256", "4096", "67108864"]
+        - name: gen_ai.server.request.duration
+          buckets: ["1"]
+        - name: gen_ai.server.time_per_output_token
+          buckets: ["0.01", "0.1"]
+        - name: mcp.request.duration
+          buckets: ["0.1", "1"]
+        - name: mcp.initialization.duration
+          buckets: ["0.1", "1"]

@@ -56,6 +56,10 @@ You can enrich the metrics with custom labels extracted from HTTP request header
 
 :::
 
+## Customizing histogram buckets
+
+The metrics above are histograms with default bucket boundaries. To change them per Gateway, set `spec.extProc.metrics.histograms` in a `GatewayConfig`. See [Metric Histogram Buckets](../gateway-config.md#metric-histogram-buckets) for the default values and an example. With `aigw run`, use the `OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS` environment variable described in [aigw run](../../cli/run.md).
+
 ## Trying it out
 
 Before you begin, you'll need to complete the basic setup from the [Basic Usage](/docs/getting-started/basic-usage) guide.

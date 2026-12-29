@@ -1134,6 +1134,56 @@ spec:
                     - message: metadata namespaces may only contain letters, digits,
                         '.', '_', '/' and '-'
                       rule: self.all(n, n.matches('^[A-Za-z0-9._/-]+$'))
+                  metrics:
+                    description: |-
+                      Metrics configures the metrics emitted by the external processor.
+
+                      Changing this rolls the pods of the Gateways referencing this GatewayConfig.
+                    properties:
+                      histograms:
+                        description: |-
+                          Histograms overrides the bucket boundaries of individual histogram metrics.
+                          Histograms not listed here keep their default boundaries.
+                        items:
+                          description: HistogramConfig configures a single histogram
+                            metric.
+                          properties:
+                            buckets:
+                              description: |-
+                                Buckets are the strictly increasing upper bounds as decimal strings, e.g. "0.5".
+                                The unit is tokens for "gen_ai.client.token.usage" and seconds for all others.
+                              items:
+                                maxLength: 20
+                                pattern: ^(0|[1-9][0-9]*)(\.[0-9]+)?$
+                                type: string
+                              maxItems: 64
+                              minItems: 1
+                              type: array
+                              x-kubernetes-validations:
+                              - message: buckets must be in strictly increasing order
+                                rule: self.map(b, double(b)).isSorted() && self.all(x,
+                                  self.exists_one(y, double(x) == double(y)))
+                            name:
+                              description: Name is the OpenTelemetry name of the histogram
+                                metric, e.g. "gen_ai.server.time_to_first_token".
+                              enum:
+                              - gen_ai.client.token.usage
+                              - gen_ai.server.request.duration
+                              - gen_ai.server.time_to_first_token
+                              - gen_ai.server.time_per_output_token
+                              - mcp.request.duration
+                              - mcp.initialization.duration
+                              type: string
+                          required:
+                          - buckets
+                          - name
+                          type: object
+                        maxItems: 16
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                    type: object
                 type: object
               forwardProxy:
                 description: |-
