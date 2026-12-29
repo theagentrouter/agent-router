@@ -339,10 +339,11 @@ func (m *mockBackendChatCompletionSpan) RecordBackend(backend tracingapi.Backend
 var _ tracingapi.BackendSpan = &mockBackendChatCompletionSpan{}
 
 // mockBackendAuthHandler implements [filterapi.BackendAuthHandler] for testing.
-type mockBackendAuthHandler struct{}
+type mockBackendAuthHandler struct{ body []byte }
 
 // Do implements [filterapi.BackendAuthHandler.Do].
-func (m *mockBackendAuthHandler) Do(context.Context, map[string]string, []byte) ([]internalapi.Header, error) {
+func (m *mockBackendAuthHandler) Do(_ context.Context, _ map[string]string, body []byte) ([]internalapi.Header, error) {
+	m.body = body
 	return []internalapi.Header{{"foo", "mock-auth-handler"}}, nil
 }
 
