@@ -57,7 +57,7 @@ func TestServeGET_InvalidSessionID(t *testing.T) {
 
 	proxy.serveGET(rr, req)
 
-	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Equal(t, http.StatusNotFound, rr.Code)
 	require.Contains(t, rr.Body.String(), "invalid session ID")
 }
 
@@ -93,7 +93,7 @@ func TestServerDELETE_InvalidSessionID(t *testing.T) {
 
 	proxy.serverDELETE(rr, req)
 
-	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Equal(t, http.StatusNotFound, rr.Code)
 	require.Contains(t, rr.Body.String(), "invalid session ID")
 }
 
@@ -114,7 +114,7 @@ func TestServePOST_InvalidSessionID(t *testing.T) {
 	req.Header.Set(sessionIDHeader, "invalid-session-id")
 	rr := httptest.NewRecorder()
 	proxy.servePOST(rr, req)
-	require.Equal(t, http.StatusBadRequest, rr.Code)
+	require.Equal(t, http.StatusNotFound, rr.Code)
 	require.Contains(t, rr.Body.String(), "invalid session ID")
 }
 
@@ -224,6 +224,37 @@ func TestServePOST_InitializeRequest(t *testing.T) {
 		attribute.String("capability.type", "roots"),
 		attribute.String("capability.side", "client")))
 	require.Equal(t, 1, int(capaCount))
+}
+
+// TestServePOST_InitializeRequest_DiscoverFallback verifies that a client falling back from
+// server/discover (-32022) to the legacy handshake can initialize. It mirrors Mcp-Method on the
+// initialize and sends no Mcp-Protocol-Version, since none has been negotiated yet.
+func TestServePOST_InitializeRequest_DiscoverFallback(t *testing.T) {
+	testServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get(sessionIDHeader) == "" {
+			w.Header().Set(sessionIDHeader, "test-session-123")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(validInitializeResponse))
+			return
+		}
+		w.WriteHeader(http.StatusAccepted)
+	}))
+	t.Cleanup(testServer.Close)
+
+	proxy := newTestMCPProxy()
+	proxy.backendListenerAddr = testServer.URL
+
+	body := `{"jsonrpc":"2.0","id":"init-1","method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"c","version":"1"}}}`
+	req := httptest.NewRequest(http.MethodPost, "/mcp", strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set(mcpMethodHeader, "initialize")
+	req.Header.Set(internalapi.MCPRouteHeader, "test-route")
+	rr := httptest.NewRecorder()
+
+	proxy.servePOST(rr, req)
+
+	require.Equal(t, http.StatusOK, rr.Code, rr.Body.String())
+	require.NotEmpty(t, rr.Header().Get(sessionIDHeader))
 }
 
 // TestServePOST_InitializeRequest_NegotiatesProtocolVersion verifies that the gateway

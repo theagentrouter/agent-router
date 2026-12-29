@@ -345,6 +345,13 @@ var errSessionSubjectMismatch = errors.New("session ID was issued for a differen
 // would be evaluated against unverified, caller-supplied claims.
 var errSessionRouteMismatch = errors.New("session ID was issued for a different route")
 
+// errSessionUnknown is returned by sessionFromID when the session ID does not decrypt with the
+// current key: it was not issued by this gateway, or was issued under a key that is no longer in
+// use. The MCP Streamable HTTP transport requires 404 for a session ID the server does not know,
+// which tells the client to start a new session with initialize. A 400 leaves it retrying the
+// dead session.
+var errSessionUnknown = errors.New("session not found")
+
 // sessionFromID returns the session with the given ID, or error if not found or invalid.
 //
 // currentRoute is the MCPRoute the current request was routed through (the
@@ -358,7 +365,7 @@ func (m *mcpRequestContext) sessionFromID(id secureClientToGatewaySessionID, las
 	sessionCrypto := m.currentSessionCrypto()
 	decrypted, err := sessionCrypto.Decrypt(string(id))
 	if err != nil {
-		return nil, fmt.Errorf("failed to decrypt session ID: %w", err)
+		return nil, fmt.Errorf("%w: failed to decrypt session ID: %w", errSessionUnknown, err)
 	}
 
 	perBackendSessionIDs, route, subject, err := clientToGatewaySessionID(decrypted).backendSessionIDs()

@@ -490,6 +490,44 @@ func TestSessionFromID_InvalidID(t *testing.T) {
 	require.Nil(t, s)
 }
 
+// TestSessionFromID_UnknownSession checks that a session ID this gateway cannot decrypt is
+// reported as unknown (404 to the client, so it re-initializes), while a session ID that
+// decrypts but is not valid for this request keeps its own status.
+func TestSessionFromID_UnknownSession(t *testing.T) {
+	proxy := newTestMCPProxy()
+	other := NewPBKDF2AesGcmSessionCrypto("another-seed", 100)
+	foreign, err := other.Encrypt("route@user-a@backend1:" + base64.StdEncoding.EncodeToString([]byte("test-session")))
+	require.NoError(t, err)
+
+	for name, id := range map[string]string{
+		"not base64":                   "invalid-session-id",
+		"random bytes":                 base64.StdEncoding.EncodeToString([]byte("0123456789abcdef0123456789abcdef0123456789abcdef")),
+		"issued under a different key": foreign,
+	} {
+		t.Run(name, func(t *testing.T) {
+			s, err := proxy.sessionFromID(secureClientToGatewaySessionID(id), "", "route", "user-a")
+			require.Nil(t, s)
+			require.ErrorIs(t, err, errSessionUnknown)
+			require.Equal(t, http.StatusNotFound, sessionErrorStatus(err))
+		})
+	}
+
+	t.Run("decrypts but is malformed", func(t *testing.T) {
+		s, err := proxy.sessionFromID(secureClientToGatewaySessionID(secureID(t, proxy, "invalid-session-id")), "", "", "")
+		require.Nil(t, s)
+		require.Error(t, err)
+		require.NotErrorIs(t, err, errSessionUnknown)
+		require.Equal(t, http.StatusBadRequest, sessionErrorStatus(err))
+	})
+
+	t.Run("subject mismatch stays 401", func(t *testing.T) {
+		id := secureID(t, proxy, "route@user-a@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+		_, err := proxy.sessionFromID(secureClientToGatewaySessionID(id), "", "route", "user-b")
+		require.NotErrorIs(t, err, errSessionUnknown)
+		require.Equal(t, http.StatusUnauthorized, sessionErrorStatus(err))
+	})
+}
+
 func TestSessionFromID_SubjectMismatch(t *testing.T) {
 	proxy := newTestMCPProxy()
 
