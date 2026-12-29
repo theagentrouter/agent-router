@@ -2129,3 +2129,77 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
 }
+
+func TestAnthropicToAWSBedrockTranslator_RequestBody_ToolUseInputDeterministicOrder(t *testing.T) {
+	req := &anthropicschema.MessagesRequest{
+		Model:     "anthropic.claude-3-sonnet-20240229-v1:0",
+		MaxTokens: 1024,
+		Messages: []anthropicschema.MessageParam{
+			{
+				Role: anthropicschema.MessageRoleAssistant,
+				Content: anthropicschema.MessageContent{
+					Array: []anthropicschema.ContentBlockParam{
+						{
+							ToolUse: &anthropicschema.ToolUseBlockParam{
+								Type: "tool_use",
+								ID:   "tu_det_req",
+								Name: "search",
+								Input: map[string]any{
+									"z": 9,
+									"a": 2,
+									"m": map[string]any{"y": 2, "x": 1},
+									"d": 4,
+									"b": 1,
+									"c": 3,
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	const wantInput = `"input":{"a":2,"b":1,"c":3,"d":4,"m":{"x":1,"y":2},"z":9}`
+	var first []byte
+	for i := range 50 {
+		translator := NewAnthropicToAWSBedrockTranslator("")
+		_, body, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+		require.Contains(t, string(body), wantInput)
+		if i == 0 {
+			first = body
+		} else {
+			require.Equal(t, string(first), string(body))
+		}
+	}
+}
+
+func TestAnthropicToAWSBedrockTranslator_ResponseBody_ToolUseInputDeterministicOrder(t *testing.T) {
+	req := &anthropicschema.MessagesRequest{
+		Model:     "test-model",
+		MaxTokens: 1024,
+		Messages: []anthropicschema.MessageParam{
+			{Role: anthropicschema.MessageRoleUser, Content: anthropicschema.MessageContent{Text: "Use tool"}},
+		},
+	}
+	rawBody, err := json.Marshal(req)
+	require.NoError(t, err)
+	respBody := []byte(`{"output":{"message":{"role":"assistant","content":[{"toolUse":{"toolUseId":"tu_det_resp","name":"search","input":{"z":9,"a":2,"m":{"y":2,"x":1},"d":4,"b":1,"c":3}}}]}},"stopReason":"tool_use","usage":{"inputTokens":10,"outputTokens":20,"totalTokens":30}}`)
+	const wantInput = `"input":{"a":2,"b":1,"c":3,"d":4,"m":{"x":1,"y":2},"z":9}`
+	var first []byte
+	for i := range 50 {
+		translator := NewAnthropicToAWSBedrockTranslator("")
+		_, _, err := translator.RequestBody(rawBody, req, false)
+		require.NoError(t, err)
+		_, body, _, _, err := translator.ResponseBody(nil, bytes.NewReader(respBody), false, nil)
+		require.NoError(t, err)
+		require.Contains(t, string(body), wantInput)
+		if i == 0 {
+			first = body
+		} else {
+			require.Equal(t, string(first), string(body))
+		}
+	}
+}

@@ -2736,3 +2736,32 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 		})
 	}
 }
+
+func TestAnthropicStreamParser_ToolUseInputDeterministicOrder(t *testing.T) {
+	const (
+		eventData = `{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"tu_det_1","name":"search","input":{"z":9,"a":2,"m":{"y":2,"x":1},"d":4,"b":1,"c":3}}}`
+		want      = `{"a":2,"b":1,"c":3,"d":4,"m":{"x":1,"y":2},"z":9}`
+	)
+	for range 50 {
+		parser := newAnthropicStreamParser("test-model")
+		chunk, err := parser.handleAnthropicStreamEvent([]byte("content_block_start"), []byte(eventData))
+		require.NoError(t, err)
+		require.NotNil(t, chunk)
+		require.Len(t, chunk.Choices, 1)
+		require.Len(t, chunk.Choices[0].Delta.ToolCalls, 1)
+		require.Equal(t, want, chunk.Choices[0].Delta.ToolCalls[0].Function.Arguments) //nolint:testifylint // Exact JSON key order matters for prompt caching.
+	}
+}
+
+func TestAnthropicToolUseToOpenAICalls_RawOrderPreserved(t *testing.T) {
+	const raw = `{"z":1,"a":2,"m":{"d":4,"b":3}}`
+	var msg anthropic.Message
+	require.NoError(t, json.Unmarshal([]byte(`{"id":"msg_raw","type":"message","role":"assistant","model":"claude-sonnet-4-5","content":[{"type":"tool_use","id":"tu_raw_1","name":"search","input":`+raw+`}],"stop_reason":"tool_use","usage":{"input_tokens":1,"output_tokens":1}}`), &msg))
+	require.Len(t, msg.Content, 1)
+	for range 20 {
+		calls, err := anthropicToolUseToOpenAICalls(&msg.Content[0])
+		require.NoError(t, err)
+		require.Len(t, calls, 1)
+		require.Equal(t, raw, calls[0].Function.Arguments) //nolint:testifylint // Exact raw JSON key order must be preserved.
+	}
+}

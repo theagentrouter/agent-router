@@ -15,11 +15,17 @@ var (
 	config = sonicjson.Config{
 		CaseSensitive: true,
 	}.Froze()
+	deterministicConfig = sonicjson.Config{
+		CaseSensitive: true,
+		SortMapKeys:   true,
+	}.Froze()
 
 	// Unmarshal is equivalent to encoding/json.Unmarshal.
 	Unmarshal = config.Unmarshal
 	// Marshal is equivalent to encoding/json.Marshal.
 	Marshal = config.Marshal
+	// MarshalSorted is equivalent to Marshal, but sorts map keys deterministically.
+	MarshalSorted = deterministicConfig.Marshal
 	// NewEncoder is equivalent to encoding/json.NewEncoder.
 	NewEncoder = config.NewEncoder
 	// NewDecoder is equivalent to encoding/json.NewDecoder.
