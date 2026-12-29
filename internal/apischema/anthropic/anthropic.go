@@ -1655,6 +1655,11 @@ const (
 	StopReasonPauseTurn                  StopReason = "pause_turn"
 	StopReasonRefusal                    StopReason = "refusal"
 	StopReasonModelContextWindowExceeded StopReason = "model_context_window_exceeded"
+
+	// StopReasonSchemaEnforcementFailed is returned by newer Claude models when a response that uses
+	// structured outputs or strict tool use could not be completed while conforming to the schema.
+	// https://platform.claude.com/docs/en/build-with-claude/structured-outputs/later-models
+	StopReasonSchemaEnforcementFailed StopReason = "schema_enforcement_failed"
 )
 
 // Usage represents token usage information for the Anthropic Messages API response.

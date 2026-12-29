@@ -589,6 +589,11 @@ func TestFinishReasonTranslation(t *testing.T) {
 			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonContextWindowExceeded,
 		},
 		{
+			name:                 "schema enforcement failed stop reason",
+			input:                "schema_enforcement_failed",
+			expectedFinishReason: openai.ChatCompletionChoicesFinishReasonSchemaEnforcementFailed,
+		},
+		{
 			name:      "unknown stop reason",
 			input:     "unknown_reason",
 			expectErr: true,

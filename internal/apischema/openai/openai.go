@@ -1460,6 +1460,10 @@ const (
 	ChatCompletionChoicesFinishReasonError                 ChatCompletionChoicesFinishReason = "error"
 	ChatCompletionChoicesFinishReasonContextWindowExceeded ChatCompletionChoicesFinishReason = "context_window_exceeded"
 	ChatCompletionChoicesFinishReasonPauseTurn             ChatCompletionChoicesFinishReason = "pause_turn"
+
+	// ChatCompletionChoicesFinishReasonSchemaEnforcementFailed is the Anthropic schema_enforcement_failed stop reason:
+	// the model could not finish a structured output or strict tool call that conforms to the requested schema.
+	ChatCompletionChoicesFinishReasonSchemaEnforcementFailed ChatCompletionChoicesFinishReason = "schema_enforcement_failed"
 )
 
 type ChatCompletionTokenLogprobTopLogprob struct {

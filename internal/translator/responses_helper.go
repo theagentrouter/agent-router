@@ -180,7 +180,7 @@ func applyResponsesFinishReason(resp *openai.Response, reason openai.ChatComplet
 	switch reason {
 	case openai.ChatCompletionChoicesFinishReasonError, openai.ChatCompletionChoicesFinishReasonMalformedFunctionCall,
 		openai.ChatCompletionChoicesFinishReasonUnexpectedToolCall, openai.ChatCompletionChoicesFinishReasonLanguage,
-		openai.ChatCompletionChoicesFinishReasonNoImage:
+		openai.ChatCompletionChoicesFinishReasonNoImage, openai.ChatCompletionChoicesFinishReasonSchemaEnforcementFailed:
 		resp.Status = "failed"
 		resp.Error = openai.ResponseError{Code: "server_error", Message: "upstream model terminated with an error"}
 		resp.IncompleteDetails = openai.ResponseIncompleteDetails{}
