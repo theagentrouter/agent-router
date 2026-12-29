@@ -430,11 +430,18 @@ type ServiceTier struct {
 // TokenUsage is defined in the AWS Bedrock API:
 // https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_TokenUsage.html
 type TokenUsage struct {
-	InputTokens           int64  `json:"inputTokens"`
-	OutputTokens          int64  `json:"outputTokens"`
-	TotalTokens           int64  `json:"totalTokens"`
-	CacheReadInputTokens  *int64 `json:"cacheReadInputTokens,omitempty"`
-	CacheWriteInputTokens *int64 `json:"cacheWriteInputTokens,omitempty"`
+	InputTokens           int64         `json:"inputTokens"`
+	OutputTokens          int64         `json:"outputTokens"`
+	TotalTokens           int64         `json:"totalTokens"`
+	CacheReadInputTokens  *int64        `json:"cacheReadInputTokens,omitempty"`
+	CacheWriteInputTokens *int64        `json:"cacheWriteInputTokens,omitempty"`
+	CacheDetails          []CacheDetail `json:"cacheDetails,omitempty"`
+}
+
+// https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_CacheDetail.html
+type CacheDetail struct {
+	InputTokens int64  `json:"inputTokens"`
+	TTL         string `json:"ttl"`
 }
 
 // ConverseStreamEventType represents a distinct event type received from the Bedrock ConverseStream API.

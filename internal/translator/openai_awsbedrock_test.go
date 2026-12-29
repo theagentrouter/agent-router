@@ -3108,3 +3108,44 @@ func TestBedrockStopReasonToOpenAIStopReason(t *testing.T) {
 		})
 	}
 }
+
+func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_CacheWrite1hTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cacheDetails string
+		want1h       string
+	}{
+		{name: "1h only", cacheDetails: `,"cacheDetails":[{"inputTokens":7,"ttl":"1h"}]`, want1h: `,"cache_write_1h_tokens":7`},
+		{name: "mixed 5m and 1h", cacheDetails: `,"cacheDetails":[{"inputTokens":4,"ttl":"5m"},{"inputTokens":2,"ttl":"1h"},{"inputTokens":1,"ttl":"1h"}]`, want1h: `,"cache_write_1h_tokens":3`},
+		{name: "5m only", cacheDetails: `,"cacheDetails":[{"inputTokens":7,"ttl":"5m"}]`},
+		{name: "no split reported"},
+	} {
+		bedrockUsage := `{"inputTokens":10,"outputTokens":20,"totalTokens":42,"cacheReadInputTokens":5,"cacheWriteInputTokens":7` + tc.cacheDetails + `}`
+		wantUsage := `{"prompt_tokens":22,"completion_tokens":20,"total_tokens":42,"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":7,"cache_creation_input_tokens":7` + tc.want1h + `}}`
+
+		t.Run(tc.name+"/json", func(t *testing.T) {
+			o := &openAIToAWSBedrockTranslatorV1ChatCompletion{}
+			_, body, _, _, err := o.ResponseBody(nil, strings.NewReader(`{"output":{"message":{"role":"assistant","content":[]}},"usage":`+bedrockUsage+`}`), true, nil)
+			require.NoError(t, err)
+			require.JSONEq(t, wantUsage, gjson.GetBytes(body, "usage").Raw)
+		})
+
+		t.Run(tc.name+"/stream", func(t *testing.T) {
+			event := bytes.NewBuffer(nil)
+			require.NoError(t, eventstream.NewEncoder().Encode(event, eventstream.Message{
+				Headers: eventstream.Headers{{Name: ":event-type", Value: eventstream.StringValue("metadata")}},
+				Payload: []byte(`{"usage":` + bedrockUsage + `}`),
+			}))
+			o := &openAIToAWSBedrockTranslatorV1ChatCompletion{stream: true}
+			_, body, _, _, err := o.ResponseBody(nil, event, true, nil)
+			require.NoError(t, err)
+			chunks := getChatCompletionResponseChunk(body)
+			require.Len(t, chunks, 1)
+			usage, err := json.Marshal(chunks[0].Usage)
+			require.NoError(t, err)
+			require.JSONEq(t, wantUsage, string(usage))
+			// The typed round trip above would drop a misnamed field, so also check the wire bytes.
+			require.Equal(t, tc.want1h != "", bytes.Contains(body, []byte(`"cache_write_1h_tokens"`)))
+		})
+	}
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -2733,6 +2734,75 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 				}
 			}
 			require.Equal(t, tc.wantBlocks, got)
+		})
+	}
+}
+
+func anthropicCacheWriteUsageJSON(want1h string) string {
+	return `{"prompt_tokens":22,"completion_tokens":20,"total_tokens":42,"completion_tokens_details":{},` +
+		`"prompt_tokens_details":{"cached_tokens":5,"cache_write_tokens":7,"cache_creation_input_tokens":7` + want1h + `}}`
+}
+
+func TestMessageToChatCompletion_CacheWrite1hTokens(t *testing.T) {
+	for _, tc := range []struct {
+		name, cacheCreation, want1h string
+	}{
+		{name: "1h only", cacheCreation: `,"cache_creation":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":7}`, want1h: `,"cache_write_1h_tokens":7`},
+		{name: "mixed 5m and 1h", cacheCreation: `,"cache_creation":{"ephemeral_5m_input_tokens":4,"ephemeral_1h_input_tokens":3}`, want1h: `,"cache_write_1h_tokens":3`},
+		{name: "5m only", cacheCreation: `,"cache_creation":{"ephemeral_5m_input_tokens":7,"ephemeral_1h_input_tokens":0}`},
+		{name: "no split reported"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var msg anthropic.Message
+			require.NoError(t, json.Unmarshal([]byte(`{"id":"msg","type":"message","role":"assistant","content":[],"stop_reason":"end_turn",`+
+				`"usage":{"input_tokens":10,"output_tokens":20,"cache_read_input_tokens":5,"cache_creation_input_tokens":7`+tc.cacheCreation+`}}`), &msg))
+			resp, _, err := messageToChatCompletion(&msg, "test-model")
+			require.NoError(t, err)
+			usage, err := json.Marshal(resp.Usage)
+			require.NoError(t, err)
+			require.JSONEq(t, anthropicCacheWriteUsageJSON(tc.want1h), string(usage))
+		})
+	}
+}
+
+func TestAnthropicStreamParser_CacheWrite1hTokens(t *testing.T) {
+	split := func(m5, h1 int) string {
+		return fmt.Sprintf(`,"cache_creation":{"ephemeral_5m_input_tokens":%d,"ephemeral_1h_input_tokens":%d}`, m5, h1)
+	}
+	const cacheTotals = `,"cache_read_input_tokens":5,"cache_creation_input_tokens":7`
+	for _, tc := range []struct {
+		name, start, delta, want1h string
+	}{
+		{name: "1h only", start: split(0, 7), want1h: `,"cache_write_1h_tokens":7`},
+		{name: "mixed 5m and 1h", start: split(4, 3), want1h: `,"cache_write_1h_tokens":3`},
+		{name: "5m only", start: split(7, 0)},
+		{name: "no split reported"},
+		{name: "delta with cache totals but no split keeps the start value", start: split(4, 3), delta: cacheTotals, want1h: `,"cache_write_1h_tokens":3`},
+		{name: "delta split replaces the start value", start: split(4, 3), delta: cacheTotals + split(2, 5), want1h: `,"cache_write_1h_tokens":5`},
+		{name: "delta split with zero 1h replaces the start value", start: split(4, 3), delta: split(7, 0)},
+		{name: "split only in delta", delta: split(0, 7), want1h: `,"cache_write_1h_tokens":7`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			sse := `event: message_start
+data: {"type":"message_start","message":{"id":"msg","type":"message","role":"assistant","content":[],"usage":{"input_tokens":10,"output_tokens":0` + cacheTotals + tc.start + `}}}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20` + tc.delta + `}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+			_, body, _, _, err := newAnthropicStreamParser("test-model").Process(strings.NewReader(sse), true, nil)
+			require.NoError(t, err)
+			var usage []string
+			for line := range strings.SplitSeq(string(body), "\n") {
+				if u := gjson.Get(strings.TrimPrefix(line, "data: "), "usage"); u.IsObject() {
+					usage = append(usage, u.Raw)
+				}
+			}
+			require.Len(t, usage, 1)
+			require.JSONEq(t, anthropicCacheWriteUsageJSON(tc.want1h), usage[0])
 		})
 	}
 }

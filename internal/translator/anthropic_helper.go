@@ -939,6 +939,7 @@ type anthropicStreamParser struct {
 	activeToolCalls    map[int64]*streamingToolCall
 	toolIndex          int64
 	tokenUsage         metrics.TokenUsage
+	cacheWrite1hTokens int64
 	stopReason         anthropic.StopReason
 	refusalExplanation string
 	refusalCategory    string
@@ -1014,6 +1015,10 @@ type messageDeltaUsageFields struct {
 		InputTokens              *int64 `json:"input_tokens"`
 		CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+		// Not part of the SDK's MessageDeltaUsage.
+		CacheCreation *struct {
+			Ephemeral1hInputTokens *int64 `json:"ephemeral_1h_input_tokens"`
+		} `json:"cache_creation"`
 	} `json:"usage"`
 }
 
@@ -1034,6 +1039,9 @@ func (p *anthropicStreamParser) updateInputUsageFromMessageDelta(data []byte) er
 	}
 
 	u := event.Usage
+	if c := u.CacheCreation; c != nil && c.Ephemeral1hInputTokens != nil {
+		p.cacheWrite1hTokens = *c.Ephemeral1hInputTokens
+	}
 	inputPresent := u.InputTokens != nil && *u.InputTokens >= 0
 	cacheReadPresent := u.CacheReadInputTokens != nil && *u.CacheReadInputTokens >= 0
 	cacheCreationPresent := u.CacheCreationInputTokens != nil && *u.CacheCreationInputTokens >= 0
@@ -1124,8 +1132,9 @@ func (p *anthropicStreamParser) Process(body io.Reader, endOfStream bool, span t
 				CompletionTokens: int(outputTokens),
 				TotalTokens:      int(totalTokens),
 				PromptTokensDetails: &openai.PromptTokensDetails{
-					CachedTokens:     int(cachedTokens),
-					CacheWriteTokens: int(cacheCreationTokens),
+					CachedTokens:       int(cachedTokens),
+					CacheWriteTokens:   int(cacheCreationTokens),
+					CacheWrite1hTokens: int(p.cacheWrite1hTokens),
 				},
 				CompletionTokensDetails: &openai.CompletionTokensDetails{
 					ReasoningTokens: int(reasoningTokens),
@@ -1222,6 +1231,8 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 		if cacheCreation, ok := usage.CacheCreationInputTokens(); ok {
 			p.tokenUsage.SetCacheCreationInputTokens(cacheCreation)
 		}
+
+		p.cacheWrite1hTokens = u.CacheCreation.Ephemeral1hInputTokens
 
 		// reset the toolIndex for each message
 		p.toolIndex = -1
@@ -1467,8 +1478,9 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		PromptTokens:     int(inputTokens),
 		TotalTokens:      int(totalTokens),
 		PromptTokensDetails: &openai.PromptTokensDetails{
-			CachedTokens:     int(cachedTokens),
-			CacheWriteTokens: int(cacheCreationTokens),
+			CachedTokens:       int(cachedTokens),
+			CacheWriteTokens:   int(cacheCreationTokens),
+			CacheWrite1hTokens: int(usage.CacheCreation.Ephemeral1hInputTokens),
 		},
 		CompletionTokensDetails: &openai.CompletionTokensDetails{
 			ReasoningTokens: int(reasoningTokens),
