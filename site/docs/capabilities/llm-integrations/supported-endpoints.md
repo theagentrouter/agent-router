@@ -87,6 +87,8 @@ curl -H "Content-Type: application/json" \
 
 For Bedrock OpenAI-compatible Chat Completions, Agent Router maps adaptive thinking to `enabled` without setting a token budget. This also applies to direct Chat Completions requests when Agent Router replaces the request body. Use `AWSOpenAI` if an `OpenAI` passthrough route needs this behavior.
 
+The tool runner in Anthropic's SDKs opens a message thread: it sends `thread` and, after the first request, only the new messages. Chat Completions and Converse have no threads, so Agent Router answers such a request with HTTP 400 and the error code `thread_unsupported_request`. The SDK then sends the whole conversation without `thread`. Anthropic backends get the field as it was sent, unless [a beta filter](./anthropic-beta-filtering.md) drops the value that threads need.
+
 **Example:**
 
 ```bash

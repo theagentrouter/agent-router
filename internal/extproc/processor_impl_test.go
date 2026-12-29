@@ -2698,6 +2698,7 @@ func Test_formatUserFacingErrorJSON(t *testing.T) {
 		errorType  string
 		statusCode int
 		message    string
+		errorCode  string
 		want       string
 	}{
 		{
@@ -2749,9 +2750,17 @@ func Test_formatUserFacingErrorJSON(t *testing.T) {
 			message:    "",
 			want:       `{"type":"error","error":{"type":"","code":"400","message":""}}`,
 		},
+		{
+			name:       "error code",
+			errorType:  "invalid_request_error",
+			statusCode: 400,
+			message:    "no threads",
+			errorCode:  "thread_unsupported_request",
+			want:       `{"type":"error","error":{"type":"invalid_request_error","code":"400","message":"no threads","details":{"error_code":"thread_unsupported_request"}}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			body := formatUserFacingErrorJSON(tc.errorType, tc.statusCode, tc.message)
+			body := formatUserFacingErrorJSON(tc.errorType, tc.statusCode, tc.message, tc.errorCode)
 			// The decoder behind JSONEq is lenient about raw control bytes in
 			// strings, so the exact escaped form is what pins the escaping.
 			require.JSONEq(t, tc.want, string(body))

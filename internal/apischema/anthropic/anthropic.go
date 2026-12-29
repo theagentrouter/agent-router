@@ -78,6 +78,9 @@ type MessagesRequest struct {
 	// https://docs.claude.com/en/api/messages#body-tool-choice
 	ToolChoice *ToolChoice `json:"tool_choice,omitempty"`
 
+	// Thread opens or continues a message thread: the server holds the conversation, and Messages has only what is new.
+	Thread json.RawMessage `json:"thread,omitempty"`
+
 	// Tools is the list of tools available to the model.
 	// https://docs.claude.com/en/api/messages#body-tools
 	Tools []ToolUnion `json:"tools,omitempty"`
@@ -90,6 +93,11 @@ type MessagesRequest struct {
 
 	// TopK is the number of highest probability vocabulary tokens to keep for top-k-filtering.
 	TopK *int `json:"top_k,omitempty"`
+}
+
+// HasThread reports whether the request opens or continues a message thread.
+func (r *MessagesRequest) HasThread() bool {
+	return len(r.Thread) > 0 && string(r.Thread) != "null"
 }
 
 // OutputConfig configures the format and reasoning effort of a Messages API response.

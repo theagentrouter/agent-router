@@ -223,6 +223,9 @@ func (a *anthropicToAWSAnthropicTranslator) RequestBody(rawBody []byte, body *an
 			}
 		}
 	}
+	if body.HasThread() && dropsMessageThreads(a.anthropicBetas, betas) {
+		return nil, nil, internalapi.ErrMessageThreadUnsupported
+	}
 	if len(betas) > 0 {
 		newBody, err = sjson.SetBytesOptions(newBody, "anthropic_beta", betas, sjsonOptionsInPlace)
 		if err != nil {

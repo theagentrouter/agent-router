@@ -89,6 +89,9 @@ func (a *anthropicToGCPAnthropicTranslator) RequestBody(raw []byte, req *anthrop
 	// Vertex forwards the anthropic-beta header verbatim and 400s on unsupported values. When the
 	// filter drops a value, overwrite the forwarded header with the filtered set.
 	if betas, changed := filterHeaderValues(a.anthropicBetas, a.betaFilterMode, a.betaFilterValues); changed {
+		if req.HasThread() && dropsMessageThreads(a.anthropicBetas, betas) {
+			return nil, nil, internalapi.ErrMessageThreadUnsupported
+		}
 		newHeaders = append(newHeaders, internalapi.Header{anthropicBetaHeaderName, strings.Join(betas, ",")})
 	}
 	return

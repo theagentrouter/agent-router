@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
 	"time"
 
@@ -37,6 +38,12 @@ const (
 
 	anthropicBetaHeaderName = "anthropic-beta"
 )
+
+// dropsMessageThreads reports whether filtering the anthropic-beta values removed the one for message threads.
+func dropsMessageThreads(sent, kept []string) bool {
+	isThreads := func(beta string) bool { return strings.HasPrefix(beta, "message-threads-") }
+	return slices.ContainsFunc(sent, isThreads) && !slices.ContainsFunc(kept, isThreads)
+}
 
 // anthropicInputSchemaKeysToSkip defines the keys from an OpenAI function parameter map
 // that are handled explicitly and should not go into the ExtraFields map.
