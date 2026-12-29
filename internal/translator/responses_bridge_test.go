@@ -178,6 +178,91 @@ func TestResponsesViaChatCompletion_BedrockWithoutUsage(t *testing.T) {
 	require.Equal(t, "Hello", completed.Response.Output[0].OfOutputMessage.Content.OfContentArray[0].OfOutputText.Text)
 }
 
+func TestResponsesViaChatCompletion_ReplayEmptyToolArguments(t *testing.T) {
+	const anthropicStream = `event: message_start
+data: {"type":"message_start","message":{"id":"msg_1","role":"assistant","model":"claude","content":[]}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"call_1","name":"clock","input":{}}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":5}}
+
+event: message_stop
+data: {"type":"message_stop"}
+
+`
+	awsStream, err := wrapAnthropicSSEInEventStream(anthropicStream)
+	require.NoError(t, err)
+	var bedrock bytes.Buffer
+	writeEventStreamMessage(t, &bedrock, "messageStart", []byte(`{"role":"assistant"}`))
+	writeEventStreamMessage(t, &bedrock, "contentBlockStart", []byte(`{"start":{"toolUse":{"toolUseId":"call_1","name":"clock"}}}`))
+	writeEventStreamMessage(t, &bedrock, "contentBlockStop", []byte(`{"contentBlockIndex":0}`))
+	writeEventStreamMessage(t, &bedrock, "messageStop", []byte(`{"stopReason":"tool_use"}`))
+	for _, tc := range []struct {
+		name   string
+		inner  OpenAIChatCompletionTranslator
+		stream []byte
+	}{
+		{"AWSAnthropic", NewChatCompletionOpenAIToAWSAnthropicTranslator("", ""), awsStream},
+		{"GCPAnthropic", NewChatCompletionOpenAIToGCPAnthropicTranslator("", ""), []byte(anthropicStream)},
+		{"AWSBedrock", NewChatCompletionOpenAIToAWSBedrockTranslator(""), bedrock.Bytes()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tr := NewResponsesViaChatCompletionTranslator(tc.inner)
+			req := &openai.ResponseRequest{Model: "claude", Stream: true, Input: openai.ResponseNewParamsInputUnion{OfString: ptr.To("Check the time")}}
+			_, _, err := tr.RequestBody(nil, req, false)
+			require.NoError(t, err)
+			span := &recordingResponsesSpan{}
+			_, _, _, _, err = tr.ResponseBody(nil, bytes.NewReader(tc.stream), true, span)
+			require.NoError(t, err)
+			var args, itemArgs string
+			for _, event := range span.chunks {
+				if done := event.OfResponseFunctionCallArgumentsDone; done != nil {
+					args = done.Arguments
+				}
+				if done := event.OfResponseOutputItemDone; done != nil && done.Item.OfFunctionCall != nil {
+					itemArgs = done.Item.OfFunctionCall.Arguments
+				}
+			}
+			completed := span.chunks[len(span.chunks)-1].OfResponseCompleted
+			require.NotNil(t, completed)
+			require.Len(t, completed.Response.Output, 1)
+			call, err := json.Marshal(completed.Response.Output[0])
+			require.NoError(t, err)
+			var replay openai.ResponseRequest
+			require.NoError(t, json.Unmarshal([]byte(`{"model":"claude","input":[{"role":"user","content":"Check the time"},`+string(call)+`,{"type":"function_call_output","call_id":"call_1","output":"noon"}]}`), &replay))
+			_, _, err = tr.RequestBody(nil, &replay, false)
+			require.NoError(t, err)
+			require.Equal(t, "{}", args)
+			require.Equal(t, "{}", itemArgs)
+			require.Equal(t, "{}", completed.Response.Output[0].OfFunctionCall.Arguments)
+		})
+	}
+}
+
+func TestResponsesViaChatCompletion_TruncatedEmptyArguments(t *testing.T) {
+	stream := `data: {"id":"chat_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","function":{"name":"clock"}}]}}]}
+
+data: {"choices":[{"delta":{},"finish_reason":"length"}]}
+
+`
+	inner := &responsesBridgeTestTranslator{requestBody: []byte(`{}`), responseBodyCalls: []responsesBridgeBodyCall{{body: []byte(stream)}}}
+	tr := NewResponsesViaChatCompletionTranslator(inner)
+	_, _, err := tr.RequestBody(nil, &openai.ResponseRequest{Model: "model", Stream: true}, false)
+	require.NoError(t, err)
+	span := &recordingResponsesSpan{}
+	_, _, _, _, err = tr.ResponseBody(nil, strings.NewReader("ignored"), true, span)
+	require.NoError(t, err)
+	incomplete := span.chunks[len(span.chunks)-1].OfResponseIncomplete
+	require.NotNil(t, incomplete)
+	require.Len(t, incomplete.Response.Output, 1)
+	require.Empty(t, incomplete.Response.Output[0].OfFunctionCall.Arguments)
+}
+
 func TestResponsesViaChatCompletion_OutputIndexes(t *testing.T) {
 	stream := strings.Join([]string{
 		`data: {"id":"chat_1","choices":[{"index":0,"delta":{"tool_calls":[{"index":7,"id":"call_7","function":{"name":"first","arguments":"{"}}]}}]}`,
