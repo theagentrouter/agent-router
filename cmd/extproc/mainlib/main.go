@@ -47,6 +47,9 @@ import (
 // clients.
 const defaultInsecureMCPSessionEncryptionSeed = "default-insecure-seed"
 
+// sseHeartbeatEnv sets the default of the -sseHeartbeat flag.
+const sseHeartbeatEnv = "AI_GATEWAY_SSE_HEARTBEAT"
+
 // extProcFlags is the struct that holds the flags passed to the external processor.
 type extProcFlags struct {
 	configBundlePath                       string        // path to the sharded configuration bundle directory.
@@ -54,6 +57,7 @@ type extProcFlags struct {
 	logLevel                               slog.Level    // log level for the external processor.
 	logFormat                              string        // log output format for the external processor, "text" or "json".
 	enableRedaction                        bool          // enable redaction of sensitive information in debug logs.
+	sseHeartbeat                           time.Duration // quiet period before an SSE response gets a keepalive comment; 0 disables.
 	adminPort                              int           // HTTP port for the admin server (metrics and health).
 	requestHeaderAttributes                *string       // comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs.
 	spanRequestHeaderAttributes            *string       // comma-separated key-value pairs for mapping HTTP request headers to otel span attributes.
@@ -135,6 +139,14 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	)
 	fs.BoolVar(&flags.enableRedaction, "enableRedaction", false,
 		"Enable redaction of sensitive information in debug logs.")
+	fs.DurationVar(&flags.sseHeartbeat, "sseHeartbeat", 0,
+		"Send an SSE comment on a streaming response that has been quiet for this long. Defaults to $"+sseHeartbeatEnv+"; 0 disables.")
+	// The controller does not pass this flag, so the environment is how a deployment sets it.
+	if v := os.Getenv(sseHeartbeatEnv); v != "" {
+		if err := fs.Set("sseHeartbeat", v); err != nil {
+			errs = append(errs, fmt.Errorf("invalid %s: %w", sseHeartbeatEnv, err))
+		}
+	}
 	fs.IntVar(&flags.adminPort, "adminPort", 1064, "HTTP port for the admin server (serves /metrics and /health endpoints).")
 	fs.Func("requestHeaderAttributes",
 		"Comma-separated key-value pairs for mapping HTTP request headers to otel attributes shared across metrics, spans, and access logs. Format: x-tenant-id:tenant.id.",
@@ -199,6 +211,9 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 	}
 	if err := internalapi.ValidateLogFormat(flags.logFormat); err != nil {
 		errs = append(errs, err)
+	}
+	if flags.sseHeartbeat < 0 {
+		errs = append(errs, fmt.Errorf("sseHeartbeat must not be negative: %s", flags.sseHeartbeat))
 	}
 	if flags.requestHeaderAttributes != nil && *flags.requestHeaderAttributes != "" {
 		if _, err := internalapi.ParseRequestHeaderAttributeMapping(*flags.requestHeaderAttributes); err != nil {
@@ -351,6 +366,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	if err != nil {
 		return fmt.Errorf("failed to create external processor server: %w", err)
 	}
+	server.SetSSEHeartbeat(flags.sseHeartbeat)
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/chat/completions"), extproc.NewFactory(
 		chatCompletionMetricsFactory, tracing.ChatCompletionTracer(), endpointspec.ChatCompletionsEndpointSpec{}))
 	server.Register(path.Join(flags.rootPrefix, endpointPrefixes.OpenAI, "/v1/completions"), extproc.NewFactory(
