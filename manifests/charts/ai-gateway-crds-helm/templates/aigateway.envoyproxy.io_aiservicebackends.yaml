@@ -206,6 +206,21 @@ spec:
                     - name
                     x-kubernetes-list-type: map
                 type: object
+              responseBodyMutation:
+                description: |-
+                  ResponseBodyMutation defines the mutation of HTTP response body JSON fields that will be applied
+                  to the response from the backend before returning to the client.
+                properties:
+                  remove:
+                    description: |-
+                      Remove the given JSON field(s) from the HTTP response body before returning to the client.
+                      The value of Remove is a list of top-level field names to remove.
+                    items:
+                      type: string
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               schema:
                 description: |-
                   APISchema specifies the API schema of the output format of requests from
@@ -551,6 +566,21 @@ spec:
                 x-kubernetes-list-map-keys:
                 - name
                 x-kubernetes-list-type: map
+              responseBodyMutation:
+                description: |-
+                  ResponseBodyMutation defines the mutation of HTTP response body JSON fields that will be applied
+                  to the response from the backend before returning to the client.
+                properties:
+                  remove:
+                    description: |-
+                      Remove the given JSON field(s) from the HTTP response body before returning to the client.
+                      The value of Remove is a list of top-level field names to remove.
+                    items:
+                      type: string
+                    maxItems: 16
+                    type: array
+                    x-kubernetes-list-type: set
+                type: object
               schema:
                 description: |-
                   APISchema specifies the API schema of the output format of requests from
