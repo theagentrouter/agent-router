@@ -375,7 +375,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 			return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("failed to read body: %w", err)
 		}
 		o.bufferedBody = append(o.bufferedBody, buf...)
-		o.extractAmazonEventStreamEvents()
+		exception := o.extractAmazonEventStreamEvents()
 
 		for i := range o.events {
 			event := &o.events[i]
@@ -396,6 +396,13 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 			}
 		}
 
+		if exception != nil {
+			if err = serializeOpenAIStreamError(*exception, &newBody); err != nil {
+				return
+			}
+			err = &StreamResponseError{Err: fmt.Errorf("bedrock stream error: %s: %s", exception.Type, exception.Message)}
+			return
+		}
 		if endOfStream {
 			newBody = append(newBody, sseDoneFullLine...)
 		}
@@ -528,8 +535,8 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 }
 
 // extractAmazonEventStreamEvents extracts [awsbedrock.ConverseStreamEvent] from the buffered body.
-// The extracted events are stored in the processor's events field.
-func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) extractAmazonEventStreamEvents() {
+// Events preceding an exception must be sent before the terminal error.
+func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) extractAmazonEventStreamEvents() *openai.ErrorType {
 	// TODO: Maybe reuse the reader and decoder.
 	r := bytes.NewReader(o.bufferedBody)
 	dec := eventstream.NewDecoder()
@@ -540,7 +547,15 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) extractAmazonEventStreamE
 		msg, err := dec.Decode(r, nil)
 		if err != nil {
 			o.bufferedBody = o.bufferedBody[lastRead:]
-			return
+			return nil
+		}
+		if kind := msg.Headers.Get(":exception-type"); kind != nil {
+			o.bufferedBody = nil
+			var exception awsbedrock.BedrockException
+			if err := json.Unmarshal(msg.Payload, &exception); err != nil || exception.Message == "" {
+				exception.Message = kind.String()
+			}
+			return &openai.ErrorType{Type: kind.String(), Message: exception.Message}
 		}
 		var event awsbedrock.ConverseStreamEvent
 		eventType := msg.Headers.Get(":event-type")

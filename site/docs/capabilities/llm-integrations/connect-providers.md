@@ -92,11 +92,13 @@ Clients continue calling `POST /v1/responses`. Agent Router converts requests to
 
 Leaving this field unset, or setting it to `Responses`, keeps the native Responses API for these schemas. There is no automatic detection or retry to another API. This setting does not change other incoming endpoints, such as `/v1/chat/completions`.
 
-Leave `responsesTranslation` unset for `AWSAnthropic`, `GCPVertexAI`, and `GCPAnthropic`. These schemas always use the bridge and reject explicit values, including `Responses`, because they have no native Responses API.
+Leave `responsesTranslation` unset for `AWSAnthropic`, `AWSBedrock`, `GCPVertexAI`, and `GCPAnthropic`. These schemas always use the bridge and reject explicit values, including `Responses`, because they have no native Responses API.
 
 The bridge supports only the features available through the selected Chat Completions backend. Hosted tools, `previous_response_id`, `conversation`, background execution, reusable `prompt` references, `store: true`, file inputs, and file-ID images are rejected. Send prior messages and tool results explicitly in `input` for multi-turn conversations. Image URL inputs are supported only in user messages.
 
 Readable reasoning history is preserved as assistant text. Other unsupported input item kinds are skipped, which can remove conversation context. Encrypted reasoning, compaction, and item references are rejected rather than silently dropped.
+
+For `AWSBedrock`, the bridge does not preserve [reasoning signatures](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_ReasoningTextBlock.html). Use Chat Completions if you need to replay signed reasoning blocks in later turns.
 
 Reasoning text is returned separately from the visible answer, as reasoning output items and streaming events. Model refusals are preserved as refusal content parts. `include` and `top_logprobs` requests are not supported by the bridge and are rejected.
 
