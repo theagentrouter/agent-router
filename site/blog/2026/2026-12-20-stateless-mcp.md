@@ -14,124 +14,63 @@ description: >-
 
 ![Stateless MCP on Agent Router](/img/og/blog/stateless-mcp.png)
 
-The [Model Context Protocol](https://modelcontextprotocol.io/) is how AI agents call tools for searching your docs, querying a database, opening a ticket, and so on.
+The [Model Context Protocol](https://modelcontextprotocol.io/) is how AI agents call tools: searching docs, querying a database, opening a ticket, and so on.
 
-Until recently, every MCP connection started with a handshake. The client sent `initialize`, the server sent back a session ID, and every call after had to carry it. Lose it and you started over. Agent Router kept the upstream session state in an encrypted ID itself, so any Agent Router replica could handle the next call, but renewing or re-establishing a session was still an extra step. Upstream MCP servers often still held their own in-memory sessions, so those backends still needed sticky routing or a shared session store.
+Until recently, every MCP connection started with a handshake. The client sent `initialize`, the server sent back a session ID, and every call after had to carry it. Lose it and you started over. Agent Router already packed upstream session details into an encrypted client token so any Agent Router replica could continue the conversation, but the handshake was still an extra step, and many MCP servers still kept their own in-memory sessions.
 
-The **2026-07-28** revision, shaped by the MCP working groups, takes that away. There is no session to create or keep. Each request carries everything it needs and stands on its own.
+The **2026-07-28** revision takes that away. Each request carries what it needs and stands on its own.
 
-**Agent Router now supports this stateless flow as well as the classic one you already use.** You can keep existing agents and backends where they are, and build new ones on the simpler protocol on the same Gateway, with the same policy and observability around both.
+**Agent Router now supports this stateless flow alongside the classic one you already use.** Keep existing agents where they are, build new ones on the simpler protocol, and run both on the same Gateway with the same policy and observability.
 
 <!-- truncate -->
 
-## Why sessions became a production bottleneck
+## Why sessions got in the way
 
-The session model made sense when MCP was young. It gave client and server a place to agree on capabilities up front, and it fit a single client talking to a single local server over `stdio`.
+The session model made sense when MCP was young. It gave client and server a place to agree on capabilities up front, and it worked fine for a single client talking to a single local server over `stdio`.
 
-At gateway scale, with many agents, many backends, and many replicas, the same model starts to fight the way cloud-native systems are supposed to work. That is not just our experience. A growing set of operator writeups keep landing on the same bottlenecks:
+At production scale, across the community, people running remote MCP keep running into the same friction. **Session management** is the root of it. You pay for an `initialize` round trip before the first real tool call. You carry `Mcp-Session-Id` forever after. When that ID expires, lands on a process that never saw it, or disappears with a restart, the client has to reconnect and start over. Gateways end up tracking and encrypting session state. MCP servers that keep sessions in memory push you toward sticky routing or a shared store just so the next request finds the right MCP server replica.
 
-- [Google's Transports Working Group post](https://developers.googleblog.com/scaling-ai-agent-infrastructure-with-the-mcp-stateless-updates/) frames sticky affinity, pod restarts that wipe in-memory sessions, and Redis (or similar) session stores as the tax of protocol-level sessions at cloud scale.
-- [DigitalOcean's migration guide](https://www.digitalocean.com/community/conceptual-articles/migrate-mcp-server-beyond-sticky-sessions) shows the failure mode concretely: `initialize` lands on one replica, the next `POST` round-robins to another, and the client gets `404` / `Session terminated` before it can list a single tool. Sticky cookies help browsers more than agents, and they leave load uneven across pods.
-- [Ben Greenberg's gateway-focused note](https://dev.to/bengreenberg/what-stateless-mcp-changes-for-gateways-74h) (looking at Agent Router's own design) points out that even when a gateway packs upstream session IDs into an encrypted client token, backends that still keep sessions force sticky upstream routing, and the handshake still fans out `initialize` before the first real tool call.
-- Others, from [load-balancer / sticky-session explainers](https://bex.co/blog/2026/07/09/mcp-stateless-spec-freeze-load-balancers) to [Kuadrant's scaling guide](https://github.com/kuadrant/mcp-gateway/blob/main/docs/guides/scaling.md), draw the same line: classic `2025-11-25` traffic needs affinity or a shared session store before you scale replicas; `2026-07-28` traffic does not.
+That spills straight into **scalability**. Round-robin is the boring default for HTTP, but a process-local session breaks it: `initialize` hits one pod, the next `POST` hits another, and you get `404` / "session not found" before the agent lists a single tool. Sticky affinity hides the bug and creates a new one. Load piles onto the pods that already hold sessions, while new replicas sit idle. A Redis (or similar) session store can share state across instances, but that is more infrastructure, more latency, and another thing that has to stay up for tool traffic to work.
 
-Put together, the recurring costs look like this:
+**Fault tolerance** suffers for the same reason. If an MCP server pod crashes or rolls during a deploy, every in-memory session on that pod is gone. Active agents see errors mid-conversation and have to re-handshake. You wanted another replica for resilience. Instead, the session model made every replica a single point of failure for the clients pinned to it.
 
-- an extra round trip before the first real tool call
-- a new kind of error when a session expired or landed on the wrong replica
-- more for the gateway to do for tracking sessions and encrypting them, and more pressure to pin traffic to the right MCP server replica when that server kept session state in memory
-- sticky routing or shared stores on the MCP server side so round-robin did not return "session not found"
-- weak fault tolerance: if an MCP server pod crashed, in-memory sessions disappeared and active clients had to reconnect
-- more to think about during upgrades to find out which clients and backends are on which version
-
-Agent Router's classic path already avoided sticky routing across Agent Router replicas by packing per-backend session IDs into the encrypted client token. The remaining pain was often upstream: MCP servers that still required sessions, and the handshake cost before the first real tool call.
-
-If you have built a regular HTTP API before, you already know the simpler alternative: send a request, get a response, done. That is what the new spec brings to MCP, and what you need if tool traffic is going to scale like the rest of your stack.
+That leftover friction was mostly on the MCP servers and in the handshake before useful work. If you have built a regular HTTP API, you already know the simpler shape. Send a request, get a response, done. That is what the new spec brings to MCP.
 
 ## What changed in 2026-07-28
 
-Three changes make the flow simpler for clients, servers, and intermediaries:
+The modern path drops protocol sessions entirely. Clients skip the `initialize` / `initialized` handshake and the `Mcp-Session-Id` header. `server/discover` is how a client asks what the server supports, as a one-shot call that leaves server-side state alone. Who you are travels on every call: protocol version, client info, and capabilities live in `_meta`, with mirrored `Mcp-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` headers so a gateway can route, rate-limit, and audit from those headers alone. On Agent Router, tool names already look like `backend__tool`, so the header and the body name point at the same upstream.
 
-- **No session.** The gateway does not create one and the client does not send one. `initialize` / `initialized` and `Mcp-Session-Id` are gone from the modern path.
-- `server/discover` **replaces** `initialize`. One call asks "what do you support?" instead of a handshake that also set up state.
-- **Identity travels with every request.** The protocol version, client name, and capabilities go in `_meta` and a few `Mcp-*` headers on each call, instead of being negotiated once and remembered.
-
-Those headers matter for gateways especially. `Mcp-Protocol-Version`, `Mcp-Method`, and `Mcp-Name` (for tool, resource, or prompt targeting) are mirrored with the JSON-RPC body so proxies can **route, rate-limit, and audit without deep packet inspection**. On Agent Router, tool names already look like `backend__tool`, so `Mcp-Name` and the body name both point at the same upstream.
-
-If a request carries those headers and the `_meta` block, the gateway handles it on the stateless path. If it carries a session ID and the classic `initialize` shape, it follows the familiar session path. Each request is handled for what it is.
+If a request looks modern, the gateway takes the stateless path. If it looks classic, it takes the session path it already knows. Each request is handled for what it is.
 
 ![Session-anchored vs self-describing MCP requests](/img/blog/mcp-stateless-request-flow.png)
 
-## Pair your clients and backends by era. Dual-era fits either
+## Pair clients and backends by era
 
-You do not have to move everything at once. MCP servers fall into three buckets:
+You can move at your own pace. MCP servers are **legacy** (classic sessions), **modern** (2026-07-28), or **dual-era** (both). Dual-era backends are the bridge: use them on classic routes today and on stateless routes tomorrow.
 
-| Backend kind | Speaks classic (session) | Speaks 2026-07-28 (stateless) |
-| ------------ | ------------------------ | ----------------------------- |
-| **Legacy**   | Yes                      | No                            |
-| **Modern**   | No                       | Yes                           |
-| **Dual-era** | Yes                      | Yes                           |
-
-The rule for Agent Router is simple: **keep each `MCPRoute`'s backends in the same era family.**
-
-- A **classic** route may reference **legacy** backends, **dual-era** backends (speaking the classic protocol), or both.
-- A **stateless** route may reference **modern** backends, **dual-era** backends (speaking 2026-07-28), or both.
-- Do **not** put a modern-only backend on a classic route, or a legacy-only backend on a stateless route.
-
-Dual-era backends are the bridge. Use them with classic routes today and with stateless routes tomorrow, or run both routes side by side while you roll things out.
+The rule is simple. Keep each `MCPRoute` in one era family. Pair a classic route with **legacy** and **dual-era** backends speaking the classic protocol. Pair a stateless route with **modern** and **dual-era** backends speaking 2026-07-28.
 
 ![Classic MCPRoute vs stateless MCPRoute era pairings](/img/blog/mcp-route-era-pairings.png)
 
-**On the classic, session-based flow**
+Both routes live on the same Gateway. Point classic clients at the classic path and modern clients at the stateless path. Move a group when it is ready, and leave the rest where it is.
 
-- An `MCPRoute` whose backends are **legacy**, or **legacy + dual-era**
-- Existing agents keep working exactly as they do today
+## What gets easier
 
-**On the new stateless flow (2026-07-28)**
+For **agents**, the new flow is mostly less ceremony. They go straight to useful work on the first tool call, and they skip the "session expired, please reconnect" loop. Short-lived and serverless agents especially benefit: they can start, call a tool, and exit while treating each call as self-contained. `server/discover` is optional when you want capabilities up front, and every call stays free to land on any healthy Agent Router or MCP server replica.
 
-- An `MCPRoute` whose backends are **modern**, or **modern + dual-era**
-- New agents skip the handshake and each call stands alone
+For **operators**, the wins line up with the pain above. **Scalability** becomes ordinary again: any Agent Router replica and any MCP server replica can answer the next call behind plain round-robin balancing. **Session management** shrinks on the modern path to self-describing requests, and fan-out methods like `server/discover` and `tools/list` re-check backends per request when the caller's presented claims or route policy change. **Fault tolerance** improves because the next request after a pod crash or rollout simply goes to a healthy MCP server replica.
 
-Both routes live on the same Gateway. Point classic clients at the classic path and modern clients at the stateless path. Move a group of clients and their backends when they are ready. Leave the rest on the classic flow for now.
+Mirrored `Mcp-*` headers also mean method- and tool-aware policy can sit with the rest of your HTTP edge controls, using the same header-based view the gateway already has.
 
-## What you get from this
+## Try it
 
-**If you build agents**, the new flow is simply less to manage:
-
-- No handshake before your first tool call
-- No "session expired, please reconnect" to handle
-- Simpler clients, especially for short-lived or serverless agents that start and exit quickly
-- Optional `server/discover` when you want capabilities up front. It does not pin you to a replica
-
-**If you run the gateway or the MCP servers behind it**, there is less to operate on the new flow:
-
-- Any Agent Router replica can handle any stateless request. There is no gateway session store to share
-- Any MCP server replica can answer the next call too. No sticky routing to a particular backend pod, and no Redis session store just to keep MCP sessions alive
-- Better fault tolerance: if an MCP server pod crashes, there is no in-memory session to lose. The next request goes to a healthy replica
-- Horizontal scale gets boring again. Add or remove MCP server replicas behind ordinary round-robin load balancing
-- No session tokens to rotate or let expire on the modern path
-- Fan-out (`server/discover`, `tools/list`, and the other list methods) re-evaluates backends **per request**, so a revoked token stops seeing a backend on the next call instead of waiting for a session to die
-- Classic and stateless traffic share the same Gateway and the same dashboards, so you can roll out gradually and keep an eye on both
-
-**If you secure and observe the edge**, mirrored `Mcp-*` headers mean method- and tool-aware policy can sit where the rest of your HTTP policy already lives, without parsing every JSON-RPC body at the gateway layer.
-
-## Try it on your MCP route
-
-Your agents still connect to your MCP route, for example `http://localhost:1975/mcp` with `aigw run`, or `https://<gateway>/mcp` in a cluster.
-
-With the new flow, a client does three things: ask what the server supports, list the available tools, and call one. There is no session header and no step before the first one.
-
-You don't need to hand-write these headers in regular code. Most MCP SDKs will set them for you. The examples below use `curl` so you can see what goes over the wire.
-
-Set the endpoint for your stateless route once:
+Agents still connect to your MCP route, for example `http://localhost:1975/mcp` with `aigw run`, or `https://<gateway>/mcp` in a cluster. With the new flow you discover, list tools, and call one. Most SDKs set the headers for you. The `curl` examples below are just so you can see the wire format.
 
 ```bash
 MCP_URL="http://localhost:1975/mcp"
 ```
 
-### 1. Ask what the server supports
-
-This replaces the classic `initialize` call. The `_meta` block just tells the server who you are and which protocol version you speak.
+Ask what the route supports with `server/discover`:
 
 ```bash
 curl -s "$MCP_URL" \
@@ -156,40 +95,9 @@ curl -s "$MCP_URL" \
   }'
 ```
 
-The gateway replies with the protocol versions and capabilities available on that route, typically by discovering each selected backend and merging the answers.
+List tools the same way, with `Mcp-Method: tools/list` and the same `_meta` block. Merged names keep the `backend__tool` prefix so a later call knows where to go. Cache hints (`ttlMs`, `cacheScope`) merge conservatively: the shortest TTL and the most restrictive scope win.
 
-### 2. List the available tools
-
-Same pattern, different method. You are asking "what tools can I call?", again with your identity in `_meta` so the gateway doesn't need to remember it from the previous step.
-
-```bash
-curl -s "$MCP_URL" \
-  -H "Content-Type: application/json" \
-  -H "Accept: application/json" \
-  -H "Mcp-Protocol-Version: 2026-07-28" \
-  -H "Mcp-Method: tools/list" \
-  -d '{
-    "jsonrpc": "2.0",
-    "id": 2,
-    "method": "tools/list",
-    "params": {
-      "_meta": {
-        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
-        "io.modelcontextprotocol/clientInfo": {
-          "name": "demo-agent",
-          "version": "1.0.0"
-        },
-        "io.modelcontextprotocol/clientCapabilities": {}
-      }
-    }
-  }'
-```
-
-Merged tool names keep the `backend__tool` prefix so a later `tools/call` knows where to go. Cache hints from the new spec (`ttlMs`, `cacheScope`) merge conservatively: the shortest TTL and the most restrictive scope win.
-
-### 3. Call a tool
-
-Pick a tool from the list you just got. Names like `search-service__search` tell the gateway which backend should handle the call. On the stateless path that name also appears in the `Mcp-Name` header, so the gateway can route it without opening the body.
+Then call a tool that actually appeared in that list. On the `/mcp` route below, that might look like `search-service__search`:
 
 ```bash
 curl -s "$MCP_URL" \
@@ -219,26 +127,13 @@ curl -s "$MCP_URL" \
   }'
 ```
 
-Each call above is self-contained. Send any one of them to any healthy Agent Router replica and it works. Use a tool name that actually appears in your `tools/list` response for the same route.
-
-## How the gateway handles it
-
-You don't flip a switch to turn on stateless MCP. You don't reconfigure an existing classic route.
-
-For each request the gateway looks at what actually arrived:
-
-- A new-style request (`Mcp-Protocol-Version: 2026-07-28`, `Mcp-Method`, and the `_meta` block) follows the stateless path.
-- A classic request (`Mcp-Session-Id` and `initialize`) follows the session path it already knows.
-
-Under the classic path, Agent Router still packs per-backend session IDs into its encrypted client-facing session so any Agent Router replica can continue the conversation. Under the modern path, that scaffolding is unnecessary: route comes from the request, the target backend comes from the namespaced tool name, capabilities come from `server/discover`, and identity comes from the bearer token on the call.
-
-Each `MCPRoute` serves the era it was set up for. Keep your classic routes running. Add stateless routes where you are ready. Both sit on the same Gateway, behind the same policy.
+Each call is self-contained. Any healthy Agent Router replica can handle it. If a response is lost, retry only when the operation is safe to repeat, or rely on application-level deduplication for writes.
 
 ## What you configure
 
-Nothing extra for the protocol itself. Just keep each route's backends in the same era family.
+Nothing extra for the protocol itself. Keep each route's backends in the same era family, and give each style its own path.
 
-A classic route might look like this (legacy servers, dual-era servers speaking classic, or both):
+A classic route (legacy servers, dual-era servers speaking classic, or both):
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -265,7 +160,7 @@ spec:
       path: "/mcp"
 ```
 
-A stateless route follows the same shape, pointing at modern or dual-era backends that speak 2026-07-28. Give it its own path so each style has a clear address:
+A stateless route for modern or dual-era backends on 2026-07-28:
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1beta1
@@ -285,35 +180,30 @@ spec:
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp"
-    - name: search-service # add more without touching clients
+    - name: search-service # add more; clients keep the same path
       kind: Backend
       group: gateway.envoyproxy.io
       path: "/mcp"
 ```
 
-For a quick local try with both paths, use a config file that declares the two routes explicitly. The `aigw run --mcp-json` shortcut is handy for a single route, but it only creates `/mcp`. To keep classic traffic on `/mcp/classic` and new traffic on `/mcp`, point `aigw run` at a YAML config containing both `MCPRoute`s above (see `internal/autoconfig/config.yaml.tmpl` in the repo for the pattern).
+For a local try with both paths, point `aigw run` at a YAML config that declares both routes. The `--mcp-json` shortcut creates a single `/mcp` route; use the YAML form when you want `/mcp` and `/mcp/classic` together (see `internal/autoconfig/config.yaml.tmpl` for the pattern).
 
-Point classic clients at the classic path and stateless clients at the stateless path. Both live on the same Gateway.
+## At a glance
 
-## Before and after at a glance
-
-|                     | Session-based (classic)                   | Stateless (`2026-07-28`) on Agent Router                     |
-| ------------------- | ----------------------------------------- | ------------------------------------------------------------ |
-| How you start       | `initialize` and get a session ID         | `server/discover` (no session)                               |
-| What follows        | Include `Mcp-Session-Id` each time        | No session header                                            |
-| Who you are         | Agreed once, remembered                   | Sent on every request in `_meta` and headers                 |
-| Gateway work        | Track and route sessions                  | Route each request on its own                                |
-| Backend set         | Fixed for the life of the session         | Re-evaluated per request                                     |
-| Routing at the edge | Often needs body inspection               | `Mcp-Method` / `Mcp-Name` headers                            |
-| MCP server scale    | Sticky sessions or a shared session store | Plain round-robin; any replica can answer                    |
-| Running both styles | Each style has its own route              | Both routes live on the same Gateway, same observability     |
-| Allowed backends    | Legacy + dual-era                         | Modern + dual-era                                            |
-| If something fails  | Session lost; reconnect and start over    | Retry an idempotent call, or use app-level dedupe for writes |
+|                     | Classic (session)                       | Stateless (`2026-07-28`)                                 |
+| ------------------- | --------------------------------------- | -------------------------------------------------------- |
+| Start               | `initialize` + session ID               | `server/discover`                                        |
+| Later calls         | Carry `Mcp-Session-Id`                  | Self-describing `_meta` + `Mcp-*` headers                |
+| Session management  | Handshake, tokens, expiry, reconnect    | Self-describing requests on the modern path              |
+| Scalability         | Sticky routing or a shared session store | Plain round-robin; any MCP server replica can answer     |
+| Fault tolerance     | Pod loss drops in-memory sessions       | Next request goes to a healthy MCP server replica        |
+| Allowed backends    | Legacy + dual-era                       | Modern + dual-era                                        |
+| If something fails  | Reconnect and start over                | Retry an idempotent call, or dedupe writes in the app    |
 
 ## Wrapping up
 
-Stateless MCP makes agent-to-tool traffic feel like the rest of your HTTP services: request in, response out, no sticky state in between. That is the direction the wider ecosystem is moving, from the [2026-07-28 specification](https://modelcontextprotocol.io/specification) through cloud providers documenting how to [scale agent infrastructure without sessions](https://developers.googleblog.com/scaling-ai-agent-infrastructure-with-the-mcp-stateless-updates/).
+Stateless MCP makes agent-to-tool traffic feel like the rest of your HTTP services: request in, response out, with each call free to land anywhere healthy. That is where the [2026-07-28 specification](https://modelcontextprotocol.io/specification) is pointed, and it is how you get simpler **session management**, ordinary **scalability**, and better **fault tolerance** for the MCP servers behind the gateway.
 
-Agent Router now gives you both options on the same Gateway. Keep what you have on the classic flow, build new agents on 2026-07-28 starting with `server/discover`, and use dual-era backends wherever you want a smooth path between the two. Keep each `MCPRoute` era-clean (legacy + dual-era on one path, modern + dual-era on the other) and adopt the new flow at your own pace.
+Agent Router gives you both options on the same Gateway. Keep classic routes running, add stateless routes when you are ready, and use dual-era backends as the bridge. Keep each `MCPRoute` era-clean, and move at your own pace.
 
 Learn more in the [MCP Gateway docs](/docs/capabilities/mcp) and the [MCP specification](https://modelcontextprotocol.io/specification). If you try it, we'd love to hear how it goes. Open an issue or find us in the project community.
