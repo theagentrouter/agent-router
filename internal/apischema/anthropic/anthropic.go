@@ -405,13 +405,13 @@ func (m *ContentBlockParam) MarshalJSON() ([]byte, error) {
 		return json.Marshal(m.RedactedThinking)
 	}
 	if m.ToolUse != nil {
-		return json.Marshal(m.ToolUse)
+		return json.MarshalDeterministic(m.ToolUse)
 	}
 	if m.ToolResult != nil {
 		return json.Marshal(m.ToolResult)
 	}
 	if m.ServerToolUse != nil {
-		return json.Marshal(m.ServerToolUse)
+		return json.MarshalDeterministic(m.ServerToolUse)
 	}
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)
@@ -1626,7 +1626,7 @@ func (m *MessagesContentBlock) MarshalJSON() ([]byte, error) {
 		return json.Marshal(m.Text)
 	}
 	if m.Tool != nil {
-		return json.Marshal(m.Tool)
+		return json.MarshalDeterministic(m.Tool)
 	}
 	if m.Thinking != nil {
 		return json.Marshal(m.Thinking)
@@ -1635,7 +1635,7 @@ func (m *MessagesContentBlock) MarshalJSON() ([]byte, error) {
 		return json.Marshal(m.RedactedThinking)
 	}
 	if m.ServerToolUse != nil {
-		return json.Marshal(m.ServerToolUse)
+		return json.MarshalDeterministic(m.ServerToolUse)
 	}
 	if m.WebSearchToolResult != nil {
 		return json.Marshal(m.WebSearchToolResult)

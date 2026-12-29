@@ -170,7 +170,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) RequestBody(_ []byte, ope
 		}
 	}
 
-	newBody, err = json.Marshal(bedrockReq)
+	newBody, err = json.MarshalDeterministic(bedrockReq)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal body: %w", err)
 	}
@@ -335,7 +335,7 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) bedrockToolUseToOpenAICal
 	if toolUse == nil {
 		return nil
 	}
-	arguments, err := json.Marshal(toolUse.Input)
+	arguments, err := json.MarshalDeterministic(toolUse.Input)
 	if err != nil {
 		return nil
 	}

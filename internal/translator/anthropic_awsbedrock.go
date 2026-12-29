@@ -162,7 +162,7 @@ func (a *anthropicToAWSBedrockTranslator) RequestBody(_ []byte, body *anthropics
 		a.convertTools(body, &bedrockReq)
 	}
 
-	newBody, err = json.Marshal(bedrockReq)
+	newBody, err = json.MarshalDeterministic(bedrockReq)
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to marshal body: %w", err)
 	}

@@ -212,7 +212,7 @@ func appendAnthropicAssistantMessage(messages []openai.ChatCompletionMessagePara
 				Text: &text,
 			})
 		case block.ToolUse != nil:
-			args, _ := json.Marshal(block.ToolUse.Input)
+			args, _ := json.MarshalDeterministic(block.ToolUse.Input)
 			if args == nil {
 				args = []byte("{}")
 			}
