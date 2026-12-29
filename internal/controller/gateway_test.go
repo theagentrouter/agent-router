@@ -4556,6 +4556,18 @@ func Test_mergeHeaderMutations(t *testing.T) {
 			},
 		},
 		{
+			name: "route remove drops backend set for same header name",
+			routeLevel: &aigv1b1.HTTPHeaderMutation{
+				Remove: []string{"X-Custom"},
+			},
+			backendLevel: &aigv1b1.HTTPHeaderMutation{
+				Set: []gwapiv1.HTTPHeader{{Name: "x-custom", Value: "backend-value"}},
+			},
+			expected: &aigv1b1.HTTPHeaderMutation{
+				Remove: []string{"x-custom"},
+			},
+		},
+		{
 			name: "remove operations are combined and deduplicated",
 			routeLevel: &aigv1b1.HTTPHeaderMutation{
 				Remove: []string{"X-Remove", "x-shared"},
@@ -4937,6 +4949,18 @@ func Test_mergeBodyMutations(t *testing.T) {
 			},
 			expected: &aigv1b1.HTTPBodyMutation{
 				Set: []aigv1b1.HTTPBodyField{{Path: "service_tier", Value: "\"route-value\""}},
+			},
+		},
+		{
+			name: "route remove drops backend set for same field path",
+			routeLevel: &aigv1b1.HTTPBodyMutation{
+				Remove: []string{"service_tier"},
+			},
+			backendLevel: &aigv1b1.HTTPBodyMutation{
+				Set: []aigv1b1.HTTPBodyField{{Path: "service_tier", Value: "\"backend-value\""}},
+			},
+			expected: &aigv1b1.HTTPBodyMutation{
+				Remove: []string{"service_tier"},
 			},
 		},
 		{
