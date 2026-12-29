@@ -172,3 +172,17 @@ func TestNewCodec_EmptySeed(t *testing.T) {
 	_, err = NewCodec("seed", 1, "", 0)
 	require.NoError(t, err)
 }
+
+func TestValidModel(t *testing.T) {
+	for _, model := range []string{"", "gpt-4o", "gemini-2.5-flash@default", "publishers/google/models/x", "my model"} {
+		require.True(t, ValidModel(model), model)
+	}
+	require.False(t, ValidModel("team|gemini"))
+
+	// ValidModel agrees with Encode: a model it accepts encodes, one it rejects does not.
+	c := newCodec("primary-seed", "")
+	for _, model := range []string{"gpt-4o", "team|gemini"} {
+		_, err := c.Encode(&BackendID{Namespace: "ns", Name: "b", Kind: KindBatch, Model: model, NativeID: "n"})
+		require.Equal(t, ValidModel(model), err == nil, model)
+	}
+}
