@@ -214,6 +214,7 @@ following variables are available in a `costExpression`:
 | `cached_input_tokens`         | uint   | Input tokens served from the provider's cache.   |
 | `cache_creation_input_tokens` | uint   | Input tokens charged for writing to the cache.   |
 | `reasoning_tokens`            | uint   | Reasoning tokens (for reasoning-capable models). |
+| `input_audio_seconds`         | double | Input audio duration in seconds for transcriptions/translations; 0 without a duration (e.g. whisper-1 translations as JSON). Needs `int()` or `uint()` to cast to an integer cost. |
 | `model`                       | string | The resolved model name.                         |
 | `backend`                     | string | The serving backend name.                        |
 | `route_name`                  | string | The route name.                                  |
