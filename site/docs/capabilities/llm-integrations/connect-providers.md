@@ -106,7 +106,7 @@ Presence and frequency penalties, `text.verbosity`, and `service_tier` are forwa
 
 The bridge forwards `user` and includes it with the requested tool configuration in returned Responses objects. `safety_identifier`, `prompt_cache_key`, and `prompt_cache_retention` are not supported and are rejected.
 
-For Gemini Flash models that support thinking levels, `reasoning.effort: minimal` selects minimal thinking.
+For Gemini Flash models that support thinking levels, and for Gemini Helium, `reasoning.effort: minimal` selects minimal thinking.
 
 For `AWSAnthropic` and `GCPAnthropic`, `text.format.type: json_object` is rejected. JSON schema output is accepted only for models supported by the selected backend, using the configured model override when present. See [Anthropic structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs).
 

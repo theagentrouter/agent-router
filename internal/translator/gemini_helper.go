@@ -640,11 +640,29 @@ func mediaResolutionAvailable(requestModel internalapi.RequestModel) bool {
 	return geminiMajorVersion(requestModel) >= 3
 }
 
+// geminiHeliumModel is a Gemini model whose name carries no version number. It accepts the thinking
+// levels MINIMAL, LOW, MEDIUM, HIGH (default) and XHIGH, so it is matched by name.
+// https://docs.cloud.google.com/gemini/platform/models/gemini/helium
+const geminiHeliumModel = "gemini-helium"
+
+// geminiModelBaseName returns the lowercased model name after the last "/", so that
+// "publishers/google/models/gemini-helium" and "gemini-helium" compare equal.
+func geminiModelBaseName(requestModel internalapi.RequestModel) string {
+	m := strings.ToLower(requestModel)
+	return m[strings.LastIndex(m, "/")+1:]
+}
+
+// isGeminiHeliumModel checks if the model is Gemini Helium.
+func isGeminiHeliumModel(requestModel internalapi.RequestModel) bool {
+	return geminiModelBaseName(requestModel) == geminiHeliumModel
+}
+
 // reasoningEffortAvailable checks if the model supports reasoning effort.
-// Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth.
+// Gemini 3 and later models support this feature (as thinking_level) for controlling reasoning depth,
+// and so does Gemini Helium, whose name has no version number.
 // https://ai.google.dev/gemini-api/docs/thinking#thinking-levels
 func reasoningEffortAvailable(requestModel internalapi.RequestModel) bool {
-	return geminiMajorVersion(requestModel) >= 3
+	return isGeminiHeliumModel(requestModel) || geminiMajorVersion(requestModel) >= 3
 }
 
 // isGeminiFlashModel checks if the model is a Gemini Flash model.
@@ -663,19 +681,17 @@ func supportsMediumThinkingLevel(model internalapi.RequestModel) bool {
 
 // mapReasoningEffortToThinkingLevel converts OpenAI reasoning effort levels to Gemini thinking levels.
 // The mapping depends on the model type:
-// - "none" or "minimal" → ThinkingLevelMinimal (Gemini Flash only)
+// - "none" or "minimal" → ThinkingLevelMinimal (Gemini Flash and Helium only)
 // - "low" → ThinkingLevelLow
 // - "medium" → ThinkingLevelMedium, except ThinkingLevelHigh for Gemini 3 Pro and 3.1 Flash-Lite Image, which have no medium level
 // - "high" → ThinkingLevelHigh (every Gemini 3 model; it is the Pro default)
-// - "xhigh" → ThinkingLevelXhigh (documented for Gemini 4 Neon and Hydrogen)
+// - "xhigh" → ThinkingLevelXhigh (documented for Gemini 4 Neon, Hydrogen and Helium)
 // https://docs.cloud.google.com/vertex-ai/generative-ai/docs/start/get-started-with-gemini-3#openai-example
 func mapReasoningEffortToThinkingLevel(reasonEffort openai.ReasoningEffort, model internalapi.RequestModel) (genai.ThinkingLevel, error) {
-	isFlash := isGeminiFlashModel(model)
-
 	switch reasonEffort {
 	case openai.ReasoningEffortNone, openai.ReasoningEffortMinimal:
-		if !isFlash {
-			return "", fmt.Errorf("%w: reasoning effort '%s' is only supported for Gemini Flash models", internalapi.ErrInvalidRequestBody, reasonEffort)
+		if !isGeminiFlashModel(model) && !isGeminiHeliumModel(model) {
+			return "", fmt.Errorf("%w: reasoning effort '%s' is only supported for Gemini Flash and Helium models", internalapi.ErrInvalidRequestBody, reasonEffort)
 		}
 		return genai.ThinkingLevelMinimal, nil
 	case openai.ReasoningEffortLow:

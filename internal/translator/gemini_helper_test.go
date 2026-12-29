@@ -2065,7 +2065,7 @@ func TestOpenAIReqToGeminiGenerationConfig(t *testing.T) {
 			input: &openai.ChatCompletionRequest{
 				ReasoningEffort: openai.ReasoningEffortNone,
 			},
-			expectedErrMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+			expectedErrMsg: "reasoning effort 'none' is only supported for Gemini Flash and Helium models",
 			requestModel:   "gemini-4-neon",
 		},
 		{
@@ -3416,13 +3416,13 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			name:             "none effort on Pro returns error",
 			reasoningEffort:  "none",
 			model:            "gemini-3-pro",
-			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash and Helium models",
 		},
 		{
 			name:             "none effort on Gemini 4 returns error",
 			reasoningEffort:  "none",
 			model:            "gemini-4-hydrogen",
-			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash models",
+			expectedErrorMsg: "reasoning effort 'none' is only supported for Gemini Flash and Helium models",
 		},
 		{
 			name:             "medium effort on Gemini 4 maps to ThinkingLevelMedium",
@@ -3446,7 +3446,7 @@ func TestMapReasoningEffortToThinkingLevel(t *testing.T) {
 			name:             "minimal effort on Pro returns error",
 			reasoningEffort:  "minimal",
 			model:            "gemini-3-pro",
-			expectedErrorMsg: "reasoning effort 'minimal' is only supported for Gemini Flash models",
+			expectedErrorMsg: "reasoning effort 'minimal' is only supported for Gemini Flash and Helium models",
 		},
 		{
 			name:             "low effort maps to ThinkingLevelLow",
@@ -3571,6 +3571,39 @@ func TestGeminiVersionGates(t *testing.T) {
 			assert.Equal(t, tc.available, mediaResolutionAvailable(tc.model), "mediaResolutionAvailable")
 		})
 	}
+}
+
+// gemini-helium has no version number in its name, so it is matched by name. Every reasoning
+// effort maps to one of its five documented thinking levels, with or without the publisher path.
+// Media resolution stays off because its docs have no media resolution setting.
+func TestGeminiHeliumThinkingLevels(t *testing.T) {
+	want := map[openai.ReasoningEffort]genai.ThinkingLevel{
+		openai.ReasoningEffortNone:    genai.ThinkingLevelMinimal,
+		openai.ReasoningEffortMinimal: genai.ThinkingLevelMinimal,
+		openai.ReasoningEffortLow:     genai.ThinkingLevelLow,
+		openai.ReasoningEffortMedium:  genai.ThinkingLevelMedium,
+		openai.ReasoningEffortHigh:    genai.ThinkingLevelHigh,
+		openai.ReasoningEffortXhigh:   genai.ThinkingLevelXhigh,
+	}
+	for _, model := range []internalapi.RequestModel{"gemini-helium", "Gemini-Helium", "publishers/google/models/gemini-helium"} {
+		t.Run(model, func(t *testing.T) {
+			assert.False(t, mediaResolutionAvailable(model), "mediaResolutionAvailable")
+			for effort, level := range want {
+				gc, _, err := openAIReqToGeminiGenerationConfig(&openai.ChatCompletionRequest{ReasoningEffort: effort}, model)
+				require.NoError(t, err, effort)
+				require.NotNil(t, gc.ThinkingConfig, effort)
+				assert.Equal(t, level, gc.ThinkingConfig.ThinkingLevel, effort)
+			}
+		})
+	}
+}
+
+func TestGeminiHeliumNameMatch(t *testing.T) {
+	assert.True(t, isGeminiHeliumModel("publishers/google/models/gemini-helium"))
+	assert.False(t, isGeminiHeliumModel("gemini-helium-image"), "only the exact name matches")
+	assert.False(t, reasoningEffortAvailable("gemini-flash-latest"), "other unversioned names stay off")
+	_, err := mapReasoningEffortToThinkingLevel(openai.ReasoningEffortMinimal, "gemini-3-pro")
+	require.ErrorContains(t, err, "only supported for Gemini Flash and Helium models", "non-Flash models still reject minimal")
 }
 
 func TestUserMsgToGeminiPartsMediaResolutionByModelVersion(t *testing.T) {
