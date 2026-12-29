@@ -80,6 +80,10 @@ extProc:
   ##   # The GenAI conventions treat message content as opt-in.
   ##   - name: OTEL_INSTRUMENTATION_GENAI_CAPTURE_MESSAGE_CONTENT
   ##     value: "true"
+  ##   # Emit the OpenTelemetry GenAI token usage counters next to the default
+  ##   # metrics. An unrecognized value fails startup.
+  ##   - name: AI_GATEWAY_METRICS_SEMCONV
+  ##     value: "gen_ai"
   ##
   extraEnvVars: []
 

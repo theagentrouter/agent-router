@@ -16,6 +16,15 @@ func mustRegisterCounter(meter metric.Meter, name string, options ...metric.Floa
 	return h
 }
 
+// mustRegisterInt64Counter registers an Int64Counter with the meter and panics if it fails.
+func mustRegisterInt64Counter(meter metric.Meter, name string, options ...metric.Int64CounterOption) metric.Int64Counter {
+	c, err := meter.Int64Counter(name, options...)
+	if err != nil {
+		panic(err)
+	}
+	return c
+}
+
 // mustRegisterHistogram registers a histogram with the meter and panics if it fails.
 func mustRegisterHistogram(meter metric.Meter, name string, options ...metric.Float64HistogramOption) metric.Float64Histogram {
 	h, err := meter.Float64Histogram(name, options...)

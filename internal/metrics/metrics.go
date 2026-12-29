@@ -30,9 +30,14 @@ import (
 //   - OTEL_SDK_DISABLED: If "true", disables OTEL exporters.
 //   - OTEL_METRICS_EXPORTER: Supported values are "none", "console", "prometheus", "otlp".
 //   - OTEL_EXPORTER_OTLP_ENDPOINT or OTEL_EXPORTER_OTLP_METRICS_ENDPOINT: Enables OTLP if set.
+//   - AI_GATEWAY_METRICS_SEMCONV: An unknown value is an error. See EnvMetricsSemConv.
 //
 // Prometheus is always enabled via the provided promReader; other exporters are added conditionally.
 func NewMeterFromEnv(ctx context.Context, stdout io.Writer, promReader sdkmetric.Reader) (metric.Meter, func(context.Context) error, error) {
+	if err := checkMetricsSemConvEnv(); err != nil {
+		return nil, nil, err
+	}
+
 	// Initialize options for the MeterProvider, starting with the required Prometheus reader.
 	var options []sdkmetric.Option
 	options = append(options, sdkmetric.WithReader(promReader))
@@ -134,7 +139,12 @@ type Factory interface {
 
 // NewMetricsFactory returns a Factory to create a new Metrics instance.
 func NewMetricsFactory(meter metric.Meter, requestHeaderLabelMapping map[string]string, operation GenAIOperation) Factory {
-	return &metricsImplFactory{metrics: newGenAI(meter), requestHeaderAttributeMapping: requestHeaderLabelMapping, operation: string(operation)}
+	return &metricsImplFactory{
+		metrics:                       newGenAI(meter),
+		usage:                         newUsageCountersFromEnv(meter, operation),
+		requestHeaderAttributeMapping: requestHeaderLabelMapping,
+		operation:                     string(operation),
+	}
 }
 
 // TokenUsage represents the token usage reported usually by the backend API in the response body.

@@ -56,6 +56,40 @@ You can enrich the metrics with custom labels extracted from HTTP request header
 
 :::
 
+### Token usage counters
+
+`gen_ai.client.token.usage` is a histogram from an earlier version of the conventions. Version 0.1.0 of the [OpenTelemetry GenAI conventions][otel-genai] replaced it and added counters that suit billing: one series per kind of token, without buckets.
+
+Set `AI_GATEWAY_METRICS_SEMCONV` to emit these counters next to the metrics above, which do not change:
+
+```yaml
+extProc:
+  extraEnvVars:
+    - name: AI_GATEWAY_METRICS_SEMCONV
+      value: "gen_ai"
+```
+
+| Metric                                                   | Counts                                                         |
+| -------------------------------------------------------- | -------------------------------------------------------------- |
+| `gen_ai.client.inference.usage.input_tokens`             | Input tokens, including tokens read from or written to a cache |
+| `gen_ai.client.inference.usage.cache_read.input_tokens`  | The part of the input tokens that was read from a cache        |
+| `gen_ai.client.inference.usage.cache_write.input_tokens` | The part of the input tokens that was written to a cache       |
+| `gen_ai.client.inference.usage.output_tokens`            | Output tokens, including reasoning tokens                      |
+| `gen_ai.client.inference.usage.reasoning.output_tokens`  | The part of the output tokens that was used for reasoning      |
+
+To price the usage, subtract the cache reads and writes from the input tokens before you apply the normal input price. In Prometheus the names use underscores and end in `_total`:
+
+```promql
+sum by (gen_ai_response_model) (increase(gen_ai_client_inference_usage_input_tokens_total[1h]))
+```
+
+The counters carry the attributes listed above, with two differences:
+
+- `gen_ai.operation.name` uses the values of the conventions: `chat` for chat completions, messages, responses and Converse, and `text_completion` for completions.
+- `gen_ai.token.modality` is always `unknown`, because the gateway does not record usage by modality.
+
+They cover inference only. Embeddings and rerank keep reporting to `gen_ai.client.token.usage`. Any other value of `AI_GATEWAY_METRICS_SEMCONV` fails startup.
+
 ## Trying it out
 
 Before you begin, you'll need to complete the basic setup from the [Basic Usage](/docs/getting-started/basic-usage) guide.
@@ -122,3 +156,5 @@ and then you would get the response like this, assuming you have made some reque
   ]
 }
 ```
+
+[otel-genai]: https://github.com/open-telemetry/semantic-conventions-genai/blob/v0.1.0/docs/gen-ai/client-inference.md#metrics
