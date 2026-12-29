@@ -383,7 +383,7 @@ focused on retrieval and semantic analysis.
   - `OTEL_AIGW_METRICS_REQUEST_HEADER_ATTRIBUTES`: Metrics-only mapping (merged with base). Example: `x-tenant-id:tenant.id` (metrics never default to `session.id`)
   - `OTEL_AIGW_LOG_REQUEST_HEADER_ATTRIBUTES`: Access-log-only mapping (merged with base). Default: `agent-session-id:session.id` when unset (set to empty to disable). Example: `x-forwarded-proto:url.scheme`
 
-- **Histogram Buckets**: Override the bucket boundaries of [histogram metrics](../capabilities/gateway-config.md#metric-histogram-buckets).
+- **Histogram Buckets**: Override the bucket boundaries of [histogram metrics](../capabilities/observability/metrics.md#customizing-histogram-buckets).
   - `OTEL_AIGW_METRICS_HISTOGRAM_BUCKETS`: JSON object mapping metric names to increasing boundaries. Metrics not listed keep their defaults. Example: `{"gen_ai.server.time_to_first_token":[0.1,1,10,60,300]}`
 
 See [docker-compose-otel.yaml][docker-compose-otel.yaml] for a complete example configuration.

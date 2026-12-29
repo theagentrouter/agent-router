@@ -22,7 +22,6 @@ import (
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
-	"github.com/envoyproxy/ai-gateway/internal/metrics"
 )
 
 // newTestBuilder returns an extProcBuilder with the standard test defaults. It is
@@ -87,7 +86,7 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 	input := extProcContainerInput{}
 	baseHash := base.extProcContainerHash(input)
 	require.NotEmpty(t, baseHash)
-	require.Equal(t, 25, reflect.TypeOf(extProcBuilder{}).NumField(),
+	require.Equal(t, 26, reflect.TypeOf(extProcBuilder{}).NumField(),
 		"update drift coverage when extProcBuilder fields change")
 
 	// Helper: mutate a copy of the builder, recompute, expect a different hash.
@@ -178,6 +177,11 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 		b.metricsRequestHeaderAttributes = &s
 		return b
 	}())
+	assertDrifts("metricsHistogramBuckets", func() *extProcBuilder {
+		b := newTestBuilder()
+		b.metricsHistogramBuckets = `{"mcp.request.duration":[1,2]}`
+		return b
+	}())
 	assertDrifts("logRequestHeaderAttributes", func() *extProcBuilder {
 		b := newTestBuilder()
 		s := "x-log-id:log.id"
@@ -259,17 +263,6 @@ func TestExtProcContainerHash_Drift(t *testing.T) {
 		require.NotEqual(t, gcBaseHash, base.extProcContainerHash(extProcContainerInput{gatewayConfig: gc}))
 	})
 
-	t.Run("gatewayConfig histogram buckets change", func(t *testing.T) {
-		gc := testGatewayConfig.DeepCopy()
-		gc.Spec.ExtProc.Metrics = &aigv1b1.GatewayConfigMetrics{Histograms: []aigv1b1.HistogramConfig{
-			{Name: aigv1b1.HistogramMetricNameMCPRequestDuration, Buckets: []string{"1", "2"}},
-		}}
-		h := base.extProcContainerHash(extProcContainerInput{gatewayConfig: gc})
-		require.NotEqual(t, gcBaseHash, h)
-		gc.Spec.ExtProc.Metrics.Histograms[0].Buckets[1] = "3"
-		require.NotEqual(t, h, base.extProcContainerHash(extProcContainerInput{gatewayConfig: gc}))
-	})
-
 	// needMCP toggling the MCP args must move the hash.
 	require.NotEqual(t, baseHash, base.extProcContainerHash(extProcContainerInput{needMCP: true}),
 		"needMCP must alter the config hash")
@@ -317,6 +310,15 @@ func TestBuildExtProcBaseArgs_LogFormat(t *testing.T) {
 		args := b.buildExtProcBaseArgs(false)
 		require.Equal(t, []string{"-logFormat", internalapi.LogFormatJSON}, args[len(args)-2:])
 	})
+}
+
+func TestBuildExtProcBaseArgs_MetricsHistogramBuckets(t *testing.T) {
+	require.NotContains(t, newTestBuilder().buildExtProcBaseArgs(false), "-metricsHistogramBuckets")
+
+	const buckets = `{"gen_ai.server.time_to_first_token":[0.1,1,10]}`
+	b := newExtProcBuilder(&Options{MetricsHistogramBuckets: buckets}, false, logr.Discard())
+	args := b.buildExtProcBaseArgs(false)
+	require.Equal(t, []string{"-metricsHistogramBuckets", buckets}, args[len(args)-2:])
 }
 
 // TestNewExtProcBuilder_MalformedInput covers the defensive parse-error log
@@ -378,49 +380,6 @@ func TestBuildExtProcContainer_GatewayConfigOverrides(t *testing.T) {
 	baseHash := b.extProcContainerHash(extProcContainerInput{})
 	overrideHash := b.extProcContainerHash(extProcContainerInput{gatewayConfig: gc})
 	require.NotEqual(t, baseHash, overrideHash)
-}
-
-func TestBuildExtProcContainer_HistogramBuckets(t *testing.T) {
-	const flagName = "-metricsHistogramBuckets"
-	b := newTestBuilder()
-	build := func(m *aigv1b1.GatewayConfigMetrics) []string {
-		gc := &aigv1b1.GatewayConfig{Spec: aigv1b1.GatewayConfigSpec{ExtProc: &aigv1b1.GatewayConfigExtProc{Metrics: m}}}
-		return b.buildExtProcContainer(extProcContainerInput{gatewayConfig: gc}).Args
-	}
-
-	t.Run("not passed without overrides", func(t *testing.T) {
-		require.NotContains(t, b.buildExtProcContainer(extProcContainerInput{}).Args, flagName)
-		require.NotContains(t, build(nil), flagName)
-		require.NotContains(t, build(&aigv1b1.GatewayConfigMetrics{}), flagName)
-	})
-
-	t.Run("unparsable buckets keep the defaults", func(t *testing.T) {
-		require.NotContains(t, build(&aigv1b1.GatewayConfigMetrics{Histograms: []aigv1b1.HistogramConfig{
-			{Name: aigv1b1.HistogramMetricNameMCPRequestDuration, Buckets: []string{"1", "foo"}},
-		}}), flagName)
-	})
-
-	// Every name accepted by the API must be accepted by the extproc, or it would fail to start.
-	t.Run("all API names are understood by the extproc", func(t *testing.T) {
-		m := &aigv1b1.GatewayConfigMetrics{}
-		want := map[string][]float64{}
-		for _, name := range []aigv1b1.HistogramMetricName{
-			aigv1b1.HistogramMetricNameGenAITokenUsage,
-			aigv1b1.HistogramMetricNameGenAIRequestDuration,
-			aigv1b1.HistogramMetricNameGenAITimeToFirstToken,
-			aigv1b1.HistogramMetricNameGenAITimePerOutputToken,
-			aigv1b1.HistogramMetricNameMCPRequestDuration,
-			aigv1b1.HistogramMetricNameMCPInitializationDuration,
-		} {
-			m.Histograms = append(m.Histograms, aigv1b1.HistogramConfig{Name: name, Buckets: []string{"0.005", "1", "67108864"}})
-			want[string(name)] = []float64{0.005, 1, 67108864}
-		}
-		args := build(m)
-		require.Equal(t, flagName, args[len(args)-2])
-		got, err := metrics.ParseHistogramBuckets(args[len(args)-1])
-		require.NoError(t, err)
-		require.Equal(t, want, got)
-	})
 }
 
 func TestMergeImageWithRepository(t *testing.T) {

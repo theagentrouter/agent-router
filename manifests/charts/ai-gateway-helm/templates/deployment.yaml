@@ -92,6 +92,9 @@ spec:
             {{- if .Values.controller.metricsRequestHeaderAttributes }}
             - --metricsRequestHeaderAttributes={{ .Values.controller.metricsRequestHeaderAttributes }}
             {{- end }}
+            {{- with .Values.controller.metricsHistogramBuckets }}
+            - {{ printf "--metricsHistogramBuckets=%s" (toJson .) | quote }}
+            {{- end }}
             {{- if ne .Values.controller.logRequestHeaderAttributes nil }}
             - --logRequestHeaderAttributes={{ .Values.controller.logRequestHeaderAttributes }}
             {{- end }}

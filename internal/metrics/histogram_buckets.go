@@ -17,7 +17,6 @@ import (
 )
 
 // configurableHistograms are the histograms whose bucket boundaries can be overridden.
-// Keep this in sync with the HistogramMetricName enum in the GatewayConfig API.
 var configurableHistograms = []string{
 	genaiMetricClientTokenUsage,
 	genaiMetricServerRequestDuration,

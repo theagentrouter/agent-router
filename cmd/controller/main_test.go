@@ -92,6 +92,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 		require.Equal(t, 4*1024*1024, f.maxRecvMsgSize)
 		require.Equal(t, controller.DefaultFilterConfigBundleMaxSlots, f.filterConfigBundleMaxSlots)
 		require.Nil(t, f.spanRequestHeaderAttributes)
+		require.Empty(t, f.metricsHistogramBuckets)
 		require.Nil(t, f.logRequestHeaderAttributes)
 		require.Equal(t, 5*time.Minute, f.credentialPreRotationWindow)
 		require.NoError(t, err)
@@ -124,6 +125,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 					tc.dash + "extProcExtraEnvVars=OTEL_SERVICE_NAME=test;OTEL_TRACES_EXPORTER=console",
 					tc.dash + "requestHeaderAttributes=x-tenant-id:tenant.id",
 					tc.dash + "spanRequestHeaderAttributes=x-forwarded-proto:url.scheme",
+					tc.dash + `metricsHistogramBuckets={"mcp.request.duration":[0.5,30]}`,
 					tc.dash + "logRequestHeaderAttributes=x-forwarded-proto:url.scheme",
 					tc.dash + "endpointPrefixes=openai:/v1,cohere:/cohere/v2,anthropic:/anthropic/v1",
 					tc.dash + "maxRecvMsgSize=33554432",
@@ -157,6 +159,7 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				require.Equal(t, "x-tenant-id:tenant.id", *f.requestHeaderAttributes)
 				require.NotNil(t, f.spanRequestHeaderAttributes)
 				require.Equal(t, "x-forwarded-proto:url.scheme", *f.spanRequestHeaderAttributes)
+				require.JSONEq(t, `{"mcp.request.duration":[0.5,30]}`, f.metricsHistogramBuckets)
 				require.NotNil(t, f.logRequestHeaderAttributes)
 				require.Equal(t, "x-forwarded-proto:url.scheme", *f.logRequestHeaderAttributes)
 				require.Equal(t, "openai:/v1,cohere:/cohere/v2,anthropic:/anthropic/v1", f.endpointPrefixes)
@@ -189,6 +192,16 @@ func Test_parseAndValidateFlags(t *testing.T) {
 				name:   "invalid logLevel",
 				flags:  []string{"--logLevel=invalid"},
 				expErr: "invalid log level: \"invalid\"",
+			},
+			{
+				name:   "invalid metricsHistogramBuckets - unknown metric",
+				flags:  []string{`--metricsHistogramBuckets={"foo":[1]}`},
+				expErr: `invalid metrics histogram buckets: unknown histogram "foo"`,
+			},
+			{
+				name:   "invalid metricsHistogramBuckets - not increasing",
+				flags:  []string{`--metricsHistogramBuckets={"mcp.request.duration":[2,1]}`},
+				expErr: `invalid metrics histogram buckets: histogram "mcp.request.duration" bucket boundaries must be strictly increasing`,
 			},
 			{
 				name:   "invalid extProcImagePullPolicy",

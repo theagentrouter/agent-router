@@ -3210,7 +3210,6 @@ MCPRouteList contains a list of MCPRoute.
 - [GCPWorkloadIdentityFederationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpworkloadidentityfederationconfig)
 - [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
 - [GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy)
-- [GatewayConfigMetrics](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmetrics)
 - [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec)
 - [GatewayConfigStatus](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigstatus)
 - [HTTPBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodyfield)
@@ -3218,8 +3217,6 @@ MCPRouteList contains a list of MCPRoute.
 - [HTTPHeaderMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadermutation)
 - [HTTPHeaderValueFilter](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefilter)
 - [HTTPHeaderValueFilterMode](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadervaluefiltermode)
-- [HistogramConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-histogramconfig)
-- [HistogramMetricName](#github-com-envoyproxy-ai-gateway-api-v1beta1-histogrammetricname)
 - [JWKS](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwks)
 - [JWTSource](#github-com-envoyproxy-ai-gateway-api-v1beta1-jwtsource)
 - [LLMRequestCost](#github-com-envoyproxy-ai-gateway-api-v1beta1-llmrequestcost)
@@ -4319,11 +4316,6 @@ GatewayConfigExtProc holds configuration for the external processor.
   type="string array"
   required="false"
   description="MetadataForwardingNamespaces lists the untyped dynamic metadata namespaces Envoy forwards<br />to the external processor for this Gateway's AI traffic. A BackendSecurityPolicy using<br />credentialOverride.fromDynamicMetadata receives metadata only from a namespace listed here.<br />Under Envoy Gateway's mergeGateways, every Gateway in the class shares one Envoy, so a<br />namespace any one of them declares is forwarded for all of their AI traffic."
-/><ApiField
-  name="metrics"
-  type="[GatewayConfigMetrics](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmetrics)"
-  required="false"
-  description="Metrics configures the metrics emitted by the external processor.<br />Changing this rolls the pods of the Gateways referencing this GatewayConfig."
 />
 
 
@@ -4345,27 +4337,6 @@ GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream 
   type="string"
   required="true"
   description="Address is the `host:port` of the HTTP CONNECT proxy. The host may be a hostname or an<br />IP address; the port is required. Upstream connections are tunnelled through this proxy<br />via Envoy's http_11_proxy transport socket, preserving the upstream TLS session."
-/>
-
-
-#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmetrics">GatewayConfigMetrics</a>
-
-
-
-**Appears in:**
-- [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
-
-GatewayConfigMetrics configures the metrics emitted by the external processor.
-
-##### Fields
-
-
-
-<ApiField
-  name="histograms"
-  type="[HistogramConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-histogramconfig) array"
-  required="false"
-  description="Histograms overrides the bucket boundaries of individual histogram metrics.<br />Histograms not listed here keep their default boundaries."
 />
 
 
@@ -4563,76 +4534,6 @@ HTTPHeaderValueFilterMode specifies the filtering semantics of an HTTPHeaderValu
   type="enum"
   required="false"
   description="HTTPHeaderValueFilterModeAllowlist keeps only the values listed in Values, dropping everything<br />else. New values the gateway has not been configured for are dropped.<br />"
-/>
-#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-histogramconfig">HistogramConfig</a>
-
-
-
-**Appears in:**
-- [GatewayConfigMetrics](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmetrics)
-
-HistogramConfig configures a single histogram metric.
-
-##### Fields
-
-
-
-<ApiField
-  name="name"
-  type="[HistogramMetricName](#github-com-envoyproxy-ai-gateway-api-v1beta1-histogrammetricname)"
-  required="true"
-  description="Name is the OpenTelemetry name of the histogram metric, e.g. `gen_ai.server.time_to_first_token`."
-/><ApiField
-  name="buckets"
-  type="string array"
-  required="true"
-  description="Buckets are the strictly increasing upper bounds as decimal strings, e.g. `0.5`.<br />The unit is tokens for `gen_ai.client.token.usage` and seconds for all others."
-/>
-
-
-#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-histogrammetricname">HistogramMetricName</a>
-
-**Underlying type:** string
-
-**Appears in:**
-- [HistogramConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-histogramconfig)
-
-HistogramMetricName is the OpenTelemetry name of a histogram metric emitted by the external processor.
-
-
-
-##### Possible Values
-
-<ApiField
-  name="gen_ai.client.token.usage"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameGenAITokenUsage is the number of tokens processed.<br />"
-/><ApiField
-  name="gen_ai.server.request.duration"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameGenAIRequestDuration is the total request duration in seconds.<br />"
-/><ApiField
-  name="gen_ai.server.time_to_first_token"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameGenAITimeToFirstToken is the time to receive the first token in seconds.<br />"
-/><ApiField
-  name="gen_ai.server.time_per_output_token"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameGenAITimePerOutputToken is the time per output token after the first in seconds.<br />"
-/><ApiField
-  name="mcp.request.duration"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameMCPRequestDuration is the MCP request duration in seconds.<br />"
-/><ApiField
-  name="mcp.initialization.duration"
-  type="enum"
-  required="false"
-  description="HistogramMetricNameMCPInitializationDuration is the MCP initialization duration in seconds.<br />"
 />
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-jwks">JWKS</a>
 

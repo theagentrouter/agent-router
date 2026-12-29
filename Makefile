@@ -423,6 +423,8 @@ helm-test: helm-package  ## Test the helm chart with a dummy version.
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "extProcLogFormat=text"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.logFormat=json --set extProc.logFormat=json | grep -q -- "-logFormat=json"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set controller.logFormat=json --set extProc.logFormat=json | grep -q -- "extProcLogFormat=json"
+	@! $(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "metricsHistogramBuckets"
+	@$(GO_TOOL) helm template ${HELM_CHART_PATH} --set-json 'controller.metricsHistogramBuckets={"gen_ai.client.token.usage":[0.5,67108864]}' | grep -qF -- '"--metricsHistogramBuckets={\"gen_ai.client.token.usage\":[0.5,67108864]}"'
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "startupProbe:"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "failureThreshold: 75"
 	@$(GO_TOOL) helm template ${HELM_CHART_PATH} | grep -q -- "name: ai-gateway-controller-mcp-session-encryption"

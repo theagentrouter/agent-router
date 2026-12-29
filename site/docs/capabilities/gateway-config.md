@@ -128,43 +128,6 @@ These namespaces travel into the processor. The processor writes `io.envoy.ai_ga
 
 The list belongs to the Gateway that declares it and governs that Gateway's AI traffic, so attaching a route to a Gateway cannot widen what a different Gateway forwards. Under Envoy Gateway's `mergeGateways`, every Gateway in the class shares one Envoy, so a namespace any one of them declares is forwarded for all of their AI traffic. The per-Gateway isolation described above does not hold in that setup.
 
-### Metric Histogram Buckets
-
-The `spec.extProc.metrics.histograms` field overrides the bucket boundaries of the histogram metrics emitted by the external processor. Use it when the defaults do not match your workload, for example when long-context requests take minutes to return a first token and would otherwise all land in the `+Inf` bucket.
-
-```yaml
-apiVersion: aigateway.envoyproxy.io/v1beta1
-kind: GatewayConfig
-metadata:
-  name: my-gateway-config
-  namespace: default
-spec:
-  extProc:
-    metrics:
-      histograms:
-        - name: gen_ai.server.time_to_first_token
-          buckets: ["0.1", "0.5", "1", "5", "30", "60", "120", "300", "600"]
-        - name: gen_ai.client.token.usage
-          buckets: ["256", "4096", "65536", "1048576"]
-```
-
-Histograms that are not listed keep their defaults:
-
-| Name                                  | Unit    | Default buckets                                                                                          |
-| ------------------------------------- | ------- | -------------------------------------------------------------------------------------------------------- |
-| `gen_ai.client.token.usage`           | tokens  | 1, 4, 16, 64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304, 16777216, 67108864                |
-| `gen_ai.server.request.duration`      | seconds | 0.01, 0.02, 0.04, 0.08, 0.16, 0.32, 0.64, 1.28, 2.56, 5.12, 10.24, 20.48, 40.96, 81.92                   |
-| `gen_ai.server.time_to_first_token`   | seconds | 0.001, 0.005, 0.01, 0.02, 0.04, 0.06, 0.08, 0.1, 0.25, 0.5, 0.75, 1, 2.5, 5, 7.5, 10, 15, 20, 30, 45, 60 |
-| `gen_ai.server.time_per_output_token` | seconds | 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.4, 0.5, 0.75, 1, 2.5                                    |
-| `mcp.request.duration`                | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
-| `mcp.initialization.duration`         | seconds | 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10                                                  |
-
-Buckets replace the defaults rather than extending them. Write them as quoted decimal strings in strictly increasing order, with at most 64 per histogram. The `+Inf` bucket is added automatically. The overrides apply to both the Prometheus endpoint and OTLP export.
-
-:::note
-Changing the buckets rolls the pods of every Gateway that references this `GatewayConfig`. Each additional bucket adds a Prometheus time series per label combination. If Gateways use different buckets for the same metric, `histogram_quantile` over their combined series can be misleading, so query those Gateways separately.
-:::
-
 ### Forward Proxy (Egress)
 
 The `spec.forwardProxy` field routes all upstream AI/LLM traffic from Gateways referencing this `GatewayConfig` through an HTTP CONNECT forward proxy. This is intended for data planes deployed in locked-down networks that have no direct outbound access to providers and require all egress to traverse a proxy.
