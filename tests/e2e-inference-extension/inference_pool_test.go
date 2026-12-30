@@ -101,6 +101,48 @@ func TestInferencePoolIntegration(t *testing.T) {
 		_ = e2elib.KubectlDeleteManifest(context.Background(), aiGWRouteManifest)
 	})
 
+	// Test AIGatewayRoute rules with several weighted InferencePools. Each case counts the responses
+	// served by each pool. On older Envoy Gateway releases the extension server rejects rules with
+	// two InferencePools instead of splitting them, so don't apply the manifest there.
+	multiplePoolsSupported := e2elib.EnvoyGatewaySupportsMultipleInferencePoolsPerRule()
+	if multiplePoolsSupported {
+		const multiplePoolsManifest = "testdata/aigwroute-multiple-inference-pools.yaml"
+		require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), multiplePoolsManifest))
+		t.Cleanup(func() {
+			_ = e2elib.KubectlDeleteManifest(context.Background(), multiplePoolsManifest)
+		})
+	}
+	multiplePoolsCases := []struct {
+		name, testCase string
+		// wantShares reports whether the counts of responses from each pool are the expected ones.
+		wantShares func(fromLlama, fromMistral int) bool
+	}{
+		{
+			name:     "aigwroute_weighted_inference_pools",
+			testCase: "weighted-pools",
+			// Weights 1:1, so 20 requests all landing on one pool is a ~1e-6 chance.
+			wantShares: func(fromLlama, fromMistral int) bool { return fromLlama > 0 && fromMistral > 0 },
+		},
+		{
+			name:       "aigwroute_inference_pool_with_zero_weight",
+			testCase:   "zero-weight-pool",
+			wantShares: func(_, fromMistral int) bool { return fromMistral == 0 },
+		},
+		{
+			name:       "aigwroute_inference_pool_without_reference_grant",
+			testCase:   "pool-without-reference-grant",
+			wantShares: func(fromLlama, _ int) bool { return fromLlama == 0 },
+		},
+	}
+	for _, tc := range multiplePoolsCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !multiplePoolsSupported {
+				t.Skipf("needs Envoy Gateway v1.11.0-rc.1 or later, have %s", e2elib.EnvoyGatewayVersion())
+			}
+			requireInferencePoolShares(t, egSelector, tc.testCase, tc.wantShares)
+		})
+	}
+
 	// Test inferencePool with HTTPRoute.
 	const httpRouteManifest = "../../examples/inference-pool/httproute.yaml"
 	require.NoError(t, e2elib.KubectlApplyManifest(t.Context(), httpRouteManifest))
@@ -199,6 +241,53 @@ func requireInferenceGatewayStatusSplit(t *testing.T, egSelector, testCase strin
 		return statuses[http.StatusOK] > 0 &&
 			statuses[http.StatusOK]+statuses[http.StatusInternalServerError] == requestsPerAttempt
 	}, 2*time.Minute, 5*time.Second, "unexpected response statuses for %s", testCase)
+}
+
+// requireInferencePoolShares sends requests matching the x-test-case rule of
+// testdata/aigwroute-multiple-inference-pools.yaml until all of them succeed and wantShares accepts
+// the counts of responses served by each pool. The mistral pool's testupstream sets the
+// testupstream-id response header and the vllm-llama3-8b-instruct pool's simulator doesn't.
+func requireInferencePoolShares(t *testing.T, egSelector, testCase string, wantShares func(fromLlama, fromMistral int) bool) {
+	const requestsPerAttempt = 20
+	require.Eventually(t, func() bool {
+		fwd := e2elib.RequireNewHTTPPortForwarder(t, inferenceGatewayNamespace, egSelector, e2elib.EnvoyGatewayDefaultServicePort)
+		defer fwd.Kill()
+
+		var fromLlama, fromMistral int
+		statuses := make(map[int]int)
+		for range requestsPerAttempt {
+			ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+			req, err := http.NewRequestWithContext(ctx, http.MethodPost, fwd.Address()+"/v1/chat/completions",
+				strings.NewReader(`{"model":"meta-llama/Llama-3.1-8B-Instruct","messages":[{"role":"user","content":"Say this is a test"}]}`))
+			require.NoError(t, err)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("x-test-case", testCase)
+			resp, err := http.DefaultClient.Do(req)
+			if err != nil {
+				cancel()
+				t.Logf("request failed: %v", err)
+				return false
+			}
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			cancel()
+			statuses[resp.StatusCode]++
+			if resp.StatusCode == http.StatusOK {
+				if resp.Header.Get("testupstream-id") != "" {
+					fromMistral++
+				} else {
+					fromLlama++
+				}
+			}
+		}
+		t.Logf("%s: response statuses %v, from vllm-llama3-8b-instruct %d, from mistral %d", testCase, statuses, fromLlama, fromMistral)
+
+		// Until the route is programmed, requests match no rule and get a 404.
+		if statuses[http.StatusOK] != requestsPerAttempt {
+			return false
+		}
+		return wantShares(fromLlama, fromMistral)
+	}, 2*time.Minute, 5*time.Second, "unexpected responses for %s", testCase)
 }
 
 // testInferenceGatewayConnectivityByModel tests that the Gateway is accessible and returns a 200 status code.

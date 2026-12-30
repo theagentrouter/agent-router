@@ -763,6 +763,130 @@ func TestMaybeModifyClusterPerBackendClusterName(t *testing.T) {
 	})
 }
 
+// With several InferencePools in one AIGatewayRoute rule, Envoy Gateway v1.11+ builds a cluster per
+// backendRef, named with its index in the HTTPRoute. A backendRef the controller left out shifts that
+// index, so the cluster must be mapped back to the AIGatewayRoute backendRef it was generated from.
+func TestMaybeModifyClusterMultipleInferencePools(t *testing.T) {
+	poolKind := ptr.To("InferencePool")
+	poolGroup := ptr.To("inference.networking.k8s.io")
+	c := newFakeClient()
+	require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "poolroute", Namespace: "ns"},
+		Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+			BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+				{Name: "pool-a", Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](90)},
+				// Cross-namespace without a ReferenceGrant: left out of the HTTPRoute.
+				{Name: "pool-x", Namespace: ptr.To[gwapiv1.Namespace]("other"), Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](5)},
+				{Name: "pool-b", Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](5)},
+			},
+		}}},
+	}))
+	httpRoute := &gwapiv1.HTTPRoute{ObjectMeta: metav1.ObjectMeta{Name: "poolroute", Namespace: "ns"}}
+	var rule gwapiv1.HTTPRouteRule
+	for _, name := range []string{"pool-a", "pool-b"} {
+		rule.BackendRefs = append(rule.BackendRefs, gwapiv1.HTTPBackendRef{BackendRef: gwapiv1.BackendRef{
+			BackendObjectReference: gwapiv1.BackendObjectReference{
+				Name:      gwapiv1.ObjectName(name),
+				Namespace: ptr.To[gwapiv1.Namespace]("ns"),
+				Kind:      ptr.To[gwapiv1.Kind]("InferencePool"),
+				Group:     ptr.To[gwapiv1.Group]("inference.networking.k8s.io"),
+			},
+		}})
+	}
+	httpRoute.Spec.Rules = []gwapiv1.HTTPRouteRule{rule}
+	require.NoError(t, c.Create(t.Context(), httpRoute))
+	newServer := func(t *testing.T, c client.Client) *Server {
+		t.Helper()
+		s, err := New(c, nil, logr.Discard(), udsPath, false, nil, nil, "envoy-ai-gateway-ratelimit.envoy-gateway-system", 5, false)
+		require.NoError(t, err)
+		return s
+	}
+	poolCluster := func(httpRouteIndex int, pool string) *clusterv3.Cluster {
+		cluster := &clusterv3.Cluster{Name: fmt.Sprintf("httproute/ns/poolroute/rule/0/backend/%d", httpRouteIndex)}
+		buildEPPMetadataForCluster(cluster, []*gwaiev1.InferencePool{{
+			ObjectMeta: metav1.ObjectMeta{Name: pool, Namespace: "ns"},
+			Spec: gwaiev1.InferencePoolSpec{
+				TargetPorts:       []gwaiev1.Port{{Number: 8000}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: gwaiev1.ObjectName(pool + "-epp"), Port: &gwaiev1.Port{Number: 9002}},
+			},
+		}})
+		return cluster
+	}
+
+	for _, tc := range []struct {
+		httpRouteIndex int
+		pool           string
+		expected       string
+	}{
+		{0, "pool-a", internalapi.PerRouteRuleRefBackendName("ns", "pool-a", "poolroute", 0, 0)},
+		{1, "pool-b", internalapi.PerRouteRuleRefBackendName("ns", "pool-b", "poolroute", 0, 2)},
+	} {
+		t.Run(tc.pool, func(t *testing.T) {
+			cluster := poolCluster(tc.httpRouteIndex, tc.pool)
+			require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
+			require.Equal(t, tc.expected, clusterBackendName(cluster))
+		})
+	}
+
+	// The AIGatewayRoute rule has three backendRefs but the HTTPRoute only two, so index 2 maps to none:
+	// no backend name is set, and the upstream filters are still inserted.
+	t.Run("unknown HTTPRoute index", func(t *testing.T) {
+		cluster := poolCluster(2, "pool-b")
+		require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.Empty(t, clusterBackendName(cluster))
+		require.Contains(t, cluster.TypedExtensionProtocolOptions, "envoy.extensions.upstreams.http.v3.HttpProtocolOptions")
+	})
+
+	t.Run("HTTPRoute get error", func(t *testing.T) {
+		failing := interceptor.NewClient(c.(client.WithWatch), interceptor.Funcs{
+			Get: func(ctx context.Context, cl client.WithWatch, key client.ObjectKey, obj client.Object, opts ...client.GetOption) error {
+				if _, ok := obj.(*gwapiv1.HTTPRoute); ok {
+					return errors.New("boom")
+				}
+				return cl.Get(ctx, key, obj, opts...)
+			},
+		})
+		require.ErrorContains(t, newServer(t, failing).maybeModifyCluster(t.Context(), poolCluster(1, "pool-b"), nil, nil), "boom")
+	})
+
+	// When the controller leaves out all InferencePools but one, Envoy Gateway builds a rule-level
+	// cluster for the one left, and its name has no backend index. The pool that was left out must
+	// not be stamped on it.
+	t.Run("one pool left in the HTTPRoute", func(t *testing.T) {
+		c := newFakeClient()
+		require.NoError(t, c.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "oneleft", Namespace: "ns"},
+			Spec: aigv1b1.AIGatewayRouteSpec{Rules: []aigv1b1.AIGatewayRouteRule{{
+				BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{
+					{Name: "pool-x", Namespace: ptr.To[gwapiv1.Namespace]("other"), Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](50)},
+					{Name: "pool-b", Group: poolGroup, Kind: poolKind, Weight: ptr.To[int32](50)},
+				},
+			}}},
+		}))
+		require.NoError(t, c.Create(t.Context(), &gwapiv1.HTTPRoute{
+			ObjectMeta: metav1.ObjectMeta{Name: "oneleft", Namespace: "ns"},
+			Spec: gwapiv1.HTTPRouteSpec{Rules: []gwapiv1.HTTPRouteRule{{BackendRefs: []gwapiv1.HTTPBackendRef{{BackendRef: gwapiv1.BackendRef{
+				BackendObjectReference: gwapiv1.BackendObjectReference{
+					Name:      "pool-b",
+					Namespace: ptr.To[gwapiv1.Namespace]("ns"),
+					Kind:      ptr.To[gwapiv1.Kind]("InferencePool"),
+					Group:     ptr.To[gwapiv1.Group]("inference.networking.k8s.io"),
+				},
+			}}}}}},
+		}))
+		cluster := &clusterv3.Cluster{Name: "httproute/ns/oneleft/rule/0"}
+		buildEPPMetadataForCluster(cluster, []*gwaiev1.InferencePool{{
+			ObjectMeta: metav1.ObjectMeta{Name: "pool-b", Namespace: "ns"},
+			Spec: gwaiev1.InferencePoolSpec{
+				TargetPorts:       []gwaiev1.Port{{Number: 8000}},
+				EndpointPickerRef: &gwaiev1.EndpointPickerRef{Name: "pool-b-epp", Port: &gwaiev1.Port{Number: 9002}},
+			},
+		}})
+		require.NoError(t, newServer(t, c).maybeModifyCluster(t.Context(), cluster, nil, nil))
+		require.Equal(t, internalapi.PerRouteRuleRefBackendName("ns", "pool-b", "oneleft", 0, 1), clusterBackendName(cluster))
+	})
+}
+
 // Helper function to create an InferencePool ExtensionResource.
 func createInferencePoolExtensionResource(name, namespace string) *egextension.ExtensionResource {
 	unstructuredObj := &unstructured.Unstructured{
