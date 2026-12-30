@@ -65,6 +65,9 @@ Commands:
   download-envoy [flags]
     Download Envoy binary for the Envoy Gateway default version.
 
+  validate <paths> ... [flags]
+    Validate AI Gateway config YAML file(s) without starting Envoy.
+
   claude [<args> ...] [flags]
     Run Claude Code through Agent Router, starting it in the background if
     needed.
@@ -250,10 +253,10 @@ Flags:
 			out := &bytes.Buffer{}
 			if tt.expPanicCode != nil {
 				require.PanicsWithValue(t, *tt.expPanicCode, func() {
-					doMain(t.Context(), out, os.Stderr, tt.args, func(code int) { panic(code) }, tt.rf, tt.hf, tt.df)
+					doMain(t.Context(), out, os.Stderr, tt.args, func(code int) { panic(code) }, tt.rf, tt.hf, tt.df, nil)
 				})
 			} else {
-				doMain(t.Context(), out, os.Stderr, tt.args, nil, tt.rf, tt.hf, tt.df)
+				doMain(t.Context(), out, os.Stderr, tt.args, nil, tt.rf, tt.hf, tt.df, nil)
 			}
 			fmt.Println(out.String())
 			require.Equal(t, tt.expOut, out.String())

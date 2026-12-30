@@ -156,45 +156,52 @@ func collectObjects(yamlInput string, out io.Writer, logger *slog.Logger) (
 			continue
 		}
 
+		writeBack := false
 		switch obj.GetKind() {
 		case "AIGatewayRoute":
-			mustExtractAndAppend(obj, &aigwRoutes)
+			err = extractAndAppend(obj, &aigwRoutes)
 		case "MCPRoute":
-			mustExtractAndAppend(obj, &mcpRoutes)
+			err = extractAndAppend(obj, &mcpRoutes)
 		case "AIServiceBackend":
-			mustExtractAndAppend(obj, &aigwBackends)
+			err = extractAndAppend(obj, &aigwBackends)
 		case "BackendSecurityPolicy":
-			mustExtractAndAppend(obj, &backendSecurityPolicies)
+			err = extractAndAppend(obj, &backendSecurityPolicies)
 		case "Secret":
-			mustExtractAndAppend(obj, &secrets)
+			err = extractAndAppend(obj, &secrets)
 		case "Gateway":
-			mustExtractAndAppend(obj, &gws)
+			err = extractAndAppend(obj, &gws)
 		case "EnvoyProxy":
-			mustExtractAndAppend(obj, &envoyProxies)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &envoyProxies)
+			writeBack = true
 		case "BackendTLSPolicy":
 			// We need to keep track of BackendTLSPolicy objects to load them in the fake client, but we don't
 			// need to reconcile them; just create them as-is.
-			mustExtractAndAppend(obj, &backendTLSConfigs)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &backendTLSConfigs)
+			writeBack = true
 		case "Backend":
 			// Envoy Gateway Backends are written back as-is, and also kept to load them in the fake
 			// client: the extension server reads them (e.g. their fallback setting).
-			mustExtractAndAppend(obj, &egBackends)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &egBackends)
+			writeBack = true
 		case "ReferenceGrant":
 			// The controllers check cross-namespace references against these, and Envoy Gateway needs
 			// them as well, e.g. for HTTPRoute backendRefs to another namespace.
-			mustExtractAndAppend(obj, &referenceGrants)
-			mustWriteObj(nil, obj, out)
+			err = extractAndAppend(obj, &referenceGrants)
+			writeBack = true
 		case "GatewayConfig":
 			// GatewayConfig is gateway-scoped configuration for extproc containers.
 			// Write it back as-is to the output.
 			logger.Info("Writing GatewayConfig to output as-is", "name", obj.GetName())
-			mustWriteObj(nil, obj, out)
+			writeBack = true
 		default:
 			// Now you can inspect or manipulate the CRD.
 			logger.Info("Writing back non-target object into the output as-is", "kind", obj.GetKind(), "name", obj.GetName())
+			writeBack = true
+		}
+		if err != nil {
+			return
+		}
+		if writeBack {
 			mustWriteObj(nil, obj, out)
 		}
 	}
@@ -248,18 +255,28 @@ func translateCustomResourceObjects(
 		userDefinedSecretKeys[fmt.Sprintf("%s/%s", s.Namespace, s.Name)] = struct{}{}
 	}
 
-	// Use buffered event channels so that controllers can push gateway sync events without blocking,
-	// This mirrors the production code at controller/controller.go:128
-	const eventChanBuffer = 100
+	// Reconciliation runs explicitly below, so notifications need no further processing.
+	// Drain them to keep controller sends from blocking for large configurations.
+	events := make(chan event.GenericEvent)
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for range events {
+		}
+	}()
+	defer func() {
+		close(events)
+		<-drainDone
+	}()
 	bspC := controller.NewBackendSecurityPolicyController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer), make(chan event.GenericEvent, eventChanBuffer), controller.DefaultPreRotationWindow)
+		events, events, controller.DefaultPreRotationWindow)
 	aisbC := controller.NewAIServiceBackendController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer))
+		events)
 	airC := controller.NewAIGatewayRouteController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer), "/",
+		events, "/",
 	)
 	mcpC := controller.NewMCPRouteController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()),
-		make(chan event.GenericEvent, eventChanBuffer),
+		events,
 	)
 	gwC := controller.NewGatewayController(fakeClient, fakeClientSet, logr.FromSlogHandler(logger.Handler()), "envoy-gateway-system",
 		true, func() string {
@@ -274,38 +291,56 @@ func translateCustomResourceObjects(
 	// Otherwise the reconcile would fail with "gateway not found" because the
 	// Gateway is not yet present in the cache at this point.
 	for _, gw := range gws {
-		mustCreate(ctx, fakeClient, gw, logger)
+		if err = tryCreate(ctx, fakeClient, gw, logger); err != nil {
+			return
+		}
 	}
 	// Create and reconcile the custom resources to store the translated objects.
 	// Note that the order of creation is important as some objects depend on others.
 	for _, btp := range backendTLSPolicies {
-		mustCreate(ctx, fakeClient, btp, logger)
+		if err = tryCreate(ctx, fakeClient, btp, logger); err != nil {
+			return
+		}
 	}
 	// User-defined Envoy Gateway Backends go in the client so that the extension server can read them.
 	// They are already written to the output as-is, so they are left out of the returned Backends.
 	userDefinedBackendKeys := map[client.ObjectKey]struct{}{}
 	for _, b := range userDefinedBackends {
-		mustCreate(ctx, fakeClient, b, logger)
+		if err = tryCreate(ctx, fakeClient, b, logger); err != nil {
+			return
+		}
 		userDefinedBackendKeys[client.ObjectKeyFromObject(b)] = struct{}{}
 	}
 	// ReferenceGrants go in the controller-runtime client, which is where the controllers look them up.
 	for _, rg := range referenceGrants {
-		mustCreate(ctx, fakeClient, rg, logger)
+		if err = tryCreate(ctx, fakeClient, rg, logger); err != nil {
+			return
+		}
 	}
 	for _, bsp := range backendSecurityPolicies {
-		mustCreateAndReconcile(ctx, fakeClient, bsp, bspC, logger)
+		if err = tryCreateAndReconcile(ctx, fakeClient, bsp, bspC, logger); err != nil {
+			return
+		}
 	}
 	for _, backend := range aigwBackends {
-		mustCreateAndReconcile(ctx, fakeClient, backend, aisbC, logger)
+		if err = tryCreateAndReconcile(ctx, fakeClient, backend, aisbC, logger); err != nil {
+			return
+		}
 	}
 	for _, route := range aigwRoutes {
-		mustCreateAndReconcile(ctx, fakeClient, route, airC, logger)
+		if err = tryCreateAndReconcile(ctx, fakeClient, route, airC, logger); err != nil {
+			return
+		}
 	}
 	for _, mcpRoute := range mcpRoutes {
-		mustCreateAndReconcile(ctx, fakeClient, mcpRoute, mcpC, logger)
+		if err = tryCreateAndReconcile(ctx, fakeClient, mcpRoute, mcpC, logger); err != nil {
+			return
+		}
 	}
 	for _, gw := range gws {
-		mustReconcile(ctx, gw, gwC, logger)
+		if err = tryReconcile(ctx, gw, gwC, logger); err != nil {
+			return
+		}
 	}
 
 	// Now you can retrieve the translated objects from the fake client.
@@ -358,52 +393,57 @@ func translateCustomResourceObjects(
 	return
 }
 
-// mustExtractAndAppend extracts the object from the unstructured object and appends it to the slice.
-func mustExtractAndAppend[T any](obj *unstructured.Unstructured, slice *[]T) {
+// extractAndAppend extracts the object from the unstructured object and appends it to the slice.
+func extractAndAppend[T any](obj *unstructured.Unstructured, slice *[]T) error {
 	var item T
 	err := runtime.DefaultUnstructuredConverter.FromUnstructured(obj.UnstructuredContent(), &item)
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("converting %s %q: %w", obj.GetKind(), obj.GetName(), err)
 	}
 	*slice = append(*slice, item)
+	return nil
 }
 
-// mustCreateAndReconcile creates the object in the fake client.
-func mustCreate(ctx context.Context, fakeClient client.Client, obj client.Object, logger *slog.Logger) {
+// tryCreate creates the object in the fake client, returning any error instead of panicking.
+func tryCreate(ctx context.Context, fakeClient client.Client, obj client.Object, logger *slog.Logger) error {
 	logger.Info("Fake creating", "kind", obj.GetObjectKind().GroupVersionKind().Kind, "name", obj.GetName())
 	err := fakeClient.Create(ctx, obj)
 	if err != nil {
 		if apierrors.IsAlreadyExists(err) {
 			logger.Info("Skipping already existing object", "kind", obj.GetObjectKind().GroupVersionKind().Kind, "name", obj.GetName())
-			return
+			return nil
 		}
-		panic(err)
+		return fmt.Errorf("creating %s %q: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 	}
+	return nil
 }
 
-// mustCreateAndReconcile creates the object in the fake client and reconciles it.
-func mustCreateAndReconcile(
+// tryCreateAndReconcile creates the object in the fake client and reconciles it, returning any error.
+func tryCreateAndReconcile(
 	ctx context.Context,
 	fakeClient client.Client, obj client.Object,
 	c reconcile.TypedReconciler[reconcile.Request],
 	logger *slog.Logger,
-) {
-	mustCreate(ctx, fakeClient, obj, logger)
-	mustReconcile(ctx, obj, c, logger)
+) error {
+	if err := tryCreate(ctx, fakeClient, obj, logger); err != nil {
+		return err
+	}
+	return tryReconcile(ctx, obj, c, logger)
 }
 
-// mustReconcile reconciles the object using the provided reconciler.
-func mustReconcile(
+// tryReconcile reconciles the object using the provided reconciler, returning any error.
+func tryReconcile(
 	ctx context.Context,
 	obj client.Object,
 	c reconcile.TypedReconciler[reconcile.Request],
 	logger *slog.Logger,
-) {
+) error {
 	logger.Info("Fake reconciling", "kind", obj.GetObjectKind().GroupVersionKind().Kind, "name", obj.GetName())
 	_, err := c.Reconcile(ctx, reconcile.Request{NamespacedName: types.NamespacedName{Namespace: obj.GetNamespace(), Name: obj.GetName()}})
 	if err != nil {
-		panic(err)
+		return fmt.Errorf("reconciling %s %q: %w", obj.GetObjectKind().GroupVersionKind().Kind, obj.GetName(), err)
 	}
+	return nil
 }
 
 func mustSetGroupVersionKind(typedMeta *metav1.TypeMeta, obj client.Object) {
