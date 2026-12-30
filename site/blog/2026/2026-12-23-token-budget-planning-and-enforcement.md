@@ -115,7 +115,7 @@ the quota is exhausted, so your existing backends, credentials and observability
 To enforce dynamic per-tenant quotas, `ext_authz` and `QuotaPolicy` work together through a two-part handshake on every incoming request:
 
 1. The `x-tenant-id` header provides a mechanism to specify the organization, team, or user.
-2. `ext_authz` authenticates the caller's credential (API key or JWT) and injects a trusted `x-tenant-id` header onto the request forwarded down the Envoy filter chain. `QuotaPolicy` matches this header using `type: Distinct` in `clientSelectors` so each tenant gets an isolated Redis counter that clients cannot spoof.
+2. `ext_authz` authenticates the caller's credential (API key or JWT) and injects trusted `x-tenant-id` and `x-user` headers onto the request forwarded down the Envoy filter chain. `QuotaPolicy` matches these headers using `type: Distinct` in `clientSelectors` so each tenant or user gets an isolated Redis counter that clients cannot spoof.
 3. In the same authorization response, `ext_authz` populates Envoy dynamic metadata with the caller's tier budget (`requests_per_unit` and `unit`), which `QuotaPolicy` reads via `fromMetadata`.
 
 :::info
@@ -167,7 +167,7 @@ spec:
           port: 9001
 ```
 
-When `tenant-authz-service` validates a request, its gRPC `CheckResponse` returns both the canonical `x-tenant-id` header (overwriting any client-supplied value) and dynamic metadata under the `envoy.filters.http.ext_authz` filter namespace. The producer must run before the quota rate limit filter, which sits immediately before the router, so an `ext_authz` filter created by a `SecurityPolicy` works as-is:
+When `tenant-authz-service` validates a request, its gRPC `CheckResponse` returns both the canonical `x-tenant-id` and `x-user` headers (overwriting any client-supplied values) and dynamic metadata under the `envoy.filters.http.ext_authz` filter namespace: `tenant_quota` for the per-tenant policy in step 3, and `user_quota` for the per-user rule shown earlier. The producer must run before the quota rate limit filter, which sits immediately before the router, so an `ext_authz` filter created by a `SecurityPolicy` works as-is:
 
 ```json
 {
@@ -180,6 +180,13 @@ When `tenant-authz-service` validates a request, its gRPC `CheckResponse` return
           "value": "team-checkout"
         },
         "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"
+      },
+      {
+        "header": {
+          "key": "x-user",
+          "value": "alice"
+        },
+        "append_action": "OVERWRITE_IF_EXISTS_OR_ADD"
       }
     ]
   },
@@ -187,6 +194,10 @@ When `tenant-authz-service` validates a request, its gRPC `CheckResponse` return
     "tenant_quota": {
       "requests_per_unit": 2000000,
       "unit": "MONTH"
+    },
+    "user_quota": {
+      "requests_per_unit": 100000,
+      "unit": "DAY"
     }
   }
 }
@@ -248,7 +259,7 @@ spec:
     - modelName: gpt-4.1
       quota:
         # Weight cached input, standard input, and output tokens to reflect provider cost
-        costExpression: "input_tokens + cached_input_tokens / 10u + output_tokens * 4u"
+        costExpression: "(input_tokens - cached_input_tokens) + cached_input_tokens / 4u + output_tokens * 4u"
         bucketRules:
           - clientSelectors:
               - headers:
