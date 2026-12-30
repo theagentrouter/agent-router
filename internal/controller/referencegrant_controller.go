@@ -8,6 +8,7 @@ package controller
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -66,12 +67,20 @@ func (c *ReferenceGrantController) Reconcile(ctx context.Context, req reconcile.
 		return ctrl.Result{}, err
 	}
 
+	// A grant that is being deleted wakes up everything it may affect before this controller's finalizer is
+	// removed. The finalizer stays, and this reconcile is retried, until every affected object was enqueued:
+	// once it is removed, a grant that another finalizer keeps in place is not reconciled again until it is
+	// gone. This also covers a grant that was deleted before the finalizer was added.
+	if !referenceGrant.DeletionTimestamp.IsZero() {
+		if err := c.triggerAffectedReconciles(ctx, referenceGrant.Namespace); err != nil {
+			return ctrl.Result{}, err
+		}
+	}
+
 	// A finalizer keeps the ReferenceGrant retrievable (with DeletionTimestamp set) until
 	// triggerAffectedReconciles has run, so a deleted grant still wakes up everything it used to
 	// authorize instead of leaving them with stale, now-invalid access.
-	onDelete, err := handleFinalizer(ctx, c.client, c.logger, &referenceGrant, func(ctx context.Context, rg *gwapiv1b1.ReferenceGrant) error {
-		return c.triggerAffectedReconciles(ctx, rg.Namespace)
-	})
+	onDelete, err := handleFinalizer(ctx, c.client, c.logger, &referenceGrant, nil)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -145,10 +154,13 @@ func (c *ReferenceGrantController) triggerAffectedReconciles(ctx context.Context
 	return nil
 }
 
-// enqueueEvent avoids blocking the ReferenceGrant reconciler on a full
-// controller-runtime event channel. Returning an error instead of dropping the
-// event lets controller-runtime retry the ReferenceGrant reconciliation, which
-// preserves the invalidation event.
+// enqueueTimeout bounds how long enqueueEvent waits for room in a full event channel.
+const enqueueTimeout = time.Second
+
+// enqueueEvent waits up to enqueueTimeout for room in a full controller-runtime event channel: its
+// consumer drains it continuously, while failing at once would stop every retry of the fan-out after
+// about as many objects as the channel holds. If the channel stays full, an error is returned instead of
+// dropping the event, so controller-runtime retries the ReferenceGrant reconciliation.
 func (c *ReferenceGrantController) enqueueEvent(
 	ctx context.Context,
 	ch chan event.GenericEvent,
@@ -156,12 +168,14 @@ func (c *ReferenceGrantController) enqueueEvent(
 	resource string,
 	grantNamespace string,
 ) error {
+	timer := time.NewTimer(enqueueTimeout)
+	defer timer.Stop()
 	select {
 	case ch <- event.GenericEvent{Object: object}:
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
-	default:
+	case <-timer.C:
 		return fmt.Errorf(
 			"%s event channel buffer full while enqueueing %s/%s for ReferenceGrant namespace %s",
 			resource, object.GetNamespace(), object.GetName(), grantNamespace,
