@@ -4,6 +4,9 @@ on:
     tags:
       - "v[0-9]+.[0-9]+.[0-9]+**" # Ex. v0.2.0 v0.2.1-rc2
 
+permissions:
+  contents: read
+
 jobs:
   docker_push:
     name: Push Docker Images
