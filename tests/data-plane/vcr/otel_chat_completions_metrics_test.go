@@ -75,12 +75,7 @@ func TestOtelOpenAIChatCompletions_metrics(t *testing.T) {
 			span := env.collector.TakeSpan()
 			require.NotNil(t, span)
 
-			expectedCount := 2 // token usage + request duration
-			if tc.isStreaming && !tc.isError {
-				expectedCount = 4 // 2 + time to first token + time per output token
-			}
-			allMetrics := env.collector.TakeMetrics(expectedCount)
-			metrics := requireScopeMetrics(t, allMetrics)
+			metrics := env.collector.TakeRequestMetrics(t)
 
 			// Get expected model names from span
 			originalModel := getInvocationModel(span.Attributes, "llm.invocation_parameters")
@@ -122,9 +117,7 @@ func TestOtelOpenAIChatCompletions_metrics_modelNameOverride(t *testing.T) {
 	span := env.collector.TakeSpan()
 	require.NotNil(t, span)
 
-	expectedCount := 2 // token usage + request duration
-	allMetrics := env.collector.TakeMetrics(expectedCount)
-	metrics := requireScopeMetrics(t, allMetrics)
+	metrics := env.collector.TakeRequestMetrics(t)
 
 	// Get expected model names from span
 	// TODO: Until trace attribute recording is moved to the upstream filter,

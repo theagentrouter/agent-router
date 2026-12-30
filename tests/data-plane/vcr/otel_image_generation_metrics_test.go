@@ -64,9 +64,7 @@ func TestOtelOpenAIImageGeneration_metrics(t *testing.T) {
 			require.NotNil(t, span)
 
 			// Collect all metrics within the timeout period.
-			// Image generation should have 2 metrics: token usage + request duration
-			allMetrics := env.collector.TakeMetrics(2)
-			metrics := requireScopeMetrics(t, allMetrics)
+			metrics := env.collector.TakeRequestMetrics(t)
 
 			// Get expected model names from span
 			originalModel := getInvocationModel(span.Attributes, "llm.invocation_parameters")

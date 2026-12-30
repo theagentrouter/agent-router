@@ -68,9 +68,7 @@ func TestOtelOpenAIEmbeddings_metrics(t *testing.T) {
 			require.NotNil(t, span)
 
 			// Collect all metrics within the timeout period.
-			// Embeddings should have 2 metrics: token usage + request duration
-			allMetrics := env.collector.TakeMetrics(2)
-			metrics := requireScopeMetrics(t, allMetrics)
+			metrics := env.collector.TakeRequestMetrics(t)
 
 			// Get expected model names from span
 			requestModel := getInvocationModel(span.Attributes, "embedding.invocation_parameters")
@@ -111,9 +109,7 @@ func TestOtelOpenAIEmbeddings_metrics_modelNameOverride(t *testing.T) {
 	span, err := testopeninference.GetSpan(t.Context(), io.Discard, testopenai.CassetteEmbeddingsBasic)
 	require.NoError(t, err)
 
-	expectedCount := 2 // token usage + request duration
-	allMetrics := env.collector.TakeMetrics(expectedCount)
-	metrics := requireScopeMetrics(t, allMetrics)
+	metrics := env.collector.TakeRequestMetrics(t)
 
 	// Get expected model names from span
 	requestModel := getInvocationModel(span.Attributes, "embedding.invocation_parameters")
