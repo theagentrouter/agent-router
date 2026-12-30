@@ -582,7 +582,7 @@ func (c *AIGatewayRouteController) syncAIGatewayRoute(ctx context.Context, aiGat
 	// This runs after finalization so a route being deleted is never blocked by it.
 	for _, cost := range aiGatewayRoute.Spec.LLMRequestCosts {
 		if cost.Type == aigv1b1.LLMRequestCostTypeCEL {
-			if _, err := validateCELExpression(cost); err != nil {
+			if _, err = validateCELExpression(cost); err != nil {
 				return fmt.Errorf("llmRequestCosts %q: %w", cost.MetadataKey, err)
 			}
 		}
