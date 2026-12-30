@@ -1643,6 +1643,9 @@ func extractSubject(r *http.Request) string {
 // authenticated but is not the subject the session was created for), so it is reported as 401
 // rather than the generic 400 used for malformed/undecryptable session IDs.
 func sessionErrorStatus(err error) int {
+	if errors.Is(err, errSessionTargetRemoved) {
+		return http.StatusNotFound
+	}
 	if errors.Is(err, errSessionSubjectMismatch) {
 		return http.StatusUnauthorized
 	}

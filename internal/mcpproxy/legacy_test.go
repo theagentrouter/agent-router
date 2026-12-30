@@ -66,7 +66,8 @@ func TestServeGET_OK(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 200*time.Millisecond)
 	defer cancel()
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil).WithContext(ctx)
-	sessionID := secureID(t, proxy, "@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+	sessionID := secureID(t, proxy, "test-route@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+	req.Header.Set(internalapi.MCPRouteHeader, "test-route")
 	req.Header.Set(sessionIDHeader, sessionID)
 	rr := httptest.NewRecorder()
 
@@ -100,7 +101,8 @@ func TestServerDELETE_InvalidSessionID(t *testing.T) {
 func TestServeDELETE_OK(t *testing.T) {
 	proxy := newTestMCPProxy()
 	req := httptest.NewRequest(http.MethodPost, "/mcp", nil)
-	sessionID := secureID(t, proxy, "@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+	sessionID := secureID(t, proxy, "test-route@@backend1:dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+	req.Header.Set(internalapi.MCPRouteHeader, "test-route")
 	req.Header.Set(sessionIDHeader, sessionID)
 	rr := httptest.NewRecorder()
 	proxy.serverDELETE(rr, req)
@@ -748,7 +750,11 @@ func TestServePOST_ToolsCallRequest(t *testing.T) {
 			proxy.backendListenerAddr = backendServer.URL
 
 			// Create a session with the test tool route.
-			sessionID := secureID(t, proxy, tt.route+"@@"+tt.wantBackend+":dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
+			backend := tt.wantBackend
+			if backend == "unknown" {
+				backend = "backend3" // The session is valid even though the requested tool is unknown.
+			}
+			sessionID := secureID(t, proxy, tt.route+"@@"+backend+":dGVzdC1zZXNzaW9u") // "test-session" base64 encoded.
 
 			// Create tools/call request.
 			id, err := jsonrpc.MakeID(tt.tool)
@@ -1195,9 +1201,9 @@ data: %s
 	}
 
 	rr := httptest.NewRecorder()
-	sessionID := secureID(t, proxy, "@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
-	eventID := secureID(t, proxy, "@@backend1:"+base64.StdEncoding.EncodeToString([]byte("_1")))
-	s, err := proxy.sessionFromID(secureClientToGatewaySessionID(sessionID), secureClientToGatewayEventID(eventID), "", "")
+	sessionID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	eventID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("_1")))
+	s, err := proxy.sessionFromID(secureClientToGatewaySessionID(sessionID), secureClientToGatewayEventID(eventID), "test-route", "")
 	require.NoError(t, err)
 
 	proxy.proxyResponseBody(t.Context(), s, rr, httpResp, &jsonrpc.Request{Method: "test", ID: id}, filterapi.MCPBackend{Name: "mybackend"}, nil) //nolint:errcheck
@@ -1275,7 +1281,7 @@ func TestServePOST_PromptsGet(t *testing.T) {
 	proxy := newTestMCPProxyWithTracer(tracer)
 
 	// Create a valid session.
-	sessionID := secureID(t, proxy, "@@default-backend:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	sessionID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
 
 	// Create prompts/get request.
 	params := &mcp.GetPromptParams{Name: "somebackend__test-prompt"}
@@ -1289,6 +1295,7 @@ func TestServePOST_PromptsGet(t *testing.T) {
 	require.NoError(t, err)
 
 	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	httpReq.Header.Set(internalapi.MCPRouteHeader, "test-route")
 	httpReq.Header.Set(sessionIDHeader, sessionID)
 	rr := httptest.NewRecorder()
 
@@ -1330,7 +1337,7 @@ func TestServePOST_RecordsClientSession(t *testing.T) {
 	tracer := &fakeTracer{}
 	proxy := newTestMCPProxyWithTracer(tracer)
 
-	sessionID := secureID(t, proxy, "@@default-backend:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	sessionID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
 
 	params := &mcp.GetPromptParams{Name: "somebackend__test-prompt"}
 	paramsData, err := json.Marshal(params)
@@ -1340,6 +1347,7 @@ func TestServePOST_RecordsClientSession(t *testing.T) {
 	require.NoError(t, err)
 
 	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
+	httpReq.Header.Set(internalapi.MCPRouteHeader, "test-route")
 	httpReq.Header.Set(sessionIDHeader, sessionID)
 	proxy.servePOST(httptest.NewRecorder(), httpReq)
 
@@ -1363,7 +1371,8 @@ func TestServePOST_InvalidToolCallParams(t *testing.T) {
 	httpReq := httptest.NewRequest(http.MethodPost, "/mcp", bytes.NewReader(body))
 	httpReq.Header.Set("Content-Type", "application/json")
 	// Need to provide a session ID for tools/call requests.
-	sessionID := secureID(t, proxy, "@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	sessionID := secureID(t, proxy, "test-route@@backend1:"+base64.StdEncoding.EncodeToString([]byte("test-session")))
+	httpReq.Header.Set(internalapi.MCPRouteHeader, "test-route")
 	httpReq.Header.Set(sessionIDHeader, sessionID)
 	rr := httptest.NewRecorder()
 
