@@ -5,10 +5,10 @@ title: "Token Budget Planning and Enforcement"
 authors: [ayush, gavrissh, ashwini]
 tags: [features]
 og_title: Token Budget Planning and Enforcement
-og_subtitle: Hierarchical per-tenant quotas, live Envoy enforcement, and automatic failover across LLM providers.
+og_subtitle: Dynamic per-tenant quotas, live Envoy enforcement, and automatic failover across LLM providers.
 image: /img/og/blog/token-budget-planning-and-enforcement.png
 description: >-
-  Learn how Agent Router enables hierarchical token budget planning, dynamic per-tenant quota
+  Learn how Agent Router enables token budget planning, dynamic per-tenant quota
   enforcement, and automatic failover across LLM providers.
 ---
 
@@ -46,7 +46,7 @@ Assume each team or cost center is a tenant, and use `x-tenant-id` to specify th
 
 Each unique `x-tenant-id` can have a token budget and duration provided using dynamic metadata, avoiding the need to create a large number of static policies for different user and organization combinations.
 
-To allocate a token budget per model for an organization as a whole and then split it per user within that organization, define the `x-tenant-id` header for the organization limit and `x-user` for each user within that organization:
+To give each user within an organization their own token budget per model, combine the `x-tenant-id` and `x-user` headers. Each unique pair gets a separate bucket, sized here by a per-user budget that `ext_authz` returns as `user_quota`:
 
 ```yaml
 bucketRules:
@@ -61,17 +61,17 @@ bucketRules:
       duration: "1d"
       fromMetadata:
         namespace: envoy.filters.http.ext_authz
-        key: tenant_quota
+        key: user_quota
 ```
 
-### Header-Based Identification and Hierarchical Limits
+### Header-Based Identification and Limits
 
 Requests routed through Agent Router carry lightweight HTTP headers that identify who is making the call:
 
 - `x-tenant-id`: Identifies the organization, department, or team-level budget pool.
 - `x-user`: Identifies the individual developer or service account operating within that organization or cost center.
 
-Enforcement is critical to ensure one team or user does not monopolize frontier models, and to size the infrastructure needed to self-host open-weight models. Agent Router evaluates these limits hierarchically on each request. For example, an organization can enforce an aggregate per-model token budget tied to `x-tenant-id` while simultaneously enforcing a smaller, nested per-user limit tied to `x-user`. Both checks happen transparently at runtime, ensuring neither an individual user nor an entire team can exceed their planned allocation.
+Enforcement is critical to ensure one team or user does not monopolize frontier models, and to size the infrastructure needed to self-host open-weight models. Agent Router evaluates these limits on each request. For example, an organization can enforce a per-model token budget for each team tied to `x-tenant-id`, or for each user by combining it with `x-user`. When a request matches several buckets, `QuotaPolicy` admits it while any one of them has quota left. To cap a team and its individual users at the same time, use [usage-based rate limiting](/docs/capabilities/traffic/usage-based-ratelimiting), which denies a request once any matched limit is exceeded.
 
 Agent Router configures the rate limit service and Envoy Proxy with these budgets. Every request is
 checked against the `QuotaPolicy` and enforced by Envoy Proxy via the rate limit service before
@@ -90,7 +90,7 @@ flowchart LR
     A["<b>Agent</b><br/>sends x-tenant-id, x-user"] --> X
     subgraph E["Envoy proxy, already in your request path"]
         direction LR
-        X["<b>ext_authz</b><br/>authenticates the caller<br/>injects tenant quota metadata"] --> Q["<b>QuotaPolicy</b><br/>charges tokens against<br/>the tenant and user buckets"]
+        X["<b>ext_authz</b><br/>authenticates the caller<br/>injects tenant quota metadata"] --> Q["<b>QuotaPolicy</b><br/>charges tokens against<br/>the matching buckets"]
     end
     Q -->|"budget remaining"| M1["<b>Primary model</b>"]
     Q -->|"quota exhausted"| M2["<b>Fallback model</b>"]
@@ -147,7 +147,7 @@ Below is a step-by-step configuration guide to enable budget enforcement using A
 
 ### 2. Configure `ext_authz` to Emit the Quota Metadata
 
-Attach an Envoy Gateway `SecurityPolicy` to your `Gateway` (or the `HTTPRoute` generated for your `AIGatewayRoute`) pointing to your gRPC `ext_authz` server, allowing it to pass the verified `x-tenant-id` header downstream:
+Attach an Envoy Gateway `SecurityPolicy` to your `Gateway` (or the `HTTPRoute` generated for your `AIGatewayRoute`) pointing to your gRPC `ext_authz` server:
 
 ```yaml
 apiVersion: gateway.envoyproxy.io/v1alpha1
@@ -165,8 +165,6 @@ spec:
       backendRefs:
         - name: tenant-authz-service
           port: 9001
-      headersToBackend:
-        - x-tenant-id
 ```
 
 When `tenant-authz-service` validates a request, its gRPC `CheckResponse` returns both the canonical `x-tenant-id` header (overwriting any client-supplied value) and dynamic metadata under the `envoy.filters.http.ext_authz` filter namespace. The producer must run before the quota rate limit filter, which sits immediately before the router, so an `ext_authz` filter created by a `SecurityPolicy` works as-is:
@@ -232,7 +230,7 @@ spec:
       kind: AIServiceBackend
 ```
 
-Next, create the single multi-tenant `QuotaPolicy` in `ai-platform` combining weighted CEL token costs, `Distinct` header isolation on `x-tenant-id`, and `fromMetadata` dynamic limits with a static fallback (`costExpression`, `defaultBucket`, and `bucketRules` sit under each model's `quota:` key, and each bucket rule has its own nested `quota`):
+Next, create the single multi-tenant `QuotaPolicy` in `ai-platform` combining weighted CEL token costs, `Distinct` header isolation on `x-tenant-id`, and `fromMetadata` dynamic limits with a static fallback (`costExpression` and `bucketRules` sit under each model's `quota:` key, and each bucket rule has its own nested `quota`):
 
 ```yaml
 apiVersion: aigateway.envoyproxy.io/v1alpha1
@@ -251,9 +249,6 @@ spec:
       quota:
         # Weight cached input, standard input, and output tokens to reflect provider cost
         costExpression: "input_tokens + cached_input_tokens / 10u + output_tokens * 4u"
-        defaultBucket:
-          limit: 50000000
-          duration: "1mo"
         bucketRules:
           - clientSelectors:
               - headers:
@@ -268,7 +263,7 @@ spec:
 ```
 
 :::warning
-`modelName` must match the route's `modelNameOverride`, or the quota is silently not applied.
+`modelName` must match the route's `modelNameOverride`, or the quota is silently not applied. Leave out `defaultBucket` when tenant limits must hold: a request is admitted while any matching bucket has quota, so a default bucket would let tenants run past their own limit.
 :::
 
 ### 4. Wire Prioritized Backends for Failover and Verify Live Enforcement
@@ -301,8 +296,30 @@ spec:
           modelNameOverride: gpt-4.1-mini
 ```
 
+The fallback tier needs its own `QuotaPolicy`, here with a single budget shared by all tenants:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: QuotaPolicy
+metadata:
+  name: fallback-model-quota
+  namespace: ai-platform
+spec:
+  targetRefs:
+    - group: aigateway.envoyproxy.io
+      kind: AIServiceBackend
+      name: openai-fallback-mini
+      namespace: llm-backends
+  perModelQuotas:
+    - modelName: gpt-4.1-mini
+      quota:
+        defaultBucket:
+          limit: 50000000
+          duration: "1mo"
+```
+
 :::tip
-A `429` is returned only when every quota group on the route is exhausted. The fallback backend here has no `QuotaPolicy`, so its usage is unmetered—attach one if you want a ceiling on that tier.
+A `429` is returned only when every quota group on the route is exhausted. A fallback backend without a `QuotaPolicy` has no quota group, so requests get a `429` as soon as the primary is exhausted and never reach it.
 :::
 
 Once applied, verify live enforcement without restarting pods:
