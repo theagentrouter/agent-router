@@ -985,6 +985,40 @@ func TestHandleToolCallRequest_BackendError(t *testing.T) {
 	require.Contains(t, rr.Body.String(), "call to backend1 failed with status code 500, body=backend error")
 }
 
+func TestHandleToolCallRequest_BackendNotFound(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		sessionID  gatewayToMCPServerSessionID
+		wantStatus int
+	}{
+		{name: "backend no longer has the session", sessionID: "test-session", wantStatus: http.StatusNotFound},
+		{name: "backend does not use sessions", sessionID: "", wantStatus: http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.WriteHeader(http.StatusNotFound)
+				_, _ = w.Write([]byte("Session not found"))
+			}))
+			t.Cleanup(backendServer.Close)
+
+			proxy := newTestMCPProxy()
+			proxy.backendListenerAddr = backendServer.URL
+			s := &session{
+				reqCtx:             proxy,
+				perBackendSessions: map[filterapi.MCPBackendName]*compositeSessionEntry{"backend1": {sessionID: tc.sessionID}},
+				route:              "test-route",
+			}
+			httpReq := httptest.NewRequest(http.MethodPost, "/mcp", nil)
+			rr := httptest.NewRecorder()
+
+			_, err := proxy.handleToolCallRequest(t.Context(), s, rr, &jsonrpc.Request{}, &mcp.CallToolParams{Name: "backend1__test-tool"}, nil, httpReq)
+			require.Error(t, err)
+			require.Equal(t, tc.wantStatus, rr.Code)
+			require.Contains(t, rr.Body.String(), "call to backend1 failed with status code 404, body=Session not found")
+		})
+	}
+}
+
 func TestHandleToolCallRequest_InvalidToolName(t *testing.T) {
 	// Mock backend server that returns a JSON-RPC error saying the tool doesn't exist
 	backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
