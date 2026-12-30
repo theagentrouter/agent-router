@@ -326,6 +326,13 @@ spec:
           - "email"
 ```
 
+The [MCP examples](https://github.com/theagentrouter/agent-router/tree/main/examples/mcp) include complete
+configurations you can run locally with these authorization servers:
+
+- [Keycloak](https://github.com/theagentrouter/agent-router/blob/main/examples/mcp/mcp_oauth_keycloak.yaml)
+- [Descope](https://github.com/theagentrouter/agent-router/blob/main/examples/mcp/mcp_oauth_descope.yaml), which also
+  uses token scopes to control [tool access](#authorization-policies)
+
 #### Authorization servers with non-standard metadata locations
 
 By default the gateway discovers the authorization server's endpoints by probing the well-known

@@ -14,7 +14,8 @@ Examples demonstrating how to configure the MCP Gateway to connect AI agents to 
 
 - Server multiplexing with multiple MCP backends (GitHub, Context7, AWS Knowledge, etc.)
 - Tool filtering to control exposed capabilities
-- OAuth authentication with Keycloak
+- OAuth authentication with Keycloak or Descope
+- Tool access control based on token scopes
 - Combining LLM routes and MCP routes on the same Gateway
 
 ### [Goose Integration](./goose/)

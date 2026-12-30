@@ -104,7 +104,7 @@ sequenceDiagram
     Note over C,G: MCP communication continues with valid token
 ```
 
-Let's test this with Claud code.
+Let's test this with Claude Code.
 
 First, start a Keycloak auth server with Docker:
 
@@ -206,6 +206,52 @@ From here, you can start using the tools inside Claude.
   | LAX → SFO | 13/09 16:41 → 18:13 (1h 32m) | Economy | $129  | https://on.kiwi.com/F8u8Sc |
   | LAX → SFO | 13/09 16:41 → 18:13 (1h 32m) | Economy | $134  | https://on.kiwi.com/NBMEYO |
 ```
+
+### Using Descope as the authorization server
+
+The [mcp_oauth_descope.yaml](mcp_oauth_descope.yaml) example uses [Descope](https://www.descope.com/) instead of Keycloak.
+It also adds an authorization policy, so that the scopes in the access token decide which tools a caller can use.
+
+In the [Descope Console](https://app.descope.com/):
+
+1. Create an [MCP Server](https://docs.descope.com/agentic-identity-hub/core-components/mcp-servers) and set its
+   **MCP Server URL** to `http://127.0.0.1:1975/mcp`. Descope puts this URL in the `aud` claim of the tokens it issues,
+   and the gateway rejects tokens that don't have it.
+2. Add a `flights:search` scope to the MCP Server.
+3. Allow MCP clients to register themselves by turning on
+   [DCR or CIMD](https://docs.descope.com/agentic-identity-hub/core-components/mcp-servers/registration-methods#enabling-cimd-and-dcr)
+   under **Project Settings > OIDC**. Both are off by default.
+4. Copy the **Issuer URL** from the MCP Server's **Connection Information** section.
+
+Run the MCP Gateway with that issuer:
+
+```
+$ DESCOPE_ISSUER=<your-issuer-url> go run ./cmd/aigw run ./examples/mcp/mcp_oauth_descope.yaml --debug
+```
+
+A request without a token is rejected with a challenge that tells the client where to find the authorization server
+and which scope to ask for:
+
+```
+$ curl -si -X POST http://127.0.0.1:1975/mcp \
+    -H 'content-type: application/json' \
+    -d '{"jsonrpc":"2.0","id":1,"method":"ping"}' | grep -iE '^HTTP|www-authenticate'
+HTTP/1.1 401 Unauthorized
+www-authenticate: Bearer error="invalid_token", error_description="The access token is missing or invalid", resource_metadata="http://127.0.0.1:1975/.well-known/oauth-protected-resource/mcp", scope="flights:search"
+```
+
+Then add the gateway to Claude and authenticate as described above. Which tools you get depends on your token:
+
+| Token                                   | `tools/list`               | Calling `kiwi__search-flight`                |
+| --------------------------------------- | -------------------------- | -------------------------------------------- |
+| Has the `flights:search` scope          | `kiwi__search-flight` only | Allowed                                      |
+| Doesn't have the `flights:search` scope | Empty                      | `403` with an `insufficient_scope` challenge |
+| Has a different audience                | `403`                      | `403`                                        |
+
+The gateway prefixes each tool with its backend name, so clients see `kiwi__search-flight`. The authorization rule uses
+the backend's own name, `search-flight`.
+
+The Kiwi server's other tool, `feedback-to-devs`, matches no rule, so it is hidden and calls to it are rejected.
 
 ## Tracing example with a Python agent
 
