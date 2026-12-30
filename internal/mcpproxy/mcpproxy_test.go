@@ -20,9 +20,13 @@ import (
 	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/otel/attribute"
+	sdkmetric "go.opentelemetry.io/otel/sdk/metric"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/metrics"
+	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
 
@@ -426,6 +430,65 @@ func TestNewSession_Success(t *testing.T) {
 	require.NotEmpty(t, s.clientGatewaySessionID())
 }
 
+// TestNewSession_PartialBackendFailure_RecordsMetrics covers a composite session where one backend
+// fails to initialize and the other succeeds: the session must stay usable through the surviving
+// backend, and the failed backend must be visible in the backend-scoped metrics.
+func TestNewSession_PartialBackendFailure_RecordsMetrics(t *testing.T) {
+	var callCount perBackendCallCount
+	backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		backend := r.Header.Get(internalapi.MCPBackendHeader)
+		if backend == "backend2" {
+			w.WriteHeader(http.StatusInternalServerError)
+			_, _ = w.Write([]byte("initialization failed"))
+			return
+		}
+		if callCount.inc(backend)%2 == 1 {
+			w.Header().Set(sessionIDHeader, "test-session-123")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(validInitializeResponse))
+		} else {
+			w.WriteHeader(http.StatusAccepted)
+		}
+	}))
+	defer backendServer.Close()
+
+	mr := sdkmetric.NewManualReader()
+	proxy := newTestMCPProxyWithOTEL(mr, noopTracer)
+	proxy.backendListenerAddr = backendServer.URL
+
+	s, err := proxy.newSession(t.Context(), &mcp.InitializeParams{}, "test-route", "", nil, time.Now())
+	require.NoError(t, err)
+	require.NotNil(t, s)
+	require.Contains(t, s.perBackendSessions, filterapi.MCPBackendName("backend1"))
+	require.NotContains(t, s.perBackendSessions, filterapi.MCPBackendName("backend2"))
+
+	// The failed backend is counted as a failed initialize and its failure duration is recorded,
+	// the same way a failed request is.
+	failedInitialize := testotel.GetCounterValue(t, mr, "mcp.method.count", attribute.NewSet(
+		attribute.String("mcp.backend", "backend2"),
+		attribute.String("mcp.method.name", "initialize"),
+		attribute.String("status", string(metrics.MCPStatusError)),
+	))
+	require.Equal(t, float64(1), failedInitialize)
+	failedCount, _ := testotel.GetHistogramValues(t, mr, "mcp.request.duration", attribute.NewSet(
+		attribute.String("mcp.backend", "backend2"),
+		attribute.String("error.type", string(metrics.MCPErrorInternal)),
+	))
+	require.Equal(t, uint64(1), failedCount)
+
+	// The surviving backend keeps its success metrics only.
+	okCount, _ := testotel.GetHistogramValues(t, mr, "mcp.initialization.duration", attribute.NewSet(
+		attribute.String("mcp.backend", "backend1"),
+	))
+	require.Equal(t, uint64(1), okCount)
+	okInitialize := testotel.GetCounterValue(t, mr, "mcp.method.count", attribute.NewSet(
+		attribute.String("mcp.backend", "backend1"),
+		attribute.String("mcp.method.name", "initialize"),
+		attribute.String("status", string(metrics.MCPStatusSuccess)),
+	))
+	require.Equal(t, float64(1), okInitialize)
+}
+
 func TestNewSession_NoBackend(t *testing.T) {
 	proxy := newTestMCPProxy()
 
@@ -582,6 +645,57 @@ func TestInitializeSession_InitializeFailure(t *testing.T) {
 	require.Contains(t, err.Error(), "failed with status code")
 }
 
+func TestInitializeSession_JSONRPCError_RecordsErrorType(t *testing.T) {
+	// A backend can answer initialize with HTTP 200 and a JSON-RPC error. The failure must be
+	// recorded with the error type of the JSON-RPC code, not as an internal error.
+	const errorResponse = `{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"unsupported protocol version"}}`
+	for _, tc := range []struct {
+		name        string
+		contentType string
+		body        string
+	}{
+		{name: "json", contentType: "application/json", body: errorResponse},
+		{name: "sse", contentType: "text/event-stream", body: "event: message\ndata: " + errorResponse + "\n\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var callCount perBackendCallCount
+			backendServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				callCount.inc(r.Header.Get(internalapi.MCPBackendHeader))
+				w.Header().Set(sessionIDHeader, "test-session-123")
+				w.Header().Set("Content-Type", tc.contentType)
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			defer backendServer.Close()
+
+			mr := sdkmetric.NewManualReader()
+			proxy := newTestMCPProxyWithOTEL(mr, noopTracer)
+			proxy.backendListenerAddr = backendServer.URL
+
+			res, err := proxy.initializeSession(t.Context(), "route1", filterapi.MCPBackend{Name: "test-backend"}, &mcp.InitializeParams{}, time.Now())
+
+			require.Nil(t, res)
+			var jsonrpcErr *jsonrpc.Error
+			require.ErrorAs(t, err, &jsonrpcErr)
+			require.Equal(t, int64(jsonrpc.CodeInvalidParams), jsonrpcErr.Code)
+			// notifications/initialized is not sent after a failed initialize.
+			require.Equal(t, 1, callCount.get("test-backend"))
+
+			failedCount, _ := testotel.GetHistogramValues(t, mr, "mcp.request.duration", attribute.NewSet(
+				attribute.String("mcp.backend", "test-backend"),
+				attribute.String("error.type", string(metrics.MCPErrorInvalidParam)),
+			))
+			require.Equal(t, uint64(1), failedCount)
+			failedInitialize := testotel.GetCounterValue(t, mr, "mcp.method.count", attribute.NewSet(
+				attribute.String("mcp.backend", "test-backend"),
+				attribute.String("mcp.method.name", "initialize"),
+				attribute.String("status", string(metrics.MCPStatusError)),
+			))
+			require.Equal(t, float64(1), failedInitialize)
+		})
+	}
+}
+
 func TestInitializeSession_SSEEndsBeforeResponse(t *testing.T) {
 	// Backend returns a 200 text/event-stream whose initialize response contains
 	// only non-response events (a keep-alive) and then closes before ever sending
@@ -627,7 +741,8 @@ func TestInitializeSession_NotificationsInitializedFailure(t *testing.T) {
 	}))
 	defer backendServer.Close()
 
-	proxy := newTestMCPProxy()
+	mr := sdkmetric.NewManualReader()
+	proxy := newTestMCPProxyWithOTEL(mr, noopTracer)
 	proxy.backendListenerAddr = backendServer.URL
 
 	sessionID, err := proxy.initializeSession(t.Context(), "route1", filterapi.MCPBackend{Name: "test-backend"}, &mcp.InitializeParams{}, time.Now())
@@ -635,6 +750,20 @@ func TestInitializeSession_NotificationsInitializedFailure(t *testing.T) {
 	require.Error(t, err)
 	require.Empty(t, sessionID)
 	require.Contains(t, err.Error(), "notifications/initialized request failed")
+
+	// The failure is attributed to notifications/initialized, not to initialize, which succeeded.
+	failedNotification := testotel.GetCounterValue(t, mr, "mcp.method.count", attribute.NewSet(
+		attribute.String("mcp.backend", "test-backend"),
+		attribute.String("mcp.method.name", "notifications/initialized"),
+		attribute.String("status", string(metrics.MCPStatusError)),
+	))
+	require.Equal(t, float64(1), failedNotification)
+	okInitialize := testotel.GetCounterValue(t, mr, "mcp.method.count", attribute.NewSet(
+		attribute.String("mcp.backend", "test-backend"),
+		attribute.String("mcp.method.name", "initialize"),
+		attribute.String("status", string(metrics.MCPStatusSuccess)),
+	))
+	require.Equal(t, float64(1), okInitialize)
 }
 
 func TestInvokeJSONRPCRequest_Success(t *testing.T) {
