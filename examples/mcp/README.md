@@ -242,11 +242,14 @@ www-authenticate: Bearer error="invalid_token", error_description="The access to
 
 Then add the gateway to Claude and authenticate as described above. Which tools you get depends on your token:
 
-| Token                                   | `tools/list`         | Calling `search-flight`                      |
-| --------------------------------------- | -------------------- | -------------------------------------------- |
-| Has the `flights:search` scope          | `search-flight` only | Allowed                                      |
-| Doesn't have the `flights:search` scope | Empty                | `403` with an `insufficient_scope` challenge |
-| Has a different audience                | `403`                | `403`                                        |
+| Token                                   | `tools/list`               | Calling `kiwi__search-flight`                |
+| --------------------------------------- | -------------------------- | -------------------------------------------- |
+| Has the `flights:search` scope          | `kiwi__search-flight` only | Allowed                                      |
+| Doesn't have the `flights:search` scope | Empty                      | `403` with an `insufficient_scope` challenge |
+| Has a different audience                | `403`                      | `403`                                        |
+
+The gateway prefixes each tool with its backend name, so clients see `kiwi__search-flight`. The authorization rule uses
+the backend's own name, `search-flight`.
 
 The Kiwi server's other tool, `feedback-to-devs`, matches no rule, so it is hidden and calls to it are rejected.
 
