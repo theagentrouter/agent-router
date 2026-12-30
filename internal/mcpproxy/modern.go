@@ -989,11 +989,15 @@ func (m *mcpRequestContext) handleModernComplete(ctx context.Context, w http.Res
 	return m.sendModernRequestAndProxy(ctx, w, req, route, backend, result, span, nil)
 }
 
-// listenKeepAliveInterval bounds how long subscriptions/listen holds the HTTP
-// status line while waiting for every backend to acknowledge. On the first
-// tick with a stream already open, headers are written and the merged
-// acknowledgement is emitted from whatever has arrived. Tests shorten it.
+// The first keep-alive tick is also the deadline for receiving at least
+// one acknowledgement, including time spent opening backend streams.
 var listenKeepAliveInterval = 15 * time.Second
+
+// Share the pre-acknowledgement queue across all backends of one listen.
+const (
+	maxPendingListenEvents = 8
+	maxPendingListenBytes  = 512 << 10
+)
 
 // handleSubscriptionsListen handles subscriptions/listen (P1.8).
 // Opens SSE streams to backends and merges notification events.
@@ -1074,14 +1078,30 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 		}{backend: backend, uris: uris})
 	}
 	attempted := len(openTargets)
-	opens := make(chan listenOpenResult, attempted)
+	// A timeout or queue overflow can finish the listen before the client
+	// disconnects. Cancel both pending opens and established readers on exit.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	keepAlive := time.NewTicker(listenKeepAliveInterval)
+	defer keepAlive.Stop()
+	opens := make(chan listenOpenResult)
 	for _, target := range openTargets {
 		backend, uris := target.backend, target.uris
 		go func() {
+			open := listenOpenResult{backend: backend}
+			defer func() {
+				// Transfer body ownership only when the merge loop accepts it.
+				select {
+				case opens <- open:
+				case <-ctx.Done():
+					if open.resp != nil {
+						_ = open.resp.Body.Close()
+					}
+				}
+			}()
 			backendParams := buildBackendListenParams(&params, uris)
 			paramsBytes, marshalErr := json.Marshal(backendParams)
 			if marshalErr != nil {
-				opens <- listenOpenResult{backend: backend}
 				return
 			}
 			backendReq := &jsonrpc.Request{
@@ -1091,12 +1111,10 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 			}
 			body, encErr := jsonrpc.EncodeMessage(backendReq)
 			if encErr != nil {
-				opens <- listenOpenResult{backend: backend}
 				return
 			}
 			httpReq, reqErr := http.NewRequestWithContext(ctx, http.MethodPost, m.backendListenerAddr, bytes.NewReader(body))
 			if reqErr != nil {
-				opens <- listenOpenResult{backend: backend}
 				return
 			}
 			addMCPHeaders(httpReq, backendReq, modernParamsForHeaderMetadata(backendReq), route, backend.Name)
@@ -1113,25 +1131,29 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 			resp, doErr := m.client.Do(httpReq)
 			if doErr != nil {
 				m.l.Warn("subscriptions/listen failed", slog.String("backend", backend.Name), slog.String("error", doErr.Error()))
-				opens <- listenOpenResult{backend: backend}
 				return
 			}
 			if resp.StatusCode != http.StatusOK {
-				statusErr := backendHTTPStatusError(resp)
+				// A rejected open also runs before acknowledgement. Bound it
+				// before buffering or logging an upstream error body.
+				body, _ := io.ReadAll(io.LimitReader(resp.Body, maxPendingListenBytes+1))
 				_ = resp.Body.Close()
+				if len(body) > maxPendingListenBytes {
+					m.l.Warn("subscriptions/listen rejection too large", slog.String("backend", backend.Name))
+					return
+				}
+				statusErr := classifyBackendHTTPError(resp.StatusCode, body)
 				m.l.Warn("subscriptions/listen rejected by backend",
 					slog.String("backend", backend.Name),
 					slog.Int("status", resp.StatusCode),
 					slog.String("error", statusErr.Error()))
 				var structured *backendJSONRPCError
 				if errors.As(statusErr, &structured) {
-					opens <- listenOpenResult{backend: backend, rejection: structured}
-					return
+					open.rejection = structured
 				}
-				opens <- listenOpenResult{backend: backend}
 				return
 			}
-			opens <- listenOpenResult{backend: backend, resp: resp}
+			open.resp = resp
 		}()
 	}
 
@@ -1164,6 +1186,10 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 		close(events)
 	}
 
+	// A reader can run ahead of the merge loop after handing it an ack.
+	// Let the loop decide whether an oversized frame still precedes the ack.
+	oversized := make(chan struct{})
+	ackSent := make(chan struct{})
 	startListenReader := func(backend filterapi.MCPBackend, resp *http.Response) {
 		established++
 		fanout.track(backend.Name)
@@ -1174,8 +1200,20 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 		readerWG.Go(func() {
 			defer resp.Body.Close()
 			parser := newSSEEventParser(resp.Body, backendName)
+			parser.maxEventBytes = maxPendingListenBytes
 			for {
 				event, err := parser.next()
+				if errors.Is(err, errSSEEventTooLarge) {
+					select {
+					case <-ctx.Done():
+						return
+					case oversized <- struct{}{}:
+						return
+					case <-ackSent:
+						parser.maxEventBytes = 0
+						continue
+					}
+				}
 				if event != nil {
 					select {
 					case events <- event:
@@ -1203,18 +1241,13 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 	}
 
 	// SSE headers stay unwritten until the merged acknowledgement (or, if none
-	// ever arrives, the first queued event / completion) is sent. The first
-	// keep-alive also releases them when a stream is already open, so one
-	// silent backend cannot hold the status line past the deadline.
+	// arrives before EOF, the first queued event / completion) is sent.
+	// This lets us return a JSON-RPC error if setup exceeds its budget.
 	// A backend can return HTTP 200 and then reject the listen with a JSON-RPC
 	// error; if every established stream does that, the client still gets a
 	// JSON-RPC error instead of a synthesized resultType:"complete".
 	headersSent := false
-	// Once set, stop waiting for every backend and emit the one gateway ack from
-	// whatever has arrived. The subscriptions spec requires that acknowledgement
-	// to be the first (and only) ack for this subscriptionId, so backends that
-	// ack after this point are dropped by design — see recordAck.
-	ackWaitExpired := false
+	oversizedBeforeAck := (<-chan struct{})(oversized)
 	flusher, _ := w.(http.Flusher)
 	writeListenHeaders := func() {
 		if headersSent {
@@ -1232,13 +1265,18 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 	flushPending := func() {
 		pending := fanout.pending
 		fanout.pending = nil
-		for _, event := range pending {
-			event.writeAndMaybeFlush(w)
+		for _, frame := range pending {
+			_, _ = w.Write(frame)
+			if flusher != nil {
+				flusher.Flush()
+			}
 		}
 	}
 	writeAck := func(params map[string]any) {
 		// The ack is the first message on the stream. Queued notifications
-		// follow it.
+		// follow it. Disable the overflow receive before releasing readers.
+		oversizedBeforeAck = nil
+		close(ackSent)
 		writeListenHeaders()
 		writeSSENotification(w, "notifications/subscriptions/acknowledged", params)
 		flushPending()
@@ -1277,14 +1315,15 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 	// backends close (gracefully or otherwise), the gateway writes a completion
 	// result per the subscriptions spec before returning, unless every stream
 	// rejected the subscription or every open failed.
-	keepAlive := time.NewTicker(listenKeepAliveInterval)
-	defer keepAlive.Stop()
 	done := ctx.Done()
 	opensCh := opens
 	if attempted == 0 {
 		opensCh = nil
 	}
 	writeAllOpensFailed := func() (handlerResult, error) {
+		if ctx.Err() != nil {
+			return handlerResult{}, nil
+		}
 		if rejection != nil {
 			status := rejection.status
 			if status == 0 {
@@ -1297,6 +1336,15 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 		onRequestError(w, http.StatusBadGateway, int(jsonrpc.CodeInternalError), err.Error(), req.ID)
 		return handlerResult{}, err
 	}
+	failSetup := func(status int, message string) (handlerResult, error) {
+		if ctx.Err() != nil {
+			return handlerResult{}, nil
+		}
+		cancel()
+		onRequestError(w, status, int(jsonrpc.CodeInternalError), message, req.ID)
+		return handlerResult{}, errors.New(message)
+	}
+	const overflow = "subscriptions/listen: too much data before acknowledgement"
 	for {
 		select {
 		case <-done:
@@ -1304,6 +1352,8 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 			// cancellation signal per the spec. Reader goroutines close their
 			// response bodies on exit, tearing down backend streams.
 			return handlerResult{}, nil
+		case <-oversizedBeforeAck:
+			return failSetup(http.StatusBadGateway, overflow)
 		case open := <-opensCh:
 			handleListenOpen(open)
 			if opensLeft == 0 {
@@ -1311,8 +1361,12 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 				if attempted > 0 && established == 0 {
 					return writeAllOpensFailed()
 				}
+				maybeWriteMergedAck()
 			}
 		case event, ok := <-events:
+			if ctx.Err() != nil {
+				return handlerResult{}, nil
+			}
 			if !ok {
 				if attempted > 0 && established == 0 {
 					return writeAllOpensFailed()
@@ -1353,25 +1407,27 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 				if fanout.mergedAckEmitted {
 					writeListenHeaders()
 					event.writeAndMaybeFlush(w)
-				} else {
-					fanout.pending = append(fanout.pending, event)
+				} else if !fanout.queuePending(event) {
+					return failSetup(http.StatusBadGateway, overflow)
 				}
 			}
-			if ackWaitExpired {
-				writeArrivedAck()
-			} else {
-				maybeWriteMergedAck()
-			}
+			maybeWriteMergedAck()
 		case <-keepAlive.C:
-			if !headersSent {
-				// First tick with an open stream: release the status line and
-				// the one gateway ack from whatever has arrived. Late backend
-				// acks after this are dropped (spec: one ack, first message).
-				if established > 0 {
-					ackWaitExpired = true
-					writeListenHeaders()
-					writeArrivedAck()
+			if ctx.Err() != nil {
+				return handlerResult{}, nil
+			}
+			if !fanout.mergedAckEmitted {
+				// A terminal JSON-RPC rejection can precede HTTP EOF. Preserve
+				// it when no outstanding open or stream could still accept.
+				if opensLeft == 0 && fanout.allEstablishedRejected(established) {
+					cancel()
+					writeBackendJSONRPCError(w, req.ID, fanout.firstErr)
+					return handlerResult{}, &backendJSONRPCError{raw: fanout.firstErr}
 				}
+				if len(fanout.acked) == 0 {
+					return failSetup(http.StatusGatewayTimeout, "subscriptions/listen: timed out waiting for acknowledgement")
+				}
+				writeArrivedAck()
 				continue
 			}
 			_, _ = w.Write([]byte(": keep-alive\n\n"))
@@ -1533,8 +1589,25 @@ type subscriptionFanout struct {
 	mergedAckEmitted bool
 	// pending holds non-ack events until the merged acknowledgement is
 	// written, so the ack stays the first message on the listen stream.
-	pending  []*sseEvent
-	firstErr json.RawMessage
+	pending      [][]byte
+	pendingBytes int
+	firstErr     json.RawMessage
+}
+
+// queuePending keeps only the rewritten wire bytes. Retaining the parsed
+// event would also keep filtered messages in the backing array alive.
+func (f *subscriptionFanout) queuePending(event *sseEvent) bool {
+	if len(f.pending) >= maxPendingListenEvents {
+		return false
+	}
+	var frame bytes.Buffer
+	event.writeAndMaybeFlush(&frame)
+	if frame.Len() > maxPendingListenBytes-f.pendingBytes {
+		return false
+	}
+	f.pending = append(f.pending, frame.Bytes())
+	f.pendingBytes += frame.Len()
+	return true
 }
 
 func newSubscriptionFanout() *subscriptionFanout {
@@ -2338,15 +2411,19 @@ func (m *mcpRequestContext) doModernBackendRequest(ctx context.Context, req *jso
 // anything else is a plain status error.
 func backendHTTPStatusError(resp *http.Response) error {
 	respBody, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+	return classifyBackendHTTPError(resp.StatusCode, respBody)
+}
+
+func classifyBackendHTTPError(status int, respBody []byte) error {
+	if status >= 400 && status < 500 {
 		var errBody struct {
 			Error json.RawMessage `json:"error"`
 		}
 		if json.Unmarshal(respBody, &errBody) == nil && jsonRPCErrorCode(errBody.Error) != 0 {
-			return &backendJSONRPCError{raw: errBody.Error, status: resp.StatusCode}
+			return &backendJSONRPCError{raw: errBody.Error, status: status}
 		}
 	}
-	return &backendStatusError{status: resp.StatusCode, body: respBody}
+	return &backendStatusError{status: status, body: respBody}
 }
 
 // exchangeModernRequest performs one modern backend call and separates any SSE

@@ -19,6 +19,8 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 )
 
+var errSSEEventTooLarge = errors.New("SSE event too large")
+
 var (
 	sseEventPrefix      = []byte("event:")
 	sseIDPrefix         = []byte("id:")
@@ -44,6 +46,9 @@ type sseEventParser struct {
 	r       io.Reader
 	readBuf [4096]byte
 	buf     []byte
+	// Optional limit on one normalized frame, including its separator.
+	// An oversized frame stays buffered so a caller can lift the limit and retry.
+	maxEventBytes int
 }
 
 func newSSEEventParser(r io.Reader, backend filterapi.MCPBackendName) sseEventParser {
@@ -168,7 +173,11 @@ func sseChunkHasMessage(chunk []byte) bool {
 // extractEvent tries to find a complete event (double newline) in remainder.
 func (s *sseEventParser) extractEvent() (*sseEvent, bool, error) {
 	// Search for double newline "\n\n"
-	if idx := bytes.Index(s.buf, sseLFLF); idx >= 0 {
+	idx := bytes.Index(s.buf, sseLFLF)
+	if s.maxEventBytes > 0 && len(s.buf) > s.maxEventBytes && (idx < 0 || idx+len(sseLFLF) > s.maxEventBytes) {
+		return nil, false, errSSEEventTooLarge
+	}
+	if idx >= 0 {
 		chunk := s.buf[:idx]
 		s.buf = s.buf[idx+2:] // retain after separator
 		event, err := s.parseEvent(chunk)
