@@ -1,0 +1,85 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+# An AIGatewayRoute whose rules split traffic across several InferencePools of
+# examples/inference-pool/base.yaml. It attaches to the Gateway of examples/inference-pool/aigwroute.yaml
+# and selects each rule with the x-test-case header. The mistral pool is served by testupstream, which
+# sets a testupstream-id response header, and the vllm-llama3-8b-instruct pool by the inference
+# simulator, which doesn't, so a response tells which pool served it.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: inference-pool-no-grant
+---
+# A pool in another namespace with no ReferenceGrant allowing the route to reference it.
+apiVersion: inference.networking.k8s.io/v1
+kind: InferencePool
+metadata:
+  name: pool-without-grant
+  namespace: inference-pool-no-grant
+spec:
+  targetPorts:
+    - number: 8080
+  selector:
+    matchLabels:
+      app: mistral-upstream
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: multiple-inference-pools
+  namespace: default
+spec:
+  parentRefs:
+    - name: inference-pool-with-aigwroute
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    # Two pools with equal weights: both get a share.
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-test-case
+              value: weighted-pools
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: vllm-llama3-8b-instruct
+          weight: 1
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: mistral
+          weight: 1
+    # A pool with weight 0: it gets no traffic.
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-test-case
+              value: zero-weight-pool
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: vllm-llama3-8b-instruct
+          weight: 1
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: mistral
+          weight: 0
+    # A pool the route may not reference: it is left out, and the other pool gets all the traffic.
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-test-case
+              value: pool-without-reference-grant
+      backendRefs:
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: pool-without-grant
+          namespace: inference-pool-no-grant
+          weight: 1
+        - group: inference.networking.k8s.io
+          kind: InferencePool
+          name: mistral
+          weight: 1
