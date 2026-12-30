@@ -104,7 +104,7 @@ sequenceDiagram
     Note over C,G: MCP communication continues with valid token
 ```
 
-Let's test this with Claud code.
+Let's test this with Claude Code.
 
 First, start a Keycloak auth server with Docker:
 
