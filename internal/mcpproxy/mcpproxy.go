@@ -590,6 +590,9 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 			m.l.Warn("MCP message is not a response", slog.String("type", fmt.Sprintf("%T", rawMsg)))
 			return nil, fmt.Errorf("MCP message is not a response: %T", rawMsg)
 		}
+		if msg.Error != nil {
+			return nil, fmt.Errorf("MCP initialize failed: %w", msg.Error)
+		}
 		// TODO: do we need to merge and return the result back?
 
 		err = json.Unmarshal(msg.Result, &initResult)
