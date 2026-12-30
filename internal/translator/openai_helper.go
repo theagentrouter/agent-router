@@ -851,26 +851,19 @@ func (s *openAIStreamToAnthropicState) handleChunk(chunk *openai.ChatCompletionR
 	// Usage-only chunk (emitted when stream_options.include_usage=true)
 	// One of the two ways to indicate stream end (other is endOfStream)
 	if len(chunk.Choices) == 0 && chunk.Usage != nil {
-		// OpenAI's cached_tokens and cache_write_tokens are parts of
-		// prompt_tokens, while Anthropic counts cache_read_input_tokens and
-		// cache_creation_input_tokens next to input_tokens. Split the prompt
-		// so that the three add up to it and nothing is counted twice.
-		uncached, cacheRead, cacheWrite := splitPromptTokens(chunk.Usage.PromptTokens, chunk.Usage.PromptTokensDetails)
-		s.inputTokens = uncached
-		s.cacheReadTokens = cacheRead
-		s.cacheWriteTokens = cacheWrite
-		s.outputTokens = chunk.Usage.CompletionTokens
-		s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
-			int64(uncached),
-			int64(s.outputTokens),
-			ptr.To(int64(cacheRead)),
-			ptr.To(int64(cacheWrite)),
-		)
+		s.recordUsage(chunk.Usage)
 		return s.emitClosingEvents(out)
 	}
 
 	if len(chunk.Choices) == 0 {
 		return nil
+	}
+
+	// Some backends put the usage on the same chunk as the choice (often the one with
+	// finish_reason) instead of sending a usage-only chunk. The closing events are emitted at
+	// the end of the stream, so record it here for them.
+	if chunk.Usage != nil {
+		s.recordUsage(chunk.Usage)
 	}
 
 	// Choose first choice in chunk
@@ -999,6 +992,25 @@ func (s *openAIStreamToAnthropicState) handleDelta(delta *openai.ChatCompletionR
 		}
 	}
 	return nil
+}
+
+// recordUsage stores the token usage reported by an OpenAI chunk for the closing events.
+func (s *openAIStreamToAnthropicState) recordUsage(usage *openai.Usage) {
+	// OpenAI's cached_tokens and cache_write_tokens are parts of
+	// prompt_tokens, while Anthropic counts cache_read_input_tokens and
+	// cache_creation_input_tokens next to input_tokens. Split the prompt
+	// so that the three add up to it and nothing is counted twice.
+	uncached, cacheRead, cacheWrite := splitPromptTokens(usage.PromptTokens, usage.PromptTokensDetails)
+	s.inputTokens = uncached
+	s.cacheReadTokens = cacheRead
+	s.cacheWriteTokens = cacheWrite
+	s.outputTokens = usage.CompletionTokens
+	s.tokenUsage = metrics.ExtractTokenUsageFromExplicitCaching(
+		int64(uncached),
+		int64(s.outputTokens),
+		ptr.To(int64(cacheRead)),
+		ptr.To(int64(cacheWrite)),
+	)
 }
 
 // emitMessageStart emits the Anthropic message_start SSE event.
