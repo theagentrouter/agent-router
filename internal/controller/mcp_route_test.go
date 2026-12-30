@@ -702,7 +702,7 @@ func TestMCPRouteController_mcpRuleWithAPIKeyBackendSecurity(t *testing.T) {
 					},
 					SecurityPolicy: &aigv1b1.MCPBackendSecurityPolicy{APIKey: tt.key},
 					Path:           tt.refPath,
-				},
+				}, mcpBackendHeaders(mcpRoute),
 			)
 			require.NoError(t, err)
 			require.Len(t, httpRule.Matches, 1)
@@ -805,7 +805,7 @@ func TestMCPRouteController_staleCredentialSecretCleanup(t *testing.T) {
 	}
 
 	// Step 1: Create an HTTPRouteRule with secretRef-based credential injection.
-	_, err := ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef)
+	_, err := ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef, mcpBackendHeaders(mcpRoute))
 	require.NoError(t, err)
 
 	// Verify the credential secret was created.
@@ -816,7 +816,7 @@ func TestMCPRouteController_staleCredentialSecretCleanup(t *testing.T) {
 
 	// Step 2: Remove the security policy from the backend ref and reconcile again.
 	backendRef.SecurityPolicy = nil
-	_, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef)
+	_, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef, mcpBackendHeaders(mcpRoute))
 	require.NoError(t, err)
 
 	// Verify the stale credential secret was deleted.
@@ -825,7 +825,7 @@ func TestMCPRouteController_staleCredentialSecretCleanup(t *testing.T) {
 
 	// Step 3: Verify that calling again without a security policy is idempotent (no error on missing secret).
 	backendRef.SecurityPolicy = nil
-	_, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef)
+	_, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef, mcpBackendHeaders(mcpRoute))
 	require.NoError(t, err)
 }
 
@@ -870,7 +870,7 @@ func TestMCPRouteController_inlineAPIKeyIfNotPresentTransition(t *testing.T) {
 				},
 			}
 
-			httpRule, err := ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef)
+			httpRule, err := ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef, mcpBackendHeaders(mcpRoute))
 			require.NoError(t, err)
 
 			credSecretName := mcpCredentialSecretName(mcpRoute, tt.backendName)
@@ -889,7 +889,7 @@ func TestMCPRouteController_inlineAPIKeyIfNotPresentTransition(t *testing.T) {
 			require.Equal(t, tt.header, httpFilter.Spec.CredentialInjection.Header)
 
 			backendRef.SecurityPolicy.APIKey.InjectionPolicy = ptr.To(aigv1b1.MCPBackendAPIKeyInjectionAlways)
-			httpRule, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef)
+			httpRule, err = ctrlr.mcpBackendRefToHTTPRouteRule(t.Context(), mcpRoute, backendRef, mcpBackendHeaders(mcpRoute))
 			require.NoError(t, err)
 
 			_, err = kubeClient.CoreV1().Secrets("default").Get(t.Context(), credSecretName, metav1.GetOptions{})
@@ -2035,4 +2035,215 @@ func TestSecurityPolicyEnforces(t *testing.T) {
 	edited := all.DeepCopy()
 	edited.OAuth.ClaimToHeaders = []egv1a1.ClaimToHeader{{Claim: "tenant", Header: "x-tenant"}}
 	require.False(t, securityPolicyEnforces(stamped, edited, hr))
+}
+
+func TestTranslationCallbacksBackendMatch(t *testing.T) {
+	c := NewMCPRouteController(requireNewFakeClientWithIndexesForMCP(t), fakekube.NewClientset(), ctrl.Log, internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+	route := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "modern"}}
+	route.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	route.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	route.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{
+		BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8081))},
+		ProtocolVersion:        "2026-07-28",
+	}}
+	project := func() string {
+		cfg, ok := mcpConfig([]aigv1b1.MCPRoute{route})
+		require.True(t, ok)
+		name := cfg.Routes[0].CallbackRoute
+		rule, err := c.mcpBackendRefToHTTPRouteRule(t.Context(), &route, &route.Spec.BackendRefs[0], mcpBackendHeaders(&route))
+		require.NoError(t, err)
+		var matches []string
+		for _, match := range rule.Matches {
+			require.Len(t, match.Headers, 2)
+			require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: internalapi.MCPBackendHeader, Value: "svc"}, match.Headers[0])
+			require.Equal(t, internalapi.MCPRouteHeader, string(match.Headers[1].Name))
+			require.Nil(t, match.Headers[1].Type) // Exact by default.
+			matches = append(matches, match.Headers[1].Value)
+		}
+		if route.Spec.TranslationCallbacks {
+			require.NotEmpty(t, name)
+			require.Equal(t, []string{"default/modern", name}, matches)
+		} else {
+			require.Empty(t, name)
+			require.Equal(t, []string{"default/modern"}, matches)
+		}
+		return name
+	}
+	project()
+	route.Spec.TranslationCallbacks = true
+	first := project()
+	require.Equal(t, first, project())
+	route.Spec.BackendRefs[0].Port = ptr.To(gwapiv1.PortNumber(8082))
+	second := project()
+	require.NotEqual(t, first, second)
+	route.Spec.BackendRefs[0].Path = ptr.To("/other")
+	third := project()
+	require.NotEqual(t, second, third)
+	route.Generation++
+	fourth := project()
+	require.NotEqual(t, third, fourth)
+	route.UID = "replacement"
+	require.NotEqual(t, fourth, project())
+	route.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	route.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto := project()
+	route.Spec.BackendRefs[0].Path = ptr.To("/new")
+	require.NotEqual(t, auto, project())
+	route.Spec.TranslationCallbacks = false
+	project()
+}
+
+func TestTranslationSubscriptionsProjection(t *testing.T) {
+	c := NewMCPRouteController(requireNewFakeClientWithIndexesForMCP(t), fakekube.NewClientset(), ctrl.Log, internaltesting.NewControllerEventChan[*gwapiv1.Gateway]().Ch)
+	r := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "listen", UID: "original", Generation: 1}}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	r.Spec.TranslationSubscriptions = true
+	r.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8081))}, ProtocolVersion: "2026-07-28"}}
+	project := func() string {
+		cfg, ok := mcpConfig([]aigv1b1.MCPRoute{r})
+		require.True(t, ok)
+		active := &cfg.Routes[0]
+		rule, err := c.mcpBackendRefToHTTPRouteRule(t.Context(), &r, &r.Spec.BackendRefs[0], mcpBackendHeaders(&r))
+		require.NoError(t, err)
+		want := 1
+		if r.Spec.TranslationCallbacks {
+			want++
+			require.NotEmpty(t, active.CallbackRoute)
+		}
+		if r.Spec.SecurityPolicy == nil || !r.Spec.TranslationSubscriptions {
+			require.False(t, active.TranslationSubscriptions)
+			require.Empty(t, active.SubscriptionRoute)
+			require.Len(t, rule.Matches, want)
+			return ""
+		}
+		require.True(t, active.Authorization.VerifiedJWT)
+		require.True(t, active.TranslationSubscriptions)
+		require.Equal(t, r.Spec.TranslationCallbacks, active.TranslationCallbacks)
+		require.NotEqual(t, active.CallbackRoute, active.SubscriptionRoute)
+		if active.AutoTranslation {
+			require.Len(t, rule.Matches, want+2)
+			probe := rule.Matches[want+1]
+			require.Equal(t, gwapiv1.HTTPMethodPost, *probe.Method)
+			require.Equal(t, active.SubscriptionRoute, probe.Headers[1].Value)
+			require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "server/discover"}, probe.Headers[2])
+		} else {
+			require.Len(t, rule.Matches, want+1)
+		}
+		listen := rule.Matches[want]
+		require.Equal(t, gwapiv1.HTTPMethodPost, *listen.Method)
+		require.Equal(t, active.SubscriptionRoute, listen.Headers[1].Value)
+		require.Equal(t, gwapiv1.HTTPHeaderMatch{Name: "Mcp-Method", Value: "subscriptions/listen"}, listen.Headers[2])
+		return active.SubscriptionRoute
+	}
+	project()
+	r.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	first := project()
+	require.Regexp(t, `^default/listen@listen-[0-9a-f]{64}$`, first)
+	// The filter and backend listener can observe the two snapshots in
+	// either order. Kubernetes bumps generation even for a callback toggle.
+	for _, enabled := range []bool{true, false} {
+		r.Spec.TranslationCallbacks = enabled
+		r.Generation++
+		require.Equal(t, first, project())
+		require.Equal(t, enabled, r.Spec.TranslationCallbacks)
+	}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	r.Spec.BackendRefs[0].ProtocolVersion = ""
+	auto := project()
+	require.NotEmpty(t, auto)
+	require.NotEqual(t, first, auto)
+	r.Spec.TranslationCallbacks = true
+	r.Generation++
+	require.Equal(t, auto, project())
+	r.Spec.BackendRefs[0].Path = ptr.To("/replacement")
+	require.NotEqual(t, auto, project())
+	r.Spec.TranslationSubscriptions = false
+	project()
+}
+
+func TestSubscriptionRouteIsolation(t *testing.T) {
+	route := &aigv1b1.MCPRoute{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "listen", UID: "original"},
+		Spec: aigv1b1.MCPRouteSpec{
+			ProtocolTranslation:      aigv1b1.MCPProtocolTranslationLegacyToModern,
+			TranslationSubscriptions: true,
+			SecurityPolicy:           &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}},
+			BackendRefs: []aigv1b1.MCPRouteBackendRef{{
+				BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8081))},
+				ProtocolVersion:        "2026-07-28",
+			}},
+		},
+	}
+	// Local manifests may have no generation. A policy or target edit
+	// must still rotate the match, including during a callback toggle.
+	first := mcpSubscriptionRouteHeaderValue(route)
+	require.NotEmpty(t, first)
+	for name, edit := range map[string]func(*aigv1b1.MCPRoute){
+		"recreated":     func(r *aigv1b1.MCPRoute) { r.UID = "replacement" },
+		"port":          func(r *aigv1b1.MCPRoute) { r.Spec.BackendRefs[0].Port = ptr.To(gwapiv1.PortNumber(8082)) },
+		"issuer":        func(r *aigv1b1.MCPRoute) { r.Spec.SecurityPolicy.OAuth.Issuer = "https://other.example.org" },
+		"authorization": func(r *aigv1b1.MCPRoute) { r.Spec.SecurityPolicy.Authorization = &aigv1b1.MCPRouteAuthorization{} },
+		"forward headers": func(r *aigv1b1.MCPRoute) {
+			r.Spec.BackendRefs[0].ForwardHeaders = []aigv1b1.MCPHeaderForward{{Name: "x-tenant"}}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			next := route.DeepCopy()
+			next.Spec.TranslationCallbacks = true
+			edit(next)
+			got := mcpBackendHeaders(next).subscription
+			require.NotEmpty(t, got)
+			require.NotEqual(t, first, got)
+		})
+	}
+}
+
+func TestTranslationSubscriptionApproval(t *testing.T) {
+	r := aigv1b1.MCPRoute{ObjectMeta: metav1.ObjectMeta{Namespace: "default", Name: "listen", UID: "route", Generation: 3}}
+	r.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationModernToLegacy
+	r.Spec.TranslationSubscriptions = true
+	r.Spec.SecurityPolicy = &aigv1b1.MCPRouteSecurityPolicy{OAuth: &aigv1b1.MCPRouteOAuth{Issuer: "https://id.example.org"}}
+	r.Spec.BackendRefs = []aigv1b1.MCPRouteBackendRef{{BackendObjectReference: gwapiv1.BackendObjectReference{Name: "svc", Port: ptr.To(gwapiv1.PortNumber(8443))}, ProtocolVersion: "2025-11-25"}}
+	routes := []aigv1b1.MCPRoute{r}
+	cfg, ok := mcpConfig(routes)
+	require.True(t, ok)
+	active := &cfg.Routes[0]
+	require.True(t, active.TranslationSubscriptions)
+	require.True(t, active.ModernToLegacyUnavailable)
+	require.False(t, active.TranslationCallbacks)
+	require.Empty(t, active.SubscriptionRoute)
+	dest := []MCPSessionDestination{{Route: active.Name, Backend: "svc", routeUID: r.UID, routeGeneration: r.Generation}}
+	require.ErrorContains(t, ApplySessionDestinations(cfg, routes, dest), "missing MCP subscription approval")
+	enableBoundTranslations(cfg)
+	require.False(t, active.ModernToLegacy)
+	require.Empty(t, active.SessionBindings)
+	auto := r.DeepCopy()
+	auto.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationAuto
+	auto.Spec.BackendRefs[0].ProtocolVersion = ""
+	autoRoutes := []aigv1b1.MCPRoute{*auto}
+	autoConfig, ok := mcpConfig(autoRoutes)
+	require.True(t, ok)
+	require.ErrorContains(t, ApplySessionDestinations(autoConfig, autoRoutes, dest), "missing MCP subscription approval")
+	dest[0].AllowListen = true
+	require.NoError(t, ApplySessionDestinations(autoConfig, autoRoutes, dest))
+	enableBoundTranslations(autoConfig)
+	require.True(t, autoConfig.Routes[0].AutoTranslation)
+	require.False(t, autoConfig.Routes[0].ModernToLegacy)
+	require.Contains(t, autoConfig.Routes[0].SessionBindings, "svc")
+	// A current binding on a reverse translation needs no legacy GET.
+	// Rejecting it would withdraw all bindings on this gateway.
+	reverse := r.DeepCopy()
+	reverse.Name, reverse.UID = "modern", "other"
+	reverse.Spec.ProtocolTranslation = aigv1b1.MCPProtocolTranslationLegacyToModern
+	reverse.Spec.BackendRefs[0].ProtocolVersion = "2026-07-28"
+	routes = append(routes, *reverse)
+	cfg, ok = mcpConfig(routes)
+	require.True(t, ok)
+	active = &cfg.Routes[0]
+	dest[0].AllowListen = true
+	dest = append(dest, MCPSessionDestination{Route: cfg.Routes[1].Name, Backend: "svc", routeUID: reverse.UID, routeGeneration: reverse.Generation})
+	require.NoError(t, ApplySessionDestinations(cfg, routes, dest))
+	enableBoundTranslations(cfg)
+	require.True(t, active.ModernToLegacy)
+	require.False(t, active.ModernToLegacyUnavailable)
 }

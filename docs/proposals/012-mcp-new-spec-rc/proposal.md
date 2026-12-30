@@ -631,6 +631,8 @@ Kept separate so PR 1.1 stays reviewable. Likely none committed up front, pulled
 
 > **Note on backend homogeneity:** With this proposal (Phase 0 + Phase 1), an `MCPRoute` is only supported when **all of its backends share a single era** — either all legacy or all modern, but **not mixed**. A route that fans out across both legacy and modern backends requires the cross-era translation machinery (upstream session pool, MRTR↔SSE translation, per-backend era detection) that lives in the deferred Phase 2/3. Until those phases land, mixed-era routes are out of scope and should be split so each route targets backends of a single era.
 
+The following table describes the original design. For the opt-in implementation, see the [translation rollout guide](translation-rollout.md) and [supported operations and limits](translation-limits.md).
+
 Phase 2 — Cross-Era Translation (Cells 3 and 4)
 
 **Objective:** Enable modern clients to talk to legacy backends (Cell 3) and legacy clients to talk to modern backends (Cell 4).
@@ -645,7 +647,7 @@ Phase 2 — Cross-Era Translation (Cells 3 and 4)
 | P2.6 | `**_meta`/header injection for legacy clients (Cell 4) — inject modern headers/`_meta` on upstream calls from legacy client sessions                                                                   | #F1                  | `session.go`                           |
 | P2.7 | **MRTR → legacy SSE translator** (Cell 4) — convert modern `InputRequiredResult` to server-to-client requests on client SSE stream; convert client responses to MRTR retry upstream                    | #A3, #F1             | `translate.go`                         |
 | P2.8 | **Legacy GET → upstream** `subscriptions/listen` (Cell 4) — open upstream `subscriptions/listen`, merge into legacy client GET stream                                                                  | #A2, #F1             | `session.go`                           |
-| P2.9 | **Translation fidelity limits** — document unsupported edge cases: cancellation across eras, timeout propagation, progress token mismatches                                                            | #F1                  | docs                                   |
+| P2.9 | **Translation fidelity limits** — document unsupported edge cases: cancellation across eras, timeout propagation, progress token mismatches                                                            | #F1                  | [Limits](translation-limits.md)        |
 
 Phase 3 — Cacheable Results, Deterministic Ordering, Minor Spec Items
 
