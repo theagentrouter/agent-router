@@ -110,7 +110,7 @@ Then set `controller.fileIDEncryption.existingSecret: file-id-seed`. To rotate t
 
 If you use `QuotaPolicy`:
 
-- `1w`, `1mo`, and `1y` windows need a rate limit service image that supports the `WEEK`, `MONTH`, and `YEAR` units. Agent Router's CI uses `docker.io/envoyproxy/ratelimit:63c7e9cc`. Older images, including `60d8e81b` from the `token_ratelimit` example, don't support these units.
+- `1w`, `1mo`, and `1y` windows need a rate limit service image that supports the `WEEK`, `MONTH`, and `YEAR` units, and multi-backend `fromMetadata` quota failover requires [envoyproxy/ratelimit#1295](https://github.com/envoyproxy/ratelimit/pull/1295). Agent Router's CI uses `docker.io/envoyproxy/ratelimit:f69b44cd`. Older images, including `60d8e81b` from the `token_ratelimit` example and `63c7e9cc`, lack one or both capabilities.
 - To try quota-aware failover, run that image with `RESPONSE_DYNAMIC_METADATA=true`, and use an Envoy build that includes the `envoy.load_balancing_policies.host_allowlist` load balancing policy. Envoy v1.40.2 doesn't include it. Without it, routes keep their normal load balancing and quotas are still enforced.
 - Quota counters are now charged exactly once per request. Clients that sat just under a limit get slightly more headroom.
 - `serviceQuota` is still not enforced. Use per-model quotas.

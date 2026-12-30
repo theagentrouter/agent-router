@@ -1,0 +1,332 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+#
+# Combined dynamic-metadata (`fromMetadata`) + multi-backend quota failover fixture.
+# Exercises envoyproxy/ratelimit#1295 (quota mode preserved on limit overrides) and
+# envoyproxy/ratelimit#1340 (zero-limit overrides):
+#
+#   backend-dyn-failover-a  priority 0  static baseline 2000/h, overridden via fromMetadata
+#   backend-dyn-failover-b  priority 1  static baseline 2000/h, overridden via fromMetadata
+
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata:
+  name: envoy-ai-gateway-quota-dyn-failover
+spec:
+  controllerName: gateway.envoyproxy.io/gatewayclass-controller
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: envoy-ai-gateway-quota-dyn-failover
+  namespace: default
+spec:
+  gatewayClassName: envoy-ai-gateway-quota-dyn-failover
+  listeners:
+    - name: http
+      protocol: HTTP
+      port: 80
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: envoy-ai-gateway-quota-dyn-failover
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: envoy-ai-gateway-quota-dyn-failover
+  namespace: default
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        container:
+          resources: {}
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: SecurityPolicy
+metadata:
+  name: envoy-ai-gateway-quota-dyn-failover-extauth
+  namespace: default
+spec:
+  targetRefs:
+    - group: gateway.networking.k8s.io
+      kind: Gateway
+      name: envoy-ai-gateway-quota-dyn-failover
+  extAuth:
+    grpc:
+      backendRefs:
+        - name: ext-auth-server-dyn-failover
+          port: 1073
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: ext-auth-server-dyn-failover
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: ext-auth-server-dyn-failover
+  template:
+    metadata:
+      labels:
+        app: ext-auth-server-dyn-failover
+    spec:
+      containers:
+        - name: ext-auth-server
+          image: docker.io/envoyproxy/ai-gateway-testextauthserver:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 1073
+          env:
+            - name: EXT_AUTH_DYNAMIC_METADATA_HEADER
+              value: x-tenant-tier
+            - name: EXT_AUTH_DYNAMIC_METADATA_BY_HEADER
+              value: |
+                {
+                  "dynamic":   {"total_limit": {"requests_per_unit": 5, "unit": "HOUR"}},
+                  "suspended": {"total_limit": {"requests_per_unit": 0, "unit": "HOUR"}}
+                }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: ext-auth-server-dyn-failover
+  namespace: default
+spec:
+  selector:
+    app: ext-auth-server-dyn-failover
+  ports:
+    - protocol: TCP
+      port: 1073
+      targetPort: 1073
+  type: ClusterIP
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: quota-dyn-failover
+  namespace: default
+spec:
+  parentRefs:
+    - name: envoy-ai-gateway-quota-dyn-failover
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: quota-dyn-failover-model
+      backendRefs:
+        - name: backend-dyn-failover-a
+          modelNameOverride: quota-dyn-failover-a
+          priority: 0
+        - name: backend-dyn-failover-b
+          modelNameOverride: quota-dyn-failover-b
+          priority: 1
+  llmRequestCosts:
+    - metadataKey: llm_input_token
+      type: InputToken
+    - metadataKey: llm_output_token
+      type: OutputToken
+    - metadataKey: llm_total_token
+      type: TotalToken
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: backend-dyn-failover-a
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: backend-dyn-failover-a
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: backend-dyn-failover-b
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: backend-dyn-failover-b
+    kind: Backend
+    group: gateway.envoyproxy.io
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: backend-dyn-failover-a
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: backend-dyn-failover-a.default.svc.cluster.local
+        port: 80
+---
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: Backend
+metadata:
+  name: backend-dyn-failover-b
+  namespace: default
+spec:
+  endpoints:
+    - fqdn:
+        hostname: backend-dyn-failover-b.default.svc.cluster.local
+        port: 80
+---
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: QuotaPolicy
+metadata:
+  name: quota-dyn-failover-a-policy
+  namespace: default
+spec:
+  targetRefs:
+    - group: aigateway.envoyproxy.io
+      kind: AIServiceBackend
+      name: backend-dyn-failover-a
+  perModelQuotas:
+    - modelName: "quota-dyn-failover-a"
+      quota:
+        mode: Shared
+        defaultBucket:
+          limit: 2000
+          duration: "1h"
+          fromMetadata:
+            namespace: envoy.filters.http.ext_authz
+            key: total_limit
+---
+apiVersion: aigateway.envoyproxy.io/v1alpha1
+kind: QuotaPolicy
+metadata:
+  name: quota-dyn-failover-b-policy
+  namespace: default
+spec:
+  targetRefs:
+    - group: aigateway.envoyproxy.io
+      kind: AIServiceBackend
+      name: backend-dyn-failover-b
+  perModelQuotas:
+    - modelName: "quota-dyn-failover-b"
+      quota:
+        mode: Shared
+        defaultBucket:
+          limit: 2000
+          duration: "1h"
+          fromMetadata:
+            namespace: envoy.filters.http.ext_authz
+            key: total_limit
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-dyn-failover-a
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend-dyn-failover-a
+  template:
+    metadata:
+      labels:
+        app: backend-dyn-failover-a
+    spec:
+      containers:
+        - name: testupstream
+          image: docker.io/envoyproxy/ai-gateway-testupstream:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTUPSTREAM_ID
+              value: backend-dyn-failover-a
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-dyn-failover-a
+  namespace: default
+spec:
+  selector:
+    app: backend-dyn-failover-a
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8080
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: backend-dyn-failover-b
+  namespace: default
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: backend-dyn-failover-b
+  template:
+    metadata:
+      labels:
+        app: backend-dyn-failover-b
+    spec:
+      containers:
+        - name: testupstream
+          image: docker.io/envoyproxy/ai-gateway-testupstream:latest
+          imagePullPolicy: IfNotPresent
+          ports:
+            - containerPort: 8080
+          env:
+            - name: TESTUPSTREAM_ID
+              value: backend-dyn-failover-b
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 5
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 10
+            periodSeconds: 20
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: backend-dyn-failover-b
+  namespace: default
+spec:
+  selector:
+    app: backend-dyn-failover-b
+  ports:
+    - protocol: TCP
+      port: 80
+      targetPort: 8080
+  type: ClusterIP

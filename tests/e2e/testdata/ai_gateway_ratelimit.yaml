@@ -26,7 +26,9 @@ spec:
         - name: ratelimit
           command:
             - /bin/ratelimit
-          image: docker.io/envoyproxy/ratelimit:63c7e9cc
+          # Includes envoyproxy/ratelimit#1295 (preserve quota mode on fromMetadata
+          # limit overrides for multi-backend failover) and #1340 (zero-limit overrides).
+          image: docker.io/envoyproxy/ratelimit:f69b44cd
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 8081
