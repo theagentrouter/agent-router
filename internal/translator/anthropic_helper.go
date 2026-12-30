@@ -1014,6 +1014,8 @@ type messageDeltaUsageFields struct {
 		InputTokens              *int64 `json:"input_tokens"`
 		CacheReadInputTokens     *int64 `json:"cache_read_input_tokens"`
 		CacheCreationInputTokens *int64 `json:"cache_creation_input_tokens"`
+		// CacheCreation breaks cache_creation_input_tokens down by TTL.
+		CacheCreation *anthropicschema.UsageCacheCreation `json:"cache_creation"`
 	} `json:"usage"`
 }
 
@@ -1034,6 +1036,10 @@ func (p *anthropicStreamParser) updateInputUsageFromMessageDelta(data []byte) er
 	}
 
 	u := event.Usage
+	// Like the totals below, a breakdown in message_delta is cumulative and overrides message_start's.
+	if u.CacheCreation != nil {
+		p.tokenUsage.SetCacheCreation1hInputTokens(uint32(u.CacheCreation.Ephemeral1hInputTokens)) //nolint:gosec
+	}
 	inputPresent := u.InputTokens != nil && *u.InputTokens >= 0
 	cacheReadPresent := u.CacheReadInputTokens != nil && *u.CacheReadInputTokens >= 0
 	cacheCreationPresent := u.CacheCreationInputTokens != nil && *u.CacheCreationInputTokens >= 0
@@ -1221,6 +1227,9 @@ func (p *anthropicStreamParser) handleAnthropicStreamEvent(eventType []byte, dat
 		}
 		if cacheCreation, ok := usage.CacheCreationInputTokens(); ok {
 			p.tokenUsage.SetCacheCreationInputTokens(cacheCreation)
+		}
+		if u.CacheCreation.Ephemeral1hInputTokens > 0 {
+			p.tokenUsage.SetCacheCreation1hInputTokens(uint32(u.CacheCreation.Ephemeral1hInputTokens)) //nolint:gosec
 		}
 
 		// reset the toolIndex for each message
@@ -1456,6 +1465,9 @@ func messageToChatCompletion(anthropicResp *anthropic.Message, responseModel int
 		&usage.CacheCreationInputTokens,
 	)
 	tokenUsage.SetReasoningTokens(uint32(usage.OutputTokensDetails.ThinkingTokens)) //nolint:gosec
+	if usage.CacheCreation.Ephemeral1hInputTokens > 0 {
+		tokenUsage.SetCacheCreation1hInputTokens(uint32(usage.CacheCreation.Ephemeral1hInputTokens)) //nolint:gosec
+	}
 	inputTokens, _ := tokenUsage.InputTokens()
 	outputTokens, _ := tokenUsage.OutputTokens()
 	totalTokens, _ := tokenUsage.TotalTokens()

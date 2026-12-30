@@ -135,6 +135,7 @@ func (a *anthropicToAnthropicTranslator) ResponseBody(_ map[string]string, body 
 			ptr.To(int64(usage.CacheReadInputTokens)),
 			ptr.To(int64(usage.CacheCreationInputTokens)),
 		)
+		setCacheCreation1hInputTokens(&tokenUsage, usage.CacheCreation)
 	}
 	if span != nil {
 		span.RecordResponse(anthropicResp)
@@ -186,6 +187,7 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 				ptr.To(int64(u.CacheReadInputTokens)),
 				ptr.To(int64(u.CacheCreationInputTokens)),
 			)
+			setCacheCreation1hInputTokens(&messageStartUsage, u.CacheCreation)
 			// Override with message_start usage (contains input tokens and initial state)
 			a.streamingTokenUsage.Override(messageStartUsage)
 		}
@@ -229,6 +231,15 @@ func (a *anthropicToAnthropicTranslator) reflectStreamingEvent(eventUnion *anthr
 			a.streamingTokenUsage.SetCacheCreationInputTokens(cacheCreation)
 			a.streamingTokenUsage.SetInputTokens(rawInput + cacheRead + cacheCreation)
 		}
+		setCacheCreation1hInputTokens(&a.streamingTokenUsage, u.CacheCreation)
+	}
+}
+
+// setCacheCreation1hInputTokens records the part of the cache creation input tokens written with a one-hour
+// TTL, when the backend breaks them down by TTL. Left unset, it counts as zero.
+func setCacheCreation1hInputTokens(tokenUsage *metrics.TokenUsage, c *anthropic.UsageCacheCreation) {
+	if c != nil && c.Ephemeral1hInputTokens > 0 {
+		tokenUsage.SetCacheCreation1hInputTokens(uint32(c.Ephemeral1hInputTokens)) //nolint:gosec
 	}
 }
 

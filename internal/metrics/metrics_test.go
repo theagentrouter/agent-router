@@ -477,3 +477,25 @@ func TestTokenUsage_IsZero(t *testing.T) {
 	u.SetOutputTokens(1)
 	require.False(t, u.IsZero())
 }
+
+func TestTokenUsage_CacheCreation1hInputTokens(t *testing.T) {
+	var u TokenUsage
+	_, ok := u.CacheCreation1hInputTokens()
+	require.False(t, ok)
+
+	u.SetCacheCreation1hInputTokens(5)
+	require.False(t, u.IsZero())
+	u.AddCacheCreation1hInputTokens(2)
+	v, ok := u.CacheCreation1hInputTokens()
+	require.True(t, ok)
+	require.Equal(t, uint32(7), v)
+
+	var overridden TokenUsage
+	overridden.SetCacheCreation1hInputTokens(1)
+	overridden.Override(TokenUsage{})
+	v, _ = overridden.CacheCreation1hInputTokens()
+	require.Equal(t, uint32(1), v)
+	overridden.Override(u)
+	v, _ = overridden.CacheCreation1hInputTokens()
+	require.Equal(t, uint32(7), v)
+}
