@@ -99,7 +99,7 @@ func TestModernMCP(t *testing.T) {
 		require.Len(t, result.Contents, 1)
 		require.Equal(t, defaultMCPBackendResourceURIPrefix+testmcp.DummyResource.URI, result.Contents[0].URI)
 		require.Equal(t, testmcp.DummyResource.MIMEType, result.Contents[0].MIMEType)
-		require.Equal(t, "dummy", result.Contents[0].Blob)
+		require.Equal(t, []byte("dummy"), result.Contents[0].Blob)
 	})
 
 	t.Run("ReadResourceNotFound", func(t *testing.T) {
@@ -171,18 +171,18 @@ func TestModernMCP(t *testing.T) {
 
 	t.Run("Complete/Prompt", func(t *testing.T) {
 		result := cli.complete(t, map[string]any{
-			"argument": map[string]any{"name": "language", "value": "py"},
+			"argument": map[string]any{"name": "Code", "value": "pr"},
 			"ref":      map[string]any{"type": "ref/prompt", "name": defaultMCPBackendResourcePrefix + "code_review"},
 		})
-		require.Equal(t, []string{"python", "pytorch", "pyside"}, result.Completion.Values)
+		require.Equal(t, []string{"print()", "printf()"}, result.Completion.Values)
 	})
 
 	t.Run("Complete/Resource", func(t *testing.T) {
 		result := cli.complete(t, map[string]any{
-			"argument": map[string]any{"name": "id", "value": "23"},
-			"ref":      map[string]any{"type": "ref/resource", "uri": defaultMCPBackendResourceURIPrefix + "file://results-{id}.txt"},
+			"argument": map[string]any{"name": "name", "value": "23"},
+			"ref":      map[string]any{"type": "ref/resource", "uri": defaultMCPBackendResourceURIPrefix + testmcp.DummyResourceTemplate.URITemplate},
 		})
-		require.Equal(t, []string{"file://results-23.txt"}, result.Completion.Values)
+		require.Equal(t, []string{"file:///23.txt"}, result.Completion.Values)
 	})
 
 	t.Run("SubscriptionsListen/TwoBackends", func(t *testing.T) {
