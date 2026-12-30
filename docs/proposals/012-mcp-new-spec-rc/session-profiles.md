@@ -2,6 +2,8 @@
 
 Session bindings are disabled by default. They prepare a dedicated loopback listener and non-secret filter bindings for a single Gateway snapshot. The route owner must opt in to protocol translation separately.
 
+Use the [rollout guide](translation-rollout.md) to choose a route and verify each proxy replica before switching traffic.
+
 ## Select translation on an MCPRoute
 
 Upgrade the CRDs, proxy and controller on every replica before setting the new fields. An older API client that replaces an entire object can drop fields it does not know. Check the stored route after updating it. Omit `spec.protocolTranslation`, `spec.backendRefs[].protocolVersion`, `spec.translationCallbacks` and `spec.translationSubscriptions` to keep the existing same-era behavior.
@@ -50,7 +52,7 @@ Removing even one approval from a `ModernToLegacy` route withdraws the dedicated
 
 `aigw run` and `aigw translate` validate the direction and backend versions for both API versions before reconciliation. For `ModernToLegacy`, use Services in the route namespace with explicit ports and no backend `securityPolicy`. Validating a route locally grants no session approval.
 
-Before rolling back to older binaries, drain translated traffic, disable both optional features, follow the withdrawal procedure below and remove the translation direction and backend versions together.
+Before rolling back to older binaries, drain translated traffic and [withdraw the route's approvals before editing it](translation-rollout.md#stop-or-roll-back). Remove both optional switches, the translation direction and backend versions together.
 
 ## Detect the backend protocol
 
@@ -118,7 +120,7 @@ Use verified tokens with nonempty `iss`, `tid` and `sub` and an unexpired `exp`.
 
 With subscriptions enabled, `Auto` probes the selected backends again for each modern `subscriptions/listen` request. A legacy client keeps the protocol selected at `initialize`. Before opening each upstream list or URI stream for that client, the gateway sends a fresh `server/discover` to the same route revision. If the target has changed protocol or lost the required capability, the new stream fails. The gateway does not migrate an active stream or replay a subscription. After a backend upgrade or downgrade, rediscover or start a new session and restore the subscriptions.
 
-To disable subscriptions, drain streams and remove `spec.translationSubscriptions` or set it to false. Keep `spec.translationCallbacks` if interactive calls are still needed. Renew approvals for legacy backends after any `ModernToLegacy` or `Auto` generation change. Rediscover or reinitialize and verify that the translated endpoint no longer advertises subscriptions.
+To disable subscriptions, drain streams and [withdraw any approvals for this route](#rotate-or-withdraw) before changing its generation. Remove `spec.translationSubscriptions` or set it to false. Keep `spec.translationCallbacks` if interactive calls are still needed. Renew approvals for legacy backends at the new generation. Rediscover or reinitialize and verify that the translated endpoint no longer advertises subscriptions.
 
 ## Trust boundary
 

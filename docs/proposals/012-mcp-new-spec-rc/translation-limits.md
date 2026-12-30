@@ -4,6 +4,8 @@ Use [protocol translation](session-profiles.md#select-translation-on-an-mcproute
 
 This guide covers the opt-in implementation of [Phase 2](proposal.md#phase-24-deferred-documented-for-architectural-context). Check that your CRDs, controller and proxy support the fields before rollout.
 
+For a complete OAuth-protected Auto route and checks for both clients, see the [rollout guide](translation-rollout.md).
+
 ## Choose a direction
 
 [`Auto`](session-profiles.md#detect-the-backend-protocol) selects the appropriate column below when the client and all selected backends use different protocol eras. It requires one era across the selected backends. With OAuth, enable `translationCallbacks` for interactive calls and `translationSubscriptions` for notifications. Both switches work independently in either direction.

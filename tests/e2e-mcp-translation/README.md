@@ -11,6 +11,8 @@ go test -race ./tests/internal/testmcp ./tests/e2e-mcp-translation/fixture
 
 The suite builds the controller, external processor and test backend from this checkout. It uses the Envoy Gateway version selected by `make envoy-gateway-version` and Envoy from `.envoy-version`. It creates two Envoy Pods, each with an external processor. Each check targets a specific Pod via a loopback port forward. The exit handler removes the cluster, local build tags and temporary credentials.
 
+For deployment checks outside the test cluster, see the [translation rollout guide](../../docs/proposals/012-mcp-new-spec-rc/translation-rollout.md).
+
 ## Client matrix
 
 The same Go test runs with the legacy-only MCP Go SDK v1.6.0 using a temporary module file and with the SDK pinned in the repository. It checks the negotiated protocol before testing tools, resource listing, templates and reads, prompt listing and retrieval, and both completion targets.
