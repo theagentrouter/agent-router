@@ -257,13 +257,13 @@ aigw run --mcp-json '{"mcpServers":{"context7":{"type":"http","url":"https://mcp
 
 ### MCP Servers Configuration Format
 
-Each server configuration in the `mcpServers` object supports the following properties:
+Each server configuration in the `mcpServers` object supports the following properties. A server is either reached over HTTP with `url`, or started by `aigw` over stdio with `command`:
 
-**`type`** (string, required)
+**`type`** (string, required for HTTP servers)
 
 The transport protocol for the MCP server. Supported values: `"http"`, `"streamable-http"`, `"streamable_http"`, or `"streamableHttp"`.
 
-**`url`** (string, required)
+**`url`** (string, required for HTTP servers)
 
 The full endpoint URL for the MCP server, including protocol, hostname, and path.
 
@@ -281,6 +281,30 @@ Example:
 ```
 
 Header values support environment variable substitution using `${VAR}` syntax. For example, `${GITHUB_TOKEN}` will be replaced at runtime with the value of the `GITHUB_TOKEN` environment variable.
+
+**`command`** (string, required for stdio servers)
+
+The executable to run. `aigw` starts it and proxies its tools, resources, and prompts.
+
+**`args`** (array of strings, optional)
+
+Command-line arguments for `command`.
+
+**`env`** (object, optional)
+
+Environment variables for `command`. The command also inherits the environment of `aigw`; a variable set here overrides an inherited one with the same name. Values are passed as written, without `${VAR}` substitution.
+
+Example:
+
+```json
+"github": {
+  "command": "docker",
+  "args": ["run", "-i", "--rm", "-e", "GITHUB_PERSONAL_ACCESS_TOKEN", "ghcr.io/github/github-mcp-server"],
+  "env": {
+    "GITHUB_PERSONAL_ACCESS_TOKEN": "<token>"
+  }
+}
+```
 
 **`includeTools`** (array of strings, optional)
 
