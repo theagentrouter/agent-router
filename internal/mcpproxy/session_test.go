@@ -1525,6 +1525,34 @@ func TestSendRequestPerBackend_NotificationStreamCancellation(t *testing.T) {
 		require.Less(t, sum, 60.0)
 		require.Equal(t, float64(0), testotel.GetCounterValue(t, mr, streamActiveMetric, backendAttrs("backend1")))
 	})
+
+	t.Run("reader stopped with a full queue", func(t *testing.T) {
+		// Two events arrive for a one-slot queue that nobody reads. Cancelling the request must
+		// end the stream even though the second event cannot be queued.
+		event := sseTestEvent(t)
+		proxy, mr := newNotificationStreamTestProxy(t, func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "text/event-stream")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(event + event))
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+		})
+		events := make(chan *backendEvent, 1)
+		s := &session{reqCtx: proxy}
+		cancel, wait := runInBackground(t, func(ctx context.Context) error {
+			return s.sendRequestPerBackend(ctx, events, "route1", filterapi.MCPBackend{Name: "backend1"},
+				&compositeSessionEntry{sessionID: "sess1"}, http.MethodGet, nil, nil)
+		})
+
+		require.Eventually(t, func() bool { return len(events) == 1 }, 5*time.Second, 10*time.Millisecond)
+		cancel()
+		require.NoError(t, wait())
+
+		count, _ := testotel.GetHistogramValues(t, mr, streamDurationMetric,
+			endReasonAttrs("backend1", metrics.MCPNotificationStreamEndReasonCancelled))
+		require.Equal(t, uint64(1), count)
+		require.Equal(t, float64(0), testotel.GetCounterValue(t, mr, streamActiveMetric, backendAttrs("backend1")))
+	})
 }
 
 func TestIsCleanEOF(t *testing.T) {

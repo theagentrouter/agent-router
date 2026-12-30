@@ -504,7 +504,14 @@ func (s *session) sendRequestPerBackend(ctx context.Context, eventChan chan<- *b
 		//
 		// In any case, the reconnect support here must be in line with proxyResponseBody's reconnect logic when that happens.
 		if event != nil {
-			eventChan <- &backendEvent{sseEvent: event, startAt: startAt}
+			// A reader that has gone away leaves a full queue, so give up when the request is
+			// cancelled instead of blocking and leaving the stream counted as active.
+			select {
+			case eventChan <- &backendEvent{sseEvent: event, startAt: startAt}:
+			case <-ctx.Done():
+				streamRec.ended(ctx, ctx.Err())
+				return nil
+			}
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) || errors.Is(err, context.Canceled) ||
