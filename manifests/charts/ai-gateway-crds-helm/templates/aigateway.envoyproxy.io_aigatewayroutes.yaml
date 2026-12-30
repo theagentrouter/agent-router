@@ -348,7 +348,7 @@ spec:
                             group is supported
                           rule: '!has(self.group) || (self.group == ''inference.networking.k8s.io''
                             && self.kind == ''InferencePool'')'
-                      maxItems: 128
+                      maxItems: 16
                       type: array
                     excludeFromModelsEndpoint:
                       description: |-
@@ -878,7 +878,7 @@ spec:
                             group is supported
                           rule: '!has(self.group) || (self.group == ''inference.networking.k8s.io''
                             && self.kind == ''InferencePool'')'
-                      maxItems: 128
+                      maxItems: 16
                       type: array
                     excludeFromModelsEndpoint:
                       description: |-

@@ -240,8 +240,11 @@ type AIGatewayRouteRule struct {
 	// Please refer to https://gateway.envoyproxy.io/docs/tasks/traffic/failover/ as well as
 	// https://gateway.envoyproxy.io/docs/tasks/traffic/retry/.
 	//
+	// At most 16 backendRefs are allowed per rule, the limit of the Gateway API's HTTPRouteRule.backendRefs,
+	// since each rule is translated into one HTTPRoute rule.
+	//
 	// +optional
-	// +kubebuilder:validation:MaxItems=128
+	// +kubebuilder:validation:MaxItems=16
 	BackendRefs []AIGatewayRouteRuleBackendRef `json:"backendRefs,omitempty"`
 
 	// Matches is the list of AIGatewayRouteMatch that this rule will match the traffic to.
