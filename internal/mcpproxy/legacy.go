@@ -1437,7 +1437,14 @@ func (m *mcpRequestContext) invokeAndProxyResponse(ctx context.Context, s *sessi
 			onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed and failed to read body: %v", backend.Name, err))
 			return err
 		}
-		onLegacyErrorResponse(w, http.StatusInternalServerError, fmt.Sprintf("call to %s failed with status code %d, body=%s", backend.Name, resp.StatusCode, string(body)))
+		status := http.StatusInternalServerError
+		if resp.StatusCode == http.StatusNotFound && sess.sessionID != "" {
+			// The backend no longer has this session, e.g. because it restarted. Return 404 so that the client
+			// initializes a new session, which also creates a new session on the backend:
+			// https://modelcontextprotocol.io/specification/2025-06-18/basic/transports#session-management
+			status = http.StatusNotFound
+		}
+		onLegacyErrorResponse(w, status, fmt.Sprintf("call to %s failed with status code %d, body=%s", backend.Name, resp.StatusCode, string(body)))
 		return errors.New("tool call failed with non-200 status code")
 	}
 	copyProxyHeaders(resp, w)
