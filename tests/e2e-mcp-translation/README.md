@@ -51,7 +51,11 @@ The last phase patches the two translation routes to require OAuth and enables b
 
 Both SDKs must observe a list change, subscribe to a resource, finish the tool exactly once, receive a namespaced URI update and unsubscribe. The test counts backend calls and completed effects separately. The loopback control port also simulates a downgrade during an open GET. A fresh probe must reject the new URI subscription before sending it to the backend.
 
-The wire tests fill four streams on each replica in turn, check the fifth rejection and replace one stream after closing it. They check subscription IDs above `2^53` without converting them to floating point. The runner withdraws approval with a callback and a live subscription on each replica, checks that the upstream GETs close, then restores approval and rejects the old continuations. It also checks each switch independently on `/live-modern`. After replacing both proxies it rejects pending continuations from the previous replicas and runs the SDK checks again with fresh connections.
+The two stateful fixture paths share a 1,024-session admission budget. The wire tests complete the legacy handshake, check that a second session cannot change the first session's subscriptions and verify that unsubscribe releases the URI stream while the list stream stays open. The runner waits for the previous test's upstream streams to close before opening four streams per replica in turn. It checks that the fifth request fails, then closes one stream and replaces it. Subscription IDs above `2^53` must round-trip exactly.
+
+The runner withdraws approval with a callback and a subscription on each replica, checks that the upstream GETs close, then restores approval and rejects the old continuations. It starts fresh callbacks before replacing both proxies. Both callbacks must be waiting for roots at rollout, and the new Pods must reject the old continuations within their two-minute lifetime. Both SDKs then reconnect.
+
+Changing a route can invalidate outstanding callbacks, so the runner tests the two switches on `/live-modern` only after the rollout checks. With callbacks disabled the SDK still attempts the tool call. It must receive JSON-RPC error `-32603` without answering a callback or completing the tool.
 
 ## Rollout and recovery
 

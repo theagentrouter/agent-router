@@ -7,7 +7,9 @@ enable_interactive() {
     local route port patch
     export MCP_TEST_LIVE="$work/live"
     mkdir -m 700 "$MCP_TEST_LIVE"
-    go test -mod=readonly -count=1 -run '^TestLiveCredentials$' "./$suite"
+    # Keep the background test itself as our child for reliable cleanup.
+    go test -mod=readonly -c -o "$work/live.test" "./$suite"
+    live_test Credentials
     kubectl create configmap jwks-configmap --from-file=jwks="$MCP_TEST_LIVE/jwks"
     printf 'Authorization: Bearer %s\n' "$(<"$MCP_TEST_LIVE/owner")" > "$MCP_TEST_LIVE/auth"
     for route in modern legacy; do
@@ -67,7 +69,7 @@ await_live() {
 }
 
 live_test() {
-    go test -mod=readonly -count=1 -v -run "^TestLive$1\$" "./$suite"
+    "$work/live.test" -test.v -test.timeout=3m -test.run "^TestLive$1\$"
 }
 
 legacy_sdk() {
@@ -79,21 +81,39 @@ live_sdk() {
     MCP_TEST_VERSION=2026-07-28 live_test SDK
 }
 
+pending_pid=""
+stop_pending() {
+    if [[ -n "$pending_pid" ]]; then
+        kill "$pending_pid" 2>/dev/null || true
+        for _ in {1..10}; do
+            if ! kill -0 "$pending_pid" 2>/dev/null; then break; fi
+            sleep 0.1
+        done
+        if kill -0 "$pending_pid" 2>/dev/null; then
+            kill -KILL "$pending_pid" 2>/dev/null || true
+        fi
+        wait "$pending_pid" 2>/dev/null || true
+        pending_pid=""
+    fi
+}
+
 withdraw_live() {
-    local pid deadline=$((SECONDS+45))
+    local deadline=$((SECONDS+45)) result=0
     rm -f "$MCP_TEST_LIVE/ready"
-    live_test Pending &
-    pid=$!
+    "$work/live.test" -test.v -test.timeout=2m -test.run '^TestLivePending$' &
+    pending_pid=$!
     until [[ -f "$MCP_TEST_LIVE/ready" ]]; do
-        if ! kill -0 "$pid" 2>/dev/null || ((SECONDS >= deadline)); then
+        if ! kill -0 "$pending_pid" 2>/dev/null || ((SECONDS >= deadline)); then
             echo "Could not establish pending callbacks and subscriptions" >&2
-            wait "$pid" || true
+            stop_pending
             return 1
         fi
         sleep 0.2
     done
     approve
-    wait "$pid"
+    wait "$pending_pid" || result=$?
+    pending_pid=""
+    if ((result != 0)); then return "$result"; fi
     await_live legacy withdrawn
     approve legacy-live
     await_live legacy true
@@ -111,6 +131,27 @@ check_interactive() {
     echo "Withdrawing approval during callbacks and subscriptions"
     withdraw_live
 
+    # Publishing even an unrelated route update cancels pending callbacks.
+    # Check replacement before making any changes to the modern route.
+    echo "Replacing proxies with callbacks outstanding"
+    local previous="$replica_pods" pod
+    MCP_TEST_RESTART=1 live_test Pending
+    curl --noproxy 127.0.0.1 --max-time 4 -fsS "$MCP_TEST_CONTROL/live" | jq -e '.waiting == 2' >/dev/null
+    kubectl patch envoyproxy proxy --type merge -p \
+        '{"spec":{"provider":{"kubernetes":{"envoyDeployment":{"pod":{"annotations":{"test.example.com/rollout":"interactive"}}}}}}}'
+    wait_replicas "$images:extproc" interactive
+    for pod in $replica_pods; do
+        if grep -Fxq "$pod" <<< "$previous"; then
+            echo "Proxy $pod was not replaced" >&2
+            return 1
+        fi
+    done
+    connect_control
+    await_live modern true
+    await_live legacy true
+    live_test Retired
+    live_sdk
+
     echo "Reloading the subscription setting"
     kubectl patch mcproute modern --type merge -p '{"spec":{"translationSubscriptions":false}}'
     await_live modern false
@@ -118,16 +159,4 @@ check_interactive() {
     kubectl patch mcproute modern --type merge -p '{"spec":{"translationCallbacks":false,"translationSubscriptions":true}}'
     await_live modern true
     legacy_sdk SubscriptionsOnly
-    kubectl patch mcproute modern --type merge -p '{"spec":{"translationCallbacks":true}}'
-
-    echo "Replacing proxies with callbacks outstanding"
-    MCP_TEST_RESTART=1 live_test Pending
-    kubectl patch envoyproxy proxy --type merge -p \
-        '{"spec":{"provider":{"kubernetes":{"envoyDeployment":{"pod":{"annotations":{"test.example.com/rollout":"interactive"}}}}}}}'
-    wait_replicas "$images:extproc" interactive
-    connect_control
-    await_live modern true
-    await_live legacy true
-    live_test Retired
-    live_sdk
 }

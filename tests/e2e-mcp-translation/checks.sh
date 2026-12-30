@@ -40,6 +40,7 @@ connect_replicas() {
         endpoints+=("http://127.0.0.1:$port")
         echo "Connected to $pod ($1)"
     done
+    replica_pods=$pods
     export MCP_TEST_ENDPOINTS="${endpoints[*]}"
 }
 

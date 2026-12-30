@@ -94,4 +94,18 @@ discovery='{"result":{"capabilities":{"resources":{}}}}'
 live_ready one modern false
 discovery='{"error":{"code":-32603}}'
 if live_ready one modern false; then echo "Accepted failed initialize" >&2; exit 1; fi
+# Simulate an unfinished withdrawal test that ignores TERM.
+( trap '' TERM; touch "$work/started"; exec sleep 10 ) &
+child=$!
+pending_pid=$child
+for _ in {1..100}; do
+    if [[ -e "$work/started" ]]; then break; fi
+    sleep 0.01
+done
+started=$SECONDS
+stop_pending
+[[ -e "$work/started" && $((SECONDS - started)) -lt 5 ]]
+[[ -z "$pending_pid" ]]
+if kill -0 "$child" 2>/dev/null; then echo "Test process leaked" >&2; exit 1; fi
+stop_pending
 echo "Harness checks passed"

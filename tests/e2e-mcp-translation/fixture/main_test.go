@@ -7,6 +7,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
@@ -14,8 +15,11 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
 
+	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 )
 
@@ -137,7 +141,7 @@ func TestRejectMarkedDiscovery(t *testing.T) {
 }
 
 func TestInteractiveFixture(t *testing.T) {
-	f := newInteractive()
+	f := newInteractive(&atomic.Int32{})
 	serve := func(h http.Handler, verb, path, method, identity string) int {
 		req := httptest.NewRequest(verb, path, nil)
 		if identity != "" {
@@ -166,4 +170,53 @@ func TestInteractiveFixture(t *testing.T) {
 	require.Zero(t, f.listens.Load())
 	require.Equal(t, http.StatusOK, serve(control, http.MethodPost, "/live?action=restore", "", ""))
 	require.False(t, f.downgrade.Load())
+}
+
+func TestInteractiveCleanup(t *testing.T) {
+	f := newInteractive(&atomic.Int32{})
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	f.pending.Store("pending", cancel)
+	remove := func(session, identity string) {
+		r := httptest.NewRequest(http.MethodDelete, "/live", nil)
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: identity}}}}
+		r.Header.Set("Mcp-Session-Id", session)
+		f.legacy.ServeHTTP(httptest.NewRecorder(), r)
+	}
+	remove("pending", "call-legacy-live")
+	remove("another", "cleanup-legacy-live")
+	require.NoError(t, ctx.Err())
+	remove("pending", "cleanup-legacy-live")
+	require.ErrorIs(t, ctx.Err(), context.Canceled)
+}
+
+func TestSharedAdmissionBudget(t *testing.T) {
+	var admissions atomic.Int32
+	admissions.Store(maxAdmissions - 2)
+	live := newInteractive(&admissions)
+	regular := statefulHandler(mcp.NewServer(&mcp.Implementation{Name: "regular", Version: "1"}, nil), &admissions, true)
+	handler := withInteractive(regular, live.legacy)
+	for _, tc := range []struct {
+		path   string
+		status int
+	}{
+		{"/", http.StatusOK},
+		{"/live", http.StatusOK},
+		{"/", http.StatusBadRequest},
+		{"/live", http.StatusBadRequest},
+	} {
+		const init = `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}`
+		r := httptest.NewRequest(http.MethodPost, tc.path, strings.NewReader(init))
+		r.TLS = &tls.ConnectionState{PeerCertificates: []*x509.Certificate{{Subject: pkix.Name{CommonName: "call-legacy-live"}}}}
+		r.Header.Set("Content-Type", "application/json")
+		r.Header.Set("Accept", "application/json, text/event-stream")
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, r)
+		require.Equal(t, tc.status, w.Code, tc.path)
+		if tc.status == http.StatusOK {
+			require.NotEmpty(t, w.Header().Get("Mcp-Session-Id"))
+		} else {
+			require.Contains(t, w.Body.String(), "no server available")
+		}
+	}
 }

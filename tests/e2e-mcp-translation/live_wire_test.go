@@ -51,9 +51,12 @@ func (p livePeer) send(t *testing.T, method, id, fields string) *http.Response {
 	if p.session != "" || method == "initialize" {
 		version = legacy
 	}
-	if method == "" {
+	switch method {
+	case "":
 		verb = http.MethodGet
-	} else {
+	case "notifications/initialized":
+		body = `{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}`
+	default:
 		if version == modern {
 			fields += `,"_meta":{"io.modelcontextprotocol/protocolVersion":"2026-07-28","io.modelcontextprotocol/clientInfo":{"name":"wire","version":"1"},"io.modelcontextprotocol/clientCapabilities":{"roots":{},"elicitation":{"form":{}},"sampling":{}}}`
 		}
@@ -200,15 +203,26 @@ func (p livePeer) change(t *testing.T, id, operation, failure string) {
 	require.Equal(t, failure, msg.Error.Message)
 }
 
+func (p livePeer) initialize(t *testing.T) livePeer {
+	t.Helper()
+	p.session = ""
+	resp := p.send(t, "initialize", "1", `"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"wire","version":"1"}`)
+	defer resp.Body.Close()
+	msg := readReply(t, resp, http.StatusOK, "1")
+	require.Nil(t, msg.Error)
+	p.session = resp.Header.Get("Mcp-Session-Id")
+	require.NotEmpty(t, p.session)
+	ack := p.send(t, "notifications/initialized", "", "")
+	defer ack.Body.Close()
+	require.Equal(t, http.StatusAccepted, ack.StatusCode)
+	return p
+}
+
 func TestLiveLegacyGET(t *testing.T) {
 	endpoints := liveEndpoints(t)
 	for i, ep := range endpoints {
-		owner := livePeer{addr: ep + "/live-modern", client: liveClient(t, "owner")}
-		resp := owner.send(t, "initialize", "1", `"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"wire","version":"1"}`)
-		require.Equal(t, http.StatusOK, resp.StatusCode)
-		owner.session = resp.Header.Get("Mcp-Session-Id")
-		resp.Body.Close()
-		require.NotEmpty(t, owner.session)
+		awaitStreams(t, 0, 0)
+		owner := livePeer{addr: ep + "/live-modern", client: liveClient(t, "owner")}.initialize(t)
 		const missing = "no matching notification stream"
 		owner.change(t, "2", "subscribe", missing)
 		get := owner.send(t, "", "", "")
@@ -216,6 +230,11 @@ func TestLiveLegacyGET(t *testing.T) {
 		duplicate := owner.send(t, "", "", "")
 		require.Equal(t, http.StatusConflict, duplicate.StatusCode)
 		duplicate.Body.Close()
+		awaitStreams(t, 0, 1)
+		initial := control(t, "")
+		otherSession := owner.initialize(t)
+		require.NotEqual(t, owner.session, otherSession.session)
+		otherSession.change(t, "2", "subscribe", missing)
 		peer := owner
 		peer.addr = endpoints[1-i] + "/live-modern"
 		peer.change(t, "3", "subscribe", missing)
@@ -224,6 +243,7 @@ func TestLiveLegacyGET(t *testing.T) {
 		peer.change(t, "4", "subscribe", missing)
 
 		before := control(t, "downgrade")
+		require.Equal(t, initial.Listens, before.Listens, "rejected changes opened an upstream listen")
 		owner.change(t, "5", "subscribe", "subscription unavailable")
 		after := control(t, "restore")
 		require.Equal(t, 1, after.Probes-before.Probes)
@@ -231,8 +251,18 @@ func TestLiveLegacyGET(t *testing.T) {
 		owner.change(t, "6", "subscribe", "")
 		control(t, "update")
 		s.event(t, "notifications/resources/updated", "ui://modern/page")
+		// The list stream stays open. Dropping only the URI stream must allow
+		// a fresh upstream subscription on the same GET.
+		awaitStreams(t, 0, 2)
 		owner.change(t, "7", "unsubscribe", "")
+		awaitStreams(t, 0, 1)
+		owner.change(t, "8", "subscribe", "")
+		require.Equal(t, 2, control(t, "update").Listens-after.Listens)
+		s.event(t, "notifications/resources/updated", "ui://modern/page")
+		owner.change(t, "9", "unsubscribe", "")
+		awaitStreams(t, 0, 1)
 		require.NoError(t, get.Body.Close())
+		awaitStreams(t, 0, 0)
 	}
 }
 
@@ -254,10 +284,12 @@ func (p livePeer) listen(t *testing.T, id string, allowFull bool) *stream {
 func TestLiveCapacity(t *testing.T) {
 	for _, ep := range liveEndpoints(t) {
 		p := livePeer{addr: ep + "/live-legacy", client: liveClient(t, "owner")}
+		awaitStreams(t, 0, 0)
 		var active [4]*stream
 		for i := range active {
 			active[i] = p.listen(t, fmt.Sprint(9007199254740993+int64(i)), false)
 		}
+		require.Equal(t, len(active), control(t, "").Gets)
 		require.Nil(t, p.listen(t, "9007199254740999", true))
 		require.NoError(t, active[1].body.Close())
 		deadline := time.Now().Add(5 * time.Second)
@@ -274,27 +306,46 @@ func TestLiveCapacity(t *testing.T) {
 			s.event(t, "notifications/resources/updated", "ui://legacy/page")
 			require.NoError(t, s.body.Close())
 		}
+		awaitStreams(t, 0, 0)
 	}
+}
+
+type pendingCalls struct {
+	Started time.Time `json:"started"`
+	States  []string  `json:"states"`
+}
+
+// Match the gateway continuation lifetime and the fixture's remote TTL.
+// A rejection after this window cannot demonstrate retirement.
+func (p pendingCalls) fresh(now time.Time) bool {
+	age := now.Sub(p.Started)
+	return age >= 0 && age < 2*time.Minute
 }
 
 // Publish the ready signal only after both replicas hold a real stream
 // and an unanswered callback. The shell owns all cluster mutations.
 func TestLivePending(t *testing.T) {
 	ep := liveEndpoints(t)
-	var states []string
+	awaitStreams(t, 0, 0)
+	require.Zero(t, control(t, "").Waiting)
+	pending := pendingCalls{Started: time.Now()}
 	var active []*stream
 	for _, addr := range ep {
-		p := livePeer{addr: addr + "/live-legacy", client: liveClient(t, "owner")}
-		states = append(states, p.call(t, "1", "", "", "roots/list"))
+		p := livePeer{addr: addr + "/live-legacy", client: liveClient(t, "other")}
+		pending.States = append(pending.States, p.call(t, "1", "", "", "roots/list"))
 		active = append(active, p.listen(t, "2", false))
 	}
 	control(t, "update")
 	for _, s := range active {
 		s.event(t, "notifications/resources/updated", "ui://legacy/page")
 	}
-	require.Equal(t, len(active), control(t, "").Gets)
+	c := control(t, "")
+	require.Equal(t, len(ep), c.Gets)
+	require.Equal(t, len(ep), c.Waiting, "callbacks must still be waiting for roots")
+	data, err := json.Marshal(pending)
+	require.NoError(t, err)
 	dir := os.Getenv("MCP_TEST_LIVE")
-	require.NoError(t, os.WriteFile(filepath.Join(dir, "pending"), []byte(strings.Join(states, "\n")), 0o600))
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "pending"), data, 0o600))
 	require.NoError(t, os.Rename(filepath.Join(dir, "pending"), filepath.Join(dir, "ready")))
 	if os.Getenv("MCP_TEST_RESTART") == "1" {
 		return
@@ -305,28 +356,35 @@ func TestLivePending(t *testing.T) {
 		}
 		require.NoError(t, s.lines.Err())
 	}
-	// The proxy may finish the HTTP response just before its upstream GET exits.
-	deadline := time.Now().Add(5 * time.Second)
-	for control(t, "").Gets != 0 {
-		require.True(t, time.Now().Before(deadline), "upstream GET still running")
-		time.Sleep(100 * time.Millisecond)
-	}
+	awaitStreams(t, 0, 0)
 }
 
 func TestLiveRetired(t *testing.T) {
 	ep := liveEndpoints(t)
 	data, err := os.ReadFile(filepath.Join(os.Getenv("MCP_TEST_LIVE"), "ready"))
 	require.NoError(t, err)
-	states := strings.Split(string(data), "\n")
-	require.Len(t, states, len(ep))
+	var pending pendingCalls
+	require.NoError(t, json.Unmarshal(data, &pending))
+	require.Len(t, pending.States, len(ep))
 	before := control(t, "")
 	for _, addr := range ep {
-		p := livePeer{addr: addr + "/live-legacy", client: liveClient(t, "owner")}
-		for _, state := range states {
+		p := livePeer{addr: addr + "/live-legacy", client: liveClient(t, "other")}
+		for _, state := range pending.States {
+			require.NotEmpty(t, state)
 			p.call(t, "3", state, roots, "reject")
 		}
 	}
 	after := control(t, "")
+	require.True(t, pending.fresh(time.Now()), "callback lifetime elapsed before rejection could be verified")
 	require.Equal(t, before.Calls, after.Calls)
 	require.Equal(t, before.Effects, after.Effects)
+}
+
+func TestLiveCallbackLifetime(t *testing.T) {
+	start := time.Now()
+	p := pendingCalls{Started: start}
+	require.False(t, p.fresh(start.Add(-time.Second)))
+	require.True(t, p.fresh(start.Add(119*time.Second)))
+	require.False(t, p.fresh(start.Add(120*time.Second)))
+	require.False(t, pendingCalls{}.fresh(start))
 }

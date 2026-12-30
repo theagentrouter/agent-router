@@ -38,12 +38,26 @@ func rejectMarkedDiscovery(next http.Handler) http.Handler {
 	})
 }
 
+// The approved backend domain has one admission budget across both TLS
+// paths. Count every new SDK session over the lifetime of this test Pod.
+const maxAdmissions = 1024
+
+func statefulHandler(s *mcp.Server, admissions *atomic.Int32, jsonResponse bool) http.Handler {
+	return mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
+		if admissions.Add(1) > maxAdmissions {
+			return nil
+		}
+		return s
+	}, &mcp.StreamableHTTPOptions{JSONResponse: jsonResponse, SessionTimeout: time.Minute})
+}
+
 func main() {
 	_, s := testmcp.NewServer(&testmcp.Options{
 		Port: 8080, ForceJSONResponse: true, DisableLog: true, WriteTimeout: time.Minute,
 		AllowStatefulDiscovery: true, WrapHTTP: rejectMarkedDiscovery,
 	})
-	live := newInteractive()
+	var admissions atomic.Int32
+	live := newInteractive(&admissions)
 	testmcp.NewModernServer(&testmcp.ModernOptions{
 		Port: 8081, WriteTimeout: time.Minute, Strict: true,
 		WrapHTTP: func(next http.Handler) http.Handler {
@@ -67,15 +81,7 @@ func main() {
 		log.Fatal("invalid client CA")
 	}
 
-	// Bound total admissions over the entire lifetime of this single test pod.
-	var admissions atomic.Int32
-	legacy := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server {
-		if admissions.Add(1) > 1024 {
-			return nil
-		}
-		return s
-	}, &mcp.StreamableHTTPOptions{JSONResponse: true, SessionTimeout: time.Minute})
-
+	legacy := statefulHandler(s, &admissions, true)
 	server := &http.Server{
 		Addr: ":8443", ReadHeaderTimeout: 5 * time.Second, WriteTimeout: time.Minute,
 		TLSConfig: &tls.Config{MinVersion: tls.VersionTLS12, ClientAuth: tls.RequireAndVerifyClientCert, ClientCAs: pool},

@@ -22,6 +22,7 @@ created=()
 owned=false
 
 cleanup() {
+    stop_pending
     close_forwards
     if $owned; then kind delete cluster --name "$cluster" || echo "Failed to remove $cluster" >&2; fi
     for image in "${created[@]}"; do docker image rm "$image" >/dev/null || true; done

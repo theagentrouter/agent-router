@@ -9,6 +9,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"sync"
 	"sync/atomic"
 	"time"
 
@@ -28,14 +29,16 @@ type interactiveFixture struct {
 	legacy, modern                        http.Handler
 	stateful, stateless                   *mcp.Server
 	calls, effects, listens, probes, gets atomic.Int32
+	activeListens, waiting                atomic.Int32
 	downgrade                             atomic.Bool
+	pending                               sync.Map // session ID to the active tool call's context.CancelFunc
 }
 
-func newInteractive() *interactiveFixture {
+func newInteractive(admissions *atomic.Int32) *interactiveFixture {
 	f := &interactiveFixture{stateful: notificationServer("legacy"), stateless: notificationServer("modern")}
 	f.addLegacyTool(f.stateful)
 	f.addModernTool(f.stateless)
-	stateful := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.stateful }, &mcp.StreamableHTTPOptions{SessionTimeout: time.Minute})
+	stateful := statefulHandler(f.stateful, admissions, false)
 	f.legacy = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		want := "call-legacy-live"
 		if r.Method == http.MethodDelete {
@@ -45,11 +48,23 @@ func newInteractive() *interactiveFixture {
 			http.Error(w, "wrong test credential", http.StatusForbidden)
 			return
 		}
+		// The stateful SDK waits for handlers during DELETE. Unblock the
+		// outstanding reverse request before asking it to close the session.
+		id := r.Header.Get("Mcp-Session-Id")
+		if r.Method == http.MethodDelete {
+			f.cancelCall(id)
+		}
 		if r.Method == http.MethodGet {
 			f.gets.Add(1)
 			defer f.gets.Add(-1)
 		}
 		stateful.ServeHTTP(w, r)
+		// A revoked binding may no longer allow DELETE. This fixture does
+		// not resume SSE, so the tool cannot finish after its POST closes.
+		// Callback responses are separate POSTs with an empty 202 response.
+		if r.Method == http.MethodPost && w.Header().Get("Content-Type") == "text/event-stream" {
+			f.cancelCall(id)
+		}
 	})
 	stateless := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return f.stateless }, &mcp.StreamableHTTPOptions{Stateless: true})
 	f.modern = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -62,10 +77,18 @@ func newInteractive() *interactiveFixture {
 			}
 		case "subscriptions/listen":
 			f.listens.Add(1)
+			f.activeListens.Add(1)
+			defer f.activeListens.Add(-1)
 		}
 		stateless.ServeHTTP(w, r)
 	})
 	return f
+}
+
+func (f *interactiveFixture) cancelCall(id string) {
+	if cancel, ok := f.pending.Load(id); ok {
+		cancel.(context.CancelFunc)()
+	}
 }
 
 func notificationServer(name string) *mcp.Server {
@@ -115,13 +138,22 @@ func (f *interactiveFixture) control(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/json")
-	fmt.Fprintf(w, `{"calls":%d,"effects":%d,"listens":%d,"probes":%d,"gets":%d}`, f.calls.Load(), f.effects.Load(), f.listens.Load(), f.probes.Load(), f.gets.Load())
+	fmt.Fprintf(w, `{"calls":%d,"effects":%d,"listens":%d,"probes":%d,"gets":%d,"activeListens":%d,"waiting":%d}`, f.calls.Load(), f.effects.Load(), f.listens.Load(), f.probes.Load(), f.gets.Load(), f.activeListens.Load(), f.waiting.Load())
 }
 
 func (f *interactiveFixture) addLegacyTool(s *mcp.Server) {
 	mcp.AddTool(s, &mcp.Tool{Name: "check"}, func(ctx context.Context, req *mcp.CallToolRequest, _ struct{}) (*mcp.CallToolResult, any, error) {
 		f.calls.Add(1)
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+		defer cancel()
+		id := req.Session.ID()
+		if _, busy := f.pending.LoadOrStore(id, cancel); busy {
+			return nil, nil, fmt.Errorf("concurrent calls on one leased session")
+		}
+		defer f.pending.Delete(id)
+		f.waiting.Add(1)
 		roots, err := req.Session.ListRoots(ctx, &mcp.ListRootsParams{})
+		f.waiting.Add(-1)
 		if err != nil {
 			return nil, nil, err
 		}

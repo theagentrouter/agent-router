@@ -16,10 +16,12 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/golang-jwt/jwt/v5"
+	"github.com/modelcontextprotocol/go-sdk/jsonrpc"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 	"github.com/stretchr/testify/require"
 
@@ -80,11 +82,13 @@ func liveEndpoints(t *testing.T) []string {
 }
 
 type counters struct {
-	Calls   int `json:"calls"`
-	Effects int `json:"effects"`
-	Listens int `json:"listens"`
-	Probes  int `json:"probes"`
-	Gets    int `json:"gets"`
+	Calls         int `json:"calls"`
+	Effects       int `json:"effects"`
+	Listens       int `json:"listens"`
+	Probes        int `json:"probes"`
+	Gets          int `json:"gets"`
+	ActiveListens int `json:"activeListens"`
+	Waiting       int `json:"waiting"`
 }
 
 func control(t *testing.T, action string) counters {
@@ -104,6 +108,24 @@ func control(t *testing.T, action string) counters {
 	var c counters
 	require.NoError(t, json.NewDecoder(resp.Body).Decode(&c))
 	return c
+}
+
+// Closing the client body can precede cancellation at the upstream server.
+// Poll only the control endpoint. Retrying a failed subscription here would
+// hide an early capacity rejection.
+func awaitStreams(t *testing.T, gets, listens int) {
+	t.Helper()
+	deadline := time.Now().Add(20 * time.Second)
+	for {
+		c := control(t, "")
+		if c.Gets == gets && c.ActiveListens == listens {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("want %d GETs and %d listens, still have %d and %d", gets, listens, c.Gets, c.ActiveListens)
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
 }
 
 // The SDK can start the stream asynchronously. Emit only the test
@@ -175,9 +197,23 @@ func runLiveSDK(t *testing.T, callbacks, subscriptions bool) {
 					return &mcp.CreateMessageResult{Role: "assistant", Model: "fixture", Content: &mcp.TextContent{Text: "sampled"}}, nil
 				},
 			})
+			var received atomic.Int32
+			c.AddReceivingMiddleware(func(next mcp.MethodHandler) mcp.MethodHandler {
+				return func(ctx context.Context, method string, req mcp.Request) (mcp.Result, error) {
+					switch method {
+					case "roots/list", "elicitation/create", "sampling/createMessage":
+						received.Add(1)
+					}
+					return next(ctx, method, req)
+				}
+			})
 			c.AddRoots(&mcp.Root{URI: "file:///fixture"})
+			// The SDK can start background streams and send DELETE independently
+			// of the context passed to Connect.
+			client := liveClient(t, "owner")
+			client.Timeout = 30 * time.Second
 			session, err := c.Connect(ctx, &mcp.StreamableClientTransport{
-				Endpoint: ep + "/live-" + target, HTTPClient: liveClient(t, "owner"), DisableStandaloneSSE: version == modern, MaxRetries: -1,
+				Endpoint: ep + "/live-" + target, HTTPClient: client, DisableStandaloneSSE: version == modern, MaxRetries: -1,
 			}, nil)
 			require.NoError(t, err)
 			defer func() { require.NoError(t, session.Close()) }()
@@ -191,24 +227,42 @@ func runLiveSDK(t *testing.T, callbacks, subscriptions bool) {
 				waitForEvent(t, changes, "list")
 				require.NoError(t, session.Subscribe(ctx, &mcp.SubscribeParams{URI: uri}))
 			}
+			before := control(t, "")
+			result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: target + "__check", Arguments: map[string]any{}})
+			after := control(t, "")
 			if callbacks {
-				before := control(t, "")
-				result, err := session.CallTool(ctx, &mcp.CallToolParams{Name: target + "__check", Arguments: map[string]any{}})
 				require.NoError(t, err)
 				require.False(t, result.IsError)
 				require.Len(t, result.Content, 1)
 				require.IsType(t, &mcp.TextContent{}, result.Content[0])
 				require.Equal(t, "sampled", result.Content[0].(*mcp.TextContent).Text)
-				after := control(t, "")
 				require.Equal(t, wantCalls, after.Calls-before.Calls)
 				require.Equal(t, 1, after.Effects-before.Effects)
+				if version == legacy {
+					require.EqualValues(t, 3, received.Load())
+				}
 				t.Logf("%s to %s: roots, form, sampling, %d tool POSTs and one effect", version, target, wantCalls)
+			} else {
+				var rpcErr *jsonrpc.Error
+				require.ErrorAs(t, err, &rpcErr)
+				require.EqualValues(t, jsonrpc.CodeInternalError, rpcErr.Code)
+				require.Zero(t, received.Load())
+				require.Equal(t, 1, after.Calls-before.Calls)
+				require.Equal(t, before.Effects, after.Effects)
+				t.Log("callbacks disabled: rejected multi-round result without answering or completing")
 			}
 			if subscriptions {
 				waitForEvent(t, updates, uri)
+				if version == legacy {
+					awaitStreams(t, 0, 2)
+				}
 				require.NoError(t, session.Unsubscribe(ctx, &mcp.UnsubscribeParams{URI: uri}))
+				if version == legacy {
+					awaitStreams(t, 0, 1)
+				}
 				t.Logf("%s to %s: list change, %s update and unsubscribe", version, target, uri)
 			}
 		})
+		awaitStreams(t, 0, 0)
 	}
 }
