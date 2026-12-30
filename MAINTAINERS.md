@@ -40,8 +40,11 @@ describes the roles and how to grow into them. Please keep your company and area
 
 ## Reviewers
 
-There are no Reviewers yet. See [COMMUNITY_ROLES.md](COMMUNITY_ROLES.md#reviewer) for how to become one.
-Reviewers are listed in the same format as Maintainers.
+See [COMMUNITY_ROLES.md](COMMUNITY_ROLES.md#reviewer) for how to become one.
+
+- Eric Mariasis ([@ericmariasis](https://github.com/ericmariasis))
+  - Company: Enterprise Mobility
+  - Area: Translation (Anthropic, Bedrock and Gemini), Observability and Tracing, CI and E2E Testing
 
 ## Emeritus Maintainers
 
