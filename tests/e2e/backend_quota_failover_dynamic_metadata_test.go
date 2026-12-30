@@ -11,6 +11,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,46 @@ import (
 	"github.com/envoyproxy/ai-gateway/tests/internal/e2elib"
 	"github.com/envoyproxy/ai-gateway/tests/internal/testupstreamlib"
 )
+
+// getBackendModelQuotaUsage retrieves the current quota counter value from Redis
+// for an exact (backendName, modelName) pair.
+// The key pattern is: ai-gateway-quota_backend_name_{backend}_model_name_override_{model}_{timestamp}
+func getBackendModelQuotaUsage(t *testing.T, backendName, modelName string) (int, bool) {
+	t.Helper()
+	pattern := fmt.Sprintf("ai-gateway-quota_backend_name_%s_model_name_override_%s_*", backendName, modelName)
+	keys := redisExec(t, "KEYS", pattern)
+	if keys == "" {
+		return 0, false
+	}
+	key := strings.TrimSpace(strings.Split(keys, "\n")[0])
+	val := redisExec(t, "GET", key)
+	if val == "" {
+		return 0, false
+	}
+	n, err := strconv.Atoi(val)
+	require.NoError(t, err, "failed to parse quota counter value for %s/%s: %q", backendName, modelName, val)
+	return n, true
+}
+
+// requireBackendModelQuotaUsage polls Redis until the quota counter for the exact
+// (backendName, modelName) pair reaches expected.
+func requireBackendModelQuotaUsage(t *testing.T, backendName, modelName string, expected int) {
+	t.Helper()
+	require.Eventually(t, func() bool {
+		usage, ok := getBackendModelQuotaUsage(t, backendName, modelName)
+		return ok && usage == expected
+	}, 30*time.Second, 500*time.Millisecond,
+		"quota counter for backend %q model %q did not reach expected value %d", backendName, modelName, expected)
+}
+
+// requireBackendModelQuotaZero asserts that the quota counter for the exact
+// (backendName, modelName) pair is absent or zero.
+func requireBackendModelQuotaZero(t *testing.T, backendName, modelName string) {
+	t.Helper()
+	usage, ok := getBackendModelQuotaUsage(t, backendName, modelName)
+	require.True(t, !ok || usage == 0,
+		"expected zero/absent quota counter for backend %q model %q, got %d", backendName, modelName, usage)
+}
 
 // Test_Examples_BackendQuotaFailoverDynamicMetadata verifies that multi-backend
 // quota-aware failover works with QuotaPolicy fromMetadata dynamic limits
@@ -36,6 +77,8 @@ func Test_Examples_BackendQuotaFailoverDynamicMetadata(t *testing.T) {
 		ratelimitManifest = "testdata/ai_gateway_ratelimit.yaml"
 		manifest          = "testdata/backend_quota_failover_dynamic_metadata.yaml"
 		routeModel        = "quota-dyn-failover-model"
+		backendA          = "default/backend-dyn-failover-a"
+		backendB          = "default/backend-dyn-failover-b"
 		modelA            = "quota-dyn-failover-a"
 		modelB            = "quota-dyn-failover-b"
 		egSelector        = "gateway.envoyproxy.io/owning-gateway-name=envoy-ai-gateway-quota-dyn-failover"
@@ -107,49 +150,45 @@ func Test_Examples_BackendQuotaFailoverDynamicMetadata(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, http.StatusOK, status)
 		require.Equal(t, "backend-dyn-failover-a", backend)
-		requireQuotaUsage(t, modelA, 7)
+		requireBackendModelQuotaUsage(t, backendA, modelA, 7)
+		requireBackendModelQuotaZero(t, backendB, modelB)
 	})
 
-	// 2. With backend-a exhausted under fromMetadata, RLS must preserve quota mode,
-	//    return OK with passedBackends=[backend-b], and fail over to priority-1 backend-b
-	//    instead of returning a premature 429.
+	// 2. With backend-a exhausted under fromMetadata, the very next request must
+	//    preserve quota mode, receive passedBackends=[backend-b], and fail over
+	//    immediately to priority-1 backend-b without a premature 429.
 	t.Run("fails over to secondary backend under fromMetadata when primary is exhausted", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			status, backend, err := doRequest("dynamic", 9)
-			if err != nil {
-				t.Logf("request error while waiting for backend-dyn-failover-b: %v", err)
-				return false
-			}
-			return status == http.StatusOK && backend == "backend-dyn-failover-b"
-		}, 90*time.Second, 2*time.Second, "expected failover 200 served by backend-dyn-failover-b")
-		requireQuotaUsage(t, modelB, 9)
+		status, backend, err := doRequest("dynamic", 9)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusOK, status)
+		require.Equal(t, "backend-dyn-failover-b", backend)
+		requireBackendModelQuotaUsage(t, backendA, modelA, 7)
+		requireBackendModelQuotaUsage(t, backendB, modelB, 9)
 	})
 
-	// 3. With both quota groups exhausted, RLS returns OVER_LIMIT (429) and counters stay unchanged.
+	// 3. With both quota groups exhausted, the very next request must return 429
+	//    and leave both backend/model counters unchanged.
 	t.Run("returns 429 once all dynamic quota backends are exhausted", func(t *testing.T) {
-		require.Eventually(t, func() bool {
-			status, _, err := doRequest("dynamic", 7)
-			if err != nil {
-				t.Logf("request error while waiting for 429: %v", err)
-				return false
-			}
-			return status == http.StatusTooManyRequests
-		}, 90*time.Second, 2*time.Second, "expected 429 once both dynamic quota backends are exhausted")
-		requireQuotaUsage(t, modelA, 7)
-		requireQuotaUsage(t, modelB, 9)
+		status, _, err := doRequest("dynamic", 7)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusTooManyRequests, status)
+		requireBackendModelQuotaUsage(t, backendA, modelA, 7)
+		requireBackendModelQuotaUsage(t, backendB, modelB, 9)
 	})
 
 	// 4. Zero-limit control (envoyproxy/ratelimit#1340): with fresh Redis counters,
-	//    requests_per_unit=0 denies traffic rather than falling back to the 2000 baseline.
+	//    the very first request with requests_per_unit=0 must return 429 and record
+	//    zero usage on both backends rather than falling back to the 2000 baseline.
 	t.Run("zero-limit dynamic override denies traffic", func(t *testing.T) {
 		flushQuotaKeys(t)
-		require.Eventually(t, func() bool {
-			status, _, err := doRequest("suspended", 1)
-			if err != nil {
-				t.Logf("request error while waiting for zero-limit 429: %v", err)
-				return false
-			}
-			return status == http.StatusTooManyRequests
-		}, 60*time.Second, 2*time.Second, "expected 429 for zero-limit dynamic override")
+		status, _, err := doRequest("suspended", 1)
+		require.NoError(t, err)
+		require.Equal(t, http.StatusTooManyRequests, status)
+		require.Never(t, func() bool {
+			usageA, okA := getBackendModelQuotaUsage(t, backendA, modelA)
+			usageB, okB := getBackendModelQuotaUsage(t, backendB, modelB)
+			return (okA && usageA > 0) || (okB && usageB > 0)
+		}, 3*time.Second, 500*time.Millisecond,
+			"expected zero quota usage on both backends after zero-limit dynamic override")
 	})
 }
