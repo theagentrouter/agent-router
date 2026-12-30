@@ -1043,6 +1043,7 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 	}
 	authorized := m.authorizedModernBackends(routeConfig, req, selected, &mcp.SubscriptionsListenParams{})
 
+	listenID := responseID(w, req.ID)
 	wantListChanged := intent.toolsListChanged || intent.promptsListChanged || intent.resourcesListChanged
 
 	// Fan out a per-backend listen request: only backends that own a subscribed
@@ -1089,7 +1090,9 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 				ID:     req.ID,
 				Params: paramsBytes,
 			}
-			body, encErr := jsonrpc.EncodeMessage(backendReq)
+			body, encErr := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": listenID, "method": backendReq.Method, "params": json.RawMessage(paramsBytes),
+			})
 			if encErr != nil {
 				opens <- listenOpenResult{backend: backend}
 				return
@@ -1240,6 +1243,7 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 		// The ack is the first message on the stream. Queued notifications
 		// follow it.
 		writeListenHeaders()
+		params["_meta"] = mcp.Meta{metaSubscriptionID: listenID}
 		writeSSENotification(w, "notifications/subscriptions/acknowledged", params)
 		flushPending()
 		if flusher != nil {
@@ -1343,7 +1347,7 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 					flushPending()
 				}
 				writeListenHeaders()
-				writeSSECompletionResult(w, req.ID)
+				writeSSECompletionResult(w, listenID)
 				if flusher != nil {
 					flusher.Flush()
 				}
@@ -1703,13 +1707,15 @@ func jsonRPCErrorRaw(err error) json.RawMessage {
 // resultType:"complete" before closing the stream so the client knows the
 // subscription ended cleanly.
 // https://modelcontextprotocol.io/specification/2026-07-28/basic/patterns/subscriptions#graceful-closure
-func writeSSECompletionResult(w io.Writer, listenID jsonrpc.ID) {
-	result := map[string]any{
-		"resultType": "complete",
-	}
-	encoded, _ := json.Marshal(result)
-	resp := &jsonrpc.Response{ID: listenID, Result: encoded}
-	data, _ := jsonrpc.EncodeMessage(resp)
+func writeSSECompletionResult(w io.Writer, listenID any) {
+	data, _ := json.Marshal(map[string]any{
+		"jsonrpc": "2.0",
+		"id":      listenID,
+		"result": map[string]any{
+			"resultType": "complete",
+			"_meta":      mcp.Meta{metaSubscriptionID: listenID},
+		},
+	})
 	_, _ = w.Write([]byte("event: message\n"))
 	_, _ = w.Write([]byte("data: "))
 	_, _ = w.Write(data)
@@ -2237,13 +2243,13 @@ func writeModernSSEError(w io.Writer, id jsonrpc.ID, err error) {
 	if errors.As(err, &bjErr) {
 		payload = map[string]any{
 			"jsonrpc": "2.0",
-			"id":      id.Raw(),
+			"id":      responseID(w, id),
 			"error":   bjErr.raw,
 		}
 	} else {
 		payload = map[string]any{
 			"jsonrpc": "2.0",
-			"id":      id.Raw(),
+			"id":      responseID(w, id),
 			"error": map[string]any{
 				"code":    -32603,
 				"message": err.Error(),
@@ -2763,7 +2769,7 @@ func writeBackendJSONRPCError(w http.ResponseWriter, id jsonrpc.ID, raw json.Raw
 func writeBackendJSONRPCErrorWithStatus(w http.ResponseWriter, id jsonrpc.ID, raw json.RawMessage, status int) {
 	resp := map[string]any{
 		"jsonrpc": "2.0",
-		"id":      id.Raw(),
+		"id":      responseID(w, id),
 		"error":   raw,
 	}
 	encoded, _ := json.Marshal(resp)

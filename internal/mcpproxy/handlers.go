@@ -6,6 +6,7 @@
 package mcpproxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -68,6 +69,23 @@ func onLegacyErrorResponse(w http.ResponseWriter, status int, msg string) {
 	_, _ = w.Write([]byte(msg))
 }
 
+// Numeric listen IDs can already be rounded by the SDK. Carry the original
+// token through the same writer used by both routing errors and SSE frames.
+type listenIDWriter struct {
+	http.ResponseWriter
+	id json.RawMessage
+}
+
+func (w *listenIDWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+func (w *listenIDWriter) Flush()                      { _ = http.NewResponseController(w.ResponseWriter).Flush() }
+
+func responseID(w io.Writer, id jsonrpc.ID) any {
+	if lw, ok := w.(*listenIDWriter); ok {
+		return lw.id
+	}
+	return id.Raw()
+}
+
 // onRequestError writes a JSON-RPC error response echoing the request's id.
 // Use this instead of onErrorResponse whenever the parsed request is available.
 func onRequestError(w http.ResponseWriter, status int, code int, msg string, id jsonrpc.ID) {
@@ -83,7 +101,7 @@ func writeJSONRPCError(w http.ResponseWriter, status, code int, msg string, id *
 		},
 	}
 	if id != nil && id.IsValid() {
-		resp["id"] = id.Raw()
+		resp["id"] = responseID(w, *id)
 	} else {
 		resp["id"] = nil
 	}
@@ -127,7 +145,7 @@ func writeProtocolError(w http.ResponseWriter, pe *protocolError, requestID *jso
 		"error":   errObj,
 	}
 	if requestID != nil && requestID.IsValid() {
-		resp["id"] = requestID.Raw()
+		resp["id"] = responseID(w, *requestID)
 	} else {
 		resp["id"] = nil
 	}
@@ -177,6 +195,20 @@ func (m *mcpRequestContext) servePOST(w http.ResponseWriter, r *http.Request) {
 	}
 
 	rawMsg, err := jsonrpc.DecodeMessage(body)
+	if req, ok := rawMsg.(*jsonrpc.Request); ok && req.Method == "subscriptions/listen" && r.Header.Get(mcpProtocolVersionHeader) == protocolVersion20260728 {
+		if _, numeric := req.ID.Raw().(int64); numeric {
+			var wire struct {
+				ID json.RawMessage `json:"id"`
+			}
+			// Only integer tokens are valid numeric request IDs. Copy just
+			// the ID so a long-lived stream does not retain the POST body.
+			if json.Unmarshal(body, &wire) != nil || len(wire.ID) == 0 || bytes.ContainsAny(wire.ID, ".eE") {
+				err = errors.New("subscriptions/listen requires a string or integer id")
+			} else {
+				w = &listenIDWriter{ResponseWriter: w, id: bytes.Clone(wire.ID)}
+			}
+		}
+	}
 	if err != nil {
 		// Syntax failures are -32700 Parse Error. Valid JSON that is not a
 		// JSON-RPC message (wrong version, bad id, and so on) stays -32600
