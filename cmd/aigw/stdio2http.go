@@ -12,6 +12,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"os/exec"
 	"time"
 
@@ -28,7 +29,7 @@ func proxyStdioMCPServers(ctx context.Context, logger *slog.Logger, mcpServers *
 	}
 	for name, mcpServer := range mcpServers.McpServers {
 		if mcpServer.Command != "" {
-			address, err := runStdio2HTTPProxy(ctx, logger, name, mcpServer.Command, mcpServer.Args...)
+			address, err := runStdio2HTTPProxy(ctx, logger, name, mcpServer.Env, mcpServer.Command, mcpServer.Args...)
 			if err != nil {
 				return err
 			}
@@ -46,9 +47,14 @@ func proxyStdioMCPServers(ctx context.Context, logger *slog.Logger, mcpServers *
 // runStdio2HTTPProxy runs a Streamable HTTP MCP proxy that connects to a stdio MCP server.
 // It starts the command, connects to its stdio as an MCP transport, and
 // exposes a Streamable HTTP server that proxies requests to the stdio MCP session.
-func runStdio2HTTPProxy(ctx context.Context, logger *slog.Logger, name, command string, args ...string) (string, error) {
+func runStdio2HTTPProxy(ctx context.Context, logger *slog.Logger, name string, env map[string]string, command string, args ...string) (string, error) {
 	// Initialize the command to run the stdio MCP server.
 	cmd := exec.Command(command, args...)
+	// The configured variables come last, so they override inherited ones with the same name.
+	cmd.Env = os.Environ()
+	for k, v := range env {
+		cmd.Env = append(cmd.Env, k+"="+v)
+	}
 	transport := &mcp.CommandTransport{Command: cmd}
 	client := mcp.NewClient(&mcp.Implementation{Name: "stdio2http-" + name}, nil)
 	// This will start the configured command in the background and connect to its
