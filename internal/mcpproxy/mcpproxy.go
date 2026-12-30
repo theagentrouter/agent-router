@@ -34,6 +34,24 @@ import (
 
 // mcpRequestContext serves /mcp endpoint.
 type mcpRequestContext struct {
+	// Set once, before dispatch. Private discoveries never outlive this request.
+	auto           *autoSelection
+	freshDiscovery bool
+	// Non-nil only when the gateway originates modern requests for a legacy
+	// client. Never use the caller's Mcp-Param-* as translation input.
+	translatedHeaders http.Header
+	// Pin interactive catalog lookups, initial calls and retries to the
+	// exact backend listener revision selected by this request.
+	callbackRoute string
+	// Original, client-facing parameters for CEL on translated requests. The
+	// SDK structs used for routing can drop extensions, including nested ones.
+	translatedClientParams map[string]any
+	// Keep extension fields that would be lost when tracing re-encodes the
+	// SDK params. Each legacy backend receives a separate, unprefixed copy.
+	legacyCatalogParams []byte
+	callbackWire        *continuationEnvelope
+	callback            *callbackRequest
+	clientCallbacks     callbackProfile
 	*ProxyConfig
 	metrics                   metrics.MCPMetrics
 	requestHeaders            http.Header
@@ -74,6 +92,7 @@ func getMaxRequestBodySize() int64 {
 func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingapi.MCPTracer, sessionCrypto SessionCrypto, logRequestHeaderAttributes map[string]string) (*ProxyConfig, *http.ServeMux, error) {
 	toolChangeSignaler := newMultiWatcherSignaler() // used to signal changes to all active sessions.
 	cfg := &ProxyConfig{
+		sessions:                   newUpstreamSessionPool(defaultSessionLimits(), nil),
 		toolChangeSignaler:         toolChangeSignaler,
 		tracer:                     tracer,
 		sessionCrypto:              sessionCrypto,
@@ -92,7 +111,7 @@ func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingap
 		"/", func(w http.ResponseWriter, r *http.Request) {
 			proxy := &mcpRequestContext{
 				metrics:        mcpMetrics.WithRequestAttributes(r),
-				ProxyConfig:    cfg,
+				ProxyConfig:    cfg.forRequest(),
 				requestHeaders: r.Header,
 				originalPath:   originalPathForRequest(r),
 			}
@@ -127,8 +146,14 @@ func NewMCPProxy(l *slog.Logger, mcpMetrics metrics.MCPMetrics, tracer tracingap
 			}
 			// The config bundle watcher tolerates an incomplete bundle on the initial load and retries on the next tick,
 			// so requests can arrive before any config is loaded, when there are no routes to serve them.
-			if !cfg.configLoaded.Load() {
+			if proxy.mcpProxyConfig == nil {
 				http.Error(w, "MCP proxy config is not loaded yet", http.StatusServiceUnavailable)
+				return
+			}
+			// A loaded bundle can have zero routes during deletion. Never
+			// restore a stale session against the remaining backend listener.
+			if len(proxy.routes) == 0 && r.Header.Get(sessionIDHeader) != "" {
+				http.Error(w, "MCP route no longer available", http.StatusNotFound)
 				return
 			}
 			serve(w, r)
@@ -246,6 +271,23 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 	}
 
 	perBackendHeaders := m.extractPerBackendHeaders(selectedBackends)
+	translate := backends.legacyToModern
+	if translate || backends.autoTranslation {
+		// Resolve once before the discovery fan-out uses this request concurrently.
+		m.extraHeaders, m.perBackendExtraHeaders = forwardHeaders, perBackendHeaders
+		m.forwardHeadersResolved = true
+		m.translatedHeaders = make(http.Header)
+		if backends.autoTranslation {
+			if err = m.detectBackends(ctx, routeName, selectedBackends, "initialize"); err != nil {
+				return nil, err
+			}
+			translate = m.auto.modern
+			if !translate {
+				m.translatedHeaders = nil
+				m.clientCallbacks = callbackProfile{}
+			}
+		}
+	}
 
 	var (
 		wg      sync.WaitGroup
@@ -266,7 +308,22 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 				m.l.Debug("creating MCP session", slog.String("backend", backend.Name))
 			}
 			backendStartAt := time.Now()
-			initResult, initErr := m.initializeSession(ctx, routeName, backend, p, startAt)
+			var initResult *initializeResult
+			var initErr error
+			if translate {
+				initResult, initErr = m.initializeModernBackend(ctx, routeName, backend)
+				backendMetrics := m.metrics.WithBackend(backend.Name)
+				if initErr != nil {
+					backendMetrics.RecordMethodErrorCount(ctx, "initialize", p, metrics.MCPStatusError)
+					backendMetrics.RecordRequestErrorDuration(ctx, startAt, errorType(initErr), p)
+				} else {
+					backendMetrics.RecordServerCapabilities(ctx, initResult.result.Capabilities, p)
+					backendMetrics.RecordMethodCount(ctx, "initialize", p)
+					backendMetrics.RecordRequestDuration(ctx, startAt, p)
+				}
+			} else {
+				initResult, initErr = m.initializeSession(ctx, routeName, backend, p, startAt)
+			}
 			if initErr != nil {
 				m.l.Error("failed to create MCP session", slog.String("backend", backend.Name), slog.String("error", initErr.Error()))
 				// If one backend fails, don't fail the overall connection. Create a session to the rest of the backends, as they
@@ -276,12 +333,14 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 			}
 			m.metrics.WithBackend(backend.Name).RecordInitializationDuration(ctx, backendStartAt, p)
 			if m.l.Enabled(ctx, slog.LevelDebug) {
-				m.l.Debug("created MCP session", slog.String("backend", backend.Name), slog.String("session_id", string(initResult.sessionID)))
+				m.l.Debug("created MCP session", slog.String("backend", backend.Name))
 			}
 			if span != nil {
 				span.RecordRouteToBackend(backend.Name, string(initResult.sessionID), true)
 			}
 			entries[entryIndex] = compositeSessionEntry{
+				modern:          translate,
+				clientCallbacks: m.clientCallbacks,
 				sessionID:       initResult.sessionID,
 				backendName:     backend.Name,
 				capabilities:    initResult.result.Capabilities,
@@ -305,6 +364,9 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 		return nil, errors.New("failed to create MCP session to any backend")
 	}
 
+	if translate && backends.modernListen {
+		limitLegacyNotifications(finalEntries)
+	}
 	encrypted, err := m.currentSessionCrypto().Encrypt(string(clientToGatewaySessionIDFromEntries(subject, finalEntries, routeName)))
 	if err != nil {
 		return nil, fmt.Errorf("failed to encrypt session ID: %w", err)
@@ -321,6 +383,7 @@ func (m *mcpRequestContext) newSession(ctx context.Context, p *mcp.InitializePar
 		reqCtx:                 m,
 		id:                     secureClientToGatewaySessionID(encrypted),
 		route:                  routeName,
+		legacyToModern:         translate,
 		perBackendSessions:     perBackendSessions,
 		extraHeaders:           forwardHeaders,
 		perBackendExtraHeaders: perBackendHeaders,
@@ -388,12 +451,33 @@ func (m *mcpRequestContext) sessionFromID(id secureClientToGatewaySessionID, las
 	// Extract forward headers from the current request based on the route's forwardHeaders config.
 	var extraHeaders map[string]string
 	var perBackendHeaders map[filterapi.MCPBackendName]map[string]string
-	if routeConfig := m.routes[route]; routeConfig != nil {
+	routeConfig := m.routes[route]
+	translate := routeConfig != nil && routeConfig.legacyToModern
+	first := true
+	for name, entry := range perBackendSessionIDs {
+		if routeConfig != nil && routeConfig.autoTranslation {
+			if _, ok := routeConfig.backends[name]; !ok {
+				return nil, errSessionProtocolChanged
+			}
+			// Keep the handshake decision for the entire session. Every
+			// entry in the encrypted ID must agree with the first one.
+			if first {
+				translate, first = entry.modern, false
+			}
+		}
+		if entry.modern != translate {
+			return nil, errSessionProtocolChanged
+		}
+	}
+	if translate {
+		m.translatedHeaders = make(http.Header)
+	}
+	if routeConfig != nil {
 		extraHeaders = extractForwardHeaders(m.requestHeaders, routeConfig.forwardHeaders)
 		perBackendHeaders = m.extractPerBackendHeaders(routeConfig.backends)
 	}
 
-	return &session{id: id, route: route, reqCtx: m, perBackendSessions: perBackendSessionIDs, extraHeaders: extraHeaders, perBackendExtraHeaders: perBackendHeaders}, nil
+	return &session{id: id, route: route, reqCtx: m, legacyToModern: translate, perBackendSessions: perBackendSessionIDs, extraHeaders: extraHeaders, perBackendExtraHeaders: perBackendHeaders}, nil
 }
 
 // backendReportedVersions is one backend's advertised protocol version(s).
@@ -537,6 +621,16 @@ type initializeResult struct {
 }
 
 func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName filterapi.MCPRouteName, backend filterapi.MCPBackend, p *mcp.InitializeParams, startAt time.Time) (*initializeResult, error) {
+	var version string
+	if m.auto != nil {
+		version = m.auto.legacyVersions[backend.Name]
+		if version != "" {
+			// Each backend may have advertised a different legacy version.
+			params := *p
+			params.ProtocolVersion = version
+			p = &params
+		}
+	}
 	// Send the initialize request to the MCP backend listener.
 	reqID := mustJSONRPCRequestID()
 	var (
@@ -571,7 +665,7 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 		// Note: some servers are stateless hence no (==empty) session ID.
 		sessionID = resp.Header.Get(sessionIDHeader)
 		if m.l.Enabled(ctx, slog.LevelDebug) {
-			m.l.Debug("initialized MCP session", slog.String("backend", backend.Name), slog.String("session_id", sessionID))
+			m.l.Debug("initialized MCP session", slog.String("backend", backend.Name))
 		}
 
 		var rawMsg jsonrpc.Message
@@ -633,10 +727,31 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 		}
 		// TODO: do we need to merge and return the result back?
 
+		// Clean up only an ID returned for this exact handshake. A rejected
+		// entry never reaches the composite session or its normal DELETE.
+		if m.auto != nil {
+			if msg.ID != reqID || msg.Error != nil {
+				return nil, errors.New("invalid legacy initialize response")
+			}
+			if ids := resp.Header.Values(sessionIDHeader); len(ids) != 0 {
+				if len(ids) != 1 || !validLegacySessionID(sessionID) {
+					return nil, errSessionHandshake
+				}
+				defer func() {
+					if sessionID != "" {
+						m.discardAutoSession(ctx, routeName, backend.Name, sessionID)
+					}
+				}()
+			}
+		}
 		err = json.Unmarshal(msg.Result, &initResult)
 		if err != nil {
 			m.l.Warn("Failed to decode MCP initialize result", slog.String("error", err.Error()))
 			return nil, fmt.Errorf("failed to decode MCP initialize result: %w", err)
+		}
+		if initResult == nil || (m.auto != nil && (initResult.Capabilities == nil || (version != "" && version != initResult.ProtocolVersion) ||
+			(initResult.ProtocolVersion != protocolVersion20251125 && initResult.ProtocolVersion != protocolVersion20250618))) {
+			return nil, errors.New("invalid legacy initialize result")
 		}
 		if m.l.Enabled(ctx, slog.LevelDebug) {
 			m.l.Debug("MCP session initialized", slog.Any("capabilities", initResult.Capabilities))
@@ -667,12 +782,11 @@ func (m *mcpRequestContext) initializeSession(ctx context.Context, routeName fil
 		m.metrics.WithBackend(backend.Name).RecordMethodCount(ctx, "notifications/initialized", p)
 	}
 	if m.l.Enabled(ctx, slog.LevelDebug) {
-		m.l.Debug("sent MCP notifications/initialized", slog.String("backend", backend.Name), slog.String("session_id", sessionID))
+		m.l.Debug("sent MCP notifications/initialized", slog.String("backend", backend.Name))
 	}
-	return &initializeResult{
-		sessionID: gatewayToMCPServerSessionID(sessionID),
-		result:    initResult,
-	}, nil
+	result := &initializeResult{sessionID: gatewayToMCPServerSessionID(sessionID), result: initResult}
+	sessionID = "" // Ownership passes to the composite session.
+	return result, nil
 }
 
 func (m *mcpRequestContext) invokeJSONRPCRequest(ctx context.Context, routeName filterapi.MCPRouteName, backend filterapi.MCPBackend, cse *compositeSessionEntry, msg jsonrpc.Message, params mcp.Params) (*http.Response, error) {
@@ -716,7 +830,15 @@ func (m *mcpRequestContext) invokeJSONRPCRequest(ctx context.Context, routeName 
 		}
 	}
 
-	resp, err := m.client.Do(req)
+	client := m.client
+	if m.auto != nil {
+		if !m.autoRouteCurrent(routeName) {
+			return nil, errSessionStale
+		}
+		client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+		req.GetBody = nil
+	}
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, fmt.Errorf("failed to send MCP notifications/initialized request: %w", err)
 	}
