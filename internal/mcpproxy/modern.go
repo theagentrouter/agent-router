@@ -1232,9 +1232,18 @@ func (m *mcpRequestContext) handleSubscriptionsListen(ctx context.Context, w htt
 	flushPending := func() {
 		pending := fanout.pending
 		fanout.pending = nil
-		for _, event := range pending {
+		for i, event := range pending {
+			// A terminal error without a merged acknowledgement still carries
+			// the original queued events. Only filter the successful flush.
+			if fanout.mergedAckEmitted && i < fanout.withdrawnBefore[event.backend] {
+				event.messages = slices.DeleteFunc(event.messages, isSubscriptionUpdate)
+				if len(event.messages) == 0 {
+					continue
+				}
+			}
 			event.writeAndMaybeFlush(w)
 		}
+		fanout.withdrawnBefore = nil
 	}
 	writeAck := func(params map[string]any) {
 		// The ack is the first message on the stream. Queued notifications
@@ -1440,7 +1449,7 @@ func (m *mcpRequestContext) forwardSubscriptionEvent(event *sseEvent, intent sub
 				m.l.Warn("subscriptions/listen rejected by backend",
 					slog.String("backend", event.backend),
 					slog.String("error", v.Error.Error()))
-				fanout.reject(event.backend, jsonRPCErrorRaw(v.Error))
+				fanout.reject(event.backend, jsonRPCErrorRaw(v.Error), len(kept) > 0)
 				continue
 			}
 			// Successful completion. Swallow it; the gateway emits its own
@@ -1522,19 +1531,19 @@ func (m *mcpRequestContext) forwardSubscriptionEvent(event *sseEvent, intent sub
 // every tracked stream has acknowledged or rejected, then emitted once as a
 // merged gateway-level acknowledgement.
 type subscriptionFanout struct {
-	established      map[filterapi.MCPBackendName]struct{}
-	accepted         map[filterapi.MCPBackendName]struct{}
-	rejected         map[filterapi.MCPBackendName]struct{}
-	acked            map[filterapi.MCPBackendName]struct{}
-	ackURIs          map[string]struct{}
-	ackTools         bool
-	ackPrompts       bool
-	ackResources     bool
+	established map[filterapi.MCPBackendName]struct{}
+	accepted    map[filterapi.MCPBackendName]struct{}
+	rejected    map[filterapi.MCPBackendName]struct{}
+	// Keep each filter separate until emission. A terminal rejection
+	// withdraws just that backend's contribution to the union.
+	acked            map[filterapi.MCPBackendName]mcp.NotificationSubscriptions
 	mergedAckEmitted bool
 	// pending holds non-ack events until the merged acknowledgement is
 	// written, so the ack stays the first message on the listen stream.
-	pending  []*sseEvent
-	firstErr json.RawMessage
+	pending []*sseEvent
+	// A fresh acknowledgement cannot revive changes queued before rejection.
+	withdrawnBefore map[filterapi.MCPBackendName]int
+	firstErr        json.RawMessage
 }
 
 func newSubscriptionFanout() *subscriptionFanout {
@@ -1542,8 +1551,7 @@ func newSubscriptionFanout() *subscriptionFanout {
 		established: map[filterapi.MCPBackendName]struct{}{},
 		accepted:    map[filterapi.MCPBackendName]struct{}{},
 		rejected:    map[filterapi.MCPBackendName]struct{}{},
-		acked:       map[filterapi.MCPBackendName]struct{}{},
-		ackURIs:     map[string]struct{}{},
+		acked:       map[filterapi.MCPBackendName]mcp.NotificationSubscriptions{},
 	}
 }
 
@@ -1556,10 +1564,35 @@ func (f *subscriptionFanout) accept(backend filterapi.MCPBackendName) {
 	delete(f.rejected, backend)
 }
 
+// isSubscriptionUpdate excludes cancellation and extension messages, which
+// remain deliverable even when the backend withdraws its filter.
+func isSubscriptionUpdate(msg jsonrpc.Message) bool {
+	req, ok := msg.(*jsonrpc.Request)
+	if !ok || req == nil {
+		return false
+	}
+	switch req.Method {
+	case "notifications/tools/list_changed", "notifications/prompts/list_changed",
+		"notifications/resources/list_changed", "notifications/resources/updated":
+		return true
+	}
+	return false
+}
+
 // reject records a terminal JSON-RPC error. It overrides an earlier
 // notification or acknowledgement from the same backend, so a stream that
 // delivered an event and then failed is not reported as a clean close.
-func (f *subscriptionFanout) reject(backend filterapi.MCPBackendName, raw json.RawMessage) {
+func (f *subscriptionFanout) reject(backend filterapi.MCPBackendName, raw json.RawMessage, pendingInEvent bool) {
+	if !f.mergedAckEmitted && (len(f.pending) > 0 || pendingInEvent) {
+		if f.withdrawnBefore == nil {
+			f.withdrawnBefore = make(map[filterapi.MCPBackendName]int)
+		}
+		f.withdrawnBefore[backend] = len(f.pending)
+		if pendingInEvent {
+			// Earlier messages in this SSE event have yet to enter the queue.
+			f.withdrawnBefore[backend]++
+		}
+	}
 	delete(f.accepted, backend)
 	delete(f.acked, backend)
 	f.rejected[backend] = struct{}{}
@@ -1585,14 +1618,7 @@ func (f *subscriptionFanout) recordAck(backend filterapi.MCPBackendName, rewritt
 	if _, already := f.acked[backend]; already {
 		return
 	}
-	f.acked[backend] = struct{}{}
-	uris, tools, prompts, resources := parseAcknowledgedSubscriptionParams(rewrittenParams)
-	for _, uri := range uris {
-		f.ackURIs[uri] = struct{}{}
-	}
-	f.ackTools = f.ackTools || tools
-	f.ackPrompts = f.ackPrompts || prompts
-	f.ackResources = f.ackResources || resources
+	f.acked[backend] = parseAcknowledgedSubscriptionParams(rewrittenParams)
 }
 
 func (f *subscriptionFanout) readyForMergedAck() bool {
@@ -1633,21 +1659,32 @@ func (f *subscriptionFanout) takeMergedAckFromArrivals() (map[string]any, bool) 
 }
 
 func (f *subscriptionFanout) mergedAckParams() map[string]any {
-	uris := make([]string, 0, len(f.ackURIs))
-	for uri := range f.ackURIs {
+	unique := make(map[string]struct{})
+	var tools, prompts, resources bool
+	for _, filter := range f.acked {
+		for _, uri := range filter.ResourceSubscriptions {
+			unique[uri] = struct{}{}
+		}
+		tools = tools || filter.ToolsListChanged
+		prompts = prompts || filter.PromptsListChanged
+		resources = resources || filter.ResourcesListChanged
+	}
+	// The gateway emits only one acknowledgement. Release the per-backend
+	// filters instead of retaining them for the lifetime of the stream.
+	f.acked = nil
+	uris := make([]string, 0, len(unique))
+	for uri := range unique {
 		uris = append(uris, uri)
 	}
 	sort.Strings(uris)
-	notifs := map[string]any{
-		"resourceSubscriptions": uris,
-	}
-	if f.ackTools {
+	notifs := map[string]any{"resourceSubscriptions": uris}
+	if tools {
 		notifs["toolsListChanged"] = true
 	}
-	if f.ackPrompts {
+	if prompts {
 		notifs["promptsListChanged"] = true
 	}
-	if f.ackResources {
+	if resources {
 		notifs["resourcesListChanged"] = true
 	}
 	return map[string]any{"notifications": notifs}
@@ -1664,22 +1701,14 @@ func (f *subscriptionFanout) allEstablishedRejected(established int) bool {
 // list_changed flags from an acknowledgements params object. A missing
 // resourceSubscriptions field is valid: go-sdk omits it when the client only
 // subscribed to list_changed notifications.
-func parseAcknowledgedSubscriptionParams(params json.RawMessage) (uris []string, tools, prompts, resources bool) {
+func parseAcknowledgedSubscriptionParams(params json.RawMessage) mcp.NotificationSubscriptions {
 	var envelope struct {
-		Notifications struct {
-			ResourceSubscriptions []string `json:"resourceSubscriptions"`
-			ToolsListChanged      bool     `json:"toolsListChanged"`
-			PromptsListChanged    bool     `json:"promptsListChanged"`
-			ResourcesListChanged  bool     `json:"resourcesListChanged"`
-		} `json:"notifications"`
+		Notifications mcp.NotificationSubscriptions `json:"notifications"`
 	}
 	if json.Unmarshal(params, &envelope) != nil {
-		return nil, false, false, false
+		return mcp.NotificationSubscriptions{}
 	}
-	return envelope.Notifications.ResourceSubscriptions,
-		envelope.Notifications.ToolsListChanged,
-		envelope.Notifications.PromptsListChanged,
-		envelope.Notifications.ResourcesListChanged
+	return envelope.Notifications
 }
 
 // jsonRPCErrorRaw is the JSON object for a decoded JSON-RPC error, suitable
