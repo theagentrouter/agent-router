@@ -26,6 +26,28 @@ Below are a list of common security configurations that can be useful when secur
 - [Require API Key](https://gateway.envoyproxy.io/docs/tasks/security/apikey-auth/)
 - [IP Allowlist/Denylist](https://gateway.envoyproxy.io/docs/tasks/security/restrict-ip-access/)
 
+### Select requests for external authorization
+
+An `MCPRoute` can send selected JSON-RPC requests to an HTTP authorization service. This example checks `tools/list` and calls to tools whose public names start with `catalog__write`.
+
+```yaml
+spec:
+  securityPolicy:
+    extAuth:
+      http:
+        backendRefs:
+          - name: authorization
+            port: 8080
+      matches:
+        - methods: [tools/list]
+        - methods: [tools/call]
+          tools: ["catalog__write*"]
+```
+
+On an `AIGatewayRoute`, use `matches: [{ models: ["research-model"] }]` to check an exact public model name before backend overrides. Omit `matches` to check every request on the route. A tool pattern matches the complete name, with `*` for zero or more characters and `?` for one.
+
+Requests with an unknown model, including model catalog reads, go to the authorization service. The gateway also checks MCP requests with an incomplete, encoded, or ambiguous JSON-RPC body, or a body of 64 KiB or more. The native `bodyToExtAuth` setting controls whether the service receives the body. Selectors require HTTP authorization and a stable route with `recomputeRoute` unset or false.
+
 ### TLS
 
 - [Setup TLS Certificate](https://gateway.envoyproxy.io/docs/tasks/security/secure-gateways/)

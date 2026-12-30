@@ -232,7 +232,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: "test-route", Namespace: "default"},
 				Spec: aigv1b1.MCPRouteSpec{
 					SecurityPolicy: &aigv1b1.MCPRouteSecurityPolicy{
-						ExtAuth: &egv1a1.ExtAuth{
+						ExtAuth: &aigv1b1.RouteExtAuth{ExtAuth: egv1a1.ExtAuth{
 							GRPC: &egv1a1.GRPCExtAuthService{
 								BackendCluster: egv1a1.BackendCluster{
 									BackendRefs: []egv1a1.BackendRef{
@@ -245,7 +245,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 									},
 								},
 							},
-						},
+						}},
 					},
 				},
 			},
@@ -286,7 +286,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 							ForwardClientIDHeader: ptr.To("x-client-id"),
 							Sanitize:              ptr.To(true),
 						},
-						ExtAuth: &egv1a1.ExtAuth{
+						ExtAuth: &aigv1b1.RouteExtAuth{ExtAuth: egv1a1.ExtAuth{
 							GRPC: &egv1a1.GRPCExtAuthService{
 								BackendCluster: egv1a1.BackendCluster{
 									BackendRefs: []egv1a1.BackendRef{
@@ -299,7 +299,7 @@ func TestMCPRouteController_syncMCPRouteSecurityPolicy(t *testing.T) {
 									},
 								},
 							},
-						},
+						}},
 					},
 				},
 			},

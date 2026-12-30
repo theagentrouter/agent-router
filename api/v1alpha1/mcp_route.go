@@ -9,6 +9,8 @@ import (
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
+
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 )
 
 // MCPRoute defines how to route MCP requests to the backend MCP servers.
@@ -311,7 +313,8 @@ type MCPRouteSecurityPolicy struct {
 	// ExtAuth defines the configuration for External Authorization.
 	//
 	// +optional
-	ExtAuth *egv1a1.ExtAuth `json:"extAuth,omitempty"`
+	// +kubebuilder:validation:XValidation:rule="!has(self.matches) || self.matches.all(r, has(r.methods))",message="MCP matches require methods"
+	ExtAuth *aigv1b1.RouteExtAuth `json:"extAuth,omitempty"`
 
 	// Authorization defines the configuration for the MCP spec compatible authorization.
 	//

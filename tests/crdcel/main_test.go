@@ -33,6 +33,8 @@ func TestAIGatewayRoutes(t *testing.T) {
 		expErr string
 	}{
 		{name: "basic.yaml"},
+		{name: "ext_auth_matches.yaml"},
+		{name: "ext_auth_matches_invalid.yaml", expErr: "model matches require models"},
 		{name: "rule_name.yaml"},
 		{
 			name:   "duplicate_rule_names.yaml",
@@ -360,6 +362,8 @@ func TestMCPRoutes(t *testing.T) {
 		expErr string
 	}{
 		{name: "basic.yaml"},
+		{name: "ext_auth_matches.yaml"},
+		{name: "ext_auth_matches_invalid.yaml", expErr: "tools requires only tools/call"},
 		{
 			name:   "same_backend_names.yaml",
 			expErr: `MCPRoute.aigateway.envoyproxy.io "same-backend-names" is invalid: spec.backendRefs: Invalid value: "array": all backendRefs names must be unique`,
