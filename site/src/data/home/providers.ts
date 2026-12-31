@@ -28,6 +28,7 @@ export const providers: Provider[] = [
   { name: 'Hunyuan', logoUrl: '/img/providers/hunyuan.svg', status: 'supported' },
   { name: 'Lanseq', logoUrl: '/img/providers/lanseq.svg', status: 'supported' },
   { name: 'Mistral', logoUrl: '/img/providers/mistral.svg', status: 'supported' },
+  { name: 'Morse', logoUrl: '/img/providers/morse.svg', status: 'supported' },
   { name: 'OpenAI', logoUrl: '/img/providers/openai.svg', status: 'supported' },
   { name: 'OpenRelay', logoUrl: '/img/providers/openrelay.svg', status: 'supported' },
   { name: 'Paxa Labs', logoUrl: '/img/providers/paxa-labs.svg', status: 'supported' },
