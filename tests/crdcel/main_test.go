@@ -70,6 +70,10 @@ func TestAIGatewayRoutes(t *testing.T) {
 			name:   "too_many_rules.yaml",
 			expErr: "spec.rules: Too many: 16: must have at most 15 items",
 		},
+		{
+			name:   "too_many_backend_refs.yaml",
+			expErr: "spec.rules[0].backendRefs: Too many: 17: must have at most 16 items",
+		},
 		{name: "priority_max.yaml"},
 		{
 			name:   "priority_too_large.yaml",

@@ -1,0 +1,41 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+# This fixture has 17 backendRefs in one rule, exceeding the per-rule limit of 16
+# which corresponds to the Gateway API's HTTPRouteRule.backendRefs limit.
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: too-many-backend-refs
+  namespace: default
+spec:
+  parentRefs:
+    - name: some-gateway
+      kind: Gateway
+      group: gateway.networking.k8s.io
+  rules:
+    - matches:
+        - headers:
+            - type: Exact
+              name: x-ai-eg-model
+              value: llama3-70b
+      backendRefs:
+        - name: backend-1
+        - name: backend-2
+        - name: backend-3
+        - name: backend-4
+        - name: backend-5
+        - name: backend-6
+        - name: backend-7
+        - name: backend-8
+        - name: backend-9
+        - name: backend-10
+        - name: backend-11
+        - name: backend-12
+        - name: backend-13
+        - name: backend-14
+        - name: backend-15
+        - name: backend-16
+        - name: backend-17
