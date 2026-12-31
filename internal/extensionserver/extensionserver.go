@@ -21,14 +21,18 @@ import (
 	"google.golang.org/protobuf/types/known/anypb"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	"github.com/envoyproxy/ai-gateway/internal/controller"
 	"github.com/envoyproxy/ai-gateway/internal/requestheaderattrs"
 )
 
 // Server is the implementation of the EnvoyGatewayExtensionServer interface.
 type Server struct {
 	egextension.UnimplementedEnvoyGatewayExtensionServer
-	log       logr.Logger
-	k8sClient client.Client
+	// MCPSessionProfiles must be set before serving, from the same trusted
+	// source as controller.Options.MCPSessionProfiles. Nil keeps this dormant.
+	MCPSessionProfiles controller.MCPSessionProfiles
+	log                logr.Logger
+	k8sClient          client.Client
 	// apiReader reads from the API server, bypassing the informer cache of k8sClient. Envoy Gateway
 	// can translate an object before that cache sees it; apiReader is used where acting on the stale
 	// cache would make the extension server modify the translation wrongly. Nil disables these reads.
