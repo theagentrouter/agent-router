@@ -192,7 +192,7 @@ type modernReadResourceResult struct {
 	Contents []struct {
 		URI      string `json:"uri"`
 		MIMEType string `json:"mimeType"`
-		Blob     string `json:"blob"`
+		Blob     []byte `json:"blob"`
 	} `json:"contents"`
 }
 

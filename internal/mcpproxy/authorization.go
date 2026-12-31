@@ -43,6 +43,12 @@ type compiledAuthorizationRule struct {
 	celProgram    cel.Program
 }
 
+func (a *compiledAuthorization) hasCEL() bool {
+	return a != nil && slices.ContainsFunc(a.Rules, func(rule compiledAuthorizationRule) bool {
+		return rule.celProgram != nil
+	})
+}
+
 // same reports whether two compiledAuthorization values are semantically equivalent.
 // celProgram is excluded because it is derived from celExpression and is not comparable.
 func (a *compiledAuthorization) same(other *compiledAuthorization) bool {
@@ -62,14 +68,22 @@ func (a *compiledAuthorization) same(other *compiledAuthorization) bool {
 
 // authorizationRequest captures the parts of an MCP request needed for authorization.
 type authorizationRequest struct {
-	Headers    http.Header
-	HTTPMethod string
-	Host       string
-	HTTPPath   string
-	MCPMethod  string
-	Backend    string
-	Tool       string
-	Params     mcp.Params
+	Headers      http.Header
+	HTTPMethod   string
+	Host         string
+	HTTPPath     string
+	MCPMethod    string
+	Backend      string
+	Tool         string
+	Params       mcp.Params
+	clientParams map[string]any
+}
+
+func (req *authorizationRequest) celParams() any {
+	if req.clientParams != nil {
+		return req.clientParams
+	}
+	return normalizeParams(req.Params)
 }
 
 // compileAuthorization compiles the MCPRouteAuthorization into a compiledAuthorization for efficient CEL evaluation.
@@ -183,7 +197,7 @@ func (a *authzContext) activationFor(req *authorizationRequest) map[string]any {
 	a.mcp["method"] = req.MCPMethod
 	a.mcp["backend"] = req.Backend
 	a.mcp["tool"] = req.Tool
-	a.mcp["params"] = normalizeParams(req.Params)
+	a.mcp["params"] = req.celParams()
 	return a.activation
 }
 
@@ -308,7 +322,7 @@ func buildCELActivation(req *authorizationRequest, claims jwt.MapClaims, scopes 
 		"method":  req.MCPMethod,
 		"backend": req.Backend,
 		"tool":    req.Tool,
-		"params":  normalizeParams(req.Params),
+		"params":  req.celParams(),
 	}
 	request := map[string]any{
 		"method":      req.HTTPMethod,
@@ -522,10 +536,11 @@ func (m *mcpRequestContext) authorizeMethod(route *mcpProxyConfigRoute, method s
 // newMethodAuthorizationRequest builds an authorizationRequest for the current client request.
 func (m *mcpRequestContext) newMethodAuthorizationRequest(method string, backend filterapi.MCPBackendName, params mcp.Params) *authorizationRequest {
 	req := &authorizationRequest{
-		Headers:   m.requestHeaders,
-		MCPMethod: method,
-		Backend:   backend,
-		Params:    params,
+		Headers:      m.requestHeaders,
+		MCPMethod:    method,
+		Backend:      backend,
+		Params:       params,
+		clientParams: m.translatedClientParams,
 	}
 	if r := m.httpRequest; r != nil {
 		req.Headers = r.Header
