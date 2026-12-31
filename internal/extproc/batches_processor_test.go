@@ -282,6 +282,15 @@ func TestBatches_List(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, http.StatusBadRequest, immediateStatus(resp))
 	})
+	t.Run("invalid model", func(t *testing.T) {
+		for _, model := range []string{"m%0D", "m%0A", "m%00", "%0Dm%0A", "m%0B", "m%1F", "m%7F"} {
+			p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model="+model)
+			resp, err := p.ProcessRequestHeaders(context.Background(), nil)
+			require.NoError(t, err)
+			require.Equal(t, http.StatusBadRequest, immediateStatus(resp), "model %q should be rejected", model)
+			require.Contains(t, string(resp.GetImmediateResponse().Body), "malformed request: model name contains invalid characters")
+		}
+	})
 	t.Run("model stripped", func(t *testing.T) {
 		p := newBatchesProcessorForPath(codec, http.MethodGet, "/v1/batches?model=m2&limit=3")
 		resp, err := p.ProcessRequestHeaders(context.Background(), nil)
