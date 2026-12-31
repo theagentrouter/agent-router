@@ -1140,3 +1140,117 @@ func TestAnthropicToOpenAITranslator_ResponseBody_StreamStateNilGuard(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stream state not initialized")
 }
+
+// OpenAI-compatible backends report a failure that happens after streaming
+// started as a data event with a top-level error object. vLLM sends
+// {"error":{"message":...,"type":...,"param":null,"code":<HTTP status>}}
+// followed by [DONE].
+func TestAnthropicToOpenAITranslator_ResponseBody_StreamingUpstreamError(t *testing.T) {
+	const textChunk = `data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"partial"}}]}` + "\n\n"
+	tests := []struct {
+		name       string
+		input      string
+		wantEvents []string
+		wantError  string // JSON of the error event, "" when none is expected
+		wantText   string // concatenated text deltas
+	}{
+		{
+			name: "vLLM error after text",
+			input: textChunk +
+				`data: {"error": {"message": "engine died", "type": "InternalServerError", "param": null, "code": 500}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantEvents: []string{"message_start", "content_block_start", "content_block_delta", "error"},
+			wantError:  `{"type":"error","request_id":"","error":{"type":"internal_server_error","message":"engine died"}}`,
+			wantText:   "partial",
+		},
+		{
+			name: "vLLM error before any chunk",
+			input: `data: {"error": {"message": "prompt too long", "type": "BadRequestError", "param": null, "code": 400}}` + "\n\n" +
+				"data: [DONE]\n\n",
+			wantEvents: []string{"error"},
+			wantError:  `{"type":"error","request_id":"","error":{"type":"invalid_request_error","message":"prompt too long"}}`,
+		},
+		{
+			name: "OpenAI error with a string code",
+			input: textChunk +
+				`data: {"error":{"message":"The server had an error","type":"server_error","param":null,"code":"server_error"}}` + "\n\n",
+			wantEvents: []string{"message_start", "content_block_start", "content_block_delta", "error"},
+			wantError:  `{"type":"error","request_id":"","error":{"type":"internal_server_error","message":"The server had an error"}}`,
+			wantText:   "partial",
+		},
+		{
+			name: "chunks after the error are dropped",
+			input: textChunk +
+				`data: {"error":{"message":"rate limited","type":"RateLimitError","code":429}}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{"content":" more"},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":4}}` + "\n\n",
+			wantEvents: []string{"message_start", "content_block_start", "content_block_delta", "error"},
+			wantError:  `{"type":"error","request_id":"","error":{"type":"rate_limit_error","message":"rate limited"}}`,
+			wantText:   "partial",
+		},
+		{
+			name: "text that contains an error key is content",
+			input: `data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"{\"error\":{}}"}}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":4}}` + "\n\n",
+			wantEvents: []string{"message_start", "content_block_start", "content_block_delta", "content_block_stop", "message_delta", "message_stop"},
+			wantText:   `{"error":{}}`,
+		},
+	}
+	for _, tt := range tests {
+		for _, byteByByte := range []bool{false, true} {
+			name := tt.name
+			if byteByByte {
+				name += "/byte by byte"
+			}
+			t.Run(name, func(t *testing.T) {
+				translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+				_, _, err := translator.RequestBody(nil, &anthropic.MessagesRequest{
+					Model:     "m",
+					MaxTokens: 100,
+					Stream:    true,
+					Messages:  []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Hi"}}},
+				}, false)
+				require.NoError(t, err)
+
+				var body []byte
+				if byteByByte {
+					for i := range len(tt.input) {
+						_, out, _, _, err := translator.ResponseBody(nil, strings.NewReader(tt.input[i:i+1]), i == len(tt.input)-1, nil)
+						require.NoError(t, err)
+						body = append(body, out...)
+					}
+				} else {
+					_, out, _, _, err := translator.ResponseBody(nil, strings.NewReader(tt.input), true, nil)
+					require.NoError(t, err)
+					body = out
+				}
+
+				var gotEvents []string
+				var gotError, gotText string
+				for _, e := range parseSSEEventsFromBytes(body) {
+					gotEvents = append(gotEvents, e.eventType)
+					switch e.eventType {
+					case "error":
+						gotError = e.data
+					case "content_block_delta":
+						var d struct {
+							Delta struct {
+								Text string `json:"text"`
+							} `json:"delta"`
+						}
+						require.NoError(t, json.Unmarshal([]byte(e.data), &d))
+						gotText += d.Delta.Text
+					}
+				}
+				assert.Equal(t, tt.wantEvents, gotEvents)
+				assert.Equal(t, tt.wantText, gotText)
+				if tt.wantError == "" {
+					assert.Empty(t, gotError)
+				} else {
+					assert.JSONEq(t, tt.wantError, gotError)
+				}
+			})
+		}
+	}
+}
