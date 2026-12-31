@@ -350,8 +350,8 @@ func assistantMsgToGeminiParts(msg *openai.ChatCompletionAssistantMessageParam) 
 			return nil, nil, fmt.Errorf("%w: tool_call at index %d is missing required field 'id'", internalapi.ErrInvalidRequestBody, i)
 		}
 		knownToolCalls[*toolCall.ID] = toolCall.Function.Name
-		var parsedArgs map[string]any
-		if err := json.Unmarshal([]byte(toolCall.Function.Arguments), &parsedArgs); err != nil {
+		parsedArgs, err := unmarshalToolCallArguments(toolCall.Function.Arguments)
+		if err != nil {
 			return nil, nil, fmt.Errorf("%w: function arguments must be valid JSON", internalapi.ErrInvalidRequestBody)
 		}
 
