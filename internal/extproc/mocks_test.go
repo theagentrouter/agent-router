@@ -178,6 +178,7 @@ type mockMetrics struct {
 	backend                      string
 	requestSuccessCount          int
 	requestErrorCount            int
+	requestErrorStatusCode       int
 	inputTokenCount              int
 	cachedInputTokenCount        int
 	cacheCreationInputTokenCount int
@@ -256,11 +257,12 @@ func (m *mockMetrics) GetInterTokenLatencyMs() float64 {
 }
 
 // RecordRequestCompletion implements [metrics.Metrics].
-func (m *mockMetrics) RecordRequestCompletion(_ context.Context, success bool, _ map[string]string) {
+func (m *mockMetrics) RecordRequestCompletion(_ context.Context, success bool, statusCode int, _ map[string]string) {
 	if success {
 		m.requestSuccessCount++
 	} else {
 		m.requestErrorCount++
+		m.requestErrorStatusCode = statusCode
 	}
 }
 
@@ -280,6 +282,12 @@ func (m *mockMetrics) RequireSelectedBackend(t *testing.T, backend string) {
 func (m *mockMetrics) RequireRequestFailure(t *testing.T) {
 	require.Zero(t, m.requestSuccessCount)
 	require.Equal(t, 1, m.requestErrorCount)
+}
+
+// RequireRequestFailureStatus asserts the request was marked as a failure with the given response status.
+func (m *mockMetrics) RequireRequestFailureStatus(t *testing.T, statusCode int) {
+	m.RequireRequestFailure(t)
+	require.Equal(t, statusCode, m.requestErrorStatusCode)
 }
 
 func (m *mockMetrics) RequireTokensRecorded(t *testing.T, expectedInput, expectedCachedInput, expectedWriteCachedInput, expectedOutput int) {

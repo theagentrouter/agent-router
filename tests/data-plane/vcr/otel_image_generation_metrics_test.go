@@ -75,7 +75,7 @@ func TestOtelOpenAIImageGeneration_metrics(t *testing.T) {
 
 			// Verify metrics.
 			verifyTokenUsageMetricsWithOriginal(t, "image_generation", metrics, span, originalModel, requestModel, responseModel, tc.isError)
-			verifyRequestDurationMetricsWithOriginal(t, "image_generation", metrics, span, originalModel, requestModel, responseModel, tc.isError)
+			verifyRequestDurationMetricsWithOriginal(t, "image_generation", metrics, span, originalModel, requestModel, responseModel, tc.isError, resp.StatusCode)
 		})
 	}
 }

@@ -80,7 +80,7 @@ func TestOtelOpenAIEmbeddings_metrics(t *testing.T) {
 
 			// Verify each metric in separate functions.
 			verifyTokenUsageMetricsWithOriginal(t, "embeddings", metrics, span, originalModel, requestModel, responseModel, tc.isError)
-			verifyRequestDurationMetricsWithOriginal(t, "embeddings", metrics, span, originalModel, requestModel, responseModel, tc.isError)
+			verifyRequestDurationMetricsWithOriginal(t, "embeddings", metrics, span, originalModel, requestModel, responseModel, tc.isError, resp.StatusCode)
 		})
 	}
 }
@@ -120,5 +120,5 @@ func TestOtelOpenAIEmbeddings_metrics_modelNameOverride(t *testing.T) {
 	responseModel := getSpanAttributeString(span.Attributes, "embedding.model_name")
 
 	verifyTokenUsageMetricsWithProvider(t, "embeddings", "openai", "openai-embeddings-override", metrics, span, originalModel, requestModel, responseModel, false)
-	verifyRequestDurationMetricsWithProvider(t, "embeddings", "openai", "openai-embeddings-override", metrics, span, originalModel, requestModel, responseModel, false)
+	verifyRequestDurationMetricsWithProvider(t, "embeddings", "openai", "openai-embeddings-override", metrics, span, originalModel, requestModel, responseModel, false, resp.StatusCode)
 }

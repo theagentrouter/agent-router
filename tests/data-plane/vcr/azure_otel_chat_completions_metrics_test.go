@@ -46,5 +46,5 @@ func TestOtelAzureOpenAIChatCompletions_metrics(t *testing.T) {
 	responseModel := getSpanAttributeString(span.Attributes, "llm.model_name")
 
 	verifyTokenUsageMetricsWithProvider(t, "chat", "azure.openai", "azure-openai", metrics, span, originalModel, requestModel, responseModel, false)
-	verifyRequestDurationMetricsWithProvider(t, "chat", "azure.openai", "azure-openai", metrics, span, originalModel, requestModel, responseModel, false)
+	verifyRequestDurationMetricsWithProvider(t, "chat", "azure.openai", "azure-openai", metrics, span, originalModel, requestModel, responseModel, false, resp.StatusCode)
 }

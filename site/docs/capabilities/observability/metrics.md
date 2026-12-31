@@ -49,6 +49,7 @@ Each metric comes with some default attributes such as:
 - `gen_ai.response.model` - The model name returned in the response
 - `gen_ai.provider.name` - The provider name (e.g., `openai`, `anthropic`)
 - `gen_ai.backend` - The `AIServiceBackend` that served the request, as `namespace/name`
+- `error.type` - Set on `gen_ai.server.request.duration` for failed requests only. It holds the HTTP status of the error response: `400`, `401`, `403`, `404`, `429`, `500` (for 500, 502 and 503), otherwise the status code itself. Failures without an error status, such as before an upstream response or in a stream after a `200`, use `_OTHER`.
 
 :::tip
 

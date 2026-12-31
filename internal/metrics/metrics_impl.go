@@ -15,6 +15,7 @@ import (
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/httperr"
 )
 
 // metricsImplFactory implements the Factory interface for creating metricsImpl instances.
@@ -142,18 +143,19 @@ func (b *metricsImpl) buildBaseAttributes(headers map[string]string) attribute.S
 }
 
 // RecordRequestCompletion records the completion of a request with success/failure status.
-func (b *metricsImpl) RecordRequestCompletion(ctx context.Context, success bool, requestHeaders map[string]string) {
+func (b *metricsImpl) RecordRequestCompletion(ctx context.Context, success bool, statusCode int, requestHeaders map[string]string) {
 	attrs := b.buildBaseAttributes(requestHeaders)
 
 	if success {
 		// According to the semantic conventions, the error attribute should not be added for successful operations.
 		b.metrics.requestLatency.Record(ctx, time.Since(b.requestStart).Seconds(), metric.WithAttributeSet(attrs))
 	} else {
-		// We don't have a set of typed errors yet, or a set of low-cardinality values, so we can just set the value to the
-		// placeholder one. See: https://opentelemetry.io/docs/specs/semconv/attributes-registry/error/#error-type
+		// Use the same low-cardinality error.type values as the GenAI spans, so a provider 429 can be told apart
+		// from a 5xx. Failures without an HTTP status fall back to "_OTHER".
+		// See: https://opentelemetry.io/docs/specs/semconv/attributes-registry/error/#error-type
 		b.metrics.requestLatency.Record(ctx, time.Since(b.requestStart).Seconds(),
 			metric.WithAttributeSet(attrs),
-			metric.WithAttributes(attribute.Key(genaiAttributeErrorType).String(genaiErrorTypeFallback)),
+			metric.WithAttributes(attribute.Key(genaiAttributeErrorType).String(httperr.GenAIErrorType(statusCode))),
 		)
 	}
 }

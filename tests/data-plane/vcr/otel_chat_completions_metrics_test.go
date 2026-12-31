@@ -88,7 +88,7 @@ func TestOtelOpenAIChatCompletions_metrics(t *testing.T) {
 			responseModel := getSpanAttributeString(span.Attributes, "llm.model_name")
 
 			verifyTokenUsageMetricsWithOriginal(t, "chat", metrics, span, originalModel, requestModel, responseModel, tc.isError)
-			verifyRequestDurationMetricsWithOriginal(t, "chat", metrics, span, originalModel, requestModel, responseModel, tc.isError)
+			verifyRequestDurationMetricsWithOriginal(t, "chat", metrics, span, originalModel, requestModel, responseModel, tc.isError, resp.StatusCode)
 			if tc.isStreaming && !tc.isError {
 				verifyTimeToFirstTokenMetrics(t, metrics, originalModel, requestModel, responseModel)
 				verifyTimePerOutputTokenMetricsWithOriginal(t, metrics, span, originalModel, requestModel, responseModel)
@@ -133,7 +133,7 @@ func TestOtelOpenAIChatCompletions_metrics_modelNameOverride(t *testing.T) {
 	responseModel := getSpanAttributeString(span.Attributes, "llm.model_name")
 
 	verifyTokenUsageMetricsWithProvider(t, "chat", "openai", "openai-chat-override", metrics, span, originalModel, requestModel, responseModel, false)
-	verifyRequestDurationMetricsWithProvider(t, "chat", "openai", "openai-chat-override", metrics, span, originalModel, requestModel, responseModel, false)
+	verifyRequestDurationMetricsWithProvider(t, "chat", "openai", "openai-chat-override", metrics, span, originalModel, requestModel, responseModel, false, resp.StatusCode)
 }
 
 // verifyTimeToFirstTokenMetrics verifies the gen_ai.server.time_to_first_token metric including original model attribute.

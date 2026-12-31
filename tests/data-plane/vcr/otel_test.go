@@ -22,6 +22,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	internaltesting "github.com/envoyproxy/ai-gateway/internal/testing"
 	"github.com/envoyproxy/ai-gateway/internal/testing/testotel"
+	"github.com/envoyproxy/ai-gateway/internal/tracing/httperr"
 )
 
 // otelTestEnvironment holds all the services needed for OTEL tests.
@@ -102,12 +103,12 @@ func verifyTokenUsageMetricsWithProvider(t *testing.T, op string, provider, back
 }
 
 // verifyRequestDurationMetricsWithOriginal verifies request duration metrics including original model attribute
-func verifyRequestDurationMetricsWithOriginal(t *testing.T, op string, metrics *metricsv1.ScopeMetrics, span *tracev1.Span, originalModel, requestModel, responseModel string, isError bool) {
-	verifyRequestDurationMetricsWithProvider(t, op, "openai", "openai", metrics, span, originalModel, requestModel, responseModel, isError)
+func verifyRequestDurationMetricsWithOriginal(t *testing.T, op string, metrics *metricsv1.ScopeMetrics, span *tracev1.Span, originalModel, requestModel, responseModel string, isError bool, statusCode int) {
+	verifyRequestDurationMetricsWithProvider(t, op, "openai", "openai", metrics, span, originalModel, requestModel, responseModel, isError, statusCode)
 }
 
 // verifyRequestDurationMetricsWithProvider verifies request duration metrics including original model attribute and provider name
-func verifyRequestDurationMetricsWithProvider(t *testing.T, op string, provider, backend string, metrics *metricsv1.ScopeMetrics, span *tracev1.Span, originalModel, requestModel, responseModel string, isError bool) {
+func verifyRequestDurationMetricsWithProvider(t *testing.T, op string, provider, backend string, metrics *metricsv1.ScopeMetrics, span *tracev1.Span, originalModel, requestModel, responseModel string, isError bool, statusCode int) {
 	t.Helper()
 
 	spanDurationSec := float64(span.EndTimeUnixNano-span.StartTimeUnixNano) / 1e9
@@ -117,7 +118,7 @@ func verifyRequestDurationMetricsWithProvider(t *testing.T, op string, provider,
 
 	// For error cases, don't validate response model since we don't get one from the backend
 	if isError {
-		// Just verify the error type is present
+		// The error type is derived from the response status, as on the span.
 		for _, metric := range metrics.Metrics {
 			if metric.Name == "gen_ai.server.request.duration" {
 				histogram := metric.GetHistogram()
@@ -126,7 +127,7 @@ func verifyRequestDurationMetricsWithProvider(t *testing.T, op string, provider,
 				for _, dp := range histogram.DataPoints {
 					attrs := getAttributeStringMap(dp.Attributes)
 					expected := map[string]string{
-						"error.type":            "_OTHER", // we don't set specific error types yet
+						"error.type":            httperr.GenAIErrorType(statusCode),
 						"gen_ai.operation.name": op,
 						"gen_ai.provider.name":  provider,
 						"gen_ai.backend":        backend,

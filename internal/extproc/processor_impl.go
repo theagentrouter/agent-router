@@ -229,7 +229,7 @@ type userFacingErrorDetail struct {
 // response path. It records that on the parent so [upstreamProcessor.ProcessResponseBody] can
 // skip it, and ends the span here because the response path no longer will.
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) respondLocally(ctx context.Context, statusCode int, errorType, message string) *extprocv3.ProcessingResponse {
-	u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+	u.metrics.RecordRequestCompletion(ctx, false, statusCode, u.requestHeaders)
 	resp := createUserFacingErrorResponse(statusCode, errorType, message)
 	u.parent.localReplyEmitted = true
 	if u.parent.span != nil {
@@ -374,6 +374,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 	return u.parent.upstreamFilterCount > 1
 }
 
+// responseStatusCode returns the status of the upstream response, or 0 if no response headers were received.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) responseStatusCode() int {
+	code, _ := strconv.Atoi(u.responseHeaders[":status"])
+	return code
+}
+
 // ProcessRequestHeaders implements [Processor.ProcessRequestHeaders].
 //
 // At the upstream filter, we already have the original request body at request headers phase.
@@ -383,7 +389,8 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRequestHeaders(ctx context.Context, _ *corev3.HeaderMap) (res *extprocv3.ProcessingResponse, err error) {
 	defer func() {
 		if err != nil {
-			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			// No upstream response exists yet.
+			u.metrics.RecordRequestCompletion(ctx, false, 0, u.requestHeaders)
 		}
 	}()
 
@@ -554,7 +561,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 
 	defer func() {
 		if err != nil {
-			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			u.metrics.RecordRequestCompletion(ctx, false, u.responseStatusCode(), u.requestHeaders)
 		}
 	}()
 
@@ -619,11 +626,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	recordRequestCompletionErr := false
 	defer func() {
 		if err != nil || recordRequestCompletionErr {
-			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			u.metrics.RecordRequestCompletion(ctx, false, u.responseStatusCode(), u.requestHeaders)
 			return
 		}
 		if body.EndOfStream {
-			u.metrics.RecordRequestCompletion(ctx, true, u.requestHeaders)
+			u.metrics.RecordRequestCompletion(ctx, true, u.responseStatusCode(), u.requestHeaders)
 		}
 	}()
 
@@ -787,7 +794,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(ctx context.Context, backend *filterapi.RuntimeBackend, routeName string, routeProcessor Processor) (err error) {
 	defer func() {
 		if err != nil {
-			u.metrics.RecordRequestCompletion(ctx, false, u.requestHeaders)
+			u.metrics.RecordRequestCompletion(ctx, false, 0, u.requestHeaders)
 		}
 	}()
 	rp, ok := routeProcessor.(*routerProcessor[ReqT, RespT, RespChunkT, EndpointSpecT])
