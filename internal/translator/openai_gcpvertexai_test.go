@@ -1031,6 +1031,7 @@ func TestOpenAIToGCPVertexAITranslatorV1ChatCompletion_ResponseBody(t *testing.T
 data: {"choices":[],"object":"chat.completion.chunk","usage":{"prompt_tokens":5,"completion_tokens":3,"total_tokens":8,"completion_tokens_details":{},"prompt_tokens_details":{}}}
 
 data: [DONE]
+
 `),
 			wantTokenUsage: tokenUsageFrom(5, 0, -1, 3, 8, 0), // Does not support cache creation.
 		},
@@ -1242,6 +1243,7 @@ data: {"choices":[{"index":0,"delta":{"content":"Hello","role":"assistant"}}],"o
 data: {"choices":[],"object":"chat.completion.chunk","usage":{"prompt_tokens":5,"completion_tokens":13,"total_tokens":18,"completion_tokens_details":{"reasoning_tokens":10},"prompt_tokens_details":{}}}
 
 data: [DONE]
+
 `),
 			wantTokenUsage: tokenUsageFrom(5, 0, -1, 13, 18, 10), // Does not support Cache Creation.
 		},
@@ -1264,6 +1266,7 @@ data: {"choices":[{"index":0,"delta":{"content":"The answer is 42.","role":"assi
 data: {"choices":[],"object":"chat.completion.chunk","usage":{"prompt_tokens":10,"completion_tokens":23,"total_tokens":33,"completion_tokens_details":{"reasoning_tokens":15},"prompt_tokens_details":{}}}
 
 data: [DONE]
+
 `),
 			wantTokenUsage: tokenUsageFrom(10, 0, -1, 23, 33, 15),
 		},

@@ -272,7 +272,7 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) handleStreamingResponse(
 
 	if endOfStream {
 		// Add the [DONE] marker to indicate end of stream as per OpenAI API specification.
-		newBody = append(newBody, sseDoneFullLine...)
+		newBody = append(newBody, sseDoneEvent...)
 	}
 
 	// If no chunks were parsed (data is buffered for next call), return an empty
