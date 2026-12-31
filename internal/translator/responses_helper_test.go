@@ -393,6 +393,39 @@ func TestResponsesViaChatCompletion_AnthropicRefusal(t *testing.T) {
 	}
 }
 
+func TestResponsesViaChatCompletion_AnthropicTextBlocks(t *testing.T) {
+	for _, provider := range []string{"aws", "gcp"} {
+		t.Run(provider, func(t *testing.T) {
+			inner := NewChatCompletionOpenAIToAWSAnthropicTranslator("", "")
+			if provider == "gcp" {
+				inner = NewChatCompletionOpenAIToGCPAnthropicTranslator("v1", "")
+			}
+			translator := NewResponsesViaChatCompletionTranslator(inner)
+			_, _, err := translator.RequestBody(nil, &openai.ResponseRequest{Model: "claude"}, false)
+			require.NoError(t, err)
+			body := `{"id":"msg_1","type":"message","model":"claude","role":"assistant","content":[` +
+				`{"type":"text","text":"Let me check. "},{"type":"tool_use","id":"toolu_1","name":"f","input":{}},{"type":"text","text":"Calling f."}` +
+				`],"stop_reason":"tool_use","usage":{"input_tokens":10,"output_tokens":5}}`
+			_, converted, _, _, err := translator.ResponseBody(nil, strings.NewReader(body), true, &responsesRecordingSpan{})
+			require.NoError(t, err)
+			var response openai.Response
+			require.NoError(t, json.Unmarshal(converted, &response))
+			var texts []string
+			for _, item := range response.Output {
+				if item.OfOutputMessage == nil {
+					continue
+				}
+				for _, part := range item.OfOutputMessage.Content.OfContentArray {
+					if part.OfOutputText != nil {
+						texts = append(texts, part.OfOutputText.Text)
+					}
+				}
+			}
+			require.Equal(t, []string{"Let me check. Calling f."}, texts)
+		})
+	}
+}
+
 func TestResponsesViaChatCompletion_AnthropicSettings(t *testing.T) {
 	for _, provider := range []string{"aws", "gcp"} {
 		for _, limit := range []*int64{nil, ptr.To(int64(128))} {

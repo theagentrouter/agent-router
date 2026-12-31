@@ -13,6 +13,7 @@ import (
 	"io"
 	"log/slog"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
@@ -464,6 +465,10 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 		FinishReason: o.bedrockStopReasonToOpenAIStopReason(bedrockResp.StopReason),
 	}
 
+	// Text and reasoning text blocks are concatenated in order, as the streaming path
+	// emits each block's deltas back to back with nothing in between.
+	var text, reasoningText strings.Builder
+	hasText := false
 	for _, output := range bedrockResp.Output.Message.Content {
 		// Content elements are pointers, so a null element decodes to nil.
 		if output == nil {
@@ -477,20 +482,14 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 			toolCall := o.bedrockToolUseToOpenAICalls(output.ToolUse)
 			choice.Message.ToolCalls = append(choice.Message.ToolCalls, *toolCall)
 		case output.Text != nil:
-			// We expect only one text content block in the response.
-			if choice.Message.Content == nil {
-				choice.Message.Content = output.Text
-			}
+			hasText = true
+			text.WriteString(*output.Text)
 		case output.ReasoningContent != nil:
 			// Reasoning text goes to the plain-string reasoning_content; signature and
 			// redacted content go to thinking_blocks (they cannot be represented in a
 			// plain string). This mirrors the streaming path and the Gemini helper.
 			if rt := output.ReasoningContent.ReasoningText; rt != nil {
-				// Only set reasoning_content when there is actual text; a
-				// signature-only block must not emit an empty string.
-				if rt.Text != "" {
-					choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: rt.Text}
-				}
+				reasoningText.WriteString(rt.Text)
 				// Surface the block (text and/or signature) so a signature still
 				// round-trips even without accompanying text.
 				if rt.Text != "" || rt.Signature != "" {
@@ -505,6 +504,14 @@ func (o *openAIToAWSBedrockTranslatorV1ChatCompletion) ResponseBody(_ map[string
 				})
 			}
 		}
+	}
+	// A response with only empty text blocks returns an empty content string.
+	if hasText {
+		choice.Message.Content = ptr.To(text.String())
+	}
+	// A response whose reasoning blocks carry only signatures sets no reasoning_content.
+	if reasoningText.Len() > 0 {
+		choice.Message.ReasoningContent = &openai.ReasoningContentUnion{Value: reasoningText.String()}
 	}
 	openAIResp.Choices = append(openAIResp.Choices, choice)
 

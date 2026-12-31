@@ -1775,7 +1775,7 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody(t *testing.T)
 					{
 						Index: 0,
 						Message: openai.ChatCompletionResponseChoiceMessage{
-							Content: ptr.To("response"),
+							Content: ptr.To("responsefromassistant"),
 							Role:    awsbedrock.ConversationRoleAssistant,
 						},
 						FinishReason: openai.ChatCompletionChoicesFinishReasonStop,
@@ -1966,6 +1966,55 @@ func TestOpenAIToAWSBedrockTranslatorV1ChatCompletion_ResponseBody(t *testing.T)
 							ReasoningContent: &openai.ReasoningContentUnion{Value: "This is the model's thought process."},
 							ThinkingBlocks: []openai.ThinkingBlock{
 								{Type: "thinking", Thinking: "This is the model's thought process."},
+							},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "interleaved reasoning, text and tool use blocks",
+			input: awsbedrock.ConverseResponse{
+				StopReason: ptr.To(awsbedrock.StopReasonToolUse),
+				Output: &awsbedrock.ConverseOutput{
+					Message: awsbedrock.Message{
+						Role: awsbedrock.ConversationRoleAssistant,
+						Content: []*awsbedrock.ContentBlock{
+							{ReasoningContent: &awsbedrock.ReasoningContentBlock{ReasoningText: &awsbedrock.ReasoningTextBlock{Text: "First thought. ", Signature: "sig-1"}}},
+							{Text: ptr.To("Part one. ")},
+							{ToolUse: &awsbedrock.ToolUseBlock{Name: "get_weather", ToolUseID: "call_1", Input: map[string]any{"city": "Paris"}}},
+							{ReasoningContent: &awsbedrock.ReasoningContentBlock{ReasoningText: &awsbedrock.ReasoningTextBlock{Text: "Second thought.", Signature: "sig-2"}}},
+							{Text: ptr.To("Part two.")},
+						},
+					},
+				},
+			},
+			output: openai.ChatCompletionResponse{
+				ID:      "123",
+				Model:   "claude-sonnet-4",
+				Created: openai.JSONUNIXTime(time.Unix(releaseDateUnix, 0)),
+				Object:  "chat.completion",
+				Choices: []openai.ChatCompletionResponseChoice{
+					{
+						Index:        0,
+						FinishReason: openai.ChatCompletionChoicesFinishReasonToolCalls,
+						Message: openai.ChatCompletionResponseChoiceMessage{
+							Role:             awsbedrock.ConversationRoleAssistant,
+							Content:          ptr.To("Part one. Part two."),
+							ReasoningContent: &openai.ReasoningContentUnion{Value: "First thought. Second thought."},
+							ThinkingBlocks: []openai.ThinkingBlock{
+								{Type: "thinking", Thinking: "First thought. ", Signature: "sig-1"},
+								{Type: "thinking", Thinking: "Second thought.", Signature: "sig-2"},
+							},
+							ToolCalls: []openai.ChatCompletionMessageToolCallParam{
+								{
+									ID: ptr.To("call_1"),
+									Function: openai.ChatCompletionMessageToolCallFunctionParam{
+										Name:      "get_weather",
+										Arguments: `{"city":"Paris"}`,
+									},
+									Type: openai.ChatCompletionMessageToolCallTypeFunction,
+								},
 							},
 						},
 					},
