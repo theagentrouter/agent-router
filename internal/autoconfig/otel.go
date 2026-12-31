@@ -191,6 +191,10 @@ func parseOTELHeaders(value string) []otelHeader {
 			continue
 		}
 		name = strings.TrimSpace(name)
+		// Header values are percent-encoded, e.g. "Authorization=Bearer%20token", and the OTel SDKs decode them.
+		if decoded, err := url.PathUnescape(val); err == nil {
+			val = decoded
+		}
 		val = strings.TrimSpace(val)
 		if name == "" {
 			continue

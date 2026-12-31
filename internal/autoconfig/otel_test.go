@@ -147,6 +147,24 @@ func TestPopulateOTELLogEnvConfig(t *testing.T) {
 			},
 		},
 		{
+			name: "percent-encoded header values are decoded",
+			env: map[string]string{
+				"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
+				"OTEL_EXPORTER_OTLP_HEADERS":  "Authorization=Bearer%20fake-token,x-scope=a%2Cb",
+			},
+			expectBackends: []Backend{
+				{Name: "otel", Hostname: "collector", Port: 4317, NeedsTLS: false, IsTelemetry: true},
+			},
+			expectLog: &otelLogConfig{
+				Exporter:    "otlp",
+				BackendName: "otel",
+				Headers: []otelHeader{
+					{Name: "Authorization", Value: "Bearer fake-token"},
+					{Name: "x-scope", Value: "a,b"},
+				},
+			},
+		},
+		{
 			name: "service name overrides resource attributes",
 			env: map[string]string{
 				"OTEL_EXPORTER_OTLP_ENDPOINT": "http://collector:4317",
@@ -200,4 +218,19 @@ func TestPopulateOTELLogEnvConfig(t *testing.T) {
 func assertOTELBackends(t *testing.T, backends []Backend, expected []Backend) {
 	t.Helper()
 	require.Equal(t, expected, backends)
+}
+
+func TestWriteConfigEscapesOTELValues(t *testing.T) {
+	got, err := WriteConfig(&ConfigData{
+		Backends: []Backend{{Name: "otel", Hostname: "collector", Port: 4317, IsTelemetry: true}},
+		OTELLog: &otelLogConfig{
+			Exporter:    "otlp",
+			BackendName: "otel",
+			Headers:     []otelHeader{{Name: "x-scope", Value: `a"b\c`}},
+			Resources:   []otelResourceAttr{{Key: "service.name", Value: `my"svc`}},
+		},
+	})
+	require.NoError(t, err)
+	require.Contains(t, got, `value: "a\"b\\c"`)
+	require.Contains(t, got, `service.name: "my\"svc"`)
 }
