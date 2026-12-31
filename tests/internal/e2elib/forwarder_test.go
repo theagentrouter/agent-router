@@ -17,42 +17,31 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/require"
+	"golang.org/x/sync/errgroup"
 )
 
 // testPortForward implements portForward for testing.
 // It maintains a persistent upstream server (simulating a Kubernetes pod) and
 // a restartable proxy server (simulating kubectl port-forward tunnel).
 type testPortForward struct {
-	localURL, serviceURL     *url.URL
+	serviceURL               *url.URL
 	proxy                    *httptest.Server
 	proxyMu                  sync.Mutex
 	startCount, failAttempts *atomic.Int32
 }
 
-func (m *testPortForward) start(ctx context.Context) error {
+func (m *testPortForward) start(_ context.Context) (string, error) {
 	if m.startCount != nil {
 		m.startCount.Add(1)
 	}
-
 	m.proxyMu.Lock()
 	defer m.proxyMu.Unlock()
-
-	// Create proxy server that forwards to serviceURL
 	m.proxy = httptest.NewUnstartedServer(m.proxyHandler(m.serviceURL))
-
-	// Close default listener and bind to predetermined localURL
-	_ = m.proxy.Listener.Close()
-	listener, err := (&net.ListenConfig{}).Listen(ctx, "tcp", m.localURL.Host)
-	if err != nil {
-		return err
-	}
-
-	m.proxy.Listener = listener
 	m.proxy.Start()
-
-	return nil
+	return m.proxy.Listener.Addr().String(), nil
 }
 
 func (m *testPortForward) kill() {
@@ -104,15 +93,11 @@ func newTestPortForwarder(t *testing.T, podHandler http.HandlerFunc) PortForward
 	serviceURL, err := url.Parse(pod.URL)
 	require.NoError(t, err)
 
-	pf, err := newServicePortForwarder(t.Context(), func(_, _ string, localPort, _ int) portForward {
+	pf, err := newServicePortForwarder(t.Context(), http.DefaultClient, func(_, _ string, _ int) portForward {
 		return &testPortForward{
-			localURL: &url.URL{
-				Scheme: "http",
-				Host:   fmt.Sprintf("127.0.0.1:%d", localPort),
-			},
 			serviceURL: serviceURL,
 		}
-	}, "test-ns", "test-sel", 0, servicePort)
+	}, "test-ns", "test-sel", servicePort)
 	require.NoError(t, err)
 	t.Cleanup(pf.Kill)
 
@@ -196,17 +181,13 @@ func TestPortForwarder_Post(t *testing.T) {
 			failAttempts.Store(tc.tunnelFailures)
 
 			// Create port forwarder with test that can fail
-			pf, err := newServicePortForwarder(t.Context(), func(_, _ string, localPort, _ int) portForward {
+			pf, err := newServicePortForwarder(t.Context(), http.DefaultClient, func(_, _ string, _ int) portForward {
 				return &testPortForward{
-					localURL: &url.URL{
-						Scheme: "http",
-						Host:   fmt.Sprintf("127.0.0.1:%d", localPort),
-					},
 					serviceURL:   serviceURL,
 					startCount:   &startCount,
 					failAttempts: &failAttempts,
 				}
-			}, "test-ns", "test-sel", 0, servicePort)
+			}, "test-ns", "test-sel", servicePort)
 			require.NoError(t, err)
 			t.Cleanup(pf.Kill)
 
@@ -229,33 +210,6 @@ func TestPortForwarder_Post(t *testing.T) {
 }
 
 func TestPortForwarder_ErrorCases(t *testing.T) {
-	t.Run("start failure", func(t *testing.T) {
-		// Open a port and hold it to force start failure due to port conflict
-		lc := net.ListenConfig{}
-		lis, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_ = lis.Close()
-		})
-		localPort := lis.Addr().(*net.TCPAddr).Port
-
-		dummyURL, err := url.Parse("http://localhost:9999")
-		require.NoError(t, err)
-
-		// This should fail because localPort is already in use
-		_, err = newServicePortForwarder(t.Context(), func(_, _ string, lp, _ int) portForward {
-			return &testPortForward{
-				localURL: &url.URL{
-					Scheme: "http",
-					Host:   fmt.Sprintf("127.0.0.1:%d", lp),
-				},
-				serviceURL: dummyURL,
-			}
-		}, "test-ns", "test-sel", localPort, 0)
-		require.Error(t, err)
-		require.ErrorContains(t, err, "address already in use")
-	})
-
 	tests := []struct {
 		name                string
 		setupPortForwarder  func(*testing.T) PortForwarder
@@ -309,3 +263,47 @@ func TestPortForwarder_Address(t *testing.T) {
 	addr := pf.Address()
 	require.True(t, strings.HasPrefix(addr, "http://127.0.0.1:"))
 }
+
+func TestPortForwarder_ConcurrentPostDuringRestart(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		// Fail the first POSTs with an empty 500, which Post treats as a stale forward.
+		var posts atomic.Int32
+		client := httptest.NewTestServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodPost && posts.Add(1) <= 3 {
+				w.WriteHeader(http.StatusInternalServerError)
+				return
+			}
+			_, _ = w.Write([]byte("success"))
+		})).Client()
+
+		var starts atomic.Int32
+		pf, err := newServicePortForwarder(t.Context(), client, func(_, _ string, _ int) portForward {
+			return fakePortForward{starts: &starts}
+		}, "test-ns", "test-sel", 8080)
+		require.NoError(t, err)
+		initial := pf.Address()
+
+		// Race Posts against the restarts they trigger.
+		var g errgroup.Group
+		for range 8 {
+			g.Go(func() error {
+				_ = pf.Address()
+				_, err := pf.Post(t.Context(), "/test", "body")
+				return err
+			})
+		}
+		require.NoError(t, g.Wait())
+		require.NotEqual(t, initial, pf.Address())
+	})
+}
+
+// fakePortForward reports a new address per start, as kubectl does when it picks its own port.
+type fakePortForward struct {
+	starts *atomic.Int32
+}
+
+func (f fakePortForward) start(context.Context) (string, error) {
+	return fmt.Sprintf("127.0.0.1:%d", 10000+f.starts.Add(1)), nil
+}
+
+func (fakePortForward) kill() {}

@@ -19,15 +19,11 @@ import (
 
 // TestMainServer_CallToolEcho starts the test MCP HTTP server and verifies a simple tool call works.
 func TestMainServer_CallToolEcho(t *testing.T) {
-	// Find a free TCP port.
 	lis, err := net.Listen("tcp", "127.0.0.1:0")
 	require.NoError(t, err)
 	port := lis.Addr().(*net.TCPAddr).Port
-	require.NoError(t, lis.Close())
 
-	// Set the port env for main() and start the server.
-	t.Setenv("LISTENER_PORT", fmt.Sprint(port))
-	srv := doMain()
+	srv, _ := testmcp.NewServer(&testmcp.Options{Listener: lis, WriteTimeout: 1200 * time.Second})
 	t.Cleanup(func() { _ = srv.Close() })
 
 	// Create an MCP client and connect to the server over Streamable HTTP.

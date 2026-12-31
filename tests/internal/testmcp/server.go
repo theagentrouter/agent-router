@@ -26,7 +26,7 @@ import (
 var logger = log.New(os.Stdout, "[mcptestserver] ", 0)
 
 type Options struct {
-	Port                              int
+	Listener                          net.Listener
 	ForceJSONResponse, DumbEchoServer bool
 	WriteTimeout                      time.Duration
 	DisableLog                        bool
@@ -43,7 +43,7 @@ type Options struct {
 // basic routing.
 func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 	if opts.DumbEchoServer {
-		return newDumbServer(opts.Port)
+		return newDumbServer(opts.Listener)
 	}
 
 	// --- MCP server implementation.
@@ -188,7 +188,6 @@ func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 
 	// --- Streamable HTTP transport (default endpoint path is "/mcp").
 	server := &http.Server{
-		Addr:              fmt.Sprintf(":%d", opts.Port),
 		ReadHeaderTimeout: 3 * time.Second,
 		// Allow long-lived connections.
 		WriteTimeout: opts.WriteTimeout,
@@ -201,8 +200,8 @@ func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 		},
 	}
 	go func() {
-		log.Printf("starting MCP Streamable-HTTP server on :%d at /mcp", opts.Port)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("starting MCP Streamable-HTTP server on %s at /mcp", opts.Listener.Addr())
+		if err := server.Serve(opts.Listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			// Do not Fatalf: that aborts the entire test process and masks the
 			// real failure behind an opaque package-level FAIL.
 			log.Printf("server error: %v", err)
@@ -211,7 +210,7 @@ func NewServer(opts *Options) (*http.Server, *mcp.Server) {
 	return server, s
 }
 
-func newDumbServer(port int) (*http.Server, *mcp.Server) {
+func newDumbServer(lis net.Listener) (*http.Server, *mcp.Server) {
 	s := mcp.NewServer(
 		&mcp.Implementation{Name: "dumb-echo-server", Version: "0.1.0"},
 		&mcp.ServerOptions{
@@ -239,10 +238,10 @@ func newDumbServer(port int) (*http.Server, *mcp.Server) {
 
 	mcp.AddTool(s, ToolDumbEcho.Tool, ToolDumbEcho.Handler)
 	handler := mcp.NewStreamableHTTPHandler(func(*http.Request) *mcp.Server { return s }, &mcp.StreamableHTTPOptions{})
-	server := &http.Server{Addr: fmt.Sprintf(":%d", port), ReadHeaderTimeout: 3 * time.Second, Handler: rejectModernProtocol(handler)}
+	server := &http.Server{ReadHeaderTimeout: 3 * time.Second, Handler: rejectModernProtocol(handler)}
 	go func() {
-		log.Printf("starting DUMB MCP Streamable-HTTP server on :%d at /mcp", port)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("starting DUMB MCP Streamable-HTTP server on %s at /mcp", lis.Addr())
+		if err := server.Serve(lis); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("server error: %v", err)
 		}
 	}()

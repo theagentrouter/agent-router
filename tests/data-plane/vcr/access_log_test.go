@@ -47,7 +47,7 @@ func findAccessLogLine(t *testing.T, env *dataplaneenv.TestEnvironment, sessionI
 
 func TestAccessLogSessionID(t *testing.T) {
 	env := dataplaneenv.StartTestEnvironment(t,
-		requireUpstream, map[string]int{"upstream": 11434},
+		requireUpstream, map[string]int{"upstream": 11434}, nil,
 		extprocConfig, nil, envoyConfig, true, false, 120*time.Second,
 	)
 	listenerPort := env.EnvoyListenerPort()

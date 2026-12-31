@@ -27,7 +27,7 @@ const (
 
 // ModernOptions configures the modern MCP test server.
 type ModernOptions struct {
-	Port           int
+	Listener       net.Listener
 	WriteTimeout   time.Duration
 	DumbEchoServer bool
 }
@@ -75,7 +75,6 @@ func NewModernServer(opts *ModernOptions) *http.Server {
 	}
 
 	server := &http.Server{
-		Addr:              fmt.Sprintf(":%d", opts.Port),
 		ReadHeaderTimeout: 3 * time.Second,
 		WriteTimeout:      opts.WriteTimeout,
 		Handler:           handler,
@@ -84,8 +83,8 @@ func NewModernServer(opts *ModernOptions) *http.Server {
 		},
 	}
 	go func() {
-		log.Printf("starting Modern MCP Stateless-HTTP server on :%d at /mcp", opts.Port)
-		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+		log.Printf("starting Modern MCP Stateless-HTTP server on %s at /mcp", opts.Listener.Addr())
+		if err := server.Serve(opts.Listener); err != nil && !errors.Is(err, http.ErrServerClosed) {
 			log.Printf("modern server error: %v", err)
 		}
 	}()

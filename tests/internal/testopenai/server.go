@@ -30,24 +30,19 @@ type Server struct {
 	handler  *cassetteHandler
 }
 
-// NewServer creates a new test OpenAI server (use port 0 for random).
-func NewServer(out io.Writer, port int) (*Server, error) {
-	return newServer(out, port, allVCRCassettes, cassettesDir)
+// NewServer creates a new test OpenAI server on lis.
+func NewServer(out io.Writer, lis net.Listener) (*Server, error) {
+	return newServer(out, lis, allVCRCassettes, cassettesDir)
 }
 
-// newServer creates a new test OpenAI server on a random port.
+// newServer creates a new test OpenAI server on the given listener.
 //
 // out is where to write logs
-// port can be zero for a random port. The real value is available via Server.Port
 // cassettes is the pre-recorded cassettes.
 // cassettesDir is the directory name of a recording, only used when writing a new cassette.
-func newServer(out io.Writer, port int, cassettes map[string]*cassette.Cassette, cassettesDir string) (*Server, error) {
+func newServer(out io.Writer, lis net.Listener, cassettes map[string]*cassette.Cassette, cassettesDir string) (*Server, error) {
 	logger := log.New(out, "[testopenai] ", 0)
-	// ":{port}" not "127.0.0.1:{port}" so Docker containers to access this server.
-	listener, err := net.Listen("tcp", fmt.Sprintf(":%d", port)) // #nosec G102 - need to bind to all interfaces for Docker
-	if err != nil {
-		return nil, fmt.Errorf("failed to create listener: %w", err)
-	}
+	listener := lis
 
 	// Determine base URL and API key for recording.
 	// Prioritize Azure OpenAI over standard OpenAI.
