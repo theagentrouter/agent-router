@@ -10,11 +10,12 @@ Agent Router provides provider-agnostic prompt caching through a unified `cache_
 
 ## Supported Providers
 
-| Provider               | API Schema            | Cache Support |
-| ---------------------- | --------------------- | ------------- |
-| Anthropic (Direct)     | `Anthropic`           | Native        |
-| GCP Vertex AI (Claude) | `GCPAnthropic`        | Translated    |
-| AWS Bedrock (Claude)   | `AWSBedrockAnthropic` | Translated    |
+| Provider                          | API Schema     | Cache Support |
+| --------------------------------- | -------------- | ------------- |
+| Anthropic (Direct)                | `Anthropic`    | Native        |
+| GCP Vertex AI (Claude)            | `GCPAnthropic` | Translated    |
+| AWS Bedrock (Claude, InvokeModel) | `AWSAnthropic` | Translated    |
+| AWS Bedrock (Claude, Converse)    | `AWSBedrock`   | Translated    |
 
 ## How It Works
 
