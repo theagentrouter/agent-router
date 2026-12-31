@@ -177,10 +177,11 @@ func newModernFullHandler() http.Handler {
 			writeJSONRPC(w, req.ID, map[string]any{
 				"supportedVersions": []string{modernProtocolVersion},
 				"capabilities": map[string]any{
-					"tools":     map[string]any{"listChanged": true},
-					"resources": map[string]any{"subscribe": true, "listChanged": true},
-					"prompts":   map[string]any{"listChanged": true},
-					"logging":   map[string]any{},
+					"tools":       map[string]any{"listChanged": true},
+					"resources":   map[string]any{"subscribe": true, "listChanged": true},
+					"prompts":     map[string]any{"listChanged": true},
+					"completions": map[string]any{},
+					"logging":     map[string]any{},
 				},
 			})
 		case "tools/list":
@@ -293,11 +294,11 @@ func handleModernResourceRead(w http.ResponseWriter, req *jsonRPCRequest) {
 	switch params.URI {
 	case DummyResource.URI:
 		writeJSONRPC(w, req.ID, map[string]any{
-			"contents": []map[string]any{{"uri": DummyResource.URI, "mimeType": DummyResource.MIMEType, "blob": "dummy"}},
+			"contents": []map[string]any{{"uri": DummyResource.URI, "mimeType": DummyResource.MIMEType, "blob": []byte("dummy")}},
 		})
 	case UIRendererResource.URI:
 		writeJSONRPC(w, req.ID, map[string]any{
-			"contents": []map[string]any{{"uri": UIRendererResource.URI, "mimeType": UIRendererResource.MIMEType, "blob": "<html>renderer</html>"}},
+			"contents": []map[string]any{{"uri": UIRendererResource.URI, "mimeType": UIRendererResource.MIMEType, "blob": []byte("<html>renderer</html>")}},
 		})
 	default:
 		writeJSONRPCError(w, req.ID, -32002, fmt.Sprintf("Resource not found: %s", params.URI))
@@ -341,16 +342,21 @@ func handleModernComplete(w http.ResponseWriter, req *jsonRPCRequest) {
 		writeJSONRPCError(w, req.ID, -32602, "invalid params")
 		return
 	}
-	if params.Ref.Name != "" {
-		writeJSONRPC(w, req.ID, map[string]any{
-			"completion": map[string]any{"values": []string{"python", "pytorch", "pyside"}},
-		})
-	} else {
-		updatedURI := strings.Replace(params.Ref.URI, "{id}", params.Argument.Value, 1)
-		writeJSONRPC(w, req.ID, map[string]any{
-			"completion": map[string]any{"values": []string{updatedURI}},
-		})
+	var values []string
+	switch {
+	case params.Ref.Type == "ref/prompt" && params.Ref.Name == CodeReviewPrompt.Name &&
+		params.Ref.URI == "" && params.Argument.Name == CodeReviewPrompt.Arguments[0].Name:
+		values = []string{"print()", "printf()"}
+	case params.Ref.Type == "ref/resource" && params.Ref.URI == DummyResourceTemplate.URITemplate &&
+		params.Ref.Name == "" && params.Argument.Name == "name":
+		values = []string{strings.Replace(params.Ref.URI, "{name}", params.Argument.Value, 1)}
+	default:
+		writeJSONRPCError(w, req.ID, -32602, "unknown completion reference or argument")
+		return
 	}
+	writeJSONRPC(w, req.ID, map[string]any{
+		"completion": map[string]any{"values": values},
+	})
 }
 
 // --- helpers ---
