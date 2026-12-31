@@ -253,7 +253,15 @@ func appendAnthropicAssistantMessage(messages []openai.ChatCompletionMessagePara
 // It splits tool_result blocks into separate OpenAI tool-role messages and keeps
 // text and image content as a user message. When image blocks are present,
 // structured content parts are used instead of plain string content.
+//
+// OpenAI tool messages carry text only, so images inside tool_result blocks go
+// to the user message that follows the tool messages, ahead of the user's own
+// content. Placing them after every tool message keeps the tool messages
+// directly after the assistant message, as OpenAI requires.
 func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnion, msg anthropic.MessageParam) []openai.ChatCompletionMessageParamUnion {
+	var parts []openai.ChatCompletionContentPartUserUnionParam
+	hasImages := false
+
 	// Emit tool-role messages for each tool_result block first, since OpenAI
 	// expects tool results to immediately follow the assistant message that
 	// generated the tool calls.
@@ -269,12 +277,19 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 				Content:    openai.ContentUnion{Value: content},
 			},
 		})
+		if block.ToolResult.Content == nil {
+			continue
+		}
+		for _, item := range block.ToolResult.Content.Array {
+			if item.Image != nil {
+				hasImages = true
+				parts = append(parts, anthropicImageToOpenAIPart(item.Image))
+			}
+		}
 	}
 
 	// Build structured content parts in a single pass. If image blocks are present,
 	// use the structured array format; otherwise, fall back to plain string for compatibility.
-	var parts []openai.ChatCompletionContentPartUserUnionParam
-	hasImages := false
 	for _, block := range msg.Content.Array {
 		switch {
 		case block.Text != nil:
@@ -286,15 +301,7 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 			})
 		case block.Image != nil:
 			hasImages = true
-			url := anthropicImageSourceToURL(block.Image.Source)
-			parts = append(parts, openai.ChatCompletionContentPartUserUnionParam{
-				OfImageURL: &openai.ChatCompletionContentPartImageParam{
-					Type: openai.ChatCompletionContentPartImageTypeImageURL,
-					ImageURL: openai.ChatCompletionContentPartImageImageURLParam{
-						URL: url,
-					},
-				},
-			})
+			parts = append(parts, anthropicImageToOpenAIPart(block.Image))
 		}
 	}
 	if hasImages {
@@ -319,6 +326,18 @@ func appendAnthropicUserMessage(messages []openai.ChatCompletionMessageParamUnio
 	}
 
 	return messages
+}
+
+// anthropicImageToOpenAIPart converts an Anthropic image block to an OpenAI image_url content part.
+func anthropicImageToOpenAIPart(img *anthropic.ImageBlockParam) openai.ChatCompletionContentPartUserUnionParam {
+	return openai.ChatCompletionContentPartUserUnionParam{
+		OfImageURL: &openai.ChatCompletionContentPartImageParam{
+			Type: openai.ChatCompletionContentPartImageTypeImageURL,
+			ImageURL: openai.ChatCompletionContentPartImageImageURLParam{
+				URL: anthropicImageSourceToURL(img.Source),
+			},
+		},
+	}
 }
 
 // anthropicImageSourceToURL converts an Anthropic ImageSource to an OpenAI-compatible URL.

@@ -1742,6 +1742,18 @@ data: {"type":"message_stop"}`,
 			expStatus:       http.StatusBadRequest,
 			expResponseBody: `{"error":{"message":"Model not found","type":"invalid_request_error"},"request_id":"","type":"error"}`,
 		},
+		{
+			name:            "anthropic-openai - /anthropic/v1/messages - tool_result image sent in the following user message",
+			backend:         "openai",
+			path:            "/anthropic/v1/messages",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"claude-test","max_tokens":100,"messages":[{"role":"user","content":"Read a.png"},{"role":"assistant","content":[{"type":"tool_use","id":"toolu_1","name":"Read","input":{"file_path":"a.png"}}]},{"role":"user","content":[{"type":"tool_result","tool_use_id":"toolu_1","content":[{"type":"text","text":"Image read"},{"type":"image","source":{"type":"base64","media_type":"image/png","data":"iVBORw0K"}}]}]}]}`,
+			expRequestBody:  `{"messages":[{"content":"Read a.png","role":"user"},{"role":"assistant","content":null,"tool_calls":[{"id":"toolu_1","function":{"arguments":"{\"file_path\":\"a.png\"}","name":"Read"},"type":"function"}]},{"content":"Image read","role":"tool","tool_call_id":"toolu_1"},{"content":[{"image_url":{"url":"data:image/png;base64,iVBORw0K"},"type":"image_url"}],"role":"user"}],"model":"claude-test","max_completion_tokens":100}`,
+			expPath:         "/v1/chat/completions",
+			responseBody:    `{"id":"chatcmpl-img","model":"qwen-vl","choices":[{"message":{"role":"assistant","content":"A red square."},"finish_reason":"stop"}],"usage":{"prompt_tokens":40,"completion_tokens":4}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"id":"chatcmpl-img","type":"message","role":"assistant","content":[{"type":"text","text":"A red square."}],"model":"qwen-vl","stop_reason":"end_turn","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":40,"output_tokens":4}}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listenerAddress := fmt.Sprintf("http://localhost:%d", listenerPort)
