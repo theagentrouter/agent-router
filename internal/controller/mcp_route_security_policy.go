@@ -577,39 +577,9 @@ func (c *MCPRouteController) ensureOAuthResources(ctx context.Context, mcpRoute 
 		return fmt.Errorf("failed to ensure BackendTrafficPolicy: %w", btpErr)
 	}
 
-	// The OAuth protected resource metadata document used to be served by an HTTPRouteFilter
-	// direct response. It is now served by the MCP proxy, which can derive the resource
-	// identifier from the request, so delete the filter left behind by an older version.
-	if delErr := c.deleteOAuthProtectedResourceMetadataHRF(ctx, mcpRoute); delErr != nil {
-		return fmt.Errorf("failed to delete legacy HTTPRouteFilter: %w", delErr)
-	}
-
 	// Create HTTPRouteFilter for OAuth authorization server metadata endpoint.
 	if hrfErr := c.ensureOAuthAuthServerMetadataHRF(ctx, mcpRoute); hrfErr != nil {
 		return fmt.Errorf("failed to ensure AuthServer HTTPRouteFilter: %w", hrfErr)
-	}
-	return nil
-}
-
-// deleteOAuthProtectedResourceMetadataHRF removes the HTTPRouteFilter that previously served
-// the protected resource metadata as a static direct response. It is a no-op once no such
-// filter exists, so it costs a single cached Get per reconcile after an upgrade.
-//
-// TODO: Remove this, along with its call sites and tests, after the v2.0 release.
-func (c *MCPRouteController) deleteOAuthProtectedResourceMetadataHRF(ctx context.Context, mcpRoute *aigv1b1.MCPRoute) error {
-	var httpRouteFilter egv1a1.HTTPRouteFilter
-	name := oauthProtectedResourceMetadataName(mcpRoute.Name)
-	err := c.client.Get(ctx, client.ObjectKey{Name: name, Namespace: mcpRoute.Namespace}, &httpRouteFilter)
-	if apierrors.IsNotFound(err) {
-		return nil
-	}
-	if err != nil {
-		return fmt.Errorf("failed to get HTTPRouteFilter: %w", err)
-	}
-	c.logger.Info("Deleting superseded OAuth protected resource metadata HTTPRouteFilter",
-		"namespace", httpRouteFilter.Namespace, "name", httpRouteFilter.Name)
-	if err = c.client.Delete(ctx, &httpRouteFilter); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("failed to delete HTTPRouteFilter: %w", err)
 	}
 	return nil
 }
@@ -626,13 +596,6 @@ func (c *MCPRouteController) cleanupOAuthResources(ctx context.Context, mcpRoute
 		}
 	} else if !apierrors.IsNotFound(err) {
 		return fmt.Errorf("failed to get BackendTrafficPolicy for deletion: %w", err)
-	}
-
-	// TODO: Remove after the v2.0 release, together with deleteOAuthProtectedResourceMetadataHRF.
-	// If OAuth is disabled on an MCPRoute before the upgraded controller first reconciles it,
-	// ensureOAuthResources never runs, so the legacy HTTPRouteFilter has to be deleted here too.
-	if err = c.deleteOAuthProtectedResourceMetadataHRF(ctx, mcpRoute); err != nil {
-		return fmt.Errorf("failed to delete legacy HTTPRouteFilter: %w", err)
 	}
 
 	// Delete OAuth authorization server HTTPRouteFilter.
