@@ -92,6 +92,34 @@ func TestGatewayConfigController_Reconcile(t *testing.T) {
 	require.Equal(t, aigv1b1.ConditionTypeAccepted, updated.Status.Conditions[0].Type)
 }
 
+func TestGatewayConfigController_ForwardProxyStatus(t *testing.T) {
+	fakeClient := requireNewFakeClientForGatewayConfig(t)
+	c := NewGatewayConfigController(fakeClient, ctrl.Log, nil)
+	gc := &aigv1b1.GatewayConfig{ObjectMeta: metav1.ObjectMeta{Name: "proxy", Namespace: "default"}}
+	gc.Spec.ForwardProxy = &aigv1b1.GatewayConfigForwardProxy{Address: "proxy.corp:3128"}
+	require.NoError(t, fakeClient.Create(t.Context(), gc))
+	key := client.ObjectKeyFromObject(gc)
+	check := func(condition, message string) {
+		t.Helper()
+		_, err := c.Reconcile(t.Context(), reconcile.Request{NamespacedName: key})
+		require.NoError(t, err)
+		require.NoError(t, fakeClient.Get(t.Context(), key, gc))
+		require.Len(t, gc.Status.Conditions, 1)
+		require.Equal(t, condition, gc.Status.Conditions[0].Type)
+		require.Contains(t, gc.Status.Conditions[0].Message, message)
+	}
+	check(aigv1b1.ConditionTypeAccepted, "GatewayConfig reconciled successfully")
+	for _, entries := range [][]string{{"*", "10.0.0.0/33"}, {"10.0.0.0/33", "*"}} {
+		gc.Spec.ForwardProxy.NoProxy = entries
+		require.NoError(t, fakeClient.Update(t.Context(), gc))
+		check(aigv1b1.ConditionTypeAccepted, "Ignored invalid spec.forwardProxy.noProxy entries: 10.0.0.0/33")
+	}
+	gc.Spec.ForwardProxy.NoProxy = []string{".corp"}
+	require.NoError(t, fakeClient.Update(t.Context(), gc))
+	check(aigv1b1.ConditionTypeAccepted, "GatewayConfig reconciled successfully")
+	require.NotContains(t, gc.Status.Conditions[0].Message, "Ignored")
+}
+
 func TestGatewayConfigController_NotifyGateways(t *testing.T) {
 	fakeClient := requireNewFakeClientForGatewayConfig(t)
 	eventCh := internaltesting.NewControllerEventChan[*gwapiv1.Gateway]()
