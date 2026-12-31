@@ -113,7 +113,18 @@ func (h *credentialOverrideHandler) Do(ctx context.Context, requestHeaders map[s
 func (h *credentialOverrideHandler) resolveCredential(ctx context.Context, requestHeaders map[string]string) string {
 	o := h.config
 	if o.HeaderName != "" {
-		return strings.TrimSpace(requestHeaders[o.HeaderName])
+		if v, ok := requestHeaders[o.HeaderName]; ok {
+			return strings.TrimSpace(v)
+		}
+		if v, ok := requestHeaders[strings.ToLower(o.HeaderName)]; ok {
+			return strings.TrimSpace(v)
+		}
+		for k, v := range requestHeaders {
+			if strings.EqualFold(k, o.HeaderName) {
+				return strings.TrimSpace(v)
+			}
+		}
+		return ""
 	}
 	if o.DynamicMetadataNamespace != "" {
 		return strings.TrimSpace(lookupMetadataValue(ctx, o).GetStringValue())
