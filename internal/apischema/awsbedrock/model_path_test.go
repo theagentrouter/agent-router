@@ -19,18 +19,22 @@ func TestParseModelPath(t *testing.T) {
 		prefix     string
 		path       string
 		wantModel  string
-		wantStream bool
+		wantAction ModelAction
 		wantErr    bool
 	}{
-		{name: "converse", prefix: "/aws-bedrock", path: "/aws-bedrock/model/anthropic.claude-3-5-sonnet-20241022-v2:0/converse", wantModel: "anthropic.claude-3-5-sonnet-20241022-v2:0"},
-		{name: "escaped colon", prefix: "/aws-bedrock", path: "/aws-bedrock/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse", wantModel: "anthropic.claude-3-5-sonnet-20241022-v2:0"},
-		{name: "stream", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/converse-stream", wantModel: "m", wantStream: true},
-		{name: "escaped arn", prefix: "/aws-bedrock", path: "/aws-bedrock/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse", wantModel: arn},
-		{name: "unescaped arn", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + arn + "/converse", wantModel: arn},
-		{name: "query string is ignored", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/converse?x=1", wantModel: "m"},
-		{name: "empty prefix", prefix: "", path: "/model/m/converse", wantModel: "m"},
-		{name: "custom prefix", prefix: "/gw/bedrock", path: "/gw/bedrock/model/m/converse", wantModel: "m"},
-		{name: "invoke is not supported", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/invoke", wantErr: true},
+		{name: "converse", prefix: "/aws-bedrock", path: "/aws-bedrock/model/anthropic.claude-3-5-sonnet-20241022-v2:0/converse", wantModel: "anthropic.claude-3-5-sonnet-20241022-v2:0", wantAction: ModelActionConverse},
+		{name: "escaped colon", prefix: "/aws-bedrock", path: "/aws-bedrock/model/anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse", wantModel: "anthropic.claude-3-5-sonnet-20241022-v2:0", wantAction: ModelActionConverse},
+		{name: "stream", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/converse-stream", wantModel: "m", wantAction: ModelActionConverseStream},
+		{name: "escaped arn", prefix: "/aws-bedrock", path: "/aws-bedrock/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Ainference-profile%2Fus.anthropic.claude-3-5-sonnet-20241022-v2%3A0/converse", wantModel: arn, wantAction: ModelActionConverse},
+		{name: "unescaped arn", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + arn + "/converse", wantModel: arn, wantAction: ModelActionConverse},
+		{name: "query string is ignored", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/converse?x=1", wantModel: "m", wantAction: ModelActionConverse},
+		{name: "empty prefix", prefix: "", path: "/model/m/converse", wantModel: "m", wantAction: ModelActionConverse},
+		{name: "custom prefix", prefix: "/gw/bedrock", path: "/gw/bedrock/model/m/converse", wantModel: "m", wantAction: ModelActionConverse},
+		{name: "invoke", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/invoke", wantModel: "m", wantAction: ModelActionInvoke},
+		{name: "invoke stream", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/invoke-with-response-stream", wantModel: "m", wantAction: ModelActionInvokeStream},
+		{name: "unescaped arn invoke", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + arn + "/invoke", wantModel: arn, wantAction: ModelActionInvoke},
+		{name: "invoke stream with trailing slash", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/invoke-with-response-stream/", wantErr: true},
+		{name: "async invoke is not supported", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/async-invoke", wantErr: true},
 		{name: "count-tokens is not supported", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/count-tokens", wantErr: true},
 		{name: "empty model", prefix: "/aws-bedrock", path: "/aws-bedrock/model//converse", wantErr: true},
 		{name: "no action", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m", wantErr: true},
@@ -39,8 +43,8 @@ func TestParseModelPath(t *testing.T) {
 		{name: "bad escape", prefix: "/aws-bedrock", path: "/aws-bedrock/model/%zz/converse", wantErr: true},
 		{name: "trailing slash after action", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/converse/", wantErr: true},
 		{name: "uppercase action", prefix: "/aws-bedrock", path: "/aws-bedrock/model/m/Converse", wantErr: true},
-		{name: "unescaped arn stream", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + arn + "/converse-stream", wantModel: arn, wantStream: true},
-		{name: "double encoded is decoded once", prefix: "/aws-bedrock", path: "/aws-bedrock/model/a%252Fb/converse", wantModel: "a%2Fb"},
+		{name: "unescaped arn stream", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + arn + "/converse-stream", wantModel: arn, wantAction: ModelActionConverseStream},
+		{name: "double encoded is decoded once", prefix: "/aws-bedrock", path: "/aws-bedrock/model/a%252Fb/converse", wantModel: "a%2Fb", wantAction: ModelActionConverse},
 		{name: "dot dot model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/../converse", wantErr: true},
 		{name: "escaped dot dot model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/%2e%2e/converse", wantErr: true},
 		{name: "dot dot segment inside model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/a/../b/converse", wantErr: true},
@@ -51,9 +55,9 @@ func TestParseModelPath(t *testing.T) {
 		{name: "del in model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/a%7fb/converse", wantErr: true},
 		{name: "path is the prefix and model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/", wantErr: true},
 		{name: "path has no model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/converse", wantErr: true},
-		{name: "root prefix", prefix: "/", path: "/model/m/converse", wantModel: "m"},
-		{name: "prefix with trailing slash", prefix: "/aws-bedrock/", path: "/aws-bedrock/model/m/converse", wantModel: "m"},
-		{name: "very long model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + strings.Repeat("a", 100000) + "/converse", wantModel: strings.Repeat("a", 100000)},
+		{name: "root prefix", prefix: "/", path: "/model/m/converse", wantModel: "m", wantAction: ModelActionConverse},
+		{name: "prefix with trailing slash", prefix: "/aws-bedrock/", path: "/aws-bedrock/model/m/converse", wantModel: "m", wantAction: ModelActionConverse},
+		{name: "very long model", prefix: "/aws-bedrock", path: "/aws-bedrock/model/" + strings.Repeat("a", 100000) + "/converse", wantModel: strings.Repeat("a", 100000), wantAction: ModelActionConverse},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,12 +70,14 @@ func TestParseModelPath(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Equal(t, tc.wantModel, model)
-			require.Equal(t, tc.wantStream, action.Stream())
-			if tc.wantStream {
-				require.Equal(t, ModelActionConverseStream, action)
-			} else {
-				require.Equal(t, ModelActionConverse, action)
-			}
+			require.Equal(t, tc.wantAction, action)
 		})
 	}
+}
+
+func TestModelAction_Stream(t *testing.T) {
+	require.False(t, ModelActionConverse.Stream())
+	require.True(t, ModelActionConverseStream.Stream())
+	require.False(t, ModelActionInvoke.Stream())
+	require.True(t, ModelActionInvokeStream.Stream())
 }

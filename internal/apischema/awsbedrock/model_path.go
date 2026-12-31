@@ -19,11 +19,15 @@ const (
 	ModelActionConverse ModelAction = "converse"
 	// ModelActionConverseStream is the ConverseStream API.
 	ModelActionConverseStream ModelAction = "converse-stream"
+	// ModelActionInvoke is the InvokeModel API.
+	ModelActionInvoke ModelAction = "invoke"
+	// ModelActionInvokeStream is the InvokeModelWithResponseStream API.
+	ModelActionInvokeStream ModelAction = "invoke-with-response-stream"
 )
 
 // Stream reports whether the action answers with an event stream.
 func (a ModelAction) Stream() bool {
-	return a == ModelActionConverseStream
+	return a == ModelActionConverseStream || a == ModelActionInvokeStream
 }
 
 // ErrNotModelPath is returned when a request path is not a supported Bedrock runtime model path.
@@ -50,7 +54,7 @@ func ParseModelPath(prefix, rawPath string) (modelID string, action ModelAction,
 	}
 	escapedID := rest[:i]
 	switch action = ModelAction(rest[i+1:]); action {
-	case ModelActionConverse, ModelActionConverseStream:
+	case ModelActionConverse, ModelActionConverseStream, ModelActionInvoke, ModelActionInvokeStream:
 	default:
 		return "", "", ErrNotModelPath
 	}

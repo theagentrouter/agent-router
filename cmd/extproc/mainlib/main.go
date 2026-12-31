@@ -343,6 +343,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	responsesInputTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationResponsesInputTokens)
 	countTokensMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationCountTokens)
 	converseMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationConverse)
+	invokeModelMetricsFactory := metrics.NewMetricsFactory(meter, metricsRequestHeaderAttributes, metrics.GenAIOperationInvokeModel)
 	mcpMetrics := metrics.NewMCP(meter, metricsRequestHeaderAttributes)
 
 	extproc.LogRequestHeaderAttributes = logRequestHeaderAttributes
@@ -386,8 +387,9 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		countTokensMetricsFactory, tracing.CountTokensTracer(), endpointspec.MessagesCountTokensEndpointSpec{}))
 
 	// The trimmed root keeps an empty prefix from yielding "//model"; it then registers the route at "/model".
-	converseBase := strings.TrimRight(path.Join(flags.rootPrefix, endpointPrefixes.AWSBedrock), "/")
-	server.RegisterPrefix(converseBase+"/model", extproc.NewConverseFactory(converseBase, converseMetricsFactory, tracing.ConverseTracer()))
+	bedrockBase := strings.TrimRight(path.Join(flags.rootPrefix, endpointPrefixes.AWSBedrock), "/")
+	server.RegisterPrefix(bedrockBase+"/model", extproc.NewBedrockRuntimeFactory(bedrockBase,
+		converseMetricsFactory, tracing.ConverseTracer(), invokeModelMetricsFactory, tracing.InvokeModelTracer()))
 
 	// The codec built from the flags is only used when the filter config does not carry its own
 	// file id encryption config. The controller delivers the seeds through the filter config so

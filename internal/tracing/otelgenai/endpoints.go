@@ -508,3 +508,26 @@ func converseAttrs(usage *awsbedrock.TokenUsage, stop *string) []attribute.KeyVa
 	}
 	return attrs
 }
+
+// NewInvokeModelRecorder creates a tracingapi.InvokeModelRecorder.
+//
+// InvokeModel serves every model family (chat, embeddings, images), so it has an operation of
+// its own. No message content is recorded because the body format depends on the model.
+func NewInvokeModelRecorder(config *Config) tracingapi.InvokeModelRecorder {
+	return &recorder[awsbedrock.InvokeModelRequest, awsbedrock.InvokeModelResponse, awsbedrock.InvokeModelStreamChunk]{
+		operation:     OperationInvokeModel,
+		config:        configOrEnv(config),
+		requestModel:  func(r *awsbedrock.InvokeModelRequest) string { return r.ModelID },
+		responseAttrs: func(r *awsbedrock.InvokeModelResponse) []attribute.KeyValue { return converseAttrs(r.Usage, nil) },
+		chunkAttrs:    invokeModelChunkAttrs,
+	}
+}
+
+func invokeModelChunkAttrs(chunks []*awsbedrock.InvokeModelStreamChunk) []attribute.KeyValue {
+	for i := len(chunks) - 1; i >= 0; i-- {
+		if chunks[i] != nil && chunks[i].Usage != nil {
+			return converseAttrs(chunks[i].Usage, nil)
+		}
+	}
+	return nil
+}

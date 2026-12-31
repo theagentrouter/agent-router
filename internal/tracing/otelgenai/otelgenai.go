@@ -92,6 +92,7 @@ const (
 	OperationSystemOne       Operation = "systemone"
 	OperationDecisions       Operation = "decisions"
 	OperationTokenize        Operation = "tokenize"
+	OperationInvokeModel     Operation = "invoke_model"
 )
 
 // Provider is the value of the ProviderName attribute.

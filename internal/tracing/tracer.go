@@ -49,6 +49,7 @@ var (
 	_ tracingapi.ResponsesInputTokensTracer = (*responsesInputTokensTracer)(nil)
 	_ tracingapi.CountTokensTracer          = (*countTokensTracer)(nil)
 	_ tracingapi.ConverseTracer             = (*converseTracer)(nil)
+	_ tracingapi.InvokeModelTracer          = (*invokeModelTracer)(nil)
 	_ tracingapi.TokenizeTracer             = (*tokenizeTracer)(nil)
 )
 
@@ -67,6 +68,7 @@ type (
 	responsesInputTokensTracer = requestTracerImpl[openai.ResponseRequest, openai.ResponsesInputTokensResponse, struct{}]
 	countTokensTracer          = requestTracerImpl[anthropicschema.CountTokensRequest, anthropicschema.CountTokensResponse, struct{}]
 	converseTracer             = requestTracerImpl[awsbedrockschema.ConverseRequest, awsbedrockschema.ConverseResponse, awsbedrockschema.ConverseStreamEvent]
+	invokeModelTracer          = requestTracerImpl[awsbedrockschema.InvokeModelRequest, awsbedrockschema.InvokeModelResponse, awsbedrockschema.InvokeModelStreamChunk]
 	tokenizeTracer             = requestTracerImpl[tokenize.RequestUnion, tokenize.Response, struct{}]
 )
 
@@ -312,6 +314,18 @@ func newConverseTracer(tracer trace.Tracer, propagator propagation.TextMapPropag
 		headerAttributes,
 		func(span trace.Span, recorder tracingapi.ConverseRecorder) tracingapi.ConverseSpan {
 			return &converseSpan{span: span, recorder: recorder}
+		},
+	)
+}
+
+func newInvokeModelTracer(tracer trace.Tracer, propagator propagation.TextMapPropagator, recorder tracingapi.InvokeModelRecorder, headerAttributes map[string]string) tracingapi.InvokeModelTracer {
+	return newRequestTracer(
+		tracer,
+		propagator,
+		recorder,
+		headerAttributes,
+		func(span trace.Span, recorder tracingapi.InvokeModelRecorder) tracingapi.InvokeModelSpan {
+			return &invokeModelSpan{span: span, recorder: recorder}
 		},
 	)
 }

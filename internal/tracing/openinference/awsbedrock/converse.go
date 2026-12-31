@@ -42,16 +42,22 @@ func (r *ConverseRecorder) StartParams(*bedrockschema.ConverseRequest, []byte) (
 
 // RecordRequest implements the same method as defined in tracingapi.ConverseRecorder.
 func (r *ConverseRecorder) RecordRequest(span trace.Span, req *bedrockschema.ConverseRequest, body []byte) {
+	recordRequest(span, r.traceConfig, req.ModelID, body)
+}
+
+// recordRequest records the attributes shared by the native Bedrock requests, whose model is in
+// the URL and whose raw body is the input value.
+func recordRequest(span trace.Span, config *openinference.TraceConfig, modelID string, body []byte) {
 	attrs := []attribute.KeyValue{
 		attribute.String(openinference.SpanKind, openinference.SpanKindLLM),
 		attribute.String(openinference.LLMSystem, openinference.LLMSystemAmazon),
-		attribute.String(openinference.LLMModelName, req.ModelID),
+		attribute.String(openinference.LLMModelName, modelID),
 	}
-	if r.traceConfig.HideInputs {
+	if config.HideInputs {
 		attrs = append(attrs, attribute.String(openinference.InputValue, openinference.RedactedValue))
 	} else {
 		attrs = append(attrs,
-			attribute.String(openinference.InputValue, string(body)),
+			attribute.String(openinference.InputValue, openinference.StringView(body)),
 			attribute.String(openinference.InputMimeType, openinference.MimeTypeJSON),
 		)
 	}

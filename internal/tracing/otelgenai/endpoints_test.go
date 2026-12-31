@@ -288,6 +288,8 @@ func TestRecorders_operations(t *testing.T) {
 		// never reached a model.
 		{name: "responses input tokens", spanName: mustStartName(t, NewResponsesInputTokensRecorder(cfg), &openai.ResponseRequest{Model: "m"}), expectedOperation: "tokenize m"},
 		{name: "count tokens", spanName: mustStartName(t, NewCountTokensRecorder(cfg), &anthropic.CountTokensRequest{Model: "m"}), expectedOperation: "tokenize m"},
+		// InvokeModel serves chat, embeddings and images alike, so it has its own operation.
+		{name: "invoke model", spanName: mustStartName(t, NewInvokeModelRecorder(cfg), &awsbedrock.InvokeModelRequest{ModelID: "m"}), expectedOperation: "invoke_model m"},
 	}
 
 	for _, tc := range tests {
@@ -771,5 +773,65 @@ func TestConverseRecorder_records(t *testing.T) {
 			return false
 		})
 		require.Equal(t, codes.Error, span.Status.Code)
+	})
+}
+
+func TestInvokeModelRecorder_records(t *testing.T) {
+	r := NewInvokeModelRecorder(NewConfig())
+	usage := &awsbedrock.TokenUsage{InputTokens: 10, OutputTokens: 20, CacheReadInputTokens: ptr(int64(5)), CacheWriteInputTokens: ptr(int64(7))}
+	expectedUsage := []attribute.KeyValue{
+		attribute.Int(UsageInputTokens, 22),
+		attribute.Int(UsageOutputTokens, 20),
+	}
+
+	t.Run("operation and request model", func(t *testing.T) {
+		require.Equal(t, "invoke_model amazon.titan-embed-text-v2:0",
+			mustStartName(t, r, &awsbedrock.InvokeModelRequest{ModelID: "amazon.titan-embed-text-v2:0"}))
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordRequest(span, &awsbedrock.InvokeModelRequest{ModelID: "m", RawBody: []byte(`{"inputText":"secret"}`)}, nil)
+			return false
+		})
+		testotel.RequireAttributesEqual(t, []attribute.KeyValue{
+			attribute.String(OperationName, "invoke_model"),
+			attribute.String(RequestModel, "m"),
+		}, span.Attributes)
+	})
+
+	t.Run("response", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponse(span, &awsbedrock.InvokeModelResponse{Usage: usage})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, expectedUsage, span.Attributes)
+		require.Equal(t, codes.Ok, span.Status.Code)
+	})
+
+	t.Run("response without usage", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponse(span, &awsbedrock.InvokeModelResponse{})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, nil, span.Attributes)
+	})
+
+	t.Run("chunks use the last usage", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponseChunks(span, []*awsbedrock.InvokeModelStreamChunk{
+				{Usage: &awsbedrock.TokenUsage{InputTokens: 1, OutputTokens: 1}},
+				nil,
+				{Usage: usage},
+				{},
+			})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, expectedUsage, span.Attributes)
+	})
+
+	t.Run("chunks without usage", func(t *testing.T) {
+		span := testotel.RecordWithSpan(t, func(span oteltrace.Span) bool {
+			r.RecordResponseChunks(span, []*awsbedrock.InvokeModelStreamChunk{{}, nil})
+			return false
+		})
+		testotel.RequireAttributesEqual(t, nil, span.Attributes)
 	})
 }

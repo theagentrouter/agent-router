@@ -6,12 +6,9 @@
 package translator
 
 import (
-	"bytes"
 	"cmp"
-	"encoding/binary"
 	"fmt"
 	"io"
-	"strconv"
 
 	"github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream"
 
@@ -21,10 +18,6 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 )
-
-// maxEventStreamFrame is the largest frame the event stream format allows: a 16 MiB payload,
-// 128 KiB of headers and 16 bytes of framing. The decoder itself enforces no limit.
-const maxEventStreamFrame = 1<<24 + 1<<17 + 16
 
 // NewConverseToAWSBedrockTranslator creates a passthrough translator for native Bedrock
 // Converse and ConverseStream requests.
@@ -36,40 +29,29 @@ type converseToAWSBedrockTranslator struct {
 	modelNameOverride internalapi.ModelNameOverride
 	requestModel      internalapi.RequestModel
 	stream            bool
-	buffered          []byte
-	undecodable       bool
+	events            awsEventStream
 }
 
 // RemovedRequestHeaders implements [RequestHeadersRemover].
-//
-// The gateway re-signs the request, but a client session token or payload hash would otherwise
-// survive next to the gateway's signature and make AWS reject it.
 func (c *converseToAWSBedrockTranslator) RemovedRequestHeaders() []string {
-	return []string{"x-amz-security-token", "x-amz-content-sha256"}
+	return awsBedrockRuntimeRemovedHeaders
 }
 
 // RequestBody implements [ConverseTranslator.RequestBody].
-//
-// The raw body must be returned even though it is unchanged: the AWS auth handler signs
-// whatever body this returns, and an empty one would not match what Envoy sends.
 func (c *converseToAWSBedrockTranslator) RequestBody(raw []byte, body *awsbedrock.ConverseRequest, _ bool) (
 	newHeaders []internalapi.Header, newBody []byte, err error,
 ) {
 	c.stream = body.Stream
 	c.requestModel = cmp.Or(c.modelNameOverride, body.ModelID)
-	action := "converse"
+	action := awsbedrock.ModelActionConverse
 	if c.stream {
-		action = "converse-stream"
+		action = awsbedrock.ModelActionConverseStream
 	}
-	model, err := modelPathSegment(c.requestModel)
+	headers, err := awsBedrockRuntimeRequestHeaders(raw, c.requestModel, action)
 	if err != nil {
 		return nil, nil, err
 	}
-	path := fmt.Sprintf("/model/%s/%s", model, action)
-	return []internalapi.Header{
-		{pathHeaderName, path},
-		{contentLengthHeaderName, strconv.Itoa(len(raw))},
-	}, raw, nil
+	return headers, raw, nil
 }
 
 // ResponseHeaders implements [ConverseTranslator.ResponseHeaders].
@@ -87,10 +69,7 @@ func (c *converseToAWSBedrockTranslator) ResponseBody(_ map[string]string, body 
 		return nil, nil, metrics.TokenUsage{}, "", fmt.Errorf("failed to read body: %w", err)
 	}
 	if c.stream {
-		if c.undecodable {
-			return nil, nil, metrics.TokenUsage{}, responseModel, nil
-		}
-		c.buffered = append(c.buffered, buf...)
+		c.events.push(buf)
 		return nil, nil, c.consumeEvents(span), responseModel, nil
 	}
 	var resp awsbedrock.ConverseResponse
@@ -108,7 +87,7 @@ func (c *converseToAWSBedrockTranslator) ResponseBody(_ map[string]string, body 
 
 func (c *converseToAWSBedrockTranslator) consumeEvents(span tracingapi.ConverseSpan) (tokenUsage metrics.TokenUsage) {
 	for {
-		msg, ok := c.nextFrame()
+		msg, ok := c.events.next()
 		if !ok {
 			return tokenUsage
 		}
@@ -125,36 +104,6 @@ func (c *converseToAWSBedrockTranslator) consumeEvents(span tracingapi.ConverseS
 			tokenUsage = converseTokenUsage(event.Usage)
 		}
 	}
-}
-
-// nextFrame removes the next whole frame from the buffer. It reports false when there is none yet
-// or when the stream can no longer be decoded.
-//
-// The decoder reports an unfinished frame and a corrupt one with the same EOF errors, so it is
-// only given whole frames. A frame that fails to decode, or declares more than the format
-// allows, never becomes valid with more bytes: stop parsing instead of buffering the stream.
-func (c *converseToAWSBedrockTranslator) nextFrame() (eventstream.Message, bool) {
-	if len(c.buffered) < 4 {
-		return eventstream.Message{}, false
-	}
-	size := binary.BigEndian.Uint32(c.buffered)
-	switch {
-	case size > maxEventStreamFrame:
-		return c.giveUp()
-	case uint64(len(c.buffered)) < uint64(size):
-		return eventstream.Message{}, false
-	}
-	msg, err := eventstream.NewDecoder().Decode(bytes.NewReader(c.buffered[:size]), nil)
-	if err != nil {
-		return c.giveUp()
-	}
-	c.buffered = c.buffered[size:]
-	return msg, true
-}
-
-func (c *converseToAWSBedrockTranslator) giveUp() (eventstream.Message, bool) {
-	c.undecodable, c.buffered = true, nil
-	return eventstream.Message{}, false
 }
 
 // converseStreamEvent returns the event carried by msg. It reports false for exception frames and
