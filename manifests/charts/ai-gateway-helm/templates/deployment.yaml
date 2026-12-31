@@ -130,6 +130,14 @@ spec:
             {{- end }}
             - --extensionServerHealthPort=:{{ .Values.controller.extensionServer.healthPort }}
             {{- end }}
+            {{- with .Values.controller.mcpSessionProfiles }}
+            {{- if or (not $extTLS.secretName) (not $extTLS.clientCAName) }}
+            {{- fail "controller.mcpSessionProfiles requires extension server mutual TLS" }}
+            {{- end }}
+            {{- range . }}
+            - {{ printf "--mcpSessionProfile=%s" . | quote }}
+            {{- end }}
+            {{- end }}
             - --tlsCertDir=/certs
             - --tlsCertName={{ .Values.controller.mutatingWebhook.tlsCertName }}
             - --tlsKeyName={{ .Values.controller.mutatingWebhook.tlsKeyName }}
