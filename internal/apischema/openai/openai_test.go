@@ -2680,7 +2680,7 @@ func TestResponseFormatTextConfigUnionParamUnmarshal(t *testing.T) {
 					Type:   "json_schema",
 					Name:   "math_response",
 					Strict: &strict,
-					Schema: map[string]any{"type": "object", "properties": map[string]any{"step": map[string]any{"type": "string"}}, "required": []any{"steps"}},
+					Schema: json.RawMessage(`{"type": "object", "properties": {"step": {"type": "string"}}, "required": ["steps"]}`),
 				},
 			},
 		},
@@ -2692,6 +2692,32 @@ func TestResponseFormatTextConfigUnionParamUnmarshal(t *testing.T) {
 					Type: "json_object",
 				},
 			},
+		},
+		{
+			name: "json_schema with null schema",
+			in:   []byte(`{"type": "json_schema", "name": "answer", "schema": null}`),
+			out: &ResponseFormatTextConfigUnionParam{
+				OfJSONSchema: &ResponseFormatTextJSONSchemaConfigParam{
+					Type:   "json_schema",
+					Name:   "answer",
+					Schema: json.RawMessage(`null`),
+				},
+			},
+		},
+		{
+			name:   "json_schema with array schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": [1]}`),
+			expErr: "json_schema schema must be a JSON object",
+		},
+		{
+			name:   "json_schema with string schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": "object"}`),
+			expErr: "json_schema schema must be a JSON object",
+		},
+		{
+			name:   "json_schema with boolean schema",
+			in:     []byte(`{"type": "json_schema", "name": "answer", "schema": true}`),
+			expErr: "json_schema schema must be a JSON object",
 		},
 		{
 			name:   "type not exist",
@@ -2742,7 +2768,7 @@ func TestResponseFormatTextConfigUnionParamMarshal(t *testing.T) {
 					Type:   "json_schema",
 					Name:   "math_response",
 					Strict: &strict,
-					Schema: map[string]any{"type": "object", "properties": map[string]any{"step": map[string]any{"type": "string"}}, "required": []any{"steps"}},
+					Schema: json.RawMessage(`{"type":"object","properties":{"step":{"type":"string"}},"required":["steps"]}`),
 				},
 			},
 			expected:    ptr.To(`{"name": "math_response", "schema": {"type": "object", "properties": {"step": {"type": "string"}}, "required": ["steps"]}, "strict": true, "type": "json_schema"}`),

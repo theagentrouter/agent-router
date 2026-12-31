@@ -684,14 +684,14 @@ func responsesRequestToChatCompletionRequest(req *openai.ResponseRequest, model 
 	switch {
 	case format.OfJSONSchema != nil:
 		f := format.OfJSONSchema
-		schema, err := json.Marshal(f.Schema)
-		if err != nil {
-			return chatReq, fmt.Errorf("%w: invalid response format schema: %w", internalapi.ErrInvalidRequestBody, err)
-		}
+		// Pass the caller's schema bytes through unchanged: decoding into a map and
+		// re-marshaling loses the property order, which the model follows when it
+		// generates the structured output. ResponseFormatTextConfigUnionParam.UnmarshalJSON
+		// has already rejected a schema that is not a JSON object.
 		chatReq.ResponseFormat = &openai.ChatCompletionResponseFormatUnion{OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
 			Type: openai.ChatCompletionResponseFormatTypeJSONSchema,
 			JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
-				Name: f.Name, Description: f.Description, Schema: schema, Strict: ptr.Deref(f.Strict, false),
+				Name: f.Name, Description: f.Description, Schema: f.Schema, Strict: ptr.Deref(f.Strict, false),
 			},
 		}}
 	case format.OfJSONObject != nil:
