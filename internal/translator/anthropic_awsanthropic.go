@@ -293,6 +293,11 @@ func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonE
 			a.buffered = a.buffered[lastRead:]
 			return
 		}
+		if messageType := eventStreamHeader(msg, ":message-type"); messageType == "exception" || messageType == "error" {
+			appendBedrockStreamExceptionAsAnthropicSSE(out, msg)
+			lastRead = r.Size() - int64(r.Len())
+			continue
+		}
 		// This is undocumented struct used to wrap the actual Anthropicschema.MessagesStreamChunk in AWS eventstream.
 		var rawEvent struct {
 			Bytes []byte `json:"bytes"`
@@ -319,4 +324,38 @@ func (a *anthropicToAWSAnthropicTranslator) convertMessagesEventWrappedInAmazonE
 		*out = append(*out, '\n', '\n')
 		lastRead = r.Size() - int64(r.Len())
 	}
+}
+
+// bedrockStreamExceptionStatusCodes maps the exception types Bedrock sends inside an event stream to the HTTP status
+// it documents for each, so a mid-stream failure gets the same Anthropic error type as the equivalent HTTP error.
+// Unlisted types fall back to 500.
+var bedrockStreamExceptionStatusCodes = map[string]string{
+	"validationException":         "400",
+	"throttlingException":         "429",
+	"serviceUnavailableException": "503",
+}
+
+// appendBedrockStreamExceptionAsAnthropicSSE writes an Anthropic SSE error event for an event stream exception or
+// error frame, which Bedrock sends when the invocation fails after the response has started. An exception frame names
+// its type in :exception-type and carries the message in its payload; an error frame, used for errors the service
+// does not model, carries both in its :error-code and :error-message headers.
+func appendBedrockStreamExceptionAsAnthropicSSE(out *[]byte, msg eventstream.Message) {
+	exceptionType := eventStreamHeader(msg, ":exception-type")
+	headerMessage := ""
+	if eventStreamHeader(msg, ":message-type") == "error" {
+		exceptionType = eventStreamHeader(msg, ":error-code")
+		headerMessage = eventStreamHeader(msg, ":error-message")
+	}
+	var bedrockError awsbedrock.BedrockException
+	_ = json.Unmarshal(msg.Payload, &bedrockError)
+	statusCode := cmp.Or(bedrockStreamExceptionStatusCodes[exceptionType], "500")
+	writeSSEEvent("error", newAnthropicError(statusCode, cmp.Or(bedrockError.Message, headerMessage, exceptionType)), out)
+}
+
+// eventStreamHeader returns the string value of an event stream message header, or "" when it is absent.
+func eventStreamHeader(msg eventstream.Message, name string) string {
+	if value := msg.Headers.Get(name); value != nil {
+		return value.String()
+	}
+	return ""
 }

@@ -11,7 +11,8 @@ const (
 	//	* If this is "sse", the response body is expected to be a Server-Sent Event stream.
 	// 	Each line in x-response-body is treated as a separate [data] payload.
 	//	* If this is "aws-event-stream", the response body is expected to be an AWS Event Stream.
-	// 	Each line in x-response-body is treated as a separate event payload.
+	// 	Each line in x-response-body is treated as a separate event payload. A line with a string "exception" field
+	// 	is sent as an exception message of that type, with the remaining fields as its payload.
 	//	* If this is gzip, the response body is expected to be a regular JSON response compressed with gzip.
 	//	* If this is empty, the response body is expected to be a regular JSON response.
 	ResponseTypeKey = "x-response-type"
