@@ -102,6 +102,32 @@ type RequestUnion struct {
 	*ChatRequest `json:",omitzero,inline"`
 }
 
+// IsCompletion reports whether the union holds a completion tokenize request.
+func (r *RequestUnion) IsCompletion() bool {
+	return r != nil && r.CompletionRequest != nil
+}
+
+// IsChatCompletion reports whether the union holds a chat completion tokenize request.
+func (r *RequestUnion) IsChatCompletion() bool {
+	return r != nil && r.ChatRequest != nil
+}
+
+// GetCompletion returns the completion tokenize request, or nil if not set.
+func (r *RequestUnion) GetCompletion() *CompletionRequest {
+	if r == nil {
+		return nil
+	}
+	return r.CompletionRequest
+}
+
+// GetChat returns the chat tokenize request, or nil if not set.
+func (r *RequestUnion) GetChat() *ChatRequest {
+	if r == nil {
+		return nil
+	}
+	return r.ChatRequest
+}
+
 // UnmarshalJSON selects the request type from the payload: a "messages" field
 // means a chat request, "prompt" (without "messages") means a completion
 // request, and having both is invalid.
