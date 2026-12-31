@@ -61,10 +61,8 @@ const (
 var errExtProcRun = fmt.Errorf("external processor run error")
 
 type runCmdContext struct {
-	// isDebug true if the original `agw run` command is run with debug mode. Using this to
-	// set the log level of the external process currently. TODO: maybe simply expose the external process log level
-	// at the command line, but that's an implementation detail, so I would rather not right now.
-	isDebug bool
+	// extProcLogLevel is the log level passed to the external processor.
+	extProcLogLevel string
 	// envoyGatewayResourcesOut is the output file for the envoy gateway resources.
 	envoyGatewayResourcesOut io.Writer
 	// stderrLogger is the logger for stderr.
@@ -145,10 +143,19 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	// Write the Envoy Gateway resources into a file under resourcesDir.
 	debugLogger.Info("Creating Envoy Gateway resource file", "path", o.egResourcesPath)
 
+	extProcLogLevel := c.ExtProcLogLevel
+	if extProcLogLevel == "" {
+		if c.Debug {
+			extProcLogLevel = "debug"
+		} else {
+			extProcLogLevel = "warn"
+		}
+	}
+
 	// Do the translation of the given AI Gateway resources Yaml into Envoy Gateway resources and write them to the file.
 	resourcesBuf := &bytes.Buffer{}
 	runCtx := &runCmdContext{
-		isDebug:                        c.Debug,
+		extProcLogLevel:                extProcLogLevel,
 		envoyGatewayResourcesOut:       resourcesBuf,
 		stderrLogger:                   debugLogger,
 		stderr:                         stderr,
@@ -559,11 +566,7 @@ func (runCtx *runCmdContext) mustStartExtProc(
 		"--adminPort", fmt.Sprintf("%d", runCtx.adminPort),
 		"--mcpAddr", internalapi.MCPProxyAddr,
 		"--mcpSessionEncryptionIterations", strconv.Itoa(runCtx.mcpSessionEncryptionIterations),
-	}
-	if runCtx.isDebug {
-		args = append(args, "--logLevel", "debug")
-	} else {
-		args = append(args, "--logLevel", "warn")
+		"--logLevel", runCtx.extProcLogLevel,
 	}
 
 	if value, ok := os.LookupEnv("OTEL_AIGW_REQUEST_HEADER_ATTRIBUTES"); ok {
