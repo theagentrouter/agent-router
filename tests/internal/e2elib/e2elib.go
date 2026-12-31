@@ -724,8 +724,16 @@ func RequireWaitForGatewayPodReady(t *testing.T, selector string) {
 }
 
 func RequireWaitForGatewayPodReadyWithNamespace(t *testing.T, namespace, selector string) {
+	// require.Fail unwinds this function before the caller tears the gateway down.
+	ready := false
+	defer func() {
+		if !ready && t.Failed() {
+			logGatewayReadiness(t, namespace, selector)
+		}
+	}()
 	requireWaitForGatewayPod(t, namespace, selector)
 	RequireWaitForPodReady(t, namespace, selector)
+	ready = true
 }
 
 // RequireGatewayListenerAddressViaMetalLB gets the external IP address of the Gateway via MetalLB.
