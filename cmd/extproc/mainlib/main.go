@@ -239,6 +239,8 @@ func parseAndValidateFlags(args []string) (extProcFlags, error) {
 // This returns an error if the external processor fails to start, or nil otherwise. When the `ctx` is canceled,
 // the function will return nil.
 func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	defer func() {
 		// Don't err the caller about normal shutdown scenarios.
 		if errors.Is(err, context.Canceled) || errors.Is(err, grpc.ErrServerStopped) {
@@ -412,6 +414,7 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	}
 
 	var mcpServer *http.Server
+	var mcpProxyConfig *mcpproxy.ProxyConfig
 	if mcpLis != nil {
 		// The session crypto built from the flags is only used when the filter config does not carry
 		// its own session encryption config. The controller delivers the seeds through the filter
@@ -428,7 +431,6 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 		}
 
 		var mcpProxyMux *http.ServeMux
-		var mcpProxyConfig *mcpproxy.ProxyConfig
 		mcpProxyConfig, mcpProxyMux, err = mcpproxy.NewMCPProxy(l.With("component", "mcp-proxy"), mcpMetrics,
 			tracing.MCPTracer(), mcpSessionCrypto, logRequestHeaderAttributes)
 		if err != nil {
@@ -444,15 +446,9 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 			ReadHeaderTimeout: 120 * time.Second,
 			WriteTimeout:      flags.mcpWriteTimeout,
 		}
-		go func() {
-			l.Info("Starting mcp proxy", "addr", mcpLis.Addr())
-			if err2 := mcpServer.Serve(mcpLis); err2 != nil && !errors.Is(err2, http.ErrServerClosed) {
-				l.Error("mcp proxy failed", "error", err2)
-			}
-		}()
 	}
 
-	s := grpc.NewServer(grpc.MaxRecvMsgSize(flags.maxRecvMsgSize))
+	s := newExtProcGRPCServer(flags.maxRecvMsgSize)
 	extprocv3.RegisterExternalProcessorServer(s, server)
 	grpc_health_v1.RegisterHealthServer(s, server)
 
@@ -468,37 +464,38 @@ func Main(ctx context.Context, args []string, stderr io.Writer) (err error) {
 	// Start HTTP admin server for metrics and health checks.
 	adminServer := startAdminServer(adminLis, l, promRegistry, healthClient)
 
-	go func() {
-		<-ctx.Done()
-		s.GracefulStop()
-
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		if err := healthCheckConn.Close(); err != nil {
-			l.Error("Failed to close health check client", "error", err)
-		}
-		if err := adminServer.Shutdown(shutdownCtx); err != nil {
-			l.Error("Failed to shutdown admin server gracefully", "error", err)
-		}
-		if err := tracing.Shutdown(shutdownCtx); err != nil {
-			l.Error("Failed to shutdown tracing gracefully", "error", err)
-		}
-		if err := metricsShutdown(shutdownCtx); err != nil {
-			l.Error("Failed to shutdown metrics gracefully", "error", err)
-		}
-		if mcpServer != nil {
-			if err := mcpServer.Shutdown(shutdownCtx); err != nil {
-				l.Error("Failed to shutdown mcp proxy server gracefully", "error", err)
+	servers := []*http.Server{adminServer}
+	if mcpServer != nil {
+		servers = append(servers, mcpServer)
+		go func() {
+			l.Info("Starting mcp proxy", "addr", mcpLis.Addr())
+			if err2 := mcpServer.Serve(mcpLis); err2 != nil && !errors.Is(err2, http.ErrServerClosed) {
+				l.Error("mcp proxy failed", "error", err2)
 			}
-		}
-	}()
+		}()
+	}
 
 	// Emit startup message to stderr when all listeners are ready.
 	// Intentionally not using slog for this to unconditionally emit to stderr. This is important
 	// to avoid the deadlock in e2e tests where we wait for this message before proceeding, otherwise
 	// it would be extremely hard to debug issues where the external processor fails to start.
 	fmt.Fprintf(stderr, "AI Gateway External Processor is ready\n")
-	return s.Serve(extProcLis)
+	return runProcessor(ctx, l, &processorLifecycle{
+		serve:        func() error { return s.Serve(extProcLis) },
+		gracefulStop: s.GracefulStop,
+		stop:         s.Stop,
+		servers:      servers,
+		sessions:     mcpProxyConfig,
+		closeHealth:  healthCheckConn.Close,
+		tracing:      tracing.Shutdown,
+		metrics:      metricsShutdown,
+	})
+}
+
+func newExtProcGRPCServer(maxRecvMsgSize int) *grpc.Server {
+	// Both gRPC stop paths wait for connections still handshaking. Keep
+	// that wait inside the three-second drain window in runProcessor.
+	return grpc.NewServer(grpc.MaxRecvMsgSize(maxRecvMsgSize), grpc.ConnectionTimeout(2*time.Second))
 }
 
 func listen(ctx context.Context, name, network, address string) (net.Listener, error) {

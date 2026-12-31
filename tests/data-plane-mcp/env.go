@@ -431,6 +431,11 @@ type modernMCPEnv struct {
 // requireNewModernMCPEnv sets up a test environment with modern (2026-07-28) MCP backend servers.
 func requireNewModernMCPEnv(t *testing.T, writeTimeout time.Duration, path string) *modernMCPEnv {
 	t.Helper()
+	return newModernMCPEnv(t, writeTimeout, path, false)
+}
+
+func newModernMCPEnv(t *testing.T, writeTimeout time.Duration, path string, legacyToModern bool) *modernMCPEnv {
+	t.Helper()
 
 	internaltesting.ClearTestEnv(t)
 
@@ -440,7 +445,8 @@ func requireNewModernMCPEnv(t *testing.T, writeTimeout time.Duration, path strin
 		BackendListenerAddr: "http://127.0.0.1:9999",
 		Routes: []filterapi.MCPRoute{
 			{
-				Name: "test-route",
+				Name:           "test-route",
+				LegacyToModern: legacyToModern,
 				Backends: []filterapi.MCPBackend{
 					{Name: "dumb-mcp-backend"},
 					{Name: "default-mcp-backend"},
