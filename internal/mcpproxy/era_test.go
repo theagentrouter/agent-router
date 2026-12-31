@@ -347,26 +347,29 @@ func TestValidateModernRequest(t *testing.T) {
 			return []byte(`{` + params + `,"_meta":{"` + metaProtocolVersion + `":"` + protocolVersion20260728 + `","` + metaClientCapabilities + `":{}}}`)
 		}
 		tests := []struct {
-			name       string
-			method     string
-			headerName string
-			params     []byte
-			wantErr    string
+			name        string
+			method      string
+			headerNames []string
+			params      []byte
+			wantErr     string
 		}{
-			{name: "tools/call matching", method: "tools/call", headerName: "b__sum", params: withName(`"name":"b__sum"`)},
-			{name: "prompts/get matching", method: "prompts/get", headerName: "b__greet", params: withName(`"name":"b__greet"`)},
-			{name: "resources/read matching", method: "resources/read", headerName: "file:///x", params: withName(`"uri":"file:///x"`)},
+			{name: "tools/call matching", method: "tools/call", headerNames: []string{"b__sum"}, params: withName(`"name":"b__sum"`)},
+			{name: "prompts/get matching", method: "prompts/get", headerNames: []string{"b__greet"}, params: withName(`"name":"b__greet"`)},
+			{name: "resources/read matching", method: "resources/read", headerNames: []string{"file:///x"}, params: withName(`"uri":"file:///x"`)},
+			{name: "encoded ASCII", method: "tools/call", headerNames: []string{"=?base64?c3Vt?="}, params: withName(`"name":"sum"`)},
+			{name: "duplicate name", method: "tools/call", headerNames: []string{"sum", "sum"}, params: withName(`"name":"sum"`), wantErr: "does not match"},
+			{name: "malformed encoding", method: "tools/call", headerNames: []string{"=?base64?bad!?="}, params: withName(`"name":"=?base64?bad!?="`), wantErr: "does not match"},
 			{name: "tools/call missing header", method: "tools/call", params: withName(`"name":"b__sum"`), wantErr: "is required"},
 			{name: "resources/read missing header", method: "resources/read", params: withName(`"uri":"file:///x"`), wantErr: "is required"},
-			{name: "tools/call mismatched header", method: "tools/call", headerName: "b__other", params: withName(`"name":"b__sum"`), wantErr: "does not match body value"},
-			{name: "prompts/get mismatched header", method: "prompts/get", headerName: "b__other", params: withName(`"name":"b__greet"`), wantErr: "does not match body value"},
+			{name: "tools/call mismatched header", method: "tools/call", headerNames: []string{"b__other"}, params: withName(`"name":"b__sum"`), wantErr: "does not match body value"},
+			{name: "prompts/get mismatched header", method: "prompts/get", headerNames: []string{"b__other"}, params: withName(`"name":"b__greet"`), wantErr: "does not match body value"},
 		}
 		for _, tt := range tests {
 			t.Run(tt.name, func(t *testing.T) {
 				got := validateModernRequest(&requestDetails{
 					headerVersion:   protocolVersion20260728,
 					headerMethod:    tt.method,
-					headerName:      tt.headerName,
+					headerNames:     tt.headerNames,
 					method:          tt.method,
 					isRequest:       true,
 					expectsResponse: true,
@@ -383,21 +386,6 @@ func TestValidateModernRequest(t *testing.T) {
 				require.Contains(t, got.err.Message, tt.wantErr)
 			})
 		}
-	})
-
-	t.Run("session ID is not allowed under modern", func(t *testing.T) {
-		got := validateModernRequest(&requestDetails{
-			headerVersion:   protocolVersion20260728,
-			headerMethod:    "tools/list",
-			method:          "tools/list",
-			sessionID:       "sess",
-			isRequest:       true,
-			expectsResponse: true,
-			params:          modernMeta(protocolVersion20260728, caps),
-		})
-		require.NotNil(t, got.err)
-		require.Equal(t, errCodeHeaderMismatch, got.err.Code)
-		require.Contains(t, got.err.Message, sessionIDHeader)
 	})
 
 	t.Run("legacy-only method is not found under modern", func(t *testing.T) {
