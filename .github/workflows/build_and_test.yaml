@@ -147,6 +147,21 @@ jobs:
             ~/go/pkg/mod
             ~/go/bin
           key: controller-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}-${{ matrix.os }}
+      - name: Get envtest binaries path
+        id: envtest_dir
+        # Mirrors store.DefaultStoreDir in setup-envtest, which tests/internal/envtest.go runs.
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            dir="$HOME/Library/Application Support/io.kubebuilder.envtest"
+          else
+            dir="${XDG_DATA_HOME:-$HOME/.local/share}/kubebuilder-envtest"
+          fi
+          echo "path=$dir" >> "$GITHUB_OUTPUT"
+      # Restores the envtest binaries so setup-envtest does not download them from GitHub releases on every run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ${{ steps.envtest_dir.outputs.path }}
+          key: envtest-${{ hashFiles('tests/internal/envtest.go') }}-${{ runner.os }}-${{ runner.arch }}
       - run: make test-crdcel
 
   test_controller:
@@ -178,6 +193,21 @@ jobs:
             ~/go/pkg/mod
             ~/go/bin
           key: controller-test-${{ hashFiles('**/go.mod', '**/go.sum', '**/Makefile') }}-${{ matrix.os }}
+      - name: Get envtest binaries path
+        id: envtest_dir
+        # Mirrors store.DefaultStoreDir in setup-envtest, which tests/internal/envtest.go runs.
+        run: |
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            dir="$HOME/Library/Application Support/io.kubebuilder.envtest"
+          else
+            dir="${XDG_DATA_HOME:-$HOME/.local/share}/kubebuilder-envtest"
+          fi
+          echo "path=$dir" >> "$GITHUB_OUTPUT"
+      # Restores the envtest binaries so setup-envtest does not download them from GitHub releases on every run.
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v4
+        with:
+          path: ${{ steps.envtest_dir.outputs.path }}
+          key: envtest-${{ hashFiles('tests/internal/envtest.go') }}-${{ runner.os }}-${{ runner.arch }}
       - run: make test-controller
 
   test_data_plane:
