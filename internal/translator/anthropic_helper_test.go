@@ -2793,3 +2793,23 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 		})
 	}
 }
+
+func TestToolResultContent_ImageAndDocumentMarkers(t *testing.T) {
+	ephemeral := anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()}
+
+	image := anthropic.NewImageBlockBase64("image/png", "aGVsbG8=")
+	image.OfImage.CacheControl = ephemeral
+	content, cc := toolResultContent([]anthropic.ContentBlockParamUnion{image})
+	require.Len(t, content, 1)
+	require.NotNil(t, content[0].OfImage)
+	require.Equal(t, anthropic.CacheControlEphemeralParam{}, content[0].OfImage.CacheControl)
+	require.Equal(t, ephemeral, cc)
+
+	doc := anthropic.NewDocumentBlock(anthropic.PlainTextSourceParam{Data: "doc"})
+	doc.OfDocument.CacheControl = ephemeral
+	content, cc = toolResultContent([]anthropic.ContentBlockParamUnion{doc})
+	require.Len(t, content, 1)
+	require.NotNil(t, content[0].OfDocument)
+	require.Equal(t, anthropic.CacheControlEphemeralParam{}, content[0].OfDocument.CacheControl)
+	require.Equal(t, ephemeral, cc)
+}
