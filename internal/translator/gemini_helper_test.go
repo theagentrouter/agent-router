@@ -1060,6 +1060,31 @@ func TestUserMsgToGeminiParts(t *testing.T) {
 			},
 		},
 		{
+			// Signed URLs (GCS, S3) carry a query string after the file extension.
+			name: "image content with URL query string",
+			msg: openai.ChatCompletionUserMessageParam{
+				Role: openai.ChatMessageRoleUser,
+				Content: openai.StringOrUserRoleContentUnion{
+					Value: []openai.ChatCompletionContentPartUserUnionParam{
+						{
+							OfImageURL: &openai.ChatCompletionContentPartImageParam{
+								Type: openai.ChatCompletionContentPartImageTypeImageURL,
+								ImageURL: openai.ChatCompletionContentPartImageImageURLParam{
+									URL: "https://storage.example.com/bucket/chart.png?X-Goog-Expires=900&X-Goog-Signature=abc#page",
+								},
+							},
+						},
+					},
+				},
+			},
+			expectedParts: []*genai.Part{
+				{FileData: &genai.FileData{
+					FileURI:  "https://storage.example.com/bucket/chart.png?X-Goog-Expires=900&X-Goog-Signature=abc#page",
+					MIMEType: "image/png",
+				}},
+			},
+		},
+		{
 			name: "empty image URL",
 			msg: openai.ChatCompletionUserMessageParam{
 				Role: openai.ChatMessageRoleUser,
