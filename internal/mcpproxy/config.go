@@ -15,7 +15,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"sync/atomic"
 
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
@@ -26,9 +25,11 @@ type (
 	// This implements [filterapi.ConfigReceiver] to gets the up-to-date configuration.
 	ProxyConfig struct {
 		*mcpProxyConfig
-		// configLoaded is set once mcpProxyConfig holds the first loaded config. Requests check it before they use
-		// the config, which is loaded on the config watcher's goroutine.
-		configLoaded       atomic.Bool
+		// Publish complete configuration snapshots to HTTP requests. Do not
+		// hold this lock across a backend operation or an SSE stream.
+		configMu           sync.RWMutex
+		sessions           *upstreamSessionPool
+		generation         uint64
 		toolChangeSignaler changeSignaler // signals tool changes to active sessions.
 		l                  *slog.Logger
 		// sessionCrypto is the session crypto configured at startup (from command line flags). It is
@@ -41,14 +42,18 @@ type (
 	}
 
 	mcpProxyConfig struct {
+		discovery           *discoveryCache
 		backendListenerAddr string
 		routes              map[filterapi.MCPRouteName]*mcpProxyConfigRoute // route name -> backends of that route.
 		// sessionCrypto is built from the session encryption config delivered in the filter config.
 		// It is nil when the filter config does not carry one.
-		sessionCrypto SessionCrypto
+		sessionCrypto  SessionCrypto
+		sessionTargets map[sessionTarget]struct{}
 	}
 
 	mcpProxyConfigRoute struct {
+		legacyToModern  bool
+		legacyTargets   map[filterapi.MCPBackendName]sessionTarget
 		backends        map[filterapi.MCPBackendName]filterapi.MCPBackend
 		toolSelectors   map[filterapi.MCPBackendName]*toolSelector
 		promptSelectors map[filterapi.MCPBackendName]*toolSelector
@@ -270,11 +275,17 @@ func (t *toolSelector) allows(tool string) bool {
 func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) error {
 	newConfig := &mcpProxyConfig{}
 	mcpConfig := config.MCPConfig
-	if config.MCPConfig == nil {
+	if mcpConfig == nil {
+		p.publishConfig(nil)
 		return nil
 	}
 
 	// Talk to the backend MCP listener on the local Envoy instance.
+	targets, err := compileSessionTargets(mcpConfig.Routes)
+	if err != nil {
+		return err
+	}
+	newConfig.sessionTargets = targets
 	newConfig.backendListenerAddr = mcpConfig.BackendListenerAddr
 	newConfig.sessionCrypto = sessionCryptoFromConfig(mcpConfig.SessionEncryption)
 
@@ -283,7 +294,8 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 	// the MCP proxy initializes sessions only with the backends tied to that route.
 	newConfig.routes = make(map[filterapi.MCPRouteName]*mcpProxyConfigRoute, len(mcpConfig.Routes))
 
-	for _, route := range mcpConfig.Routes {
+	for i := range mcpConfig.Routes {
+		route := &mcpConfig.Routes[i]
 		compiledAuth, err := compileAuthorization(route.Authorization)
 		if err != nil {
 			return fmt.Errorf("failed to compile authorization rules for route %s: %w", route.Name, err)
@@ -294,6 +306,7 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		}
 
 		r := &mcpProxyConfigRoute{
+			legacyToModern:  route.LegacyToModern,
 			backends:        make(map[filterapi.MCPBackendName]filterapi.MCPBackend, len(route.Backends)),
 			toolSelectors:   make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
 			promptSelectors: make(map[filterapi.MCPBackendName]*toolSelector, len(route.Backends)),
@@ -319,6 +332,40 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 				}
 				r.promptSelectors[backend.Name] = ps
 			}
+		}
+
+		if route.ModernToLegacy {
+			if route.LegacyToModern || len(route.Backends) == 0 {
+				return fmt.Errorf("invalid modernToLegacy route %s", route.Name)
+			}
+			r.legacyTargets = make(map[filterapi.MCPBackendName]sessionTarget, len(route.Backends))
+			for target := range targets {
+				if target.route == route.Name {
+					r.legacyTargets[target.backend] = target
+				}
+			}
+			for name := range r.backends {
+				version := route.DiscoveryProtocols[name]
+				if _, ok := r.legacyTargets[name]; !ok || (version != protocolVersion20250618 && version != protocolVersion20251125) {
+					return fmt.Errorf("modernToLegacy needs a session binding and legacy protocol for %s on %s", name, route.Name)
+				}
+			}
+		}
+		if len(route.DiscoveryProtocols) > 0 {
+			for name, mode := range route.DiscoveryProtocols {
+				if _, ok := r.backends[name]; !ok {
+					return fmt.Errorf("discoveryProtocols references unknown backend %s on route %s", name, route.Name)
+				}
+				switch mode {
+				case "", discoveryAuto, protocolVersion20250618, protocolVersion20251125, protocolVersion20260728:
+				default:
+					return fmt.Errorf("invalid discovery protocol for route %s backend %s", route.Name, name)
+				}
+			}
+			if newConfig.discovery == nil {
+				newConfig.discovery = newDiscoveryCache()
+			}
+			newConfig.discovery.protocols[route.Name] = maps.Clone(route.DiscoveryProtocols)
 		}
 
 		// Build the static Never-mode indexes now that backends/routePrefixMode are populated,
@@ -362,14 +409,44 @@ func (p *ProxyConfig) LoadConfig(_ context.Context, config *filterapi.Config) er
 		newConfig.routes[route.Name] = r
 	}
 
-	toolsChanged := !p.sameTools(newConfig)
-	p.mcpProxyConfig = newConfig // This is racy, but we don't care.
-	p.configLoaded.Store(true)
-	if toolsChanged {
+	p.publishConfig(newConfig)
+	return nil
+}
+
+func (p *ProxyConfig) publishConfig(next *mcpProxyConfig) {
+	p.configMu.Lock()
+	changed := !p.sameTools(next)
+	if p.sessions != nil {
+		var targets map[sessionTarget]struct{}
+		if next != nil {
+			targets = next.sessionTargets
+		}
+		p.generation = p.sessions.publish(next != nil && len(next.routes) > 0, targets)
+	}
+	p.mcpProxyConfig = next
+	p.configMu.Unlock()
+	if changed {
 		p.toolChangeSignaler.Signal()
 	}
+}
 
-	return nil
+// forRequest pins the routing table, listener and encryption settings to
+// the same load. A nil snapshot makes the existing readiness check fail.
+func (p *ProxyConfig) forRequest() *ProxyConfig {
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
+	return &ProxyConfig{
+		mcpProxyConfig:             p.mcpProxyConfig,
+		sessions:                   p.sessions,
+		generation:                 p.generation,
+		toolChangeSignaler:         p.toolChangeSignaler,
+		l:                          p.l,
+		sessionCrypto:              p.sessionCrypto,
+		tracer:                     p.tracer,
+		client:                     p.client,
+		logRequestHeaderAttributes: p.logRequestHeaderAttributes,
+		maxRequestBodySize:         p.maxRequestBodySize,
+	}
 }
 
 // newMultiWatcherSignaler creates a new multi-watcher signaler.
@@ -395,6 +472,8 @@ func (p *ProxyConfig) currentSessionCrypto() SessionCrypto {
 	if p == nil {
 		return nil
 	}
+	p.configMu.RLock()
+	defer p.configMu.RUnlock()
 	if c := p.mcpProxyConfig; c != nil && c.sessionCrypto != nil {
 		return c.sessionCrypto
 	}
