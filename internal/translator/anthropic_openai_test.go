@@ -1140,3 +1140,75 @@ func TestAnthropicToOpenAITranslator_ResponseBody_StreamStateNilGuard(t *testing
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "stream state not initialized")
 }
+
+// vLLM reports which stop sequence ended generation in the non-standard
+// choices[].stop_reason field, next to finish_reason "stop".
+func TestAnthropicToOpenAITranslator_ResponseBody_StopSequence(t *testing.T) {
+	tests := []struct {
+		name             string
+		stopSequences    []string
+		finishReason     string
+		stopReasonJSON   string // value of choices[].stop_reason, "" to omit the field
+		wantStopReason   string
+		wantStopSequence any // nil when stop_sequence must be null
+	}{
+		{name: "matched stop sequence", stopSequences: []string{"END", "STOP"}, finishReason: "stop", stopReasonJSON: `"STOP"`, wantStopReason: "stop_sequence", wantStopSequence: "STOP"},
+		{name: "end of turn reports null stop_reason", stopSequences: []string{"END"}, finishReason: "stop", stopReasonJSON: `null`, wantStopReason: "end_turn"},
+		{name: "no stop_reason field", stopSequences: []string{"END"}, finishReason: "stop", wantStopReason: "end_turn"},
+		{name: "stop token ID is not a stop sequence", stopSequences: []string{"END"}, finishReason: "stop", stopReasonJSON: `151645`, wantStopReason: "end_turn"},
+		{name: "string not among the request stop sequences", stopSequences: []string{"END"}, finishReason: "stop", stopReasonJSON: `"</s>"`, wantStopReason: "end_turn"},
+		{name: "request without stop sequences", finishReason: "stop", stopReasonJSON: `"END"`, wantStopReason: "end_turn"},
+		{name: "only finish_reason stop reports a stop sequence", stopSequences: []string{"END"}, finishReason: "length", stopReasonJSON: `"END"`, wantStopReason: "max_tokens"},
+	}
+	for _, tt := range tests {
+		stopReasonField := ""
+		if tt.stopReasonJSON != "" {
+			stopReasonField = `,"stop_reason":` + tt.stopReasonJSON
+		}
+		newRequest := func(stream bool) *anthropic.MessagesRequest {
+			return &anthropic.MessagesRequest{
+				Model:         "m",
+				MaxTokens:     100,
+				Stream:        stream,
+				StopSequences: tt.stopSequences,
+				Messages:      []anthropic.MessageParam{{Role: anthropic.MessageRoleUser, Content: anthropic.MessageContent{Text: "Count"}}},
+			}
+		}
+
+		t.Run(tt.name+"/non-streaming", func(t *testing.T) {
+			translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+			_, _, err := translator.RequestBody(nil, newRequest(false), false)
+			require.NoError(t, err)
+			resp := `{"id":"chatcmpl-1","model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"1 2 3 "},"finish_reason":"` +
+				tt.finishReason + `"` + stopReasonField + `}],"usage":{"prompt_tokens":5,"completion_tokens":4}}`
+			_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(resp), true, nil)
+			require.NoError(t, err)
+			var got map[string]any
+			require.NoError(t, json.Unmarshal(body, &got))
+			assert.Equal(t, tt.wantStopReason, got["stop_reason"])
+			assert.Equal(t, tt.wantStopSequence, got["stop_sequence"])
+		})
+
+		t.Run(tt.name+"/streaming", func(t *testing.T) {
+			translator := NewAnthropicToChatCompletionOpenAITranslator("v1", "")
+			_, _, err := translator.RequestBody(nil, newRequest(true), false)
+			require.NoError(t, err)
+			input := `data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{"role":"assistant","content":"1 2 3 "}}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[{"index":0,"delta":{},"finish_reason":"` + tt.finishReason + `"` + stopReasonField + `}]}` + "\n\n" +
+				`data: {"id":"chatcmpl-1","model":"m","choices":[],"usage":{"prompt_tokens":5,"completion_tokens":4}}` + "\n\n" +
+				"data: [DONE]\n\n"
+			_, body, _, _, err := translator.ResponseBody(nil, strings.NewReader(input), true, nil)
+			require.NoError(t, err)
+			var delta map[string]any
+			for _, e := range parseSSEEventsFromBytes(body) {
+				if e.eventType == "message_delta" {
+					require.NoError(t, json.Unmarshal([]byte(e.data), &delta))
+				}
+			}
+			require.NotNil(t, delta, "message_delta must be emitted")
+			d := delta["delta"].(map[string]any)
+			assert.Equal(t, tt.wantStopReason, d["stop_reason"])
+			assert.Equal(t, tt.wantStopSequence, d["stop_sequence"])
+		})
+	}
+}

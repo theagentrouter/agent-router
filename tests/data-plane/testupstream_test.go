@@ -1742,6 +1742,50 @@ data: {"type":"message_stop"}`,
 			expStatus:       http.StatusBadRequest,
 			expResponseBody: `{"error":{"message":"Model not found","type":"invalid_request_error"},"request_id":"","type":"error"}`,
 		},
+		{
+			name:            "anthropic-openai - /anthropic/v1/messages - vLLM stop_reason reported as stop_sequence",
+			backend:         "openai",
+			path:            "/anthropic/v1/messages",
+			method:          http.MethodPost,
+			requestBody:     `{"model":"claude-test","max_tokens":100,"stop_sequences":["END"],"messages":[{"role":"user","content":"Count to three then say END"}]}`,
+			expRequestBody:  `{"messages":[{"content":"Count to three then say END","role":"user"}],"model":"claude-test","max_completion_tokens":100,"stop":["END"]}`,
+			expPath:         "/v1/chat/completions",
+			responseBody:    `{"id":"chatcmpl-ss","model":"qwen","choices":[{"index":0,"message":{"role":"assistant","content":"1 2 3 "},"finish_reason":"stop","stop_reason":"END"}],"usage":{"prompt_tokens":12,"completion_tokens":4}}`,
+			expStatus:       http.StatusOK,
+			expResponseBody: `{"id":"chatcmpl-ss","type":"message","role":"assistant","content":[{"type":"text","text":"1 2 3 "}],"model":"qwen","stop_reason":"stop_sequence","stop_sequence":"END","usage":{"cache_creation_input_tokens":0,"cache_read_input_tokens":0,"input_tokens":12,"output_tokens":4}}`,
+		},
+		{
+			name:           "anthropic-openai - /anthropic/v1/messages - streaming vLLM stop_reason reported as stop_sequence",
+			backend:        "openai",
+			path:           "/anthropic/v1/messages",
+			method:         http.MethodPost,
+			responseType:   "sse",
+			requestBody:    `{"model":"claude-test","max_tokens":100,"stop_sequences":["END"],"messages":[{"role":"user","content":"Count"}],"stream":true}`,
+			expRequestBody: `{"messages":[{"content":"Count","role":"user"}],"model":"claude-test","max_completion_tokens":100,"stream":true,"stream_options":{"include_usage":true},"stop":["END"]}`,
+			expPath:        "/v1/chat/completions",
+			responseBody: `{"id":"chatcmpl-ss","model":"qwen","choices":[{"index":0,"delta":{"role":"assistant","content":"1 2 3 "},"finish_reason":null}]}
+{"id":"chatcmpl-ss","model":"qwen","choices":[{"index":0,"delta":{},"finish_reason":"stop","stop_reason":"END"}]}
+{"id":"chatcmpl-ss","model":"qwen","choices":[],"usage":{"prompt_tokens":12,"completion_tokens":4}}
+[DONE]`,
+			expStatus: http.StatusOK,
+			expResponseBody: `event: message_start
+data: {"type":"message_start","message":{"id":"chatcmpl-ss","type":"message","role":"assistant","content":[],"model":"qwen","stop_reason":null,"stop_sequence":null,"usage":{"input_tokens":0,"output_tokens":0}}}
+
+event: content_block_start
+data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"1 2 3 "}}
+
+event: content_block_stop
+data: {"type":"content_block_stop","index":0}
+
+event: message_delta
+data: {"type":"message_delta","delta":{"stop_reason":"stop_sequence","stop_sequence":"END"},"usage":{"input_tokens":12,"output_tokens":4}}
+
+event: message_stop
+data: {"type":"message_stop"}`,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			listenerAddress := fmt.Sprintf("http://localhost:%d", listenerPort)

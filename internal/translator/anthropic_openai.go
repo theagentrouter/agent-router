@@ -42,6 +42,7 @@ type anthropicToOpenAIV1ChatCompletionTranslator struct {
 	passthroughTranslator *AnthropicMessagesTranslator
 	modelNameOverride     internalapi.ModelNameOverride
 	requestModel          internalapi.RequestModel
+	stopSequences         []string
 	stream                bool
 	streamState           *openAIStreamToAnthropicState
 	// The path of the chat completions endpoint, prefixed with the OpenAI path prefix.
@@ -60,6 +61,7 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 	a.stream = body.Stream
 	// Store the request model to use as fallback for response model
 	a.requestModel = cmp.Or(a.modelNameOverride, body.Model)
+	a.stopSequences = body.StopSequences
 
 	// Convert Anthropic message request body to OpenAI format.
 	openAIReq, err := buildOpenAIChatCompletionRequest(body, a.modelNameOverride)
@@ -83,8 +85,9 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) RequestBody(_ []byte, body
 
 	if body.Stream {
 		a.streamState = &openAIStreamToAnthropicState{
-			activeTools:  make(map[int64]*streamToolCall),
-			requestModel: a.requestModel,
+			activeTools:   make(map[int64]*streamToolCall),
+			requestModel:  a.requestModel,
+			stopSequences: a.stopSequences,
 		}
 	}
 
@@ -140,7 +143,7 @@ func (a *anthropicToOpenAIV1ChatCompletionTranslator) responseBodyNonStreaming(b
 		cacheWriteTokens,
 	)
 
-	anthropicResp := openAIResponseToAnthropic(openAIResp, responseModel)
+	anthropicResp := openAIResponseToAnthropic(openAIResp, responseModel, a.stopSequences)
 
 	// Redact and log response when enabled
 	if a.debugLogEnabled && a.enableRedaction && a.logger != nil {
