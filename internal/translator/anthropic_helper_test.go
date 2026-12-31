@@ -886,7 +886,7 @@ func TestOutputConfigAvailable(t *testing.T) {
 			model:     "claude-sonnet-4-6",
 			expected:  true,
 		},
-		// Newer models: supported on GCP Vertex AI, not on AWS Bedrock (InvokeModel).
+		// Newer models: supported on GCP Vertex AI and on AWS Bedrock (InvokeModel).
 		{
 			name:      "claude-opus-4-7 supported on GCP",
 			apiSchema: filterapi.APISchemaGCPAnthropic,
@@ -894,10 +894,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-4-7 not supported on AWS",
+			name:      "claude-opus-4-7 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-4-7",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-4-8 supported on GCP",
@@ -906,10 +906,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-4-8 not supported on AWS",
+			name:      "claude-opus-4-8 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-4-8",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-fable-5 supported on GCP",
@@ -918,10 +918,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-fable-5 not supported on AWS",
+			name:      "claude-fable-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-fable-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-5 supported on GCP",
@@ -930,10 +930,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-5 not supported on AWS",
+			name:      "claude-opus-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-opus-5-5 supported on GCP",
@@ -942,10 +942,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-opus-5-5 not supported on AWS",
+			name:      "claude-opus-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-opus-5-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-sonnet-5-5 supported on GCP",
@@ -954,10 +954,10 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-sonnet-5-5 not supported on AWS",
+			name:      "claude-sonnet-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-sonnet-5-5",
-			expected:  false,
+			expected:  true,
 		},
 		{
 			name:      "claude-haiku-5-5 supported on GCP",
@@ -966,10 +966,28 @@ func TestOutputConfigAvailable(t *testing.T) {
 			expected:  true,
 		},
 		{
-			name:      "claude-haiku-5-5 not supported on AWS",
+			name:      "claude-haiku-5-5 supported on AWS",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			model:     "claude-haiku-5-5",
+			expected:  true,
+		},
+		{
+			name:      "claude-mythos-preview supported on GCP",
+			apiSchema: filterapi.APISchemaGCPAnthropic,
+			model:     "claude-mythos-preview",
+			expected:  true,
+		},
+		{
+			name:      "claude-mythos-preview not supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "claude-mythos-preview",
 			expected:  false,
+		},
+		{
+			name:      "claude-mythos-5-2 supported on AWS",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			model:     "global.anthropic.claude-mythos-5-2",
+			expected:  true,
 		},
 		// Unsupported models on either backend.
 		{
@@ -1569,9 +1587,7 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			// claude-opus-4-8 is supported on GCP Vertex AI but not on AWS Bedrock
-			// (InvokeModel), so structured output must be enabled here.
-			name:      "structured output enabled on GCP for GCP-only model",
+			name:      "structured output enabled on GCP for claude-opus-4-8",
 			apiSchema: filterapi.APISchemaGCPAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-opus-4-8",
@@ -1598,9 +1614,8 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 			},
 		},
 		{
-			// Mirror of the case above: the same GCP-only model must NOT enable
-			// structured output on the AWS Bedrock (InvokeModel) path.
-			name:      "structured output rejected on AWS for GCP-only model",
+			// Bedrock (InvokeModel) supports structured outputs for the same models as Vertex AI.
+			name:      "structured output enabled on AWS for claude-opus-4-8",
 			apiSchema: filterapi.APISchemaAWSAnthropic,
 			request: &openai.ChatCompletionRequest{
 				Model:               "claude-opus-4-8",
@@ -1621,7 +1636,38 @@ func TestBuildAnthropicParamsWithStructuredOutput(t *testing.T) {
 					},
 				},
 			},
-			expectErr: true,
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+			},
+		},
+		{
+			// A Bedrock cross-region inference profile ID matches by model substring.
+			name:      "structured output enabled on AWS for a Bedrock inference profile ID",
+			apiSchema: filterapi.APISchemaAWSAnthropic,
+			request: &openai.ChatCompletionRequest{
+				Model:               "us.anthropic.claude-sonnet-5-5",
+				MaxCompletionTokens: ptr.To(int64(1024)),
+				Messages: []openai.ChatCompletionMessageParamUnion{
+					{OfUser: &openai.ChatCompletionUserMessageParam{
+						Role:    "user",
+						Content: openai.StringOrUserRoleContentUnion{Value: "test"},
+					}},
+				},
+				ResponseFormat: &openai.ChatCompletionResponseFormatUnion{
+					OfJSONSchema: &openai.ChatCompletionResponseFormatJSONSchema{
+						Type: "json_schema",
+						JSONSchema: openai.ChatCompletionResponseFormatJSONSchemaJSONSchema{
+							Name:   "test_schema",
+							Schema: []byte(`{"type":"object"}`),
+						},
+					},
+				},
+			},
+			expectSchema: true,
+			expectedSchema: map[string]any{
+				"type": "object",
+			},
 		},
 	}
 
