@@ -73,6 +73,12 @@ type MCPRoute struct {
 	// Backends is the list of backends that this route can route to.
 	Backends []MCPBackend `json:"backends"`
 
+	// DiscoveryProtocols optionally selects a server/discover policy per
+	// backend name. Omitted entries retain live discovery. "auto" enables
+	// cached detection, 2025-06-18 and 2025-11-25 skip the probe, and
+	// 2026-07-28 requires a modern response. This does not enable translation.
+	DiscoveryProtocols map[MCPBackendName]string `json:"discoveryProtocols,omitempty"`
+
 	// Authorization is the authorization configuration for this route.
 	Authorization *MCPRouteAuthorization `json:"authorization,omitempty"`
 
