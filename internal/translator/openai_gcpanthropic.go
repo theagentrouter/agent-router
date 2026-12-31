@@ -156,6 +156,36 @@ func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) ResponseError(respHeade
 	return
 }
 
+// ClassifyError maps Anthropic provider errors to the canonical client contract.
+func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) ClassifyError(status int, body []byte) ErrorContract {
+	contract := DefaultErrorContract(status)
+	var payload anthropic.ErrorResponse
+	if err := json.Unmarshal(body, &payload); err != nil {
+		return contract
+	}
+	contract.Message = payload.Error.Message
+
+	switch payload.Error.Type {
+	case "invalid_request_error":
+		contract.Status, contract.Type = 400, "BadRequest"
+	case "authentication_error":
+		contract.Status, contract.Type = 401, "Unauthorized"
+	case "permission_error":
+		contract.Status, contract.Type = 403, "Forbidden"
+	case "not_found_error":
+		contract.Status, contract.Type = 404, "NotFound"
+	case "request_too_large":
+		contract.Status, contract.Type = 413, "PayloadTooLarge"
+	case "rate_limit_error":
+		contract.Status, contract.Type = 429, "RateLimited"
+	case "api_error", "internal_server_error":
+		contract.Status, contract.Type = 500, "InternalError"
+	case "service_unavailable_error", "overloaded_error":
+		contract.Status, contract.Type = 503, "ServiceUnavailable"
+	}
+	return contract
+}
+
 // SetRedactionConfig implements [ResponseRedactor.SetRedactionConfig].
 func (o *openAIToGCPAnthropicTranslatorV1ChatCompletion) SetRedactionConfig(debugLogEnabled, enableRedaction bool, logger *slog.Logger) {
 	o.debugLogEnabled = debugLogEnabled

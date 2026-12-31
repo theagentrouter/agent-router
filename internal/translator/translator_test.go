@@ -28,3 +28,31 @@ func TestStreamResponseError(t *testing.T) {
 	require.EqualError(t, err, "upstream failed mid-stream: api_error")
 	require.EqualError(t, &StreamResponseError{}, "upstream failed mid-stream")
 }
+
+func TestDefaultErrorContract(t *testing.T) {
+	tests := []struct {
+		status    int
+		errorType string
+	}{
+		{400, "BadRequest"},
+		{401, "Unauthorized"},
+		{403, "Forbidden"},
+		{404, "NotFound"},
+		{408, "RequestTimeout"},
+		{409, "Conflict"},
+		{413, "PayloadTooLarge"},
+		{422, "UnprocessableEntity"},
+		{429, "RateLimited"},
+		{500, "InternalError"},
+		{501, "NotImplemented"},
+		{502, "BadGateway"},
+		{503, "ServiceUnavailable"},
+		{504, "GatewayTimeout"},
+		{599, "UpstreamError"},
+	}
+	for _, test := range tests {
+		contract := DefaultErrorContract(test.status)
+		require.Equal(t, test.status, contract.Status)
+		require.Equal(t, test.errorType, contract.Type)
+	}
+}

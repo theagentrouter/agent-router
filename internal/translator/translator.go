@@ -82,6 +82,58 @@ type Translator[ReqT any, SpanT any] interface {
 	)
 }
 
+// ErrorContract is the canonical status and error identity exposed to clients.
+// Translators can override individual fields when a provider supplies a more
+// specific classification; empty fields retain the processor defaults.
+type ErrorContract struct {
+	Status  int
+	Type    string
+	Message string
+}
+
+// ErrorContractClassifier is an optional translator interface for mapping a
+// provider error body to the canonical client error contract.
+type ErrorContractClassifier interface {
+	ClassifyError(status int, body []byte) ErrorContract
+}
+
+// DefaultErrorContract returns the canonical status and type for an upstream
+// HTTP status. Provider-specific classifiers may refine the result.
+func DefaultErrorContract(status int) ErrorContract {
+	errorType := "UpstreamError"
+	switch status {
+	case 400:
+		errorType = "BadRequest"
+	case 401:
+		errorType = "Unauthorized"
+	case 403:
+		errorType = "Forbidden"
+	case 404:
+		errorType = "NotFound"
+	case 408:
+		errorType = "RequestTimeout"
+	case 409:
+		errorType = "Conflict"
+	case 413:
+		errorType = "PayloadTooLarge"
+	case 422:
+		errorType = "UnprocessableEntity"
+	case 429:
+		errorType = "RateLimited"
+	case 500:
+		errorType = "InternalError"
+	case 501:
+		errorType = "NotImplemented"
+	case 502:
+		errorType = "BadGateway"
+	case 503:
+		errorType = "ServiceUnavailable"
+	case 504:
+		errorType = "GatewayTimeout"
+	}
+	return ErrorContract{Status: status, Type: errorType}
+}
+
 // StreamResponseError carries a translated upstream error event that must be sent before ending the stream.
 type StreamResponseError struct {
 	Err error
