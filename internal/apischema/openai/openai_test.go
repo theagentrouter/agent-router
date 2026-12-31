@@ -516,6 +516,19 @@ func TestModelListMarshal(t *testing.T) {
 	require.Equal(t, time.Time(model.Created).Unix(), time.Time(out.Data[0].Created).Unix())
 }
 
+func TestChatCompletionMessageParamUnionDuplicateRole(t *testing.T) {
+	const input = `{"role":"user","role":"assistant","name":"alex","content":"Hello!"}`
+	var message ChatCompletionMessageParamUnion
+	require.NoError(t, json.Unmarshal([]byte(input), &message))
+	require.Equal(t, ChatCompletionMessageParamUnion{
+		OfUser: &ChatCompletionUserMessageParam{
+			Role:    ChatMessageRoleAssistant,
+			Name:    "alex",
+			Content: StringOrUserRoleContentUnion{Value: "Hello!"},
+		},
+	}, message)
+}
+
 func TestChatCompletionMessageParamUnionMarshal(t *testing.T) {
 	testCases := []struct {
 		name     string
