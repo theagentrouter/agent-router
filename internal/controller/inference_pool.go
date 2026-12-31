@@ -336,9 +336,9 @@ func (c *InferencePoolController) gatewayEventHandler(ctx context.Context, obj c
 		return nil
 	}
 
-	// Find all InferencePools in the same namespace that might be affected by this Gateway.
+	// Routes can reference a parent Gateway in a different namespace from their InferencePool.
 	var inferencePools gwaiev1.InferencePoolList
-	if err := c.client.List(ctx, &inferencePools, client.InNamespace(gateway.Namespace)); err != nil {
+	if err := c.client.List(ctx, &inferencePools); err != nil {
 		c.logger.Error(err, "failed to list InferencePools for Gateway event", "gateway", gateway.Name)
 		return nil
 	}
