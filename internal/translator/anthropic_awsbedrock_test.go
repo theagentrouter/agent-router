@@ -2129,3 +2129,27 @@ func TestAnthropicToAWSBedrockTranslator_ResponseBody_NullContentBlock(t *testin
 	require.Contains(t, string(body), "Hello!")
 	require.Equal(t, tokenUsageFrom(10, -1, -1, 20, 30, -1), tokenUsage)
 }
+
+func TestAnthropicToAWSBedrockTranslator_BedrockStopReasonToAnthropicStopReason(t *testing.T) {
+	translator := &anthropicToAWSBedrockTranslator{}
+	for _, tc := range []struct {
+		bedrock string
+		want    anthropicschema.StopReason
+	}{
+		{awsbedrock.StopReasonEndTurn, anthropicschema.StopReasonEndTurn},
+		{awsbedrock.StopReasonMaxTokens, anthropicschema.StopReasonMaxTokens},
+		{awsbedrock.StopReasonStopSequence, anthropicschema.StopReasonStopSequence},
+		{awsbedrock.StopReasonToolUse, anthropicschema.StopReasonToolUse},
+		// The model hit its context window: the response is truncated, not finished.
+		{awsbedrock.StopReasonModelContextWindowExceeded, anthropicschema.StopReasonModelContextWindowExceeded},
+		// A guardrail or content filter stopped the response, as finish_reason
+		// content_filter reports on the OpenAI path.
+		{awsbedrock.StopReasonGuardrailIntervened, anthropicschema.StopReasonRefusal},
+		{awsbedrock.StopReasonContentFiltered, anthropicschema.StopReasonRefusal},
+		{"something_new", anthropicschema.StopReasonEndTurn},
+	} {
+		t.Run(tc.bedrock, func(t *testing.T) {
+			require.Equal(t, tc.want, translator.bedrockStopReasonToAnthropicStopReason(tc.bedrock))
+		})
+	}
+}
