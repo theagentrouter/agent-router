@@ -10,6 +10,7 @@ import (
 	"context"
 	"crypto/rand"
 	_ "embed"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -97,7 +98,9 @@ type runCmdContext struct {
 // All files are written to XDG Base Directory locations:
 //  1. State: $AIGW_STATE_HOME/runs/{runID}/ - configs, resources, logs
 //  2. Runtime: $AIGW_RUNTIME_DIR/{runID}/ - ephemeral sockets
-func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) error {
+func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) (runErr error) {
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
 	start := time.Now()
 
 	// First, we need to create the self-signed certificates used for communication between the EG and Envoy.
@@ -148,14 +151,18 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	// Do the translation of the given AI Gateway resources Yaml into Envoy Gateway resources and write them to the file.
 	resourcesBuf := &bytes.Buffer{}
 	runCtx := &runCmdContext{
-		isDebug:                        c.Debug,
-		envoyGatewayResourcesOut:       resourcesBuf,
-		stderrLogger:                   debugLogger,
-		stderr:                         stderr,
-		tmpdir:                         filepath.Dir(o.logPath), // runDir
-		udsPath:                        o.extprocUDSPath,
-		adminPort:                      c.AdminPort,
-		extProcLauncher:                o.extProcLauncher,
+		isDebug:                  c.Debug,
+		envoyGatewayResourcesOut: resourcesBuf,
+		stderrLogger:             debugLogger,
+		stderr:                   stderr,
+		tmpdir:                   filepath.Dir(o.logPath), // runDir
+		udsPath:                  o.extprocUDSPath,
+		adminPort:                c.AdminPort,
+		extProcLauncher: func(ctx context.Context, args []string, w io.Writer) error {
+			// Stop the gateway when the processor exits, including during startup.
+			defer cancel()
+			return o.extProcLauncher(ctx, args, w)
+		},
 		mcpSessionEncryptionIterations: c.MCPSessionEncryptionIterations,
 		fileIDEncryptionIterations:     c.FileIDEncryptionIterations,
 	}
@@ -202,10 +209,19 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if os.Getenv(mcpSessionEncryptionSeedEnvVar) == "" {
 		runCtx.mcpSessionEncryptionSeed = mcpSessionSeedForRun(filepath.Join(o.ConfigHome, mcpSessionEncryptionSeedFile), stderr)
 	}
-	fakeClient, extProxDone, listenerPort, err := runCtx.writeEnvoyResourcesAndRunExtProc(ctx, aiGatewayResourcesYaml)
+	fakeClient, extProcDone, listenerPort, err := runCtx.writeEnvoyResourcesAndRunExtProc(ctx, aiGatewayResourcesYaml)
 	if err != nil {
 		return fmt.Errorf("failed to write envoy resources and run extproc: %w", err)
 	}
+	var stopExtension func()
+	// Every exit after launch owns shutdown, including setup failures. Keep
+	// a single reader for the result so cancellation cannot discard errors.
+	defer func() {
+		cancel()
+		if stopErr := waitForRunShutdown(extProcDone, stopExtension, 10*time.Second); stopErr != nil {
+			runErr = errors.Join(runErr, stopErr)
+		}
+	}()
 	err = os.WriteFile(o.egResourcesPath, resourcesBuf.Bytes(), 0o600)
 	if err != nil {
 		return fmt.Errorf("failed to write file %s: %w", o.egResourcesPath, err)
@@ -219,7 +235,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	if err != nil {
 		return fmt.Errorf("failed to listen: %w", err)
 	}
-	s := grpc.NewServer()
+	s := newRunExtensionServer()
 	requestHeaderAttributes := envOptional("OTEL_AIGW_REQUEST_HEADER_ATTRIBUTES")
 	logRequestHeaderAttributes := envOptional("OTEL_AIGW_LOG_REQUEST_HEADER_ATTRIBUTES")
 	quotaRateLimitServiceAddr := "envoy-ai-gateway-ratelimit.envoy-gateway-system"
@@ -227,23 +243,18 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	const quotaRateLimitFailureModeDeny = false
 	extSrv, err := extensionserver.New(fakeClient, nil, ctrl.Log, o.extprocUDSPath, true, requestHeaderAttributes, logRequestHeaderAttributes, quotaRateLimitServiceAddr, quotaRateLimitTimeout, quotaRateLimitFailureModeDeny)
 	if err != nil {
+		_ = lis.Close()
 		return err
 	}
 	extSrv.SetStandaloneListenerAddress(c.ListenAddress)
 	egextension.RegisterEnvoyGatewayExtensionServer(s, extSrv)
 	grpc_health_v1.RegisterHealthServer(s, extSrv)
 
-	serverCtx, serverCancel := context.WithCancel(ctx)
-
-	var extProcErr error
-	go func() {
-		select {
-		case <-ctx.Done():
-		case extProcErr = <-extProxDone:
-		}
-		s.GracefulStop()
-		serverCancel()
-	}()
+	// Let active RPCs drain while the gateway is shutting down. Once
+	// ExecuteContext returns, release the listener even if an RPC is stuck.
+	stopDrain := context.AfterFunc(ctx, s.GracefulStop)
+	defer stopDrain()
+	stopExtension = s.Stop
 	go func() {
 		if err := s.Serve(lis); err != nil {
 			debugLogger.Error("Failed to run extension server", "error", err)
@@ -256,7 +267,7 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 	//
 	// Now running the `envoy-gateway` CLI alternative below by passing `--config-path` to `egConfigPath`.
 	// Then the agent will read the resources from the file pointed inside the config and start the Envoy process.
-	runnerErrorHandler := newRunnerErrorHandler(os.Stderr, serverCancel)
+	runnerErrorHandler := newRunnerErrorHandler(os.Stderr, cancel)
 	server := root.GetRootCommand(runnerErrorHandler)
 
 	// TODO: enable the log by default after the issue is resolved: https://github.com/envoyproxy/gateway/issues/6596
@@ -271,10 +282,42 @@ func run(ctx context.Context, c *cmdRun, o *runOpts, stdout, stderr io.Writer) e
 
 	// Start the gateway server. This will block until the server is stopped.
 	// The startup hook (configured via middleware) will print the status message when Envoy is ready.
-	if err := server.ExecuteContext(serverCtx); err != nil {
+	if err := server.ExecuteContext(ctx); err != nil {
 		return fmt.Errorf("failed to execute server: %w", err)
 	}
-	return extProcErr
+	return nil
+}
+
+func newRunExtensionServer() *grpc.Server {
+	// Stop and GracefulStop both wait for connections still handshaking.
+	return grpc.NewServer(grpc.ConnectionTimeout(2 * time.Second))
+}
+
+// Share one deadline across both components. On setup errors there may
+// be no extension server yet. Wait for each result at most once.
+func waitForRunShutdown(processor <-chan error, stopExtension func(), timeout time.Duration) error {
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	var stopped chan struct{}
+	if stopExtension != nil {
+		stopped = make(chan struct{})
+		go func(done chan struct{}) {
+			defer close(done)
+			stopExtension()
+		}(stopped)
+	}
+	var result error
+	for processor != nil || stopped != nil {
+		select {
+		case result = <-processor:
+			processor = nil
+		case <-stopped:
+			stopped = nil
+		case <-timer.C:
+			return errors.Join(result, fmt.Errorf("waiting for gateway shutdown (extproc pending=%t, extension pending=%t): %w", processor != nil, stopped != nil, context.DeadlineExceeded))
+		}
+	}
+	return result
 }
 
 // newEnvoyRunMiddleware sets options for running Envoy and returns a middleware
@@ -579,7 +622,7 @@ func (runCtx *runCmdContext) mustStartExtProc(
 		args = append(args, "-logRequestHeaderAttributes", value)
 	}
 
-	done := make(chan error)
+	done := make(chan error, 1)
 	go func() {
 		if err := runCtx.extProcLauncher(ctx, args, runCtx.stderr); err != nil {
 			runCtx.stderrLogger.Error("Failed to run external processor", "error", err)
