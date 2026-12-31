@@ -14,6 +14,7 @@ import (
 	"github.com/anthropics/anthropic-sdk-go/shared/constant"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
 	"k8s.io/utils/ptr"
 
 	"github.com/envoyproxy/ai-gateway/internal/apischema/openai"
@@ -2141,7 +2142,63 @@ func TestOpenAIToAnthropicMessages_ToolResultCacheControl(t *testing.T) {
 		})
 		require.NoError(t, err)
 		require.Equal(t, ephemeral, msgs[0].Content[0].OfToolResult.CacheControl)
+		require.Equal(t, anthropic.CacheControlEphemeralParam{}, msgs[0].Content[0].OfToolResult.Content[0].OfText.CacheControl)
 	})
+
+	oneHour := anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral](), TTL: anthropic.CacheControlEphemeralTTLTTL1h}
+	for _, tc := range []struct {
+		name      string
+		parts     []openai.ChatCompletionContentPartTextParam
+		message   *openai.AnthropicContentFields
+		wantOuter anthropic.CacheControlEphemeralParam
+	}{
+		{
+			name: "marker on an earlier part moves to the tool_result",
+			parts: []openai.ChatCompletionContentPartTextParam{
+				{Type: "text", Text: "one", AnthropicContentFields: &openai.AnthropicContentFields{CacheControl: oneHour}},
+				{Type: "text", Text: "two"},
+			},
+			wantOuter: oneHour,
+		},
+		{
+			name: "markers on several parts keep the last one",
+			parts: []openai.ChatCompletionContentPartTextParam{
+				{Type: "text", Text: "one", AnthropicContentFields: &openai.AnthropicContentFields{CacheControl: oneHour}},
+				{Type: "text", Text: "two", AnthropicContentFields: &openai.AnthropicContentFields{CacheControl: ephemeral}},
+			},
+			wantOuter: ephemeral,
+		},
+		{
+			name: "message-level marker wins over a part marker",
+			parts: []openai.ChatCompletionContentPartTextParam{
+				{Type: "text", Text: "one", AnthropicContentFields: &openai.AnthropicContentFields{CacheControl: ephemeral}},
+			},
+			message:   &openai.AnthropicContentFields{CacheControl: oneHour},
+			wantOuter: oneHour,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			msgs, _, err := openAIToAnthropicMessages([]openai.ChatCompletionMessageParamUnion{
+				{OfTool: &openai.ChatCompletionToolMessageParam{
+					Role:                   openai.ChatMessageRoleTool,
+					ToolCallID:             "toolu_parts",
+					Content:                openai.ContentUnion{Value: tc.parts},
+					AnthropicContentFields: tc.message,
+				}},
+			})
+			require.NoError(t, err)
+			result := msgs[0].Content[0].OfToolResult
+			require.Equal(t, tc.wantOuter, result.CacheControl)
+			require.Len(t, result.Content, len(tc.parts))
+			for i := range result.Content {
+				require.Equal(t, anthropic.CacheControlEphemeralParam{}, result.Content[i].OfText.CacheControl, "part %d", i)
+			}
+			body, err := json.Marshal(result)
+			require.NoError(t, err)
+			require.True(t, gjson.GetBytes(body, "cache_control").Exists())
+			require.Empty(t, gjson.GetBytes(body, "content.#.cache_control").Array(), string(body))
+		})
+	}
 }
 
 // The space after the SSE field colon is optional per the specification, and some
@@ -2735,4 +2792,24 @@ func TestOpenAIMessageToAnthropicMessageRoleAssistant_ThinkingBlocks(t *testing.
 			require.Equal(t, tc.wantBlocks, got)
 		})
 	}
+}
+
+func TestToolResultContent_ImageAndDocumentMarkers(t *testing.T) {
+	ephemeral := anthropic.CacheControlEphemeralParam{Type: constant.ValueOf[constant.Ephemeral]()}
+
+	image := anthropic.NewImageBlockBase64("image/png", "aGVsbG8=")
+	image.OfImage.CacheControl = ephemeral
+	content, cc := toolResultContent([]anthropic.ContentBlockParamUnion{image})
+	require.Len(t, content, 1)
+	require.NotNil(t, content[0].OfImage)
+	require.Equal(t, anthropic.CacheControlEphemeralParam{}, content[0].OfImage.CacheControl)
+	require.Equal(t, ephemeral, cc)
+
+	doc := anthropic.NewDocumentBlock(anthropic.PlainTextSourceParam{Data: "doc"})
+	doc.OfDocument.CacheControl = ephemeral
+	content, cc = toolResultContent([]anthropic.ContentBlockParamUnion{doc})
+	require.Len(t, content, 1)
+	require.NotNil(t, content[0].OfDocument)
+	require.Equal(t, anthropic.CacheControlEphemeralParam{}, content[0].OfDocument.CacheControl)
+	require.Equal(t, ephemeral, cc)
 }

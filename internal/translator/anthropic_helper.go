@@ -293,6 +293,33 @@ func isCacheEnabled(fields *openai.AnthropicContentFields) bool {
 	return fields != nil && fields.CacheControl.Type == constant.ValueOf[constant.Ephemeral]()
 }
 
+// toolResultContent converts the content blocks of a tool message into tool_result content.
+// Anthropic rejects cache_control inside tool_result content, so the markers are cleared there and
+// the last one is returned for the caller to place on the tool_result block.
+func toolResultContent(blocks []anthropic.ContentBlockParamUnion) (content []anthropic.ToolResultBlockParamContentUnion, cacheControl anthropic.CacheControlEphemeralParam) {
+	for i := range blocks {
+		var trb anthropic.ToolResultBlockParamContentUnion
+		var cc *anthropic.CacheControlEphemeralParam
+		switch {
+		case blocks[i].OfText != nil:
+			trb.OfText = blocks[i].OfText
+			cc = &blocks[i].OfText.CacheControl
+		case blocks[i].OfImage != nil:
+			trb.OfImage = blocks[i].OfImage
+			cc = &blocks[i].OfImage.CacheControl
+		case blocks[i].OfDocument != nil:
+			trb.OfDocument = blocks[i].OfDocument
+			cc = &blocks[i].OfDocument.CacheControl
+		}
+		if cc != nil && cc.Type != "" {
+			cacheControl = *cc
+			*cc = anthropic.CacheControlEphemeralParam{}
+		}
+		content = append(content, trb)
+	}
+	return
+}
+
 // convertContentPartsToAnthropic iterates over a slice of OpenAI content parts
 // and converts each into an Anthropic content block.
 func convertContentPartsToAnthropic(parts []openai.ChatCompletionContentPartUserUnionParam) ([]anthropic.ContentBlockParamUnion, error) {
@@ -587,25 +614,7 @@ func openAIToAnthropicMessages(openAIMsgs []openai.ChatCompletionMessageParamUni
 					return
 				}
 
-				var toolContent []anthropic.ToolResultBlockParamContentUnion
-				var cacheControl *anthropic.CacheControlEphemeralParam
-
-				for i := range contentBlocks {
-					var trb anthropic.ToolResultBlockParamContentUnion
-					// Check if the translated part has caching enabled.
-					switch {
-					case contentBlocks[i].OfText != nil:
-						trb.OfText = contentBlocks[i].OfText
-						cacheControl = &contentBlocks[i].OfText.CacheControl
-					case contentBlocks[i].OfImage != nil:
-						trb.OfImage = contentBlocks[i].OfImage
-						cacheControl = &contentBlocks[i].OfImage.CacheControl
-					case contentBlocks[i].OfDocument != nil:
-						trb.OfDocument = contentBlocks[i].OfDocument
-						cacheControl = &contentBlocks[i].OfDocument.CacheControl
-					}
-					toolContent = append(toolContent, trb)
-				}
+				toolContent, partCacheControl := toolResultContent(contentBlocks)
 
 				isError := false
 				if contentStr, ok := toolMsg.Content.Value.(string); ok {
@@ -629,8 +638,8 @@ func openAIToAnthropicMessages(openAIMsgs []openai.ChatCompletionMessageParamUni
 				switch {
 				case isCacheEnabled(toolMsg.AnthropicContentFields):
 					toolResultBlock.CacheControl = toolMsg.CacheControl
-				case cacheControl != nil:
-					toolResultBlock.CacheControl = *cacheControl
+				case partCacheControl.Type != "":
+					toolResultBlock.CacheControl = partCacheControl
 				}
 
 				toolResultBlockUnion := anthropic.ContentBlockParamUnion{OfToolResult: &toolResultBlock}
