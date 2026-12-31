@@ -845,6 +845,16 @@ func (m *mcpRequestContext) mergeToolsList(s *session, responses []broadCastResp
 		return resp
 	}
 
+	// Evaluate visibility against the same HTTP attributes as tools/call.
+	// A listing has no call arguments, even if the client supplied list params.
+	var base *authorizationRequest
+	var ac *authzContext
+	if auth := route.authorization; auth != nil {
+		base = m.newHTTPAuthorizationRequest()
+		base.MCPMethod = "tools/call"
+		ac = m.newAuthzContext(base, auth.VerifiedJWT)
+	}
+
 	// Aggregate tools from all backends. Per-backend PrefixMode controls whether a backend's
 	// tools are prefixed with "<backendName>__" (Always) or exposed as bare names (Never).
 	// Never-mode bare names are exactly the ones in route.neverModeToolIndex, a static map
@@ -859,13 +869,10 @@ func (m *mcpRequestContext) mergeToolsList(s *session, responses []broadCastResp
 			if selector != nil && !selector.allows(tool.Name) {
 				continue
 			}
-			if route.authorization != nil {
-				allowed, _ := m.authorizeRequest(route.authorization, &authorizationRequest{
-					Headers:   m.requestHeaders,
-					MCPMethod: "tools/call",
-					Backend:   r.backendName,
-					Tool:      tool.Name,
-				})
+			if base != nil {
+				req := *base
+				req.Backend, req.Tool = r.backendName, tool.Name
+				allowed, _ := m.authorizeRequestWith(route.authorization, &req, ac)
 				if !allowed {
 					continue
 				}
