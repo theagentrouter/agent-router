@@ -88,6 +88,9 @@ type openAIToGCPVertexAITranslatorV1ChatCompletion struct {
 	// longer carries the functionCall part, so the finish_reason must be derived
 	// from the whole stream, not just the current chunk.
 	streamedToolCall bool
+	// regexTextDecoders decodes the JSON string literal that a guided_regex response streams in, one
+	// decoder per candidate index.
+	regexTextDecoders map[int]*geminiRegexTextDecoder
 	// Redaction configuration for debug logging
 	debugLogEnabled bool
 	enableRedaction bool
@@ -395,6 +398,24 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) extractToolCallsFromGemi
 	return toolCalls, signatureBuilder.String(), nil
 }
 
+// decodeStreamingRegexText decodes one chunk of the guided_regex text of the candidate at index. On the
+// candidate's last chunk it also emits any escape sequence held back from earlier chunks.
+func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) decodeStreamingRegexText(index int, chunk string, last bool) string {
+	if o.regexTextDecoders == nil {
+		o.regexTextDecoders = make(map[int]*geminiRegexTextDecoder)
+	}
+	decoder, ok := o.regexTextDecoders[index]
+	if !ok {
+		decoder = &geminiRegexTextDecoder{}
+		o.regexTextDecoders[index] = decoder
+	}
+	text := decoder.decode(chunk)
+	if last {
+		text += decoder.flush()
+	}
+	return text
+}
+
 // geminiCandidatesToOpenAIStreamingChoices converts Gemini candidates to OpenAI streaming choices.
 func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiCandidatesToOpenAIStreamingChoices(candidates []*genai.Candidate) ([]openai.ChatCompletionResponseChunkChoice, error) {
 	responseMode := o.responseMode
@@ -419,6 +440,9 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiCandidatesToOpenAI
 
 			// Extract thought summary and text from parts for streaming (delta).
 			thoughtSummary, content, signature := extractTextAndThoughtSummaryFromGeminiParts(candidate.Content.Parts, responseMode)
+			if responseMode == responseModeRegex {
+				content = o.decodeStreamingRegexText(i, content, candidate.FinishReason != "")
+			}
 			if thoughtSummary != "" {
 				delta.ReasoningContent = &openai.StreamReasoningContent{
 					Text: thoughtSummary,
@@ -452,6 +476,12 @@ func (o *openAIToGCPVertexAITranslatorV1ChatCompletion) geminiCandidatesToOpenAI
 			choice.Delta = delta
 		} else {
 			choice.Delta = &openai.ChatCompletionResponseChunkChoiceDelta{}
+			// The finish reason can arrive on a chunk without content; it still ends the candidate's text.
+			if responseMode == responseModeRegex && candidate.FinishReason != "" {
+				if content := o.decodeStreamingRegexText(i, "", true); content != "" {
+					choice.Delta.Content = &content
+				}
+			}
 		}
 
 		// Track whether a tool call has been streamed at any point in the response.
