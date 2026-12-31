@@ -249,6 +249,19 @@ func (p *phase) String() string {
 // Since the testupstream server takes 200ms interval between each chunk, this ensures that the request
 // lasts long enough to overlap with pod restarts during the upgrade.
 func makeRequest(t *testing.T, ipAddress string, phase string) error {
+	return sendInferenceRequest(newInferenceRequest(t, ipAddress), phase)
+}
+
+func makeCRDPreUpgradeRequest(t *testing.T, ipAddress string) error {
+	req := newInferenceRequest(t, ipAddress)
+	// The old proxy waits for downstream connections to close while draining.
+	// This one-off check must not leave an idle connection across the upgrade.
+	req.Close = true
+	return sendInferenceRequest(req, "before upgrade")
+}
+
+func newInferenceRequest(t *testing.T, ipAddress string) *http.Request {
+	t.Helper()
 	req, err := http.NewRequest("POST", fmt.Sprintf("http://%s/v1/chat/completions", ipAddress),
 		strings.NewReader(`{"messages":[{"role":"user","content":"Say this is a test"}],"model":"some-cool-model", "stream":true}`))
 	require.NoError(t, err, "failed to create request")
@@ -289,6 +302,10 @@ func makeRequest(t *testing.T, ipAddress string, phase string) error {
 		`)),
 	)
 
+	return req
+}
+
+func sendInferenceRequest(req *http.Request, phase string) error {
 	client := &http.Client{
 		Timeout: 30 * time.Second,
 	}
@@ -500,7 +517,7 @@ func TestCRDVersionUpgrade(t *testing.T) {
 
 	// Step 3: Verify inference calls work with v1alpha1
 	t.Log("Step 3: Verifying inference calls work with v1alpha1 resources")
-	require.NoError(t, makeRequest(t, ipAddress, "before upgrade"))
+	require.NoError(t, makeCRDPreUpgradeRequest(t, ipAddress))
 	t.Log("Inference calls successful with v1alpha1")
 
 	// Step 4: Upgrade to latest version (with v1beta1 CRDs)
