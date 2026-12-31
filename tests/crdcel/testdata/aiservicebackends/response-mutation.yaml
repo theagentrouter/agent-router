@@ -1,0 +1,38 @@
+# Copyright Envoy AI Gateway Authors
+# SPDX-License-Identifier: Apache-2.0
+# The full text of the Apache license is available in the LICENSE file at
+# the root of the repo.
+
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIServiceBackend
+metadata:
+  name: response-mutation
+  namespace: default
+spec:
+  schema:
+    name: OpenAI
+  backendRef:
+    name: dog-service
+    kind: Backend
+    group: gateway.envoyproxy.io
+    port: 80
+  bodyMutation:
+    response:
+      remove: [system_fingerprint]
+      set:
+        - path: request_id
+          valueFrom:
+            requestHeader: X-Request-Id
+      toolCallArguments:
+        remove: [debug]
+        set:
+          - path: source
+            value: gateway
+          - path: trace_id
+            valueFrom:
+              requestHeader: X-Request-Id
+          - path: call_token
+            valueFrom:
+              http:
+                url: http://token-service:8080/issue
+                responseField: token

@@ -34,6 +34,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
+	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
@@ -123,6 +124,7 @@ type (
 		requestHeaders           map[string]string
 		responseHeaders          map[string]string
 		responseEncoding         string
+		responseMutation         *responsemutator.Plan
 		compressedBuf            []byte // accumulates raw compressed bytes across streaming chunks
 		decompressedOffset       int    // tracks decompressed bytes already returned
 		responseStreamTerminated bool   // a terminal SSE error was returned; discard any later upstream chunks
@@ -559,9 +561,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	}()
 
 	u.responseHeaders = headersToMap(headers)
-	if enc := u.responseHeaders["content-encoding"]; enc != "" {
-		u.responseEncoding = enc
-	}
+	u.responseEncoding = u.responseHeaders["content-encoding"]
 	// Reset streaming decompression state for new response (important for retries).
 	u.compressedBuf = nil
 	u.decompressedOffset = 0
@@ -583,6 +583,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 	// is invalid for a streaming SSE response.
 	if mode != nil {
 		headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, "content-length")
+		// The translator emits decoded SSE bytes even before the first tool call.
+		if u.responseMutation != nil && (u.responseEncoding == "gzip" || u.responseEncoding == "br") {
+			headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, "content-encoding")
+		}
 	}
 	return &extprocv3.ProcessingResponse{Response: &extprocv3.ProcessingResponse_ResponseHeaders{
 		ResponseHeaders: &extprocv3.HeadersResponse{
@@ -672,6 +676,12 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessRespo
 		}, nil
 	}
 
+	// Response processing runs on the router stream. Its context controls any
+	// outbound lookups, and only the original downstream headers are visible.
+	if plan := u.responseMutation; plan != nil {
+		headers := u.parent.requestHeaders
+		u.translator.(translator.ResponseMutationSetter).SetResponseMutations(plan.Body.Bind(ctx, headers), plan.ToolCallArguments.Bind(ctx, headers))
+	}
 	newHeaders, newBody, tokenUsage, responseModel, err := u.translator.ResponseBody(u.responseHeaders, decodingResult.reader, body.EndOfStream, u.parent.span)
 	if err != nil {
 		var streamErr *translator.StreamOverloadedError
@@ -768,6 +778,10 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) decodeStream
 	u.compressedBuf = append(u.compressedBuf, chunk...)
 	decodingResult, err := decodeContentIfNeeded(u.compressedBuf, u.responseEncoding)
 	if err != nil {
+		// A gzip header can span several chunks. A truncated final chunk must fail.
+		if u.responseMutation != nil && !endOfStream && errors.Is(err, io.ErrUnexpectedEOF) {
+			return contentDecodingResult{reader: bytes.NewReader(nil), isEncoded: true}, nil
+		}
 		return contentDecodingResult{}, err
 	}
 	allDecompressed, readErr := io.ReadAll(decodingResult.reader)
@@ -832,6 +846,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 			return nil
 		}
 		return fmt.Errorf("failed to create translator for backend %s: %w", backend.Backend.Name, err)
+	}
+	if plan := backend.ResponseMutation; plan != nil {
+		if _, ok := u.translator.(translator.ResponseMutationSetter); ok {
+			u.responseMutation = plan
+		}
 	}
 	if setter, ok := u.translator.(translator.ContentTypeSetter); ok {
 		setter.SetContentType(rp.requestHeaders["content-type"])

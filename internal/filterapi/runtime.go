@@ -14,6 +14,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
+	"github.com/envoyproxy/ai-gateway/internal/responsemutator"
 )
 
 // BackendAuthHandler is the interface that deals with the backend auth for a specific backend.
@@ -57,6 +58,8 @@ type RuntimeBackend struct {
 	Backend *Backend
 	// Handler is the backend auth handler.
 	Handler BackendAuthHandler
+	// ResponseMutation holds the operations resolved when the server loaded this backend.
+	ResponseMutation *responsemutator.Plan
 }
 
 // RuntimeGlobalRequestCost is the configuration for gateway-level default request costs.

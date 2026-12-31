@@ -61,8 +61,10 @@ func decodeContentIfNeeded(body []byte, contentEncoding string) (contentDecoding
 			isEncoded: true,
 		}, nil
 	default:
+		// A translator that patches the original JSON can inspect Buffer.Bytes
+		// without copying the entire uncompressed response.
 		return contentDecodingResult{
-			reader:    bytes.NewReader(body),
+			reader:    bytes.NewBuffer(body),
 			isEncoded: false,
 		}, nil
 	}

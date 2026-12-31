@@ -4631,6 +4631,47 @@ func Test_mergeHeaderMutations(t *testing.T) {
 	}
 }
 
+func TestResponseMutationOverride(t *testing.T) {
+	backend := &aigv1b1.HTTPBodyMutation{
+		Set: []aigv1b1.HTTPBodyField{{Path: "model", Value: "backend"}},
+		Response: &aigv1b1.HTTPResponseBodyMutation{
+			HTTPResponseBodyFields: aigv1b1.HTTPResponseBodyFields{Remove: []string{"metadata"}},
+			ToolCallArguments: &aigv1b1.HTTPResponseBodyFields{
+				Remove: []string{"debug"},
+				Set: []aigv1b1.HTTPResponseBodyField{
+					{Path: "origin", Value: ptr.To("gateway")},
+					{Path: "trace_id", ValueFrom: &aigv1b1.HTTPResponseBodyValueSource{RequestHeader: "X-Request-Id"}},
+					{Path: "token", ValueFrom: &aigv1b1.HTTPResponseBodyValueSource{HTTP: &aigv1b1.HTTPResponseValueRequest{
+						URL: "https://tokens/issue", ResponseField: "token", Method: "POST", Timeout: "500ms",
+					}}},
+				},
+			},
+		},
+	}
+	route := &aigv1b1.HTTPBodyMutation{Set: []aigv1b1.HTTPBodyField{{Path: "model", Value: "route"}}}
+	actual := bodyMutationToFilterAPI(mergeBodyMutations(route, backend))
+	require.Equal(t, "route", actual.Set[0].Value)
+	require.Equal(t, []string{"metadata"}, actual.Response.Remove)
+	tools := actual.Response.ToolCallArguments
+	require.Equal(t, []string{"debug"}, tools.Remove)
+	require.Equal(t, "gateway", *tools.Set[0].Value)
+	require.Equal(t, "X-Request-Id", tools.Set[1].ValueFrom.RequestHeader)
+	require.Equal(t, "https://tokens/issue", tools.Set[2].ValueFrom.HTTP.URL)
+	require.Equal(t, "500ms", tools.Set[2].ValueFrom.HTTP.Timeout)
+
+	route.Response = &aigv1b1.HTTPResponseBodyMutation{}
+	route.Response.Remove = []string{"other"}
+	actual = bodyMutationToFilterAPI(mergeBodyMutations(route, backend))
+	require.Equal(t, []string{"other"}, actual.Response.Remove)
+	require.Empty(t, actual.Response.ToolCallArguments.Set)
+
+	route.Response = &aigv1b1.HTTPResponseBodyMutation{}
+	actual = bodyMutationToFilterAPI(mergeBodyMutations(route, backend))
+	require.Nil(t, actual.Response)
+	require.Equal(t, "route", actual.Set[0].Value)
+	require.Len(t, backend.Response.ToolCallArguments.Set, 3)
+}
+
 func Test_bodyMutationToFilterAPI(t *testing.T) {
 	tests := []struct {
 		name     string

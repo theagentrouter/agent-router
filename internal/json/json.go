@@ -6,10 +6,19 @@
 package json // nolint: revive
 
 import (
+	"encoding/json/jsontext" //nolint:depguard // Strict validation must reject duplicate object names before decoding.
 	"testing"
 
 	sonicjson "github.com/bytedance/sonic" // nolint: depguard
 )
+
+// Token is a single element of a strict JSON token stream.
+type Token = jsontext.Token
+
+// ValidStrict reports whether data is one JSON value with valid UTF-8 and unique object names.
+func ValidStrict(data []byte) bool {
+	return jsontext.Value(data).IsValid()
+}
 
 var (
 	config = sonicjson.Config{
