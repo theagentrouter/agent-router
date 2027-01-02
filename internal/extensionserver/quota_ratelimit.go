@@ -8,6 +8,8 @@ package extensionserver
 import (
 	"context"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +27,7 @@ import (
 	metadatav3 "github.com/envoyproxy/go-control-plane/envoy/type/metadata/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
 	"github.com/go-logr/logr"
+	"google.golang.org/protobuf/proto"
 	"google.golang.org/protobuf/types/known/anypb"
 	"google.golang.org/protobuf/types/known/durationpb"
 	"google.golang.org/protobuf/types/known/wrapperspb"
@@ -35,6 +38,7 @@ import (
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller"
+	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/ratelimit/translator"
 )
 
@@ -49,9 +53,8 @@ const (
 	// defaultQuotaRateLimitServicePort is the default gRPC port for the rate limit service.
 	defaultQuotaRateLimitServicePort = 8081
 
-	// quotaCostMetadataKey is the dynamic metadata key where ext_proc stores
-	// the computed quota cost for the current request.
-	quotaCostMetadataKey = "quota_cost"
+	// aiServiceBackendNameMetadataKey contains the short namespace/name emitted by ext_proc.
+	aiServiceBackendNameMetadataKey = "ai_service_backend_name"
 	// aiServiceBackendGroup is the API group for AIServiceBackend resources.
 	aiServiceBackendGroup = "aigateway.envoyproxy.io"
 	// aiServiceBackendKind is the kind for AIServiceBackend resources.
@@ -622,6 +625,11 @@ func routeModelInfoForRule(r *aiGatewayRouteRule) *routeModelInfo {
 	return info
 }
 
+type defaultBucketLimit struct {
+	policy string
+	limit  *routev3.RateLimit_Override
+}
+
 // enableQuotaRateLimitOnRoute sets per-route rate limit actions via TypedPerFilterConfig.
 // modelInfo provides the backend→ModelNameOverride mapping used for filtering (a policy's
 // target and modelName must match a backend override) and for request-time descriptors.
@@ -629,12 +637,13 @@ func routeModelInfoForRule(r *aiGatewayRouteRule) *routeModelInfo {
 func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies []aigv1a1.QuotaPolicy, modelInfo *routeModelInfo) error {
 	var rateLimitActions []*routev3.RateLimit
 
-	// streamDoneActions collects the stream-done RateLimit entries built inline during
-	// the policy loop. They are appended to rateLimitActions at the end so all
-	// request-time entries come first. Stream-done actions are deduplicated by
-	// descriptor path because they read the actual backend/model from metadata.
+	// Keep request-time entries first. Reserve the first default's position
+	// until we know whether all serving pairs can share its stream-done entry.
 	var streamDoneActions []*routev3.RateLimit
 	seenStreamDoneActions := make(map[string]*routev3.RateLimit)
+	activePairs := make(map[string]struct{})
+	defaults := make(map[string]defaultBucketLimit)
+	defaultIndex := -1
 
 	var backendModels map[string][]string
 	if modelInfo != nil {
@@ -643,35 +652,31 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 
 	for i := range policies {
 		policy := &policies[i]
+		policyName := controller.NamespacedNameKey(policy.Namespace, policy.Name)
 		for _, pmq := range policy.Spec.PerModelQuotas {
-			if pmq.ModelName == nil {
+			if pmq.ModelName == nil || (len(pmq.Quota.BucketRules) == 0 && pmq.Quota.DefaultBucket.Limit == 0) {
 				continue
 			}
 			modelName := *pmq.ModelName
-			// Skip this PerModelQuota unless at least one policy target is a backendRef
-			// on this route whose ModelNameOverride matches the quota's model name.
-			// The model name in the QuotaPolicy must match the ModelNameOverride set
-			// in the AIGatewayRoute's BackendRef for the policy to apply.
-			if modelInfo != nil {
-				matched := false
-				for _, target := range policy.Spec.TargetRefs {
-					targetName := controller.NamespacedNameKey(
-						controller.TargetNamespace(target, policy.Namespace), string(target.Name))
-					if overrides, ok := modelInfo.backendModels[targetName]; ok {
-						for _, override := range overrides {
-							if override == modelName {
-								matched = true
-								break
-							}
-						}
-						if matched {
-							break
-						}
-					}
-				}
-				if !matched {
+			// Only a target serving this model can supply its stream-done override.
+			matched := false
+			for _, target := range policy.Spec.TargetRefs {
+				backend := controller.NamespacedNameKey(controller.TargetNamespace(target, policy.Namespace), string(target.Name))
+				if modelInfo != nil && !slices.Contains(backendModels[backend], modelName) {
 					continue
 				}
+				matched = true
+				key := internalapi.QuotaBackendMetadataKey(backend, modelName)
+				activePairs[key] = struct{}{}
+				if pmq.Quota.DefaultBucket.Limit > 0 {
+					// Match the RLS merge precedence for overlapping policies.
+					if existing, ok := defaults[key]; !ok || policyName < existing.policy {
+						defaults[key] = defaultBucketLimit{policy: policyName, limit: buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)}
+					}
+				}
+			}
+			if !matched {
+				continue
 			}
 
 			bucketActions := buildBucketRuleLimitEntries(modelName, policy.Namespace, &pmq.Quota, policy.Spec.TargetRefs, backendModels)
@@ -698,7 +703,7 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				} else {
 					clientActions := buildClientSelectorStreamDoneActions(rIdx, rule.ClientSelectors)
 					action := &routev3.RateLimit{
-						Actions:           append(baseDescriptorActions(), clientActions...),
+						Actions:           append(baseDescriptorActions(aiServiceBackendNameMetadataKey), clientActions...),
 						HitsAddend:        quotaHitsAddend(),
 						Limit:             limitOverride,
 						ApplyOnStreamDone: true,
@@ -707,28 +712,15 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 					streamDoneActions = append(streamDoneActions, action)
 				}
 			}
-			// Default bucket: 3-level stream-done with GenericKey (always fires).
-			if pmq.Quota.DefaultBucket.Limit > 0 {
-				const defaultKey = translator.DefaultBucketDescriptorKey
-				limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
-				if existing := seenStreamDoneActions[defaultKey]; existing != nil {
-					if existing.Limit == nil && limitOverride != nil {
-						existing.Limit = limitOverride
-					}
-				} else {
-					action := &routev3.RateLimit{
-						Actions:           append(baseDescriptorActions(), defaultBucketAction()),
-						HitsAddend:        quotaHitsAddend(),
-						Limit:             limitOverride,
-						ApplyOnStreamDone: true,
-					}
-					seenStreamDoneActions[defaultKey] = action
-					streamDoneActions = append(streamDoneActions, action)
-				}
+			if defaultIndex < 0 && len(defaults) > 0 {
+				defaultIndex = len(streamDoneActions)
 			}
 		}
 	}
 
+	if defaultIndex >= 0 {
+		streamDoneActions = slices.Insert(streamDoneActions, defaultIndex, defaultStreamDoneActions(defaults, len(activePairs))...)
+	}
 	rateLimitActions = append(rateLimitActions, streamDoneActions...)
 
 	if len(rateLimitActions) == 0 {
@@ -752,12 +744,37 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 	return nil
 }
 
-// baseDescriptorActions returns the two base actions that read ai_service_backend_name
-// and model_name_override from dynamic metadata set by the ext_proc filter.
-// ai_service_backend_name contains the short "namespace/name" format that matches
-// the rate limit service config, as opposed to backend_name which contains the
-// full route ref path.
-func baseDescriptorActions() []*routev3.RateLimit_Action {
+// defaultStreamDoneActions can share a dynamic override only if every active
+// pair has that default. RLS honors overrides even for rules-only pairs with
+// no configured default. A pair-specific key makes Envoy skip unmatched debits.
+func defaultStreamDoneActions(defaults map[string]defaultBucketLimit, activePairCount int) []*routev3.RateLimit {
+	entry := func(backendKey string, limit *routev3.RateLimit_Override) *routev3.RateLimit {
+		return &routev3.RateLimit{
+			Actions:           append(baseDescriptorActions(backendKey), defaultBucketAction()),
+			HitsAddend:        quotaHitsAddend(),
+			Limit:             limit,
+			ApplyOnStreamDone: true,
+		}
+	}
+
+	keys := slices.Sorted(maps.Keys(defaults))
+	first := defaults[keys[0]].limit
+	mixed := (first != nil && len(defaults) < activePairCount) || slices.ContainsFunc(keys[1:], func(key string) bool {
+		return !proto.Equal(first, defaults[key].limit)
+	})
+	if !mixed {
+		return []*routev3.RateLimit{entry(aiServiceBackendNameMetadataKey, first)}
+	}
+	entries := make([]*routev3.RateLimit, 0, len(keys))
+	for _, key := range keys {
+		entries = append(entries, entry(key, defaults[key].limit))
+	}
+	return entries
+}
+
+// baseDescriptorActions reads the short namespace/name and resolved model
+// from dynamic metadata set by the upstream ext_proc filter.
+func baseDescriptorActions(backendKey string) []*routev3.RateLimit_Action {
 	return []*routev3.RateLimit_Action{
 		{
 			ActionSpecifier: &routev3.RateLimit_Action_Metadata{
@@ -767,7 +784,7 @@ func baseDescriptorActions() []*routev3.RateLimit_Action {
 						Key: aigv1b1.AIGatewayFilterMetadataNamespace,
 						Path: []*metadatav3.MetadataKey_PathSegment{{
 							Segment: &metadatav3.MetadataKey_PathSegment_Key{
-								Key: "ai_service_backend_name",
+								Key: backendKey,
 							},
 						}},
 					},
@@ -833,7 +850,7 @@ func buildQuotaLimitOverride(quota *aigv1a1.QuotaValue) *routev3.RateLimit_Overr
 func quotaHitsAddend() *routev3.RateLimit_HitsAddend {
 	return &routev3.RateLimit_HitsAddend{
 		Format: fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s)%%",
-			aigv1b1.AIGatewayFilterMetadataNamespace, quotaCostMetadataKey),
+			aigv1b1.AIGatewayFilterMetadataNamespace, internalapi.QuotaCostMetadataKey),
 	}
 }
 

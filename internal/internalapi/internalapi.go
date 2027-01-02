@@ -603,3 +603,12 @@ type ResponseModel = string
 // Aliased from aigv1b1.AIGatewayFilterMetadataNamespace to avoid making ExtProc directly depend
 // on the control plane API which is not a concern of ExtProc.
 const AIGatewayFilterMetadataNamespace = aigv1b1.AIGatewayFilterMetadataNamespace
+
+// QuotaCostMetadataKey carries the cost computed for the serving backend and model.
+const QuotaCostMetadataKey = "quota_cost"
+
+// QuotaBackendMetadataKey identifies the serving backend for a single quota pair.
+// The backend is always namespace/name, so the model can itself contain slashes.
+func QuotaBackendMetadataKey(backend, model string) string {
+	return "quota_backend/" + backend + "/" + model
+}

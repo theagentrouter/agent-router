@@ -1021,11 +1021,11 @@ func TestHashQuotaPolicies(t *testing.T) {
 		Name: "policy-b", Namespace: "namespace-b",
 	}}
 
-	hash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyB, policyA})
+	hash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyB, policyA}, nil)
 	require.NoError(t, err)
 	require.Regexp(t, "^[0-9a-f]{16}$", hash)
 
-	reversedHash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyA, policyB})
+	reversedHash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyA, policyB}, nil)
 	require.NoError(t, err)
 	require.Equal(t, hash, reversedHash)
 	require.Empty(t, policyA.Spec.TargetRefs)
@@ -1402,6 +1402,44 @@ func Test_newHTTPRoute_quotaPolicyHash(t *testing.T) {
 		hash2, err := quotaPolicyHash(c, newRoute())
 		require.NoError(t, err)
 		require.Equal(t, hash1, hash2)
+	})
+
+	t.Run("swapping model overrides changes the hash", func(t *testing.T) {
+		fakeClient := requireNewFakeClientWithIndexes(t)
+		c := newController(fakeClient)
+		require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "pear", Namespace: ns},
+			Spec:       aigv1b1.AIServiceBackendSpec{BackendRef: gwapiv1.BackendObjectReference{Name: "pear-backend"}},
+		}))
+		qp := newQuotaPolicy("qp", ns, 100, "apple", "pear")
+		for _, model := range []string{"a", "b"} {
+			qp.Spec.PerModelQuotas = append(qp.Spec.PerModelQuotas, aigv1a1.PerModelQuota{
+				ModelName: ptr.To(model),
+				Quota: aigv1a1.QuotaDefinition{DefaultBucket: aigv1a1.QuotaValue{
+					Limit: 100, Duration: "1m", FromMetadata: &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: model},
+				}},
+			})
+		}
+		require.NoError(t, fakeClient.Create(t.Context(), qp))
+		route := newRoute()
+		refs := []aigv1b1.AIGatewayRouteRuleBackendRef{
+			{Name: "apple", Weight: ptr.To[int32](1), ModelNameOverride: "a"},
+			{Name: "pear", Weight: ptr.To[int32](1), ModelNameOverride: "b"},
+		}
+		route.Spec.Rules[0].BackendRefs = refs
+		before, err := quotaPolicyHash(c, route)
+		require.NoError(t, err)
+		require.NotEmpty(t, before)
+
+		refs[0].ModelNameOverride, refs[1].ModelNameOverride = "b", "a"
+		after, err := quotaPolicyHash(c, route)
+		require.NoError(t, err)
+		require.NotEmpty(t, after)
+		require.NotEqual(t, before, after)
+
+		again, err := quotaPolicyHash(c, route)
+		require.NoError(t, err)
+		require.Equal(t, after, again)
 	})
 
 	t.Run("value change produces different hash", func(t *testing.T) {

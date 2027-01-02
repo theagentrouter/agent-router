@@ -61,8 +61,8 @@ const (
 	// HTTPRouteFilters, so the annotation is removed from existing HTTPRoutes on reconcile.
 	legacyHTTPRouteBackendRefPriorityAnnotationKey     = egAnnotationPrefix + "backend-ref-priority"
 	httpRouteAnnotationForAIGatewayGeneratedIndication = egAnnotationPrefix + internalapi.AIGatewayGeneratedHTTPRouteAnnotation
-	// httpRouteQuotaPolicyHashAnnotationKey carries a hash of the QuotaPolicies attached to the
-	// AIServiceBackends referenced by this route. QuotaPolicy is an AI Gateway CRD that Envoy Gateway
+	// httpRouteQuotaPolicyHashAnnotationKey hashes the route's model bindings and the QuotaPolicies
+	// attached to its AIServiceBackends. QuotaPolicy is an AI Gateway CRD that Envoy Gateway
 	// does not watch, so a QuotaPolicy change would otherwise regenerate a byte-identical HTTPRoute
 	// (a no-op update) and never force Envoy Gateway to re-translate. Stamping the hash makes the
 	// HTTPRoute genuinely change on a QuotaPolicy update, which triggers Envoy Gateway to re-translate
@@ -691,6 +691,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 		return fmt.Errorf("failed to fetch effective QuotaPolicies for route %s/%s: %w", aiGatewayRoute.Namespace, aiGatewayRoute.Name, quotaErr)
 	}
 	quotaBackends := quotaTargetedBackends(quotaPolicies)
+	var modelBindings []quotaModelBinding
 	rules := make([]gwapiv1.HTTPRouteRule, 0, len(aiGatewayRoute.Spec.Rules)+1) // +1 for the default rule.
 	var errs []error
 	for i := range aiGatewayRoute.Spec.Rules {
@@ -771,8 +772,13 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 					httpBackendRef.Filters = []gwapiv1.HTTPRouteFilter{backendPriorityFilterRef(int32(p))}
 				}
 				backendRefs = append(backendRefs, httpBackendRef)
-				if _, ok := quotaBackends[NamespacedNameKey(backendNamespace, br.Name)]; ok {
+				backendKey := NamespacedNameKey(backendNamespace, br.Name)
+				if _, ok := quotaBackends[backendKey]; ok {
 					hasQuotaBackend = true
+				}
+				// HTTPRoute omits ModelNameOverride, but quota descriptors depend on it.
+				if len(quotaPolicies) > 0 && br.ModelNameOverride != "" {
+					modelBindings = append(modelBindings, quotaModelBinding{Rule: i, Backend: backendKey, Model: br.ModelNameOverride})
 				}
 			}
 		}
@@ -838,7 +844,7 @@ func (c *AIGatewayRouteController) newHTTPRoute(ctx context.Context, dst *gwapiv
 	// HACK: Stamp a hash of the QuotaPolicies affecting this route's backends so that a QuotaPolicy
 	// change (which Envoy Gateway does not watch) actually mutates the HTTPRoute, forcing Envoy Gateway
 	// to re-translate and re-run PostTranslateModify. See httpRouteQuotaPolicyHashAnnotationKey.
-	quotaHash, err := hashQuotaPolicies(quotaPolicies)
+	quotaHash, err := hashQuotaPolicies(quotaPolicies, modelBindings)
 	if err != nil {
 		return fmt.Errorf("failed to compute QuotaPolicy hash for route %s/%s: %w", aiGatewayRoute.Namespace, aiGatewayRoute.Name, err)
 	}
@@ -1012,9 +1018,15 @@ func (c *AIGatewayRouteController) fetchEffectiveQuotaPoliciesForRoute(
 	return policies, nil
 }
 
-// hashQuotaPolicies returns a stable 16-character SHA-256 hash of policies.
+type quotaModelBinding struct {
+	Rule    int
+	Backend string
+	Model   string
+}
+
+// hashQuotaPolicies hashes sorted policies and model bindings in route order.
 // The input policies are not modified.
-func hashQuotaPolicies(policies []*aigv1a1.QuotaPolicy) (string, error) {
+func hashQuotaPolicies(policies []*aigv1a1.QuotaPolicy, bindings []quotaModelBinding) (string, error) {
 	if len(policies) == 0 {
 		return "", nil
 	}
@@ -1044,6 +1056,13 @@ func hashQuotaPolicies(policies []*aigv1a1.QuotaPolicy) (string, error) {
 	data, err := stdjson.Marshal(hashed)
 	if err != nil {
 		return "", fmt.Errorf("failed to marshal QuotaPolicies for hashing: %w", err)
+	}
+	if len(bindings) > 0 {
+		models, err := stdjson.Marshal(bindings)
+		if err != nil {
+			return "", fmt.Errorf("failed to marshal quota model bindings for hashing: %w", err)
+		}
+		data = append(data, models...)
 	}
 	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:8]), nil
