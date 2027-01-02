@@ -585,6 +585,7 @@ QuotaPolicyList contains a list of QuotaPolicy
 - [GCPWorkloadIdentityFederationConfig](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gcpworkloadidentityfederationconfig)
 - [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigextproc)
 - [GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigforwardproxy)
+- [GatewayConfigModelsEndpoint](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigmodelsendpoint)
 - [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigspec)
 - [GatewayConfigStatus](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigstatus)
 - [HTTPBodyField](#github-com-envoyproxy-ai-gateway-api-v1alpha1-httpbodyfield)
@@ -1541,6 +1542,27 @@ GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream 
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigmodelsendpoint">GatewayConfigModelsEndpoint</a>
+
+
+
+**Appears in:**
+- [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigspec)
+
+GatewayConfigModelsEndpoint configures the models listing endpoints.
+
+##### Fields
+
+
+
+<ApiField
+  name="allowedModelsHeader"
+  type="string"
+  required="false"
+  description="AllowedModelsHeader names a request header that carries the caller's allowed<br />models for the models listing endpoints. When set, `/v1/models` and<br />`/anthropic/v1/models` keep only the declared models matching at least one entry<br />in that header, so that the listing matches what the caller is actually allowed<br />to call (e.g. when entitlements live in an external authorization service rather<br />than in the AIGatewayRoutes).<br />The header value is a comma-separated list of entries. An entry is either an<br />exact model name or a pattern ending in `*`, which matches every model name with<br />that prefix. A bare `*` allows every model. Entries are matched against the<br />public model name, i.e. the name declared on the AIGatewayRoute before any<br />modelNameOverride is applied.<br />The check fails closed: when the header is absent or empty, the endpoints return<br />an empty list. When AllowedModelsHeader is unset, the endpoints return the<br />unfiltered list.<br />The header must be produced by a filter that runs before the external processor,<br />such as an external authorization service or claimToHeaders, and clients must<br />not be able to set it themselves: strip it before authorization or have the<br />authorization service always overwrite it.<br />The name is matched against the request headers case-insensitively, since Envoy<br />normalizes request header names to lower case."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigspec">GatewayConfigSpec</a>
 
 
@@ -1569,6 +1591,11 @@ GatewayConfigSpec defines the configuration for the AI Gateway.
   type="[GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigforwardproxy)"
   required="false"
   description="ForwardProxy routes all upstream AI/LLM traffic from Gateways referencing this<br />GatewayConfig through an HTTP CONNECT forward proxy. This is intended for data planes<br />in locked-down networks where direct egress to providers is not permitted and all<br />outbound traffic must traverse a proxy."
+/><ApiField
+  name="modelsEndpoint"
+  type="[GatewayConfigModelsEndpoint](#github-com-envoyproxy-ai-gateway-api-v1alpha1-gatewayconfigmodelsendpoint)"
+  required="false"
+  description="ModelsEndpoint configures the OpenAI-compatible `/v1/models` and the<br />Anthropic-compatible `/anthropic/v1/models` endpoints served by the external<br />processor."
 />
 
 
@@ -3210,6 +3237,7 @@ MCPRouteList contains a list of MCPRoute.
 - [GCPWorkloadIdentityFederationConfig](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpworkloadidentityfederationconfig)
 - [GatewayConfigExtProc](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigextproc)
 - [GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy)
+- [GatewayConfigModelsEndpoint](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmodelsendpoint)
 - [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec)
 - [GatewayConfigStatus](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigstatus)
 - [HTTPBodyField](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodyfield)
@@ -4340,6 +4368,27 @@ GatewayConfigForwardProxy configures an HTTP CONNECT forward proxy for upstream 
 />
 
 
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmodelsendpoint">GatewayConfigModelsEndpoint</a>
+
+
+
+**Appears in:**
+- [GatewayConfigSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec)
+
+GatewayConfigModelsEndpoint configures the models listing endpoints.
+
+##### Fields
+
+
+
+<ApiField
+  name="allowedModelsHeader"
+  type="string"
+  required="false"
+  description="AllowedModelsHeader names a request header that carries the caller's allowed<br />models for the models listing endpoints. When set, `/v1/models` and<br />`/anthropic/v1/models` keep only the declared models matching at least one entry<br />in that header, so that the listing matches what the caller is actually allowed<br />to call (e.g. when entitlements live in an external authorization service rather<br />than in the AIGatewayRoutes).<br />The header value is a comma-separated list of entries. An entry is either an<br />exact model name or a pattern ending in `*`, which matches every model name with<br />that prefix. A bare `*` allows every model. Entries are matched against the<br />public model name, i.e. the name declared on the AIGatewayRoute before any<br />modelNameOverride is applied.<br />The check fails closed: when the header is absent or empty, the endpoints return<br />an empty list. When AllowedModelsHeader is unset, the endpoints return the<br />unfiltered list.<br />The header must be produced by a filter that runs before the external processor,<br />such as an external authorization service or claimToHeaders, and clients must<br />not be able to set it themselves: strip it before authorization or have the<br />authorization service always overwrite it.<br />The name is matched against the request headers case-insensitively, since Envoy<br />normalizes request header names to lower case."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigspec">GatewayConfigSpec</a>
 
 
@@ -4368,6 +4417,11 @@ GatewayConfigSpec defines the configuration for the AI Gateway.
   type="[GatewayConfigForwardProxy](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigforwardproxy)"
   required="false"
   description="ForwardProxy routes all upstream AI/LLM traffic from Gateways referencing this<br />GatewayConfig through an HTTP CONNECT forward proxy. This is intended for data planes<br />in locked-down networks where direct egress to providers is not permitted and all<br />outbound traffic must traverse a proxy."
+/><ApiField
+  name="modelsEndpoint"
+  type="[GatewayConfigModelsEndpoint](#github-com-envoyproxy-ai-gateway-api-v1beta1-gatewayconfigmodelsendpoint)"
+  required="false"
+  description="ModelsEndpoint configures the OpenAI-compatible `/v1/models` and the<br />Anthropic-compatible `/anthropic/v1/models` endpoints served by the external<br />processor."
 />
 
 

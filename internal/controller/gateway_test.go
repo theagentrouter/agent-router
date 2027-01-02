@@ -496,7 +496,7 @@ func TestGatewayController_reconcileFilterConfigSecret(t *testing.T) {
 	for range 2 { // Reconcile twice to make sure the secret update path is working.
 		const someNamespace = "some-namespace"
 		configName := FilterConfigBundleIndexSecretName("gw", gwNamespace)
-		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 		require.NoError(t, err)
 		require.True(t, effective, "expected filter config to be effective")
 
@@ -648,7 +648,7 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 		c, kube := setup(t, nil)
 		const someNamespace = "some-namespace"
 		_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
-			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil)
+			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil, "")
 		require.NoError(t, err)
 
 		fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", routeNamespace)
@@ -660,7 +660,7 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 		c, kube := setup(t, grant)
 		const someNamespace = "some-namespace"
 		_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
-			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil)
+			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil, "")
 		require.NoError(t, err)
 
 		fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", routeNamespace)
@@ -689,7 +689,7 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 
 		const someNamespace = "some-namespace"
 		_, err = c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
-			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil)
+			newRoute("AIServiceBackend", "backend1"), nil, "uuid", nil, nil, "")
 		require.NoError(t, err)
 
 		fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", routeNamespace)
@@ -700,7 +700,7 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 		c, kube := setup(t, nil)
 		const someNamespace = "some-namespace"
 		_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
-			newRoute("InferencePool", "pool1"), nil, "uuid", nil, nil)
+			newRoute("InferencePool", "pool1"), nil, "uuid", nil, nil, "")
 		require.NoError(t, err)
 
 		fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", routeNamespace)
@@ -721,7 +721,7 @@ func TestGatewayController_reconcileFilterConfigSecret_CrossNamespaceReferenceGr
 
 		const someNamespace = "some-namespace"
 		_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", routeNamespace, someNamespace,
-			newRoute("InferencePool", "pool1"), nil, "uuid", nil, nil)
+			newRoute("InferencePool", "pool1"), nil, "uuid", nil, nil, "")
 		require.NoError(t, err)
 
 		fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", routeNamespace)
@@ -815,7 +815,7 @@ func TestGatewayController_reconcileFilterConfigSecret_HostnameScopedModels(t *t
 	}
 
 	const someNamespace = "some-namespace"
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw-hostname", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw-hostname", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective, "expected filter config to be effective")
 
@@ -911,7 +911,7 @@ func TestGatewayController_reconcileFilterConfigSecret_ModelDisplayNames(t *test
 	}
 	reconcile := func() filterapi.Config {
 		t.Helper()
-		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", namespace, namespace, routes, nil, "foouuid", nil, nil)
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", namespace, namespace, routes, nil, "foouuid", nil, nil, "")
 		require.NoError(t, err)
 		require.True(t, effective)
 		return requireFilterConfigFromBundle(t, kube, namespace, "gw", namespace)
@@ -978,7 +978,7 @@ func TestGatewayController_reconcileFilterConfigSecret_AllUnscopedRoutesLeaveUns
 	}))
 
 	const someNamespace = "some-namespace"
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw-unscoped-only", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw-unscoped-only", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective)
 
@@ -1052,7 +1052,7 @@ func TestGatewayController_reconcileFilterConfigSecret_RouteLevelLLMRequestCostA
 
 	const someNamespace = "some-namespace"
 
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective, "expected filter config to be effective")
 	fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw", gwNamespace)
@@ -1121,7 +1121,7 @@ func TestGatewayController_reconcileFilterConfigSecret_RouteLevelLLMRequestCostA
 	require.NoError(t, err)
 
 	const someNamespace = "some-namespace"
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective, "expected filter config to be effective")
 
@@ -1172,7 +1172,7 @@ func TestGatewayController_reconcileFilterConfigSecret_InvalidCELExpression(t *t
 	require.NoError(t, err)
 
 	const someNamespace = "some-namespace"
-	_, err = c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	_, err = c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.Error(t, err)
 	require.Contains(t, err.Error(), "invalid CEL expression")
 }
@@ -1266,7 +1266,7 @@ func TestGatewayController_reconcileFilterConfigSecret_SkipsDeletedRoutes(t *tes
 	configName := FilterConfigBundleIndexSecretName("gw", gwNamespace)
 
 	// Reconcile filter config secret.
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective, "expected filter config to be effective")
 
@@ -2163,7 +2163,7 @@ func TestGatewayController_reconcileFilterConfigSecret_BailsOnContextCanceled(t 
 		}},
 	}}
 
-	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil)
+	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil, "")
 	require.ErrorIs(t, err, context.Canceled)
 
 	_, getErr := kube.CoreV1().Secrets(configNamespace).Get(t.Context(),
@@ -2205,7 +2205,7 @@ func TestGatewayController_reconcileFilterConfigSecret_BailsOnContextDeadlineRea
 		}},
 	}}
 
-	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil)
+	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil, "")
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 
 	_, getErr := kube.CoreV1().Secrets(configNamespace).Get(t.Context(),
@@ -2257,7 +2257,7 @@ func TestGatewayController_reconcileFilterConfigSecret_BailsOnContextCanceledLis
 		}},
 	}}
 
-	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil)
+	_, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, configNamespace, routes, nil, "uuid", nil, nil, "")
 	require.ErrorIs(t, err, context.Canceled)
 
 	_, getErr := kube.CoreV1().Secrets(configNamespace).Get(t.Context(),
@@ -3852,10 +3852,10 @@ func TestGatewayController_reconcileFilterMCPConfigSecret(t *testing.T) {
 	const someNamespace = "some-namespace"
 	configName := FilterConfigBundleIndexSecretName("gw", gwNamespace)
 
-	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, nil, nil, "mcp-uuid", nil, nil)
+	effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, nil, nil, "mcp-uuid", nil, nil, "")
 	require.NoError(t, err)
 	require.False(t, effective) // No MCP routes, so not effective.
-	effective, err = c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, nil, mcpRoutes, "mcp-uuid", nil, nil)
+	effective, err = c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, nil, mcpRoutes, "mcp-uuid", nil, nil, "")
 	require.NoError(t, err)
 	require.True(t, effective)
 
@@ -4852,7 +4852,7 @@ func TestGatewayController_reconcileFilterConfigSecret_GlobalDefaults(t *testing
 			require.NoError(t, err)
 
 			const someNamespace = "some-namespace"
-			effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, tt.routes, nil, "test-uuid", tt.globalCosts, nil)
+			effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, tt.routes, nil, "test-uuid", tt.globalCosts, nil, "")
 			require.NoError(t, err)
 			require.True(t, effective)
 
@@ -4870,6 +4870,131 @@ func TestGatewayController_reconcileFilterConfigSecret_GlobalDefaults(t *testing
 			requireLLMRequestCostsEqual(t, tt.expectedRouteScopedCosts, fc.LLMRequestCosts)
 		})
 	}
+}
+
+// TestGatewayController_reconcileFilterConfigSecret_AllowedModelsHeader verifies that the
+// GatewayConfig's modelsEndpoint.allowedModelsHeader reaches the filter config in the lower-cased
+// form the extproc can look up in the request headers map.
+func TestGatewayController_reconcileFilterConfigSecret_AllowedModelsHeader(t *testing.T) {
+	const gwNamespace = "ns"
+	routes := []aigv1b1.AIGatewayRoute{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: gwNamespace},
+			Spec: aigv1b1.AIGatewayRouteSpec{
+				Rules: []aigv1b1.AIGatewayRouteRule{
+					{
+						Matches: []aigv1b1.AIGatewayRouteRuleMatch{
+							{Headers: []gwapiv1.HTTPHeaderMatch{{Name: internalapi.ModelNameHeaderKeyDefault, Value: "foo"}}},
+						},
+						BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend1"}},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name              string
+		allowedModelsHdr  string
+		expectedFilterCfg string
+	}{
+		{
+			name:              "header set on the GatewayConfig is lower-cased in the filter config",
+			allowedModelsHdr:  "X-Allowed-Models",
+			expectedFilterCfg: "x-allowed-models",
+		},
+		{
+			name:              "unset header leaves the filter config field empty",
+			allowedModelsHdr:  "",
+			expectedFilterCfg: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fakeClient := requireNewFakeClientWithIndexes(t)
+			kube := fake2.NewClientset()
+			c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+				"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+			const someNamespace = "some-namespace"
+			_, err := c.reconcileFilterConfigSecret(t.Context(), "gw-allowed-models", gwNamespace, someNamespace,
+				routes, nil, "uuid", nil, nil, tc.allowedModelsHdr)
+			require.NoError(t, err)
+
+			fc := requireFilterConfigFromBundle(t, kube, someNamespace, "gw-allowed-models", gwNamespace)
+			require.Equal(t, tc.expectedFilterCfg, fc.AllowedModelsHeader)
+		})
+	}
+}
+
+// TestGatewayController_Reconcile_PropagatesAllowedModelsHeader pins the end-to-end path from a
+// GatewayConfig referenced by a Gateway to the filter config consumed by the extproc.
+func TestGatewayController_Reconcile_PropagatesAllowedModelsHeader(t *testing.T) {
+	fakeClient := requireNewFakeClientWithIndexes(t)
+	fakeKube := fake2.NewClientset()
+	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zap.Options{Development: true, Level: zapcore.DebugLevel})))
+
+	const (
+		gwName      = "gc-models-gw"
+		namespace   = "ns"
+		egNamespace = "envoy-gateway-system"
+		globalImage = "docker.io/envoyproxy/ai-gateway-extproc:latest"
+	)
+	opts := newTestExtProcOptions(globalImage, "info")
+	c := NewGatewayController(fakeClient, fakeKube, ctrl.Log, egNamespace, false, func() string { return "uuid" }, opts, true, nil)
+
+	gatewayConfig := testGatewayConfig.DeepCopy()
+	gatewayConfig.Namespace = namespace
+	gatewayConfig.Spec.ModelsEndpoint = &aigv1b1.GatewayConfigModelsEndpoint{AllowedModelsHeader: "X-Allowed-Models"}
+	require.NoError(t, fakeClient.Create(t.Context(), gatewayConfig))
+
+	require.NoError(t, fakeClient.Create(t.Context(), &gwapiv1.Gateway{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      gwName,
+			Namespace: namespace,
+			Annotations: map[string]string{
+				GatewayConfigAnnotationKey: gatewayConfig.Name,
+			},
+		},
+	}))
+
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIGatewayRoute{
+		ObjectMeta: metav1.ObjectMeta{Name: "route", Namespace: namespace},
+		Spec: aigv1b1.AIGatewayRouteSpec{
+			ParentRefs: []gwapiv1a2.ParentReference{{Name: gwName}},
+			Rules: []aigv1b1.AIGatewayRouteRule{
+				{
+					Matches: []aigv1b1.AIGatewayRouteRuleMatch{
+						{Headers: []gwapiv1.HTTPHeaderMatch{{Name: internalapi.ModelNameHeaderKeyDefault, Value: "foo"}}},
+					},
+					BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{Name: "backend"}},
+				},
+			},
+		},
+	}))
+	require.NoError(t, fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+		ObjectMeta: metav1.ObjectMeta{Name: "backend", Namespace: namespace},
+		Spec: aigv1b1.AIServiceBackendSpec{
+			BackendRef: gwapiv1.BackendObjectReference{Name: "service", Namespace: ptr.To[gwapiv1.Namespace](namespace)},
+		},
+	}))
+
+	_, err := fakeKube.CoreV1().Pods(egNamespace).Create(t.Context(), &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "gw-pod", Namespace: egNamespace, Labels: map[string]string{
+			egOwningGatewayNameLabel:      gwName,
+			egOwningGatewayNamespaceLabel: namespace,
+		}},
+		Spec: corev1.PodSpec{InitContainers: []corev1.Container{
+			{Name: extProcContainerName, Image: globalImage, Args: []string{"-logLevel", "info"}},
+		}},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	res, err := c.Reconcile(t.Context(), ctrl.Request{NamespacedName: client.ObjectKey{Name: gwName, Namespace: namespace}})
+	require.NoError(t, err)
+	require.Equal(t, ctrl.Result{}, res)
+
+	fc := requireFilterConfigFromBundle(t, fakeKube, egNamespace, gwName, namespace)
+	require.Equal(t, "x-allowed-models", fc.AllowedModelsHeader)
 }
 
 func Test_mergeBodyMutations(t *testing.T) {

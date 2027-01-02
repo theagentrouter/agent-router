@@ -566,6 +566,20 @@ spec:
                 x-kubernetes-list-map-keys:
                 - metadataKey
                 x-kubernetes-list-type: map
+              modelsEndpoint:
+                description: |-
+                  ModelsEndpoint configures the OpenAI-compatible `/v1/models` and the
+                  Anthropic-compatible `/anthropic/v1/models` endpoints served by the external
+                  processor.
+                properties:
+                  allowedModelsHeader:
+                    description: |-
+                      AllowedModelsHeader names a request header that carries the caller's allowed
+                      models for the models listing endpoints.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                type: object
             type: object
           status:
             description: Status defines the status of the GatewayConfig.
@@ -1188,6 +1202,20 @@ spec:
                 x-kubernetes-list-map-keys:
                 - metadataKey
                 x-kubernetes-list-type: map
+              modelsEndpoint:
+                description: |-
+                  ModelsEndpoint configures the OpenAI-compatible `/v1/models` and the
+                  Anthropic-compatible `/anthropic/v1/models` endpoints served by the external
+                  processor.
+                properties:
+                  allowedModelsHeader:
+                    description: |-
+                      AllowedModelsHeader names a request header that carries the caller's allowed
+                      models for the models listing endpoints.
+                    maxLength: 256
+                    minLength: 1
+                    type: string
+                type: object
             type: object
           status:
             description: Status defines the status of the GatewayConfig.

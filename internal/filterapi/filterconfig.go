@@ -50,6 +50,12 @@ type Config struct {
 	// configured, requests to a host that doesn't match any entry fall back to this list (rather than to Models, which
 	// would leak host-scoped models to unknown hosts).
 	UnscopedModels []Model `json:"unscopedModels,omitempty"`
+	// AllowedModelsHeader is the name of the request header that carries the caller's allowed models
+	// for the "/v1/models" endpoints, set from GatewayConfig.Spec.ModelsEndpoint.AllowedModelsHeader.
+	// The header value is a comma-separated list of exact model names or trailing-"*" patterns.
+	// When empty, the endpoints return the unfiltered per-host list. When set and the header is
+	// absent, the endpoints return an empty list (fail closed).
+	AllowedModelsHeader string `json:"allowedModelsHeader,omitempty"`
 	// MCPConfig is the configuration for the MCPRoute implementations.
 	MCPConfig *MCPConfig `json:"mcpConfig,omitempty"`
 	// FileIDEncryption is the configuration used to encrypt Files/Batch API ids.
