@@ -11,7 +11,6 @@ import (
 	"time"
 
 	"github.com/Azure/azure-sdk-for-go/sdk/azcore/policy"
-	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -369,7 +368,7 @@ func (c *BackendSecurityPolicyController) newOpenAITokenProvider(ctx context.Con
 		svid := wif.SubjectToken.SPIFFEJWTSVID
 		subjectTokens, err = tokenprovider.NewSPIFFETokenProvider(svid.SocketPath, svid.Audience)
 	case wif.SubjectToken.OIDCExchangeToken != nil:
-		subjectTokens, err = tokenprovider.NewOidcTokenProvider(ctx, c.client, &wif.SubjectToken.OIDCExchangeToken.OIDC,
+		subjectTokens, err = tokenprovider.NewOidcTokenProvider(ctx, c.client, wif.SubjectToken.OIDCExchangeToken,
 			bsp.Namespace, c.referenceGrantValidator.validateSecretReference)
 	default:
 		return nil, fmt.Errorf("one of spiffeJWTSVID or oidcExchangeToken must be defined, namespace %s name %s", bsp.Namespace, bsp.Name)
@@ -384,25 +383,25 @@ func (c *BackendSecurityPolicyController) newOpenAITokenProvider(ctx context.Con
 	}, subjectTokens)
 }
 
-// getBackendSecurityPolicyAuthOIDC returns the backendSecurityPolicy's OIDC pointer or nil.
-func getBackendSecurityPolicyAuthOIDC(spec *aigv1b1.BackendSecurityPolicySpec) *egv1a1.OIDC {
+// getBackendSecurityPolicyAuthOIDC returns the backendSecurityPolicy's OIDC exchange configuration or nil.
+func getBackendSecurityPolicyAuthOIDC(spec *aigv1b1.BackendSecurityPolicySpec) *aigv1b1.BackendSecurityPolicyOIDC {
 	switch spec.Type {
 	case aigv1b1.BackendSecurityPolicyTypeAWSCredentials:
 		if spec.AWSCredentials != nil && spec.AWSCredentials.OIDCExchangeToken != nil {
-			return &spec.AWSCredentials.OIDCExchangeToken.OIDC
+			return &spec.AWSCredentials.OIDCExchangeToken.BackendSecurityPolicyOIDC
 		}
 	case aigv1b1.BackendSecurityPolicyTypeAzureCredentials:
 		if spec.AzureCredentials != nil && spec.AzureCredentials.OIDCExchangeToken != nil {
-			return &spec.AzureCredentials.OIDCExchangeToken.OIDC
+			return &spec.AzureCredentials.OIDCExchangeToken.BackendSecurityPolicyOIDC
 		}
 		return nil
 	case aigv1b1.BackendSecurityPolicyTypeGCPCredentials:
 		if spec.GCPCredentials != nil && spec.GCPCredentials.WorkloadIdentityFederationConfig != nil {
-			return &spec.GCPCredentials.WorkloadIdentityFederationConfig.OIDCExchangeToken.OIDC
+			return &spec.GCPCredentials.WorkloadIdentityFederationConfig.OIDCExchangeToken.BackendSecurityPolicyOIDC
 		}
 	case aigv1b1.BackendSecurityPolicyTypeOpenAICredentials:
 		if spec.OpenAICredentials != nil && spec.OpenAICredentials.WorkloadIdentityFederationConfig.SubjectToken.OIDCExchangeToken != nil {
-			return &spec.OpenAICredentials.WorkloadIdentityFederationConfig.SubjectToken.OIDCExchangeToken.OIDC
+			return spec.OpenAICredentials.WorkloadIdentityFederationConfig.SubjectToken.OIDCExchangeToken
 		}
 	}
 	return nil

@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -24,6 +26,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
@@ -104,17 +107,19 @@ func TestOidcTokenProvider_GetToken(t *testing.T) {
 
 			ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
 
-			oidcConfig := &egv1a1.OIDC{
-				ClientID: ptr.To("clientID"),
-				ClientSecret: gwapiv1.SecretObjectReference{
-					Name:      "clientSecret",
-					Namespace: ptr.To[gwapiv1.Namespace]("default"),
+			oidcConfig := &aigv1b1.BackendSecurityPolicyOIDC{
+				OIDC: egv1a1.OIDC{
+					ClientID: ptr.To("clientID"),
+					ClientSecret: gwapiv1.SecretObjectReference{
+						Name:      "clientSecret",
+						Namespace: ptr.To[gwapiv1.Namespace]("default"),
+					},
+					Provider: egv1a1.OIDCProvider{
+						Issuer:        discoveryServer.URL,
+						TokenEndpoint: &tokenServer.URL,
+					},
+					Scopes: []string{"scope1", "scope2"},
 				},
-				Provider: egv1a1.OIDCProvider{
-					Issuer:        discoveryServer.URL,
-					TokenEndpoint: &tokenServer.URL,
-				},
-				Scopes: []string{"scope1", "scope2"},
 			}
 			provider, err := NewOidcTokenProvider(ctx, client, oidcConfig, "default", nil)
 			if tc.expErr {
@@ -162,17 +167,19 @@ func TestOidcTokenProvider_GetToken_Success(t *testing.T) {
 	t.Run("successfully get token", func(t *testing.T) {
 		ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
 
-		oidcConfig := &egv1a1.OIDC{
-			ClientID: ptr.To("clientID"),
-			ClientSecret: gwapiv1.SecretObjectReference{
-				Name:      "clientSecret",
-				Namespace: ptr.To[gwapiv1.Namespace]("default"),
+		oidcConfig := &aigv1b1.BackendSecurityPolicyOIDC{
+			OIDC: egv1a1.OIDC{
+				ClientID: ptr.To("clientID"),
+				ClientSecret: gwapiv1.SecretObjectReference{
+					Name:      "clientSecret",
+					Namespace: ptr.To[gwapiv1.Namespace]("default"),
+				},
+				Provider: egv1a1.OIDCProvider{
+					Issuer:        discoveryServer.URL,
+					TokenEndpoint: &tokenServer.URL,
+				},
+				Scopes: []string{"scope1", "scope2"},
 			},
-			Provider: egv1a1.OIDCProvider{
-				Issuer:        discoveryServer.URL,
-				TokenEndpoint: &tokenServer.URL,
-			},
-			Scopes: []string{"scope1", "scope2"},
 		}
 
 		provider, err := NewOidcTokenProvider(ctx, client, oidcConfig, "default", nil)
@@ -215,17 +222,19 @@ func TestOidcTokenProvider_GetToken_CrossNamespace(t *testing.T) {
 	defer tokenServer.Close()
 
 	newProvider := func(t *testing.T, ctx context.Context, validator SecretReferenceValidator) TokenProvider {
-		oidcConfig := &egv1a1.OIDC{
-			ClientID: ptr.To("clientID"),
-			ClientSecret: gwapiv1.SecretObjectReference{
-				Name:      secretName,
-				Namespace: ptr.To[gwapiv1.Namespace](secretNamespace),
+		oidcConfig := &aigv1b1.BackendSecurityPolicyOIDC{
+			OIDC: egv1a1.OIDC{
+				ClientID: ptr.To("clientID"),
+				ClientSecret: gwapiv1.SecretObjectReference{
+					Name:      secretName,
+					Namespace: ptr.To[gwapiv1.Namespace](secretNamespace),
+				},
+				Provider: egv1a1.OIDCProvider{
+					Issuer:        discoveryServer.URL,
+					TokenEndpoint: &tokenServer.URL,
+				},
+				Scopes: []string{"scope1"},
 			},
-			Provider: egv1a1.OIDCProvider{
-				Issuer:        discoveryServer.URL,
-				TokenEndpoint: &tokenServer.URL,
-			},
-			Scopes: []string{"scope1"},
 		}
 		provider, err := NewOidcTokenProvider(ctx, client, oidcConfig, ownerNamespace, validator)
 		require.NoError(t, err)
@@ -265,4 +274,120 @@ func TestOidcTokenProvider_GetToken_CrossNamespace(t *testing.T) {
 		require.Equal(t, secretNamespace, gotTo)
 		require.Equal(t, secretName, gotName)
 	})
+}
+
+func TestOidcTokenProvider_AudAndGrantType(t *testing.T) {
+	scheme := runtime.NewScheme()
+	scheme.AddKnownTypes(corev1.SchemeGroupVersion, &corev1.Secret{})
+	cl := fake.NewClientBuilder().WithScheme(scheme).WithObjects(&corev1.Secret{
+		ObjectMeta: metav1.ObjectMeta{Name: "clientSecret", Namespace: "default"},
+		Data:       map[string][]byte{"client-secret": []byte("some-client-secret")},
+	}).Build()
+
+	var (
+		mu            sync.Mutex
+		discoveryHits int
+		gotForm       url.Values
+	)
+	resetState := func() {
+		mu.Lock()
+		defer mu.Unlock()
+		discoveryHits = 0
+		gotForm = nil
+	}
+	readState := func() (url.Values, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotForm, discoveryHits
+	}
+
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		cloned := make(url.Values, len(r.PostForm))
+		for k, v := range r.PostForm {
+			cloned[k] = append([]string(nil), v...)
+		}
+		mu.Lock()
+		gotForm = cloned
+		mu.Unlock()
+		w.Header().Add("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token": "some-access-token", "token_type": "Bearer", "expires_in": 60}`))
+	}))
+	defer tokenServer.Close()
+
+	discoveryServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		discoveryHits++
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"issuer": "issuer", "token_endpoint": %q, "authorization_endpoint": "authorization_endpoint", "jwks_uri": "jwks_uri", "scopes_supported": ["openid"]}`, tokenServer.URL)
+	}))
+	defer discoveryServer.Close()
+
+	baseConfig := func(aud, grantType string) *aigv1b1.BackendSecurityPolicyOIDC {
+		return &aigv1b1.BackendSecurityPolicyOIDC{
+			OIDC: egv1a1.OIDC{
+				ClientID: ptr.To("clientID"),
+				ClientSecret: gwapiv1.SecretObjectReference{
+					Name:      "clientSecret",
+					Namespace: ptr.To[gwapiv1.Namespace]("default"),
+				},
+				Provider: egv1a1.OIDCProvider{
+					Issuer: discoveryServer.URL,
+				},
+			},
+			Aud:       aud,
+			GrantType: grantType,
+		}
+	}
+
+	t.Run("nil config returns error", func(t *testing.T) {
+		_, err := NewOidcTokenProvider(t.Context(), cl, nil, "default", nil)
+		require.ErrorContains(t, err, "provided oidc config is nil")
+	})
+
+	t.Run("aud set sends audience form param", func(t *testing.T) {
+		resetState()
+		ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
+		cfg := baseConfig("https://api.example.com/", "")
+		provider, err := NewOidcTokenProvider(ctx, cl, cfg, "default", nil)
+		require.NoError(t, err)
+		// Input config must not be mutated by discovery.
+		require.Nil(t, cfg.OIDC.Provider.TokenEndpoint)
+		require.Empty(t, cfg.OIDC.Scopes)
+
+		tok, err := provider.GetToken(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "some-access-token", tok.Token)
+		form, _ := readState()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.Equal(t, "https://api.example.com/", form.Get("audience"))
+		require.Equal(t, "openid", form.Get("scope"))
+	})
+
+	t.Run("empty aud omits audience form param", func(t *testing.T) {
+		resetState()
+		ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
+		provider, err := NewOidcTokenProvider(ctx, cl, baseConfig("", "client_credentials"), "default", nil)
+		require.NoError(t, err)
+		tok, err := provider.GetToken(ctx)
+		require.NoError(t, err)
+		require.Equal(t, "some-access-token", tok.Token)
+		form, _ := readState()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.False(t, form.Has("audience"))
+	})
+
+	for _, badGrant := range []string{"password", "authorization_code", "refresh_token"} {
+		t.Run("rejects unsupported grantType "+badGrant, func(t *testing.T) {
+			resetState()
+			ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
+			_, err := NewOidcTokenProvider(ctx, cl, baseConfig("https://api.example.com/", badGrant), "default", nil)
+			require.ErrorContains(t, err, fmt.Sprintf("unsupported oidc grantType %q", badGrant))
+			_, hits := readState()
+			require.Zero(t, hits)
+		})
+	}
 }

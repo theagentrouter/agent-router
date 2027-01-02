@@ -10,6 +10,8 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
+	"sync"
 	"testing"
 	"time"
 
@@ -18,6 +20,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/sts/types"
 	oidcv3 "github.com/coreos/go-oidc/v3/oidc"
 	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
+	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"golang.org/x/oauth2"
@@ -30,6 +33,7 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 	gwapiv1 "sigs.k8s.io/gateway-api/apis/v1"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/json"
 )
 
@@ -109,7 +113,22 @@ func (m *mockStsOperations) AssumeRoleWithWebIdentity(ctx context.Context, param
 }
 
 func TestAWS_OIDCRotator(t *testing.T) {
-	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	var (
+		gotFormMu sync.Mutex
+		gotForm   url.Values
+	)
+	tokenServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		cloned := make(url.Values, len(r.PostForm))
+		for k, v := range r.PostForm {
+			cloned[k] = append([]string(nil), v...)
+		}
+		gotFormMu.Lock()
+		gotForm = cloned
+		gotFormMu.Unlock()
 		w.Header().Add("Content-Type", "application/json")
 		b, err := json.Marshal(oauth2.Token{AccessToken: "newOidcToken", TokenType: "Bearer", ExpiresIn: 60})
 		require.NoError(t, err)
@@ -124,15 +143,17 @@ func TestAWS_OIDCRotator(t *testing.T) {
 	}))
 	defer discoveryServer.Close()
 
-	oidc := egv1a1.OIDC{
-		Provider: egv1a1.OIDCProvider{
-			Issuer:        discoveryServer.URL,
-			TokenEndpoint: &tokenServer.URL,
-		},
-		ClientID: ptr.To("some-client-id"),
-		ClientSecret: gwapiv1.SecretObjectReference{
-			Name:      gwapiv1.ObjectName(testClientSecret),
-			Namespace: (*gwapiv1.Namespace)(ptr.To(policyNameSpace)),
+	oidc := aigv1b1.BackendSecurityPolicyOIDC{
+		OIDC: egv1a1.OIDC{
+			Provider: egv1a1.OIDCProvider{
+				Issuer:        discoveryServer.URL,
+				TokenEndpoint: &tokenServer.URL,
+			},
+			ClientID: ptr.To("some-client-id"),
+			ClientSecret: gwapiv1.SecretObjectReference{
+				Name:      gwapiv1.ObjectName(testClientSecret),
+				Namespace: (*gwapiv1.Namespace)(ptr.To(policyNameSpace)),
+			},
 		},
 	}
 
@@ -301,8 +322,8 @@ func TestAWS_OIDCRotator(t *testing.T) {
 			Data:       map[string][]byte{clientSecretKey: []byte(testClientSecret)},
 		}))
 
-		crossNsOIDC := oidc
-		crossNsOIDC.ClientSecret = gwapiv1.SecretObjectReference{
+		crossNsOIDC := *oidc.DeepCopy()
+		crossNsOIDC.OIDC.ClientSecret = gwapiv1.SecretObjectReference{
 			Name:      gwapiv1.ObjectName(testClientSecret),
 			Namespace: (*gwapiv1.Namespace)(ptr.To(victimNamespace)),
 		}
@@ -345,8 +366,8 @@ func TestAWS_OIDCRotator(t *testing.T) {
 			Data:       map[string][]byte{clientSecretKey: []byte(testClientSecret)},
 		}))
 
-		crossNsOIDC := oidc
-		crossNsOIDC.ClientSecret = gwapiv1.SecretObjectReference{
+		crossNsOIDC := *oidc.DeepCopy()
+		crossNsOIDC.OIDC.ClientSecret = gwapiv1.SecretObjectReference{
 			Name:      gwapiv1.ObjectName(testClientSecret),
 			Namespace: (*gwapiv1.Namespace)(ptr.To(victimNamespace)),
 		}
@@ -389,6 +410,50 @@ func TestAWS_OIDCRotator(t *testing.T) {
 		require.True(t, validatorCalled, "the validator must be consulted for the cross-namespace reference")
 		require.WithinRange(t, expiration, startTime, startTime.Add(1*time.Hour))
 		verifyAwsCredentialsSecret(t, fakeClient, policyNameSpace, policyName, newAwsAccessKey, newAwsSecretKey, newAwsSessionToken, awsProfileName, awsRegion)
+	})
+
+	t.Run("forwards aud and rejects unsupported grantType", func(t *testing.T) {
+		startTime := time.Now()
+		scheme := runtime.NewScheme()
+		scheme.AddKnownTypes(corev1.SchemeGroupVersion, &corev1.Secret{})
+		fakeClient := fake.NewClientBuilder().WithScheme(scheme).Build()
+		createOidcClientSecret(t, fakeClient, testClientSecret)
+
+		audOIDC := oidc.DeepCopy()
+		audOIDC.Aud = "https://api.example.com/"
+		audOIDC.GrantType = "client_credentials"
+
+		var mockSTS STSClient = &mockStsOperations{
+			assumeRoleWithWebIdentityFunc: func(_ context.Context, _ *sts.AssumeRoleWithWebIdentityInput, _ ...func(*sts.Options)) (*sts.AssumeRoleWithWebIdentityOutput, error) {
+				return &sts.AssumeRoleWithWebIdentityOutput{
+					Credentials: &types.Credentials{
+						AccessKeyId:     aws.String(newAwsAccessKey),
+						SecretAccessKey: aws.String(newAwsSecretKey),
+						SessionToken:    aws.String(newAwsSessionToken),
+						Expiration:      aws.Time(startTime.Add(1 * time.Hour)),
+					},
+				}, nil
+			},
+		}
+
+		gotFormMu.Lock()
+		gotForm = nil
+		gotFormMu.Unlock()
+		ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
+		rotator, err := NewAWSOIDCRotator(ctx, fakeClient, mockSTS, nil, logr.Discard(), policyNameSpace, policyName, 5*time.Minute, audOIDC, awsRoleArn, awsRegion, nil)
+		require.NoError(t, err)
+		_, err = rotator.Rotate(ctx)
+		require.NoError(t, err)
+		gotFormMu.Lock()
+		form := gotForm
+		gotFormMu.Unlock()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.Equal(t, "https://api.example.com/", form.Get("audience"))
+
+		badGrantOIDC := oidc.DeepCopy()
+		badGrantOIDC.GrantType = "password"
+		_, err = NewAWSOIDCRotator(ctx, fakeClient, mockSTS, nil, logr.Discard(), policyNameSpace, policyName, 5*time.Minute, badGrantOIDC, awsRoleArn, awsRegion, nil)
+		require.ErrorContains(t, err, `unsupported oidc grantType "password"`)
 	})
 }
 

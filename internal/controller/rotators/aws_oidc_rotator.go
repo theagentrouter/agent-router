@@ -15,7 +15,6 @@ import (
 
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/sts"
-	egv1a1 "github.com/envoyproxy/gateway/api/v1alpha1"
 	"github.com/go-logr/logr"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -23,6 +22,7 @@ import (
 	"k8s.io/client-go/kubernetes"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
+	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/controller/tokenprovider"
 )
 
@@ -44,7 +44,7 @@ type AWSOIDCRotator struct {
 	backendSecurityPolicyNamespace string
 	// preRotationWindow specifies how long before expiry to rotate.
 	preRotationWindow time.Duration
-	oidc              *egv1a1.OIDC
+	oidc              *aigv1b1.BackendSecurityPolicyOIDC
 	// roleArn is the role ARN used to obtain credentials.
 	roleArn string
 	// region is the AWS region for the credentials.
@@ -65,11 +65,16 @@ func NewAWSOIDCRotator(
 	backendSecurityPolicyNamespace string,
 	backendSecurityPolicyName string,
 	preRotationWindow time.Duration,
-	oidc *egv1a1.OIDC,
+	oidc *aigv1b1.BackendSecurityPolicyOIDC,
 	roleArn string,
 	region string,
 	validateSecretRef tokenprovider.SecretReferenceValidator,
 ) (*AWSOIDCRotator, error) {
+	if oidc != nil {
+		if err := tokenprovider.ValidateOIDCGrantType(oidc.GrantType); err != nil {
+			return nil, err
+		}
+	}
 	cfg, err := defaultAWSConfig(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load AWS config: %w", err)
@@ -157,7 +162,7 @@ func (r *AWSOIDCRotator) Rotate(ctx context.Context) (time.Time, error) {
 	}
 	accessToken, err := oidcProvider.GetToken(ctx)
 	if err != nil {
-		r.logger.Error(err, "failed to get token from oidc provider", "oidcIssuer", r.oidc.Provider.Issuer)
+		r.logger.Error(err, "failed to get token from oidc provider", "oidcIssuer", r.oidc.OIDC.Provider.Issuer)
 		return time.Time{}, err
 	}
 	awsIdentity, err := r.assumeRoleWithToken(ctx, accessToken.Token)
