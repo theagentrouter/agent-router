@@ -278,13 +278,16 @@ func Test_selectModelsForHost(t *testing.T) {
 			want: wildcardComModels,
 		},
 		{
-			// Per Gateway API spec, "*.bentoml.com" matches exactly one label, so a
-			// multi-label subdomain ("foo.api.bentoml.com") must NOT match it. "*.com"
-			// likewise must not match it. With no wildcard matching, we fall back to
-			// the unscoped models.
-			name: "wildcard does not match multi-label subdomain",
+			// Per Gateway API spec, "*.bentoml.com" is a suffix match, so it also
+			// matches a multi-label subdomain, the same as the HTTPRoute does.
+			name: "wildcard matches multi-label subdomain",
 			host: "foo.api.bentoml.com",
-			want: unscopedModels,
+			want: wildcardBentomlModels,
+		},
+		{
+			name: "multi-label subdomain matches the shorter wildcard",
+			host: "foo.api.example.com",
+			want: wildcardComModels,
 		},
 		{
 			name: "unmatched host falls back to unscoped models",
@@ -303,6 +306,20 @@ func Test_selectModelsForHost(t *testing.T) {
 			require.Equal(t, tt.want, selectModelsForHost(tt.host, cfg))
 		})
 	}
+
+	t.Run("most specific of several matching wildcards wins", func(t *testing.T) {
+		apiModels := []filterapi.Model{{Name: "wildcard-api-bentoml"}}
+		overlapping := &filterapi.RuntimeConfig{
+			UnscopedModels: unscopedModels,
+			ModelsByHost: map[string][]filterapi.Model{
+				"*.bentoml.com":     wildcardBentomlModels,
+				"*.api.bentoml.com": apiModels,
+			},
+		}
+		require.Equal(t, apiModels, selectModelsForHost("foo.api.bentoml.com", overlapping))
+		require.Equal(t, apiModels, selectModelsForHost("zone.foo.api.bentoml.com", overlapping))
+		require.Equal(t, wildcardBentomlModels, selectModelsForHost("api.bentoml.com", overlapping))
+	})
 
 	t.Run("no unscoped models: unmatched host returns nil", func(t *testing.T) {
 		// When every route is hostname-scoped, UnscopedModels is nil and an unmatched
