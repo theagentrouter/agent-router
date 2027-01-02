@@ -45,7 +45,7 @@ func NewModelsProcessor(config *filterapi.RuntimeConfig, requestHeaders map[stri
 	}
 
 	host := requestHost(requestHeaders)
-	selectedModels := selectModelsForHost(host, config)
+	selectedModels := selectModelsForRequest(host, requestHeaders, config)
 
 	modelList := openai.ModelList{
 		Object: "list",
@@ -116,7 +116,7 @@ func NewAnthropicModelsProcessor(config *filterapi.RuntimeConfig, requestHeaders
 	}
 
 	host := requestHost(requestHeaders)
-	selectedModels := selectModelsForHost(host, config)
+	selectedModels := selectModelsForRequest(host, requestHeaders, config)
 
 	modelList := anthropic.ModelList{
 		Data: make([]anthropic.Model, 0, len(selectedModels)),
@@ -215,4 +215,57 @@ func selectModelsForHost(host string, cfg *filterapi.RuntimeConfig) []filterapi.
 	// models to unknown hosts would defeat the purpose. UnscopedModels is nil when every route is
 	// scoped, which correctly degrades to an empty list.
 	return cfg.UnscopedModels
+}
+
+// selectModelsForRequest returns the models for the given host, further filtered by the
+// caller's per-request allowlist header when one is configured (RuntimeConfig.AllowedModelsHeader).
+// Hostname scoping is applied first, then the allowlist, so the two compose.
+func selectModelsForRequest(host string, requestHeaders map[string]string, cfg *filterapi.RuntimeConfig) []filterapi.Model {
+	models := selectModelsForHost(host, cfg)
+	if cfg.AllowedModelsHeader == "" {
+		return models
+	}
+	allowed, ok := requestHeaders[strings.ToLower(cfg.AllowedModelsHeader)]
+	// Fail closed: with the allowlist configured, a request without the header sees no models.
+	// The header must be set by a filter that runs before this one, e.g. ext_authz or claimToHeaders.
+	if !ok {
+		return nil
+	}
+	return filterModelsByAllowlist(models, allowed)
+}
+
+// filterModelsByAllowlist keeps only the models matching at least one entry in the given
+// comma-separated allowlist value. An entry is an exact model name or a pattern ending in "*",
+// which matches every model name with that prefix ("*" alone allows everything). Entries are
+// matched against the public model name, before any modelNameOverride.
+func filterModelsByAllowlist(models []filterapi.Model, allowed string) []filterapi.Model {
+	var patterns []string
+	allAllowed := false
+	for _, entry := range strings.Split(allowed, ",") {
+		entry = strings.TrimSpace(entry)
+		switch {
+		case entry == "*":
+			allAllowed = true
+		case entry != "":
+			patterns = append(patterns, entry)
+		}
+	}
+	if allAllowed {
+		return models
+	}
+	filtered := make([]filterapi.Model, 0, len(models))
+	for _, m := range models {
+		for _, p := range patterns {
+			if strings.HasSuffix(p, "*") {
+				if strings.HasPrefix(m.Name, strings.TrimSuffix(p, "*")) {
+					filtered = append(filtered, m)
+					break
+				}
+			} else if p == m.Name {
+				filtered = append(filtered, m)
+				break
+			}
+		}
+	}
+	return filtered
 }

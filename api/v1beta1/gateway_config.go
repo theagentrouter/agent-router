@@ -88,6 +88,46 @@ type GatewayConfigSpec struct {
 	//
 	// +optional
 	ForwardProxy *GatewayConfigForwardProxy `json:"forwardProxy,omitempty"`
+
+	// ModelsEndpoint configures the OpenAI-compatible `/v1/models` and the
+	// Anthropic-compatible `/anthropic/v1/models` endpoints served by the external
+	// processor.
+	//
+	// +optional
+	ModelsEndpoint *GatewayConfigModelsEndpoint `json:"modelsEndpoint,omitempty"`
+}
+
+// GatewayConfigModelsEndpoint configures the models listing endpoints.
+type GatewayConfigModelsEndpoint struct {
+	// AllowedModelsHeader names a request header that carries the caller's allowed
+	// models for the models listing endpoints. When set, `/v1/models` and
+	// `/anthropic/v1/models` keep only the declared models matching at least one entry
+	// in that header, so that the listing matches what the caller is actually allowed
+	// to call (e.g. when entitlements live in an external authorization service rather
+	// than in the AIGatewayRoutes).
+	//
+	// The header value is a comma-separated list of entries. An entry is either an
+	// exact model name or a pattern ending in "*", which matches every model name with
+	// that prefix. A bare "*" allows every model. Entries are matched against the
+	// public model name, i.e. the name declared on the AIGatewayRoute before any
+	// modelNameOverride is applied.
+	//
+	// The check fails closed: when the header is absent or empty, the endpoints return
+	// an empty list. When AllowedModelsHeader is unset, the endpoints return the
+	// unfiltered list.
+	//
+	// The header must be produced by a filter that runs before the external processor,
+	// such as an external authorization service or claimToHeaders, and clients must
+	// not be able to set it themselves: strip it before authorization or have the
+	// authorization service always overwrite it.
+	//
+	// The name is matched against the request headers case-insensitively, since Envoy
+	// normalizes request header names to lower case.
+	//
+	// +optional
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=256
+	AllowedModelsHeader string `json:"allowedModelsHeader,omitempty"`
 }
 
 // GatewayConfigExtProc holds configuration for the external processor.

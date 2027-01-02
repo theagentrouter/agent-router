@@ -105,6 +105,109 @@ func TestAnthropicModels_ProcessRequestHeaders(t *testing.T) {
 	}
 }
 
+func TestModels_ProcessRequestHeaders_AllowedModelsHeader(t *testing.T) {
+	now := time.Now()
+	cfg := &filterapi.RuntimeConfig{
+		AllowedModelsHeader: "x-allowed-models",
+		DeclaredModels: []filterapi.Model{
+			{Name: "foo", OwnedBy: "foo-owner", CreatedAt: now},
+			{Name: "bar", OwnedBy: "bar-owner", CreatedAt: now},
+			{Name: "foo-v2", OwnedBy: "foo-owner", CreatedAt: now},
+		},
+	}
+
+	for _, tc := range []struct {
+		name    string
+		headers map[string]string
+		wantIDs []string
+	}{
+		{
+			name:    "exact entries keep matching models in declared order",
+			headers: map[string]string{"x-allowed-models": "bar, foo"},
+			wantIDs: []string{"foo", "bar"},
+		},
+		{
+			name:    "trailing-star pattern matches by prefix",
+			headers: map[string]string{"x-allowed-models": "foo*"},
+			wantIDs: []string{"foo", "foo-v2"},
+		},
+		{
+			name:    "entries matching nothing return an empty list",
+			headers: map[string]string{"x-allowed-models": "qux, other-*"},
+			wantIDs: []string{},
+		},
+		{
+			name:    "header absent returns an empty list",
+			headers: map[string]string{},
+			wantIDs: []string{},
+		},
+		{
+			name:    "bare star returns everything",
+			headers: map[string]string{"x-allowed-models": "*"},
+			wantIDs: []string{"foo", "bar", "foo-v2"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, err := NewModelsProcessor(cfg, tc.headers, slog.Default(), false, false)
+			require.NoError(t, err)
+			res, err := p.ProcessRequestHeaders(t.Context(), &corev3.HeaderMap{})
+			require.NoError(t, err)
+
+			ir, ok := res.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+			require.True(t, ok)
+			var models openai.ModelList
+			require.NoError(t, json.Unmarshal(ir.ImmediateResponse.Body, &models))
+			gotIDs := make([]string, 0, len(models.Data))
+			for _, m := range models.Data {
+				gotIDs = append(gotIDs, m.ID)
+			}
+			require.Equal(t, tc.wantIDs, gotIDs)
+		})
+	}
+}
+
+func TestAnthropicModels_ProcessRequestHeaders_AllowedModelsHeader(t *testing.T) {
+	now := time.Now()
+	cfg := &filterapi.RuntimeConfig{
+		AllowedModelsHeader: "x-allowed-models",
+		DeclaredModels: []filterapi.Model{
+			{Name: "claude-opus-4-8", OwnedBy: "anthropic", CreatedAt: now},
+			{Name: "aws-bedrock", OwnedBy: "aws", CreatedAt: now},
+		},
+	}
+
+	t.Run("first and last ids are computed after filtering", func(t *testing.T) {
+		p, err := NewAnthropicModelsProcessor(cfg, map[string]string{"x-allowed-models": "claude*"}, slog.Default(), false, false)
+		require.NoError(t, err)
+		res, err := p.ProcessRequestHeaders(t.Context(), &corev3.HeaderMap{})
+		require.NoError(t, err)
+
+		ir, ok := res.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+		require.True(t, ok)
+		var models anthropic.ModelList
+		require.NoError(t, json.Unmarshal(ir.ImmediateResponse.Body, &models))
+		require.Len(t, models.Data, 1)
+		require.Equal(t, "claude-opus-4-8", models.Data[0].ID)
+		require.Equal(t, "claude-opus-4-8", models.FirstID)
+		require.Equal(t, "claude-opus-4-8", models.LastID)
+	})
+
+	t.Run("header absent returns an empty list with no first or last id", func(t *testing.T) {
+		p, err := NewAnthropicModelsProcessor(cfg, nil, slog.Default(), false, false)
+		require.NoError(t, err)
+		res, err := p.ProcessRequestHeaders(t.Context(), &corev3.HeaderMap{})
+		require.NoError(t, err)
+
+		ir, ok := res.Response.(*extprocv3.ProcessingResponse_ImmediateResponse)
+		require.True(t, ok)
+		var models anthropic.ModelList
+		require.NoError(t, json.Unmarshal(ir.ImmediateResponse.Body, &models))
+		require.Empty(t, models.Data)
+		require.Empty(t, models.FirstID)
+		require.Empty(t, models.LastID)
+	})
+}
+
 func TestModelDisplayNames_Reload(t *testing.T) {
 	logger := slog.Default()
 	s, err := NewServer(logger, false)
@@ -316,4 +419,80 @@ func Test_selectModelsForHost(t *testing.T) {
 		}
 		require.Nil(t, selectModelsForHost("localhost", scopedOnly))
 	})
+}
+
+func Test_selectModelsForRequest(t *testing.T) {
+	all := []filterapi.Model{{Name: "foo"}, {Name: "bar"}, {Name: "foo-v2"}}
+
+	t.Run("no allowlist header configured returns the per-host list untouched", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all}
+		require.Equal(t, all, selectModelsForRequest("", nil, cfg))
+	})
+
+	t.Run("header absent fails closed to an empty list", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		require.Nil(t, selectModelsForRequest("", nil, cfg))
+		require.Nil(t, selectModelsForRequest("", map[string]string{"other": "foo"}, cfg))
+	})
+
+	t.Run("exact entries keep matching models in order", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		headers := map[string]string{"x-allowed-models": "bar, foo"}
+		require.Equal(t, []filterapi.Model{{Name: "foo"}, {Name: "bar"}}, selectModelsForRequest("", headers, cfg))
+	})
+
+	t.Run("trailing-star pattern matches by prefix", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		headers := map[string]string{"x-allowed-models": "foo*"}
+		require.Equal(t, []filterapi.Model{{Name: "foo"}, {Name: "foo-v2"}}, selectModelsForRequest("", headers, cfg))
+	})
+
+	t.Run("bare star allows everything", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		headers := map[string]string{"x-allowed-models": "*"}
+		require.Equal(t, all, selectModelsForRequest("", headers, cfg))
+	})
+
+	t.Run("no matching entry returns an empty list", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		headers := map[string]string{"x-allowed-models": "baz, qux*"}
+		require.Empty(t, selectModelsForRequest("", headers, cfg))
+	})
+
+	t.Run("configured header name is matched case-insensitively", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "X-Allowed-Models"}
+		headers := map[string]string{"x-allowed-models": "bar"}
+		require.Equal(t, []filterapi.Model{{Name: "bar"}}, selectModelsForRequest("", headers, cfg))
+	})
+
+	t.Run("allowlist composes with hostname scoping", func(t *testing.T) {
+		hostModels := []filterapi.Model{{Name: "host-only"}}
+		cfg := &filterapi.RuntimeConfig{
+			DeclaredModels:      all,
+			ModelsByHost:        map[string][]filterapi.Model{"api.example.com": hostModels},
+			AllowedModelsHeader: "x-allowed-models",
+		}
+		// The host-scoped model is not on the caller's allowlist, so the caller sees nothing
+		// even though it hits a matching host.
+		headers := map[string]string{"x-allowed-models": "foo"}
+		require.Empty(t, selectModelsForRequest("api.example.com", headers, cfg))
+		headers["x-allowed-models"] = "host-only"
+		require.Equal(t, hostModels, selectModelsForRequest("api.example.com", headers, cfg))
+	})
+
+	t.Run("malformed entries never widen the list", func(t *testing.T) {
+		cfg := &filterapi.RuntimeConfig{DeclaredModels: all, AllowedModelsHeader: "x-allowed-models"}
+		// Empty entries and a leading-star pattern that is not a trailing-star pattern
+		// match nothing: "*foo" is treated as an exact name.
+		headers := map[string]string{"x-allowed-models": ",, *foo ,"}
+		require.Empty(t, selectModelsForRequest("", headers, cfg))
+	})
+}
+
+func Test_filterModelsByAllowlist(t *testing.T) {
+	models := []filterapi.Model{{Name: "a"}, {Name: "b"}}
+	// The filter alone (without the fail-closed header check in selectModelsForRequest)
+	// passes models through when the value is only whitespace.
+	require.Empty(t, filterModelsByAllowlist(models, " , "))
+	require.Equal(t, models, filterModelsByAllowlist(models, " * "))
 }

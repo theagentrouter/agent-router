@@ -44,6 +44,10 @@ type RuntimeConfig struct {
 	// UnscopedModels is the fallback returned for hosts that don't match any ModelsByHost entry. Populated from routes
 	// that did NOT declare hostnames; kept separate from DeclaredModels so we don't leak scoped models to unknown hosts.
 	UnscopedModels []Model
+	// AllowedModelsHeader is the name of the request header that carries the caller's allowed models
+	// for the "/v1/models" endpoints. Empty means no per-request filtering: the endpoints return the
+	// unfiltered per-host list. When set and the header is absent, the endpoints return an empty list.
+	AllowedModelsHeader string
 	// Backends is the map of backends by name.
 	Backends map[string]*RuntimeBackend
 	// FileIDCodec is the Files/Batch API id codec built from the filter config's FileIDEncryption,
@@ -137,13 +141,14 @@ func NewRuntimeConfig(ctx context.Context, config *Config, fn NewBackendAuthHand
 	}
 
 	return &RuntimeConfig{
-		UUID:               config.UUID,
-		FileIDCodec:        fileIDCodec,
-		Backends:           backends,
-		GlobalRequestCosts: globalCosts,
-		RequestCosts:       costs,
-		DeclaredModels:     config.Models,
-		ModelsByHost:       config.ModelsByHost,
-		UnscopedModels:     config.UnscopedModels,
+		UUID:                config.UUID,
+		FileIDCodec:         fileIDCodec,
+		Backends:            backends,
+		GlobalRequestCosts:  globalCosts,
+		RequestCosts:        costs,
+		DeclaredModels:      config.Models,
+		ModelsByHost:        config.ModelsByHost,
+		UnscopedModels:      config.UnscopedModels,
+		AllowedModelsHeader: config.AllowedModelsHeader,
 	}, nil
 }

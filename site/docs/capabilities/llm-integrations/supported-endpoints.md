@@ -645,6 +645,37 @@ whitespace and returns the label as `name` on `/v1/models` and `display_name`
 on `/anthropic/v1/models`. If the label is missing or blank, the OpenAI response
 omits `name` and the Anthropic response uses the ID as `display_name`.
 
+#### Per-request model allowlist
+
+When entitlements live outside the cluster — for example in an external
+authorization service that looks the caller up in a database, or in JWT claims —
+the list can be narrowed per request with a header naming the caller's allowed
+models. Set `allowedModelsHeader` on the GatewayConfig referenced by the Gateway:
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: GatewayConfig
+metadata:
+  name: with-model-allowlist
+spec:
+  modelsEndpoint:
+    allowedModelsHeader: x-allowed-models
+```
+
+With this set, `/v1/models` and `/anthropic/v1/models` keep only the declared
+models matching at least one entry in the `x-allowed-models` request header.
+Entries are comma-separated; an entry is an exact model name or a pattern ending
+in `*` that matches every name with that prefix (`*` alone allows everything).
+Matching is against the public model name, before any `modelNameOverride`. The
+check fails closed: a request without the header gets an empty list, and without
+the GatewayConfig setting the list is unchanged.
+
+The header is typically produced by something that authenticates the request and
+runs before the AI Gateway external processor, such as an external authorization
+service or `claimToHeaders`. Clients must not be able to send their own copy:
+strip the header before authorization, or have the authorization service always
+overwrite it.
+
 **Example:**
 
 ```bash

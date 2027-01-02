@@ -63,6 +63,13 @@ func TestServer_LoadConfig(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, uint64(2), val)
 		require.Equal(t, config.Models, rc.DeclaredModels)
+
+		config.AllowedModelsHeader = "x-allowed-models"
+		rc, err = NewRuntimeConfig(t.Context(), config, func(_ context.Context, _ *BackendAuth) (BackendAuthHandler, error) {
+			return nil, nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, "x-allowed-models", rc.AllowedModelsHeader)
 	})
 
 	t.Run("with global costs", func(t *testing.T) {

@@ -146,8 +146,12 @@ func (c *GatewayController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 		return ctrl.Result{}, err
 	}
 	var defaultLLMCosts []aigv1b1.LLMRequestCost
+	var allowedModelsHeader string
 	if gwConfig != nil {
 		defaultLLMCosts = gwConfig.Spec.GlobalLLMRequestCosts
+		if gwConfig.Spec.ModelsEndpoint != nil {
+			allowedModelsHeader = gwConfig.Spec.ModelsEndpoint.AllowedModelsHeader
+		}
 	}
 
 	// Envoy Gateway watches Gateways, not GatewayConfigs, so a config edit reaches the data plane
@@ -163,7 +167,7 @@ func (c *GatewayController) Reconcile(ctx context.Context, req ctrl.Request) (ct
 	if gwConfig != nil && gwConfig.Spec.ExtProc != nil {
 		declaredMetadataNamespaces = gwConfig.Spec.ExtProc.MetadataForwardingNamespaces
 	}
-	hasEffectiveRoutes, err = c.reconcileFilterConfigSecret(ctx, gw.Name, gw.Namespace, namespace, aiRoutes.Items, mcpRoutes.Items, uid, defaultLLMCosts, declaredMetadataNamespaces)
+	hasEffectiveRoutes, err = c.reconcileFilterConfigSecret(ctx, gw.Name, gw.Namespace, namespace, aiRoutes.Items, mcpRoutes.Items, uid, defaultLLMCosts, declaredMetadataNamespaces, allowedModelsHeader)
 	if err != nil {
 		c.recordFilterConfigWriteError(gw, err)
 		return ctrl.Result{}, err
@@ -425,6 +429,7 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	uuid string,
 	defaultLLMCosts []aigv1b1.LLMRequestCost,
 	declaredMetadataNamespaces []string,
+	allowedModelsHeader string,
 ) (hasEffectiveRoute bool, _ error) {
 	// Precondition: aiGatewayRoutes is not empty as we early return if it is empty.
 	ec := &filterapi.Config{UUID: uuid, Version: version.Parse()}
@@ -446,6 +451,11 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 	// ec.UnscopedModels (and merge them into ec.ModelsByHost) when at least one route
 	// IS hostname-scoped; otherwise the existing ec.Models list already covers them.
 	var unscopedModels []filterapi.Model
+
+	// Per-request allowlist for the /v1/models endpoints, from GatewayConfig.Spec.ModelsEndpoint.
+	// Envoy reports request header names in lower case, so store the name in the form the
+	// extproc can look up in the request headers map without a case-insensitive one.
+	ec.AllowedModelsHeader = strings.ToLower(allowedModelsHeader)
 
 	for i := range aiGatewayRoutes {
 		aiGatewayRoute := &aiGatewayRoutes[i]
