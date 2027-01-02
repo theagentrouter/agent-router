@@ -5295,3 +5295,136 @@ func TestGatewayController_annotateGatewayPods_StaleSideCarDuringRollout(t *test
 		require.Equal(t, []string{"gone"}, deletedPods(kube))
 	})
 }
+
+func TestGatewayController_reconcileFilterConfigSecret_ConditionalMutations(t *testing.T) {
+	const gwNamespace = "ns"
+	const someNamespace = "some-namespace"
+
+	// parseFilterConfig reconciles the filter config and parses the resulting secret bundle
+	// into a filterapi.Config for assertions.
+	parseFilterConfig := func(t *testing.T, c *GatewayController, kube kubernetes.Interface, routes []aigv1b1.AIGatewayRoute) *filterapi.Config {
+		t.Helper()
+		configName := FilterConfigBundleIndexSecretName("gw", gwNamespace)
+		effective, err := c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+		require.NoError(t, err)
+		require.True(t, effective)
+		secret, err := kube.CoreV1().Secrets(someNamespace).Get(t.Context(), configName, metav1.GetOptions{})
+		require.NoError(t, err)
+		indexRaw := ""
+		if b, exists := secret.Data[FilterConfigBundleIndexKey]; exists {
+			indexRaw = string(b)
+		} else if s, exists := secret.StringData[FilterConfigBundleIndexKey]; exists {
+			indexRaw = s
+		}
+		require.NotEmpty(t, indexRaw)
+		index, err := filterapi.UnmarshalConfigBundleIndex([]byte(indexRaw))
+		require.NoError(t, err)
+		cfg, err := filterapi.ReassembleBundleConfig(index, func(part filterapi.ConfigBundlePart) ([]byte, error) {
+			partSecret, getErr := kube.CoreV1().Secrets(someNamespace).Get(t.Context(), part.Name, metav1.GetOptions{})
+			if getErr != nil {
+				return nil, getErr
+			}
+			if b, exists := partSecret.Data[FilterConfigBundlePartKey]; exists {
+				return b, nil
+			}
+			if b, exists := partSecret.StringData[FilterConfigBundlePartKey]; exists {
+				return []byte(b), nil
+			}
+			return nil, fmt.Errorf("missing key %q in part secret %s", FilterConfigBundlePartKey, part.Name)
+		})
+		require.NoError(t, err)
+		return cfg
+	}
+
+	t.Run("ok", func(t *testing.T) {
+		fakeClient := requireNewFakeClientWithIndexes(t)
+		kube := fake2.NewClientset()
+		ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zap.Options{Development: true, Level: zapcore.DebugLevel})))
+		c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+			"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+		err := fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: gwNamespace},
+			Spec: aigv1b1.AIServiceBackendSpec{
+				BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend", Namespace: ptr.To[gwapiv1.Namespace](gwNamespace)},
+			},
+		})
+		require.NoError(t, err)
+
+		routes := []aigv1b1.AIGatewayRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-with-conditional-mutations", Namespace: gwNamespace},
+				Spec: aigv1b1.AIGatewayRouteSpec{
+					Rules: []aigv1b1.AIGatewayRouteRule{
+						{
+							BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{
+								Name:         "test-backend",
+								BodyMutation: &aigv1b1.HTTPBodyMutation{Remove: []string{"serviceTier"}},
+								ConditionalMutations: []aigv1b1.ConditionalMutation{{
+									Name:           "flex",
+									When:           "upstream.attempt <= 2",
+									HeaderMutation: &aigv1b1.HTTPHeaderMutation{Set: []gwapiv1.HTTPHeader{{Name: "X-Service-Tier", Value: "flex"}}},
+									BodyMutation:   &aigv1b1.HTTPBodyMutation{Set: []aigv1b1.HTTPBodyField{{Path: "serviceTier", Value: `{"type":"flex"}`}}},
+								}},
+							}},
+						},
+					},
+				},
+			},
+		}
+
+		fc := parseFilterConfig(t, c, kube, routes)
+		require.Len(t, fc.Backends, 1)
+		b := fc.Backends[0]
+		// The regular body mutation is on the backend as usual.
+		require.Equal(t, []string{"serviceTier"}, b.BodyMutation.Remove)
+		// The conditional mutation keeps its order and its header names are lower-cased.
+		require.Len(t, b.ConditionalMutations, 1)
+		cm := b.ConditionalMutations[0]
+		require.Equal(t, "flex", cm.Name)
+		require.Equal(t, "upstream.attempt <= 2", cm.When)
+		require.Equal(t, "x-service-tier", cm.HeaderMutation.Set[0].Name)
+		require.Equal(t, "flex", cm.HeaderMutation.Set[0].Value)
+		require.Equal(t, "serviceTier", cm.BodyMutation.Set[0].Path)
+		require.JSONEq(t, `{"type":"flex"}`, cm.BodyMutation.Set[0].Value)
+	})
+
+	t.Run("invalid CEL expression in conditionalMutations fails the reconcile", func(t *testing.T) {
+		fakeClient := requireNewFakeClientWithIndexes(t)
+		kube := fake2.NewClientset()
+		ctrl.SetLogger(zap.New(zap.UseFlagOptions(&zap.Options{Development: true, Level: zapcore.DebugLevel})))
+		c := newTestGatewayController(fakeClient, kube, ctrl.Log, "envoy-gateway-system",
+			"docker.io/envoyproxy/ai-gateway-extproc:latest", "info", false, nil, true)
+
+		err := fakeClient.Create(t.Context(), &aigv1b1.AIServiceBackend{
+			ObjectMeta: metav1.ObjectMeta{Name: "test-backend", Namespace: gwNamespace},
+			Spec: aigv1b1.AIServiceBackendSpec{
+				BackendRef: gwapiv1.BackendObjectReference{Name: "some-backend", Namespace: ptr.To[gwapiv1.Namespace](gwNamespace)},
+			},
+		})
+		require.NoError(t, err)
+
+		routes := []aigv1b1.AIGatewayRoute{
+			{
+				ObjectMeta: metav1.ObjectMeta{Name: "route-with-invalid-conditional-cel", Namespace: gwNamespace},
+				Spec: aigv1b1.AIGatewayRouteSpec{
+					Rules: []aigv1b1.AIGatewayRouteRule{
+						{
+							BackendRefs: []aigv1b1.AIGatewayRouteRuleBackendRef{{
+								Name: "test-backend",
+								ConditionalMutations: []aigv1b1.ConditionalMutation{{
+									Name: "typo",
+									When: "upstream.priority == 0",
+								}},
+							}},
+						},
+					},
+				},
+			},
+		}
+
+		_, err = c.reconcileFilterConfigSecret(t.Context(), "gw", gwNamespace, someNamespace, routes, nil, "foouuid", nil, nil)
+		require.Error(t, err)
+		require.Contains(t, err.Error(), `invalid CEL expression in conditionalMutations[typo]`)
+	})
+}

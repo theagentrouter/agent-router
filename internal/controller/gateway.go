@@ -41,6 +41,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/filterapi"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
+	"github.com/envoyproxy/ai-gateway/internal/mutationcel"
 	"github.com/envoyproxy/ai-gateway/internal/version"
 )
 
@@ -260,6 +261,16 @@ func bodyMutationToFilterAPI(m *aigv1b1.HTTPBodyMutation) *filterapi.HTTPBodyMut
 		ret.Set = append(ret.Set, filterapi.HTTPBodyField{Path: field.Path, Value: field.Value})
 	}
 	return ret
+}
+
+// conditionalMutationToFilterAPI converts an aigv1b1.ConditionalMutation to filterapi.ConditionalMutation.
+func conditionalMutationToFilterAPI(m *aigv1b1.ConditionalMutation) filterapi.ConditionalMutation {
+	return filterapi.ConditionalMutation{
+		Name:           m.Name,
+		When:           m.When,
+		HeaderMutation: headerMutationToFilterAPI(m.HeaderMutation),
+		BodyMutation:   bodyMutationToFilterAPI(m.BodyMutation),
+	}
 }
 
 // validateCELExpression validates and returns a CEL expression for cost calculation.
@@ -577,6 +588,20 @@ func (c *GatewayController) reconcileFilterConfigSecret(
 					// Merge with route-level taking precedence over backend-level
 					mergedBodyMutation := mergeBodyMutations(routeBodyMutation, backendBodyMutation)
 					b.BodyMutation = bodyMutationToFilterAPI(mergedBodyMutation)
+
+					// Convert the conditional mutations on the backendRef. They are a route-level
+					// feature evaluated per upstream attempt by the external processor, so they are
+					// not merged with AIServiceBackend-level mutations. The `when` expressions are
+					// validated here so that a typo fails the reconcile instead of silently disabling
+					// a mutation when the external processor loads the config.
+					for j := range backendRef.ConditionalMutations {
+						cm := &backendRef.ConditionalMutations[j]
+						_, celErr := mutationcel.NewProgram(cm.When)
+						if celErr != nil {
+							return false, fmt.Errorf("invalid CEL expression in conditionalMutations[%s] for backendRef %s on route %s: %w", cm.Name, backendRef.Name, aiGatewayRoute.Name, celErr)
+						}
+						b.ConditionalMutations = append(b.ConditionalMutations, conditionalMutationToFilterAPI(cm))
+					}
 
 					b.Schema = schemaToFilterAPI(backendObj.Spec.APISchema)
 					b.HeaderValueFilters = headerValueFiltersToFilterAPI(backendObj.Spec.HeaderValueFilters)

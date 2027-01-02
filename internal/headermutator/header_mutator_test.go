@@ -88,3 +88,56 @@ func TestHeaderMutator_Mutate(t *testing.T) {
 		require.Equal(t, "pikachu", headers["in-original-too-but-previous-attempt-set"])
 	})
 }
+
+func TestApply(t *testing.T) {
+	t.Run("remove and set headers without retry restoration", func(t *testing.T) {
+		headers := map[string]string{
+			"authorization": "secret",
+			"other":         "value",
+		}
+		mutations := &filterapi.HTTPHeaderMutation{
+			Remove: []string{"authorization", "x-not-present"},
+			Set:    []filterapi.HTTPHeader{{Name: "x-service-tier", Value: "flex"}},
+		}
+		sets, removes := Apply(mutations, headers)
+
+		require.ElementsMatch(t, []string{"authorization"}, removes)
+		require.Len(t, sets, 1)
+		require.Equal(t, "x-service-tier", sets[0][0])
+		require.Equal(t, "flex", sets[0][1])
+		// The removed header stays in the local map for metrics, and the set one is visible.
+		require.Equal(t, "secret", headers["authorization"])
+		require.Equal(t, "flex", headers["x-service-tier"])
+	})
+
+	t.Run("nil mutation is a no-op", func(t *testing.T) {
+		headers := map[string]string{"other": "value"}
+		sets, removes := Apply(nil, headers)
+		require.Empty(t, sets)
+		require.Empty(t, removes)
+		require.Equal(t, map[string]string{"other": "value"}, headers)
+	})
+
+	t.Run("ignores pseudo and internal headers", func(t *testing.T) {
+		headers := map[string]string{}
+		mutations := &filterapi.HTTPHeaderMutation{
+			Remove: []string{":path", internalapi.EnvoyAIGatewayHeaderPrefix + "foo"},
+			Set: []filterapi.HTTPHeader{
+				{Name: ":method", Value: "POST"},
+				{Name: internalapi.EnvoyAIGatewayHeaderPrefix + "bar", Value: "x"},
+			},
+		}
+		sets, removes := Apply(mutations, headers)
+		require.Empty(t, sets)
+		require.Empty(t, removes)
+		require.Empty(t, headers)
+	})
+
+	t.Run("unlike Mutate, no restoration of original headers happens", func(t *testing.T) {
+		headers := map[string]string{"other": "value"}
+		mutations := &filterapi.HTTPHeaderMutation{Set: []filterapi.HTTPHeader{{Name: "x-new", Value: "newval"}}}
+		Apply(mutations, headers)
+		// Only the set header is added; the map is not rewritten back to the originals.
+		require.Equal(t, map[string]string{"other": "value", "x-new": "newval"}, headers)
+	})
+}

@@ -14,6 +14,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/idcodec"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
+	"github.com/envoyproxy/ai-gateway/internal/mutationcel"
 )
 
 // BackendAuthHandler is the interface that deals with the backend auth for a specific backend.
@@ -57,6 +58,16 @@ type RuntimeBackend struct {
 	Backend *Backend
 	// Handler is the backend auth handler.
 	Handler BackendAuthHandler
+	// ConditionalMutations are the backend's conditional mutations with their CEL programs compiled
+	// at config load. An empty list means the backend has no conditional mutation.
+	ConditionalMutations []RuntimeConditionalMutation
+}
+
+// RuntimeConditionalMutation is the configuration for a conditional mutation on a backend,
+// with the CEL program compiled for the `when` expression.
+type RuntimeConditionalMutation struct {
+	ConditionalMutation
+	CELProg cel.Program
 }
 
 // RuntimeGlobalRequestCost is the configuration for gateway-level default request costs.
@@ -87,7 +98,20 @@ func NewRuntimeConfig(ctx context.Context, config *Config, fn NewBackendAuthHand
 			}
 		}
 
-		backends[b.Name] = &RuntimeBackend{Backend: b, Handler: h}
+		// Compile the CEL programs for the conditional mutations of this backend once at
+		// config load. A failing compilation aborts the config load, like the request cost
+		// expressions, so that a typo fails loudly instead of disabling a mutation silently.
+		var conditionalMutations []RuntimeConditionalMutation
+		for j := range b.ConditionalMutations {
+			cm := &b.ConditionalMutations[j]
+			prog, err := mutationcel.NewProgram(cm.When)
+			if err != nil {
+				return nil, fmt.Errorf("cannot create CEL program for conditional mutation %q on backend %s: %w", cm.Name, b.Name, err)
+			}
+			conditionalMutations = append(conditionalMutations, RuntimeConditionalMutation{ConditionalMutation: *cm, CELProg: prog})
+		}
+
+		backends[b.Name] = &RuntimeBackend{Backend: b, Handler: h, ConditionalMutations: conditionalMutations}
 	}
 
 	// Compile CEL programs for GlobalLLMRequestCosts (gateway-level defaults).

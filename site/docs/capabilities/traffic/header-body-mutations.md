@@ -110,6 +110,60 @@ bodyMutation:
     - "debug_mode"
 ```
 
+## Conditional Mutations
+
+The `conditionalMutations` list on an AIGatewayRoute backendRef applies header and body mutations only when a CEL expression evaluates to true for the current upstream attempt. The entries are applied **after** the regular `headerMutation` / `bodyMutation`, in list order.
+
+This is useful when a mutation only makes sense on some attempts of a request: try a cheaper service tier on the first attempts and retry the same backends on the regular tier after a failure, drop a "fail fast" hint on retries, or mark retries with a header. Without this, the same effect requires duplicating every backendRef at another priority, which halves the number of distinct backends a rule can fall back across due to the 16 backendRefs limit per rule.
+
+```yaml
+apiVersion: aigateway.envoyproxy.io/v1beta1
+kind: AIGatewayRoute
+metadata:
+  name: my-route
+spec:
+  rules:
+    - backendRefs:
+        - name: my-openai-backend
+          bodyMutation:
+            remove: ["serviceTier"] # every attempt: drop any client-supplied tier
+          conditionalMutations:
+            - name: flex
+              when: "upstream.attempt <= 2"
+              bodyMutation:
+                set:
+                  - path: "serviceTier"
+                    value: '{"type":"flex"}'
+              headerMutation:
+                set:
+                  - name: "x-service-tier"
+                    value: "flex"
+```
+
+With the Envoy Gateway `BackendTrafficPolicy` retry settings (`retry.numAttemptsPerPriority: 1` and `retry.numRetries`) and one pass over the backends per attempt, `upstream.attempt <= 2` gives two passes over the backends: the first two attempts carry the mutation and the later attempts do not, without duplicating backendRefs.
+
+### CEL Attributes
+
+The following attributes are available in the `when` expression:
+
+| Attribute          | Type              | Description                                                                                                                  |
+| ------------------ | ----------------- | ---------------------------------------------------------------------------------------------------------------------------- |
+| `upstream.attempt` | int               | The 1-based attempt number for the request. It counts all upstream attempts, including retries to the same backend priority. |
+| `request.headers`  | map[string]string | The request headers with lowercased header names, e.g. `request.headers['x-foo'] == 'bar'`.                                  |
+| `request.model`    | string            | The model name in the request after any `modelNameOverride`, e.g. `request.model == 'gpt-4'`.                                |
+
+Expressions are compiled once at configuration time: an expression that fails to compile fails the configuration. During request processing, an expression that errors or returns a non-boolean value is treated as false (the mutation is skipped).
+
+### Semantics and Observability
+
+- "Attempt" means the attempt of the request, not per backend: the same conditional mutation applies to whichever backend the attempt lands on.
+- When a mutation does not apply on a retry, nothing from earlier attempts leaks: on retry the gateway rebuilds the headers and body from the original request before applying the mutations.
+- The names of the conditional mutations that applied to the attempt that produced the response are recorded in the dynamic metadata under the `io.envoy.ai_gateway/conditional_mutations` key, so access logs can tell which mutations were in effect (for example, for usage or billing of a lower tier). When a backend has conditional mutations configured, the key is present on every attempt, as an empty list when none applied.
+
+:::note Scope
+Conditional mutations are only supported on AIGatewayRoute backendRefs for the chat/completions style endpoints. The Batches and Files APIs do not support them at first, and they are ignored when a backendRef references an InferencePool.
+:::
+
 ## Complete Examples
 
 ### Example 1: AIServiceBackend with Mutations

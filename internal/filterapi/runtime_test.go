@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/require"
 
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
+	"github.com/envoyproxy/ai-gateway/internal/mutationcel"
 )
 
 func TestServer_LoadConfig(t *testing.T) {
@@ -144,5 +145,54 @@ func TestServer_LoadConfig(t *testing.T) {
 	t.Run("error - invalid file id encryption", func(t *testing.T) {
 		_, err := NewRuntimeConfig(t.Context(), &Config{FileIDEncryption: &FileIDEncryption{Seed: "", Iterations: 1000}}, noAuth)
 		require.ErrorContains(t, err, "cannot create file id codec")
+	})
+}
+
+func TestNewRuntimeConfig_ConditionalMutations(t *testing.T) {
+	t.Run("compiles the CEL programs once at config load", func(t *testing.T) {
+		config := &Config{
+			Backends: []Backend{
+				{
+					Name:   "backend-with-conditional",
+					Schema: VersionedAPISchema{Name: APISchemaOpenAI},
+					ConditionalMutations: []ConditionalMutation{
+						{Name: "flex", When: "upstream.attempt <= 2", BodyMutation: &HTTPBodyMutation{Remove: []string{"serviceTier"}}},
+						{Name: "marker", When: "request.model == 'gpt-4'", HeaderMutation: &HTTPHeaderMutation{Set: []HTTPHeader{{Name: "x-eg-marker", Value: "on"}}}},
+					},
+				},
+				{Name: "backend-without-conditional", Schema: VersionedAPISchema{Name: APISchemaOpenAI}},
+			},
+		}
+		rc, err := NewRuntimeConfig(t.Context(), config, func(_ context.Context, _ *BackendAuth) (BackendAuthHandler, error) { return nil, nil })
+		require.NoError(t, err)
+
+		require.Len(t, rc.Backends["backend-with-conditional"].ConditionalMutations, 2)
+		cm1 := rc.Backends["backend-with-conditional"].ConditionalMutations[0]
+		require.Equal(t, "flex", cm1.Name)
+		require.NotNil(t, cm1.CELProg)
+		got, err := mutationcel.EvaluateProgram(cm1.CELProg, 1, nil, "")
+		require.NoError(t, err)
+		require.True(t, got)
+		cm2 := rc.Backends["backend-with-conditional"].ConditionalMutations[1]
+		require.Equal(t, "marker", cm2.Name)
+		require.NotNil(t, cm2.CELProg)
+		got, err = mutationcel.EvaluateProgram(cm2.CELProg, 1, map[string]string{"x-model": "gpt-4"}, "gpt-4")
+		require.NoError(t, err)
+		require.True(t, got)
+		require.Empty(t, rc.Backends["backend-without-conditional"].ConditionalMutations)
+	})
+
+	t.Run("invalid CEL expression fails the config load", func(t *testing.T) {
+		config := &Config{
+			Backends: []Backend{
+				{
+					Name:                 "bad-backend",
+					Schema:               VersionedAPISchema{Name: APISchemaOpenAI},
+					ConditionalMutations: []ConditionalMutation{{Name: "typo", When: "upstream.priority == 0"}},
+				},
+			},
+		}
+		_, err := NewRuntimeConfig(t.Context(), config, func(_ context.Context, _ *BackendAuth) (BackendAuthHandler, error) { return nil, nil })
+		require.ErrorContains(t, err, `cannot create CEL program for conditional mutation "typo" on backend bad-backend`)
 	})
 }

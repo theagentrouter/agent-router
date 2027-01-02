@@ -3202,6 +3202,7 @@ MCPRouteList contains a list of MCPRoute.
 - [BackendSecurityPolicySpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-backendsecuritypolicyspec)
 - [BackendSecurityPolicyStatus](#github-com-envoyproxy-ai-gateway-api-v1beta1-backendsecuritypolicystatus)
 - [BackendSecurityPolicyType](#github-com-envoyproxy-ai-gateway-api-v1beta1-backendsecuritypolicytype)
+- [ConditionalMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-conditionalmutation)
 - [CredentialOverrideFromDynamicMetadata](#github-com-envoyproxy-ai-gateway-api-v1beta1-credentialoverridefromdynamicmetadata)
 - [CredentialOverrideFromRequestHeaders](#github-com-envoyproxy-ai-gateway-api-v1beta1-credentialoverridefromrequestheaders)
 - [GCPCredentialsFile](#github-com-envoyproxy-ai-gateway-api-v1beta1-gcpcredentialsfile)
@@ -3353,6 +3354,11 @@ It can reference either an AIServiceBackend or an InferencePool resource.
   type="[HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodymutation)"
   required="false"
   description="BodyMutation defines the request body mutation to be applied to this backend.<br />This allows modification of JSON fields in the request body before sending to the backend.<br />When both route-level and backend-level BodyMutation are defined,<br />route-level takes precedence over backend-level for conflicting operations.<br />This field is ignored when referencing InferencePool resources."
+/><ApiField
+  name="conditionalMutations"
+  type="[ConditionalMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-conditionalmutation) array"
+  required="false"
+  description="ConditionalMutations is an ordered list of header and body mutations that are applied<br />after HeaderMutation and BodyMutation, only when the CEL expression in their `when`<br />field evaluates to true for the current upstream attempt.<br />This makes it possible to apply a mutation only on some attempts of a request, for<br />example a cheaper service tier on the first attempts, so that the retries after a<br />failure are sent without the mutation. Without this, the same effect requires<br />duplicating every backendRef at another priority, which halves the number of distinct<br />backends a rule can fall back across due to the 16 backendRefs limit per rule.<br />The mutations are applied in list order, so `remove on every attempt, set on some<br />attempts` can be expressed with BodyMutation.Remove and ConditionalMutations set<br />operations on the same field. The names of the conditional mutations that applied to<br />the attempt that produced the response are recorded in the dynamic metadata under the<br />`io.envoy.ai_gateway/conditional_mutations` key for observability.<br />This field is ignored when referencing InferencePool resources."
 /><ApiField
   name="weight"
   type="integer"
@@ -4119,6 +4125,47 @@ BackendSecurityPolicyType specifies the type of auth mechanism used to access a 
   required="false"
   description=""
 />
+#### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-conditionalmutation">ConditionalMutation</a>
+
+
+
+**Appears in:**
+- [AIGatewayRouteRuleBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-aigatewayrouterulebackendref)
+
+ConditionalMutation defines a header and/or body mutation that is applied on the request
+only when the CEL expression `when` evaluates to true for the current upstream attempt.
+
+It is evaluated per attempt of the request, not per backend, so the same conditional
+mutation applies to whichever backend the attempt lands on. The mutation is applied after
+the regular HeaderMutation and BodyMutation of the backendRef, in list order.
+
+##### Fields
+
+
+
+<ApiField
+  name="name"
+  type="string"
+  required="true"
+  description="Name identifies this conditional mutation within the backendRef. The names of the<br />conditional mutations that applied to the attempt that produced the response are<br />recorded in the dynamic metadata under the `io.envoy.ai_gateway/conditional_mutations`<br />key, so that consumers of the access logs can tell which mutations were in effect<br />(e.g. for usage or billing)."
+/><ApiField
+  name="when"
+  type="string"
+  required="true"
+  description="When is the CEL expression evaluated for each upstream attempt of the request. The<br />mutation is applied only when the expression evaluates to true. An expression that<br />fails to compile fails the configuration, and an expression that errors or returns a<br />non-boolean value during evaluation is treated as false (the mutation is skipped).<br />The following attributes are available:<br /> * `upstream.attempt`: the 1-based attempt number for the request. It counts all<br />   upstream attempts, including retries to the same backend priority. For example,<br />   `upstream.attempt <= 2` applies the mutation to the first two attempts only.<br /> * `request.headers`: the request headers with lowercased header names, for example<br />   `request.headers['x-foo'] == 'bar'`.<br /> * `request.model`: the model name in the request after any modelNameOverride, for<br />   example `request.model == 'gpt-4'`."
+/><ApiField
+  name="headerMutation"
+  type="[HTTPHeaderMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpheadermutation)"
+  required="false"
+  description="HeaderMutation defines the request header mutation to be applied when `when`<br />evaluates to true. It is applied after the regular HeaderMutation."
+/><ApiField
+  name="bodyMutation"
+  type="[HTTPBodyMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-httpbodymutation)"
+  required="false"
+  description="BodyMutation defines the request body mutation to be applied when `when` evaluates<br />to true. It is applied after the regular BodyMutation."
+/>
+
+
 #### <a id="github-com-envoyproxy-ai-gateway-api-v1beta1-credentialoverridefromdynamicmetadata">CredentialOverrideFromDynamicMetadata</a>
 
 
@@ -4425,6 +4472,7 @@ HTTPBodyField represents a JSON field name and value for body mutation
 **Appears in:**
 - [AIGatewayRouteRuleBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-aigatewayrouterulebackendref)
 - [AIServiceBackendSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-aiservicebackendspec)
+- [ConditionalMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-conditionalmutation)
 
 HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will be applied to the request
 
@@ -4452,6 +4500,7 @@ HTTPBodyMutation defines the mutation of HTTP request body JSON fields that will
 **Appears in:**
 - [AIGatewayRouteRuleBackendRef](#github-com-envoyproxy-ai-gateway-api-v1beta1-aigatewayrouterulebackendref)
 - [AIServiceBackendSpec](#github-com-envoyproxy-ai-gateway-api-v1beta1-aiservicebackendspec)
+- [ConditionalMutation](#github-com-envoyproxy-ai-gateway-api-v1beta1-conditionalmutation)
 
 HTTPHeaderMutation defines the mutation of HTTP headers that will be applied to the request
 

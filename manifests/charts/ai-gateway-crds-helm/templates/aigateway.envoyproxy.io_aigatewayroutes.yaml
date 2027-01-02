@@ -761,6 +761,137 @@ spec:
                                 - path
                                 x-kubernetes-list-type: map
                             type: object
+                          conditionalMutations:
+                            description: |-
+                              ConditionalMutations is an ordered list of header and body mutations that are applied
+                              after HeaderMutation and BodyMutation, only when the CEL expression in their `when`
+                              field evaluates to true for...
+                            items:
+                              description: |-
+                                ConditionalMutation defines a header and/or body mutation that is applied on the request
+                                only when the CEL expression `when` evaluates to true for the current upstream attempt.
+                              properties:
+                                bodyMutation:
+                                  description: |-
+                                    BodyMutation defines the request body mutation to be applied when `when` evaluates
+                                    to true. It is applied after the regular BodyMutation.
+                                  properties:
+                                    remove:
+                                      description: |-
+                                        Remove the given JSON field(s) from the HTTP request body before sending to the backend.
+                                        The value of Remove is a list of top-level field names to remove.
+                                      items:
+                                        type: string
+                                      maxItems: 16
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    set:
+                                      description: |-
+                                        Set overwrites/adds the request body with the given JSON field (name, value)
+                                        before sending to the backend. Only top-level fields are currently supported.
+                                      items:
+                                        description: HTTPBodyField represents a JSON
+                                          field name and value for body mutation
+                                        properties:
+                                          path:
+                                            description: |-
+                                              Path is the top-level field name to set in the request body.
+                                              Examples: "service_tier", "max_tokens", "temperature"
+                                            minLength: 1
+                                            type: string
+                                          value:
+                                            description: |-
+                                              Value is the JSON value to set at the specified field. This can be any valid JSON value:
+                                              string, number, boolean, object, array, or null.
+                                            type: string
+                                        required:
+                                        - path
+                                        - value
+                                        type: object
+                                      maxItems: 16
+                                      type: array
+                                      x-kubernetes-list-map-keys:
+                                      - path
+                                      x-kubernetes-list-type: map
+                                  type: object
+                                headerMutation:
+                                  description: |-
+                                    HeaderMutation defines the request header mutation to be applied when `when`
+                                    evaluates to true. It is applied after the regular HeaderMutation.
+                                  properties:
+                                    remove:
+                                      description: |-
+                                        Remove the given header(s) from the HTTP request before the action. The
+                                        value of Remove is a list of HTTP header names. Note that the header
+                                        names are case-insensitive (see
+                                        https://datatracker.ietf.
+                                      items:
+                                        type: string
+                                      maxItems: 16
+                                      type: array
+                                      x-kubernetes-list-type: set
+                                    set:
+                                      description: |-
+                                        Set overwrites/adds the request with the given header (name, value)
+                                        before the action.
+
+                                        Input:
+                                          GET /foo HTTP/1.
+                                      items:
+                                        description: HTTPHeader represents an HTTP
+                                          Header name and value as defined by RFC
+                                          7230.
+                                        properties:
+                                          name:
+                                            description: |-
+                                              Name is the name of the HTTP Header to be matched. Name matching MUST be
+                                              case-insensitive. (See https://tools.ietf.org/html/rfc7230#section-3.2).
+                                            maxLength: 256
+                                            minLength: 1
+                                            pattern: ^[A-Za-z0-9!#$%&'*+\-.^_\x60|~]+$
+                                            type: string
+                                          value:
+                                            description: |-
+                                              Value is the value of HTTP Header to be matched.
+                                              <gateway:experimental:description>
+                                              Must consist of printable US-ASCII characters, optionally separated
+                                              by single tabs or spaces. See: https://tools.
+                                            maxLength: 4096
+                                            minLength: 1
+                                            type: string
+                                        required:
+                                        - name
+                                        - value
+                                        type: object
+                                      maxItems: 16
+                                      type: array
+                                      x-kubernetes-list-map-keys:
+                                      - name
+                                      x-kubernetes-list-type: map
+                                  type: object
+                                name:
+                                  description: Name identifies this conditional mutation
+                                    within the backendRef.
+                                  maxLength: 253
+                                  minLength: 1
+                                  pattern: ^[a-zA-Z0-9]([-_.a-zA-Z0-9]*[a-zA-Z0-9])?$
+                                  type: string
+                                when:
+                                  description: |-
+                                    When is the CEL expression evaluated for each upstream attempt of the request. The
+                                    mutation is applied only when the expression evaluates to true.
+                                  maxLength: 2048
+                                  minLength: 1
+                                  type: string
+                              required:
+                              - name
+                              - when
+                              type: object
+                            maxItems: 16
+                            type: array
+                            x-kubernetes-list-map-keys:
+                            - name
+                            x-kubernetes-list-type: map
                           group:
                             description: |-
                               Group is the group of the backend resource.
