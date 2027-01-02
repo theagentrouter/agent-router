@@ -247,6 +247,20 @@ func Test_selectModelsForHost(t *testing.T) {
 		})
 	}
 
+	t.Run("most specific of several matching wildcards wins", func(t *testing.T) {
+		apiModels := []filterapi.Model{{Name: "wildcard-api-bentoml"}}
+		overlapping := &filterapi.RuntimeConfig{
+			UnscopedModels: unscopedModels,
+			ModelsByHost: map[string][]filterapi.Model{
+				"*.bentoml.com":     wildcardBentomlModels,
+				"*.api.bentoml.com": apiModels,
+			},
+		}
+		require.Equal(t, apiModels, selectModelsForHost("foo.api.bentoml.com", overlapping))
+		require.Equal(t, apiModels, selectModelsForHost("zone.foo.api.bentoml.com", overlapping))
+		require.Equal(t, wildcardBentomlModels, selectModelsForHost("api.bentoml.com", overlapping))
+	})
+
 	t.Run("no unscoped models: unmatched host returns nil", func(t *testing.T) {
 		// When every route is hostname-scoped, UnscopedModels is nil and an unmatched
 		// host returns nil (treated as empty by the /v1/models endpoint). This preserves
