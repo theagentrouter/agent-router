@@ -1212,7 +1212,7 @@ func (c *GatewayController) injectQuotaPolicyCostExpressions(
 // QuotaPolicy's computed cost. A single key suffices because only one model
 // is active per request, and ext_proc filters cost entries by Model before
 // writing to this key.
-const QuotaCostMetadataKey = "quota_cost"
+const QuotaCostMetadataKey = internalapi.QuotaCostMetadataKey
 
 // backendWithMaybeBSP retrieves the AIServiceBackend and its associated BackendSecurityPolicy if it exists.
 func (c *GatewayController) backendWithMaybeBSP(ctx context.Context, namespace, name string) (backend *aigv1b1.AIServiceBackend, bsp *aigv1b1.BackendSecurityPolicy, err error) {

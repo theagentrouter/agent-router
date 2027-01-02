@@ -54,11 +54,6 @@ func TestBucketRuleDescriptorKey(t *testing.T) {
 	require.Equal(t, "rule-2-match-1", BucketRuleDescriptorKey(2, 1, "", ""))
 }
 
-func TestDefaultBucketDescriptorKey(t *testing.T) {
-	require.Equal(t, "rule-3-match--1", DefaultBucketDescriptorKey(3))
-	require.Equal(t, "rule-0-match--1", DefaultBucketDescriptorKey(0))
-}
-
 func TestParseDuration(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -173,7 +168,7 @@ func TestBuildServiceQuotaDescriptor(t *testing.T) {
 }
 
 func TestBuildPerModelDescriptor(t *testing.T) {
-	t.Run("no bucket rules applies default directly", func(t *testing.T) {
+	t.Run("no bucket rules still nests the default bucket", func(t *testing.T) {
 		quota := &aigv1a1.QuotaDefinition{
 			DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"},
 		}
@@ -181,9 +176,14 @@ func TestBuildPerModelDescriptor(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, ModelNameDescriptorKey, desc.Key)
 		require.Equal(t, "gpt-4", desc.Value)
-		require.NotNil(t, desc.RateLimit)
-		require.Equal(t, uint32(100), desc.RateLimit.RequestsPerUnit)
-		require.Nil(t, desc.Descriptors)
+		require.Nil(t, desc.RateLimit)
+		require.False(t, desc.QuotaMode)
+		require.Len(t, desc.Descriptors, 1)
+		leaf := desc.Descriptors[0]
+		require.Equal(t, "default", leaf.Key)
+		require.Equal(t, "default", leaf.Value)
+		require.True(t, leaf.QuotaMode)
+		require.Equal(t, uint32(100), leaf.GetRateLimit().GetRequestsPerUnit())
 	})
 
 	t.Run("with bucket rules creates descriptors array", func(t *testing.T) {
@@ -227,7 +227,7 @@ func TestBuildPerModelDescriptor(t *testing.T) {
 
 		// Verify default bucket key
 		defaultDesc := desc.Descriptors[3]
-		require.Equal(t, DefaultBucketDescriptorKey(3), defaultDesc.Key)
+		require.Equal(t, DefaultBucketDescriptorKey, defaultDesc.Key)
 	})
 
 	t.Run("invalid duration in default bucket", func(t *testing.T) {
@@ -661,6 +661,44 @@ func TestBuildBackendDescriptor(t *testing.T) {
 	})
 }
 
+func TestMergeDefaultBucketAcrossPolicies(t *testing.T) {
+	backend := &aigv1b1.AIServiceBackend{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "be"}}
+	first := &aigv1a1.QuotaPolicy{
+		Spec: aigv1a1.QuotaPolicySpec{PerModelQuotas: []aigv1a1.PerModelQuota{{
+			ModelName: ptr.To("gpt-4"),
+			Quota: aigv1a1.QuotaDefinition{
+				DefaultBucket: aigv1a1.QuotaValue{Limit: 200, Duration: "1mo"},
+			},
+		}}},
+	}
+	second := first.DeepCopy()
+	second.Spec.PerModelQuotas[0].Quota.DefaultBucket.Limit = 100
+	second.Spec.PerModelQuotas[0].Quota.BucketRules = []aigv1a1.QuotaRule{{
+		Quota: aigv1a1.QuotaValue{Limit: 50, Duration: "1h"},
+	}}
+
+	a, aKeys, err := buildBackendDescriptorKeyed(first, backend)
+	require.NoError(t, err)
+	b, bKeys, err := buildBackendDescriptorKeyed(second, backend)
+	require.NoError(t, err)
+
+	merged := MergeDescriptors([]*rlsconfv3.RateLimitDescriptor{a, b})
+	require.Len(t, merged, 1)
+	require.Len(t, merged[0].Descriptors, 1)
+	model := merged[0].Descriptors[0]
+	require.Nil(t, model.RateLimit)
+	require.Len(t, model.Descriptors, 2)
+	require.Equal(t, DefaultBucketDescriptorKey, model.Descriptors[0].Key)
+	require.Equal(t, uint32(200), model.Descriptors[0].RateLimit.RequestsPerUnit)
+	require.Equal(t, BucketRuleDescriptorKey(0, 0, "", ""), model.Descriptors[1].Key)
+
+	keyed := MergeKeyedDescriptors(append(aKeys, bKeys...))
+	require.Len(t, keyed, 2)
+	require.Equal(t, "backend_name_0_ns/be/model_name_override_1_gpt-4/__default_2_", keyed[0].ComparableKey)
+	require.Equal(t, uint32(200), keyed[0].Descriptor.RateLimit.RequestsPerUnit)
+	require.Equal(t, model.Descriptors[1].Key, keyed[1].Descriptor.Key)
+}
+
 func TestBuildRateLimitConfigs(t *testing.T) {
 	t.Run("nil backends returns nil", func(t *testing.T) {
 		policy := &aigv1a1.QuotaPolicy{}
@@ -687,6 +725,22 @@ func TestBuildRateLimitConfigs(t *testing.T) {
 		configs, err := BuildRateLimitConfigs(policy, []*aigv1b1.AIServiceBackend{backend})
 		require.NoError(t, err)
 		require.Nil(t, configs)
+	})
+
+	t.Run("zero limit without rules omits the model and empty backend", func(t *testing.T) {
+		for _, duration := range []string{"", "1h", "invalid"} {
+			policy := &aigv1a1.QuotaPolicy{
+				Spec: aigv1a1.QuotaPolicySpec{PerModelQuotas: []aigv1a1.PerModelQuota{{
+					ModelName: ptr.To("gpt-4"),
+					Quota: aigv1a1.QuotaDefinition{
+						DefaultBucket: aigv1a1.QuotaValue{Limit: 0, Duration: duration},
+					},
+				}}},
+			}
+			configs, err := BuildRateLimitConfigs(policy, []*aigv1b1.AIServiceBackend{{}})
+			require.NoError(t, err)
+			require.Nil(t, configs)
+		}
 	})
 
 	t.Run("single backend with per-model quota", func(t *testing.T) {
@@ -815,7 +869,7 @@ func TestBuildRateLimitConfigs(t *testing.T) {
 
 		// Verify default bucket descriptor key
 		defaultDesc := gpt4Desc.Descriptors[2]
-		require.Equal(t, DefaultBucketDescriptorKey(2), defaultDesc.Key)
+		require.Equal(t, DefaultBucketDescriptorKey, defaultDesc.Key)
 
 		// service quota catch-all
 		serviceDesc := backendDesc.Descriptors[1]

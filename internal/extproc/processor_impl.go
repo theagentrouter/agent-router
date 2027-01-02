@@ -1119,6 +1119,11 @@ func buildDynamicMetadataWithBackendIdentity(globalRequestCosts []filterapi.Runt
 		// ai_service_backend_name stores the short "namespace/name" format, which the quota
 		// rate limit descriptor actions match against the rate limit service config.
 		metadata["ai_service_backend_name"] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: shortBackend}}
+		// A stream-done action with a model-specific override must match only
+		// this pair, even when the caller has metadata for several models.
+		if metadata[internalapi.QuotaCostMetadataKey] != nil {
+			metadata[internalapi.QuotaBackendMetadataKey(shortBackend, actualModel)] = metadata["ai_service_backend_name"]
+		}
 	}
 	if routeName != "" {
 		metadata["route_name"] = &structpb.Value{Kind: &structpb.Value_StringValue{StringValue: routeName}}

@@ -22,6 +22,7 @@ import (
 	ratelimitfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ratelimit/v3"
 	httpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	rlsconfv3 "github.com/envoyproxy/go-control-plane/ratelimit/config/ratelimit/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -292,10 +293,10 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 		}
 	})
 
-	t.Run("different fromMetadata sources share one stream-done entry", func(t *testing.T) {
+	t.Run("overlapping policies for the same backend and model charge once", func(t *testing.T) {
 		policies := []aigv1a1.QuotaPolicy{
-			newTestQuotaPolicyWithMetadata("policy-a", "policy-a", "gpt-4", "envoy.filters.http.ext_authz", "total_limit_a", 100),
 			newTestQuotaPolicyWithMetadata("policy-b", "policy-b", "gpt-4", "envoy.filters.http.ext_authz", "total_limit_b", 200),
+			newTestQuotaPolicyWithMetadata("policy-a", "policy-a", "gpt-4", "envoy.filters.http.ext_authz", "total_limit_a", 100),
 		}
 		route := &routev3.Route{Name: "test-route"}
 		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, policies, nil))
@@ -305,43 +306,30 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 		// Two request-time entries and one stream-done entry. A response must not
 		// be charged twice merely because policies use different metadata sources.
 		require.Len(t, perRoute.RateLimits, 3)
-		var streamDoneCount int
-		streamDoneKeys := make(map[string]struct{})
-		for _, rateLimit := range perRoute.RateLimits {
-			if rateLimit.ApplyOnStreamDone {
-				streamDoneCount++
-				override := rateLimit.Limit.GetDynamicMetadata()
-				require.NotNil(t, override)
-				streamDoneKeys[override.MetadataKey.Path[0].GetKey()] = struct{}{}
-			}
-		}
-		require.Equal(t, 1, streamDoneCount)
-		require.Equal(t, map[string]struct{}{
-			"total_limit_a": {},
-		}, streamDoneKeys)
+		require.False(t, perRoute.RateLimits[0].ApplyOnStreamDone)
+		require.False(t, perRoute.RateLimits[1].ApplyOnStreamDone)
+		done := perRoute.RateLimits[2]
+		require.True(t, done.ApplyOnStreamDone)
+		require.Equal(t, "total_limit_a", done.Limit.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
 	})
 
-	t.Run("dynamic and static models share one stream-done entry", func(t *testing.T) {
-		dynamicPolicy := newTestQuotaPolicyWithMetadata(
-			"dynamic-policy",
-			"dynamic-policy",
-			"dynamic-model",
-			"envoy.filters.http.ext_authz",
-			"total_limit",
-			100,
-		)
-		staticPolicy := aigv1a1.QuotaPolicy{
-			ObjectMeta: metav1.ObjectMeta{Name: "static-policy", Namespace: "static-policy"},
-			Spec: aigv1a1.QuotaPolicySpec{
-				TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{Name: "static-policy"}},
-				PerModelQuotas: []aigv1a1.PerModelQuota{{
-					ModelName: ptr.To("static-model"),
-					Quota: aigv1a1.QuotaDefinition{
-						DefaultBucket: aigv1a1.QuotaValue{Limit: 200, Duration: "1m"},
-					},
-				}},
-			},
+	t.Run("same model on different backends uses each policy's metadata namespace", func(t *testing.T) {
+		policies := []aigv1a1.QuotaPolicy{
+			newTestQuotaPolicyWithMetadata("a", "a", "gpt-4", "auth-a", "limit", 100),
+			newTestQuotaPolicyWithMetadata("b", "b", "gpt-4", "auth-b", "limit", 200),
 		}
+		policies[1].Spec.TargetRefs[0].Namespace = ptr.To(gwapiv1a2.Namespace("other"))
+		route := &routev3.Route{}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, policies, nil))
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		requireScopedDefaultDebits(t, perRoute, perRoute.RateLimits[0], perRoute.RateLimits[1])
+	})
+
+	t.Run("static model ignores a different model's dynamic override", func(t *testing.T) {
+		dynamicPolicy := newTestQuotaPolicyWithMetadata("a", "a", "dynamic-model", "auth", "total_limit", 100)
+		staticPolicy := newTestQuotaPolicyWithMetadata("b", "b", "static-model", "auth", "total_limit", 200)
+		staticPolicy.Spec.PerModelQuotas[0].Quota.DefaultBucket.FromMetadata = nil
 		route := &routev3.Route{Name: "test-route"}
 		require.NoError(t, enableQuotaRateLimitOnRoute(
 			logr.Discard(),
@@ -352,19 +340,13 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 
 		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
-		// Each model gets a request-time descriptor. The shared stream-done
-		// action uses the dynamic override; static-model requests have no such
-		// metadata and therefore use their static RLS baseline.
-		require.Len(t, perRoute.RateLimits, 3)
 		require.Equal(t, "dynamic-model", perRoute.RateLimits[0].Actions[1].GetGenericKey().DescriptorValue)
 		require.Equal(t, "static-model", perRoute.RateLimits[1].Actions[1].GetGenericKey().DescriptorValue)
-		require.True(t, perRoute.RateLimits[2].ApplyOnStreamDone)
-		override := perRoute.RateLimits[2].Limit.GetDynamicMetadata()
-		require.NotNil(t, override)
-		require.Equal(t, "total_limit", override.MetadataKey.Path[0].GetKey())
+		require.Nil(t, perRoute.RateLimits[1].Limit)
+		requireScopedDefaultDebits(t, perRoute, perRoute.RateLimits[0], perRoute.RateLimits[1])
 	})
 
-	t.Run("promotes static stream-done actions to dynamic overrides", func(t *testing.T) {
+	t.Run("overlapping defaults use the alphabetically first policy", func(t *testing.T) {
 		buildPolicy := func(name string, dynamic bool, withBucketRule bool) aigv1a1.QuotaPolicy {
 			defaultBucket := aigv1a1.QuotaValue{Limit: 100, Duration: "1m"}
 			bucketRuleQuota := aigv1a1.QuotaValue{Limit: 50, Duration: "1m"}
@@ -392,6 +374,20 @@ func TestEnableQuotaRateLimitOnRoute(t *testing.T) {
 				},
 			}
 		}
+
+		t.Run("static policy wins even when a dynamic policy is listed first", func(t *testing.T) {
+			route := &routev3.Route{}
+			policies := []aigv1a1.QuotaPolicy{
+				buildPolicy("b-dynamic", true, false),
+				buildPolicy("a-static", false, false),
+			}
+			require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, policies, nil))
+			perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+			require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+			require.Len(t, perRoute.RateLimits, 3)
+			require.True(t, perRoute.RateLimits[2].ApplyOnStreamDone)
+			require.Nil(t, perRoute.RateLimits[2].Limit)
+		})
 
 		t.Run("simple quota", func(t *testing.T) {
 			route := &routev3.Route{Name: "test-route"}
@@ -590,6 +586,45 @@ func verifyMetadataAction(t *testing.T, action *routev3.RateLimit_Action, descri
 	require.Equal(t, routev3.RateLimit_Action_MetaData_DYNAMIC, md.Source)
 }
 
+// Envoy evaluates all stream-done entries. Only the serving pair's backend
+// metadata key is present, so a miss must discard the whole descriptor.
+func requireScopedDefaultDebits(t *testing.T, config *ratelimitfilterv3.RateLimitPerRoute, requests ...*routev3.RateLimit) {
+	t.Helper()
+	require.NoError(t, config.ValidateAll())
+	want := make(map[string]*routev3.RateLimit_Override)
+	for _, req := range requests {
+		require.False(t, req.ApplyOnStreamDone)
+		require.Len(t, req.Actions, 3)
+		backend := req.Actions[0].GetGenericKey().DescriptorValue
+		model := req.Actions[1].GetGenericKey().DescriptorValue
+		require.True(t, proto.Equal(defaultBucketAction(), req.Actions[2]))
+		want[internalapi.QuotaBackendMetadataKey(backend, model)] = req.Limit
+	}
+	for _, done := range config.RateLimits {
+		if !done.ApplyOnStreamDone {
+			continue
+		}
+		require.GreaterOrEqual(t, len(done.Actions), 3)
+		if done.Actions[2].GetGenericKey().GetDescriptorKey() != translator.DefaultBucketDescriptorKey {
+			continue
+		}
+		require.Len(t, done.Actions, 3)
+		require.True(t, proto.Equal(defaultBucketAction(), done.Actions[2]))
+		backend := done.Actions[0].GetMetadata()
+		require.Len(t, backend.GetMetadataKey().GetPath(), 1)
+		key := backend.MetadataKey.Path[0].GetKey()
+		require.Contains(t, want, key)
+		verifyMetadataAction(t, done.Actions[0], translator.BackendNameDescriptorKey, key)
+		require.False(t, backend.SkipIfAbsent)
+		require.Empty(t, backend.DefaultValue)
+		verifyMetadataAction(t, done.Actions[1], translator.ModelNameDescriptorKey, "model_name_override")
+		require.True(t, proto.Equal(quotaHitsAddend(), done.HitsAddend))
+		require.True(t, proto.Equal(want[key], done.Limit), "wrong override for %s", key)
+		delete(want, key)
+	}
+	require.Empty(t, want, "missing stream-done entries")
+}
+
 func TestEnableQuotaRateLimitOnRoute_DescriptorChain(t *testing.T) {
 	route := &routev3.Route{Name: "test-route"}
 	policies := []aigv1a1.QuotaPolicy{
@@ -615,33 +650,123 @@ func TestEnableQuotaRateLimitOnRoute_DescriptorChain(t *testing.T) {
 	perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 	require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
 
-	// Simple case (no bucket rules): 1 request-time + 1 stream-done (appended at end).
+	// The default bucket has the same three levels even without bucket rules.
 	require.Len(t, perRoute.RateLimits, 2)
 
-	// Request-time entry: GenericKey(backend_name) + GenericKey(model_name).
 	reqTime := perRoute.RateLimits[0]
-	require.Len(t, reqTime.Actions, 2)
+	require.Len(t, reqTime.Actions, 3)
 	require.Equal(t, translator.BackendNameDescriptorKey, reqTime.Actions[0].GetGenericKey().DescriptorKey)
 	require.Equal(t, "default/test-backend", reqTime.Actions[0].GetGenericKey().DescriptorValue)
 	require.Equal(t, translator.ModelNameDescriptorKey, reqTime.Actions[1].GetGenericKey().DescriptorKey)
 	require.Equal(t, "gpt-4", reqTime.Actions[1].GetGenericKey().DescriptorValue)
+	require.Equal(t, translator.DefaultBucketDescriptorKey, reqTime.Actions[2].GetGenericKey().DescriptorKey)
+	require.Equal(t, translator.DefaultBucketDescriptorKey, reqTime.Actions[2].GetGenericKey().DescriptorValue)
 	require.NotNil(t, reqTime.HitsAddend)
 	require.EqualValues(t, 0, reqTime.HitsAddend.Number.Value)
 	require.False(t, reqTime.ApplyOnStreamDone)
 
-	// Stream-done entry (appended at end): Metadata(backend_name) + Metadata(model_name).
 	streamDone := perRoute.RateLimits[1]
-	require.Len(t, streamDone.Actions, 2)
+	require.Len(t, streamDone.Actions, 3)
 	verifyMetadataAction(t, streamDone.Actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")
 	verifyMetadataAction(t, streamDone.Actions[1], translator.ModelNameDescriptorKey, "model_name_override")
+	require.True(t, proto.Equal(reqTime.Actions[2], streamDone.Actions[2]))
 	require.True(t, streamDone.ApplyOnStreamDone)
-	require.NotNil(t, streamDone.HitsAddend)
+	require.True(t, proto.Equal(quotaHitsAddend(), streamDone.HitsAddend))
+}
+
+func TestDefaultBucketStableAcrossRuleChanges(t *testing.T) {
+	backend := &aigv1b1.AIServiceBackend{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "be"}}
+	policy := aigv1a1.QuotaPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns"},
+		Spec: aigv1a1.QuotaPolicySpec{
+			TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{Name: "be"}},
+			PerModelQuotas: []aigv1a1.PerModelQuota{{
+				ModelName: ptr.To("gpt-4"),
+				Quota: aigv1a1.QuotaDefinition{
+					DefaultBucket: aigv1a1.QuotaValue{Limit: 200, Duration: "1mo"},
+				},
+			}},
+		},
+	}
+
+	// Rebuild both configs on restart and each edit, retaining only the RLS counters.
+	counters := map[string]uint32{}
+	var initialPath string
+	var initialRequest, initialDone *routev3.RateLimit
+	for step, headers := range [][]string{nil, nil, {"x-a"}, {"x-b"}, {"x-b", "x-c"}, {"x-b"}, nil} {
+		quota := &policy.Spec.PerModelQuotas[0].Quota
+		quota.BucketRules = nil
+		for _, name := range headers {
+			quota.BucketRules = append(quota.BucketRules, aigv1a1.QuotaRule{
+				ClientSelectors: []egv1a1.RateLimitSelectCondition{{Headers: []egv1a1.HeaderMatch{{
+					Name: name, Type: ptr.To(egv1a1.HeaderMatchExact), Value: ptr.To("unused"),
+				}}}},
+				Quota: aigv1a1.QuotaValue{Limit: 10, Duration: "1mo"},
+			})
+		}
+		configs, err := translator.BuildRateLimitConfigs(&policy, []*aigv1b1.AIServiceBackend{backend})
+		require.NoError(t, err)
+		route := &routev3.Route{}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, []aigv1a1.QuotaPolicy{policy}, nil))
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+
+		// No selector headers are sent. The default is last in each phase.
+		require.Len(t, perRoute.RateLimits, 2*(len(headers)+1))
+		request := perRoute.RateLimits[len(headers)]
+		done := perRoute.RateLimits[len(perRoute.RateLimits)-1]
+		require.Len(t, done.Actions, len(request.Actions))
+		verifyMetadataAction(t, done.Actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")
+		verifyMetadataAction(t, done.Actions[1], translator.ModelNameDescriptorKey, "model_name_override")
+
+		// Match the request against the actual RLS tree and charge the same path at stream end.
+		var path string
+		var leaf *rlsconfv3.RateLimitDescriptor
+		children := configs[0].Descriptors
+		for i, action := range request.Actions {
+			key := action.GetGenericKey()
+			require.NotNil(t, key)
+			if i >= 2 {
+				require.True(t, proto.Equal(action, done.Actions[i]))
+			}
+			index := slices.IndexFunc(children, func(d *rlsconfv3.RateLimitDescriptor) bool {
+				return d.Key == key.DescriptorKey && d.Value == key.DescriptorValue
+			})
+			require.NotEqual(t, -1, index, "unmatched descriptor %v", key)
+			leaf = children[index]
+			path += "/" + leaf.Key + "=" + leaf.Value
+			children = leaf.Descriptors
+		}
+		require.Equal(t, uint32(200), leaf.GetRateLimit().GetRequestsPerUnit())
+		require.Equal(t, rlsconfv3.RateLimitUnit_MONTH, leaf.RateLimit.Unit)
+		want := [3]int{429, 429, 429}
+		if step == 0 {
+			initialPath, initialRequest, initialDone = path, request, done
+			want = [3]int{200, 200, 429}
+		}
+		var got [3]int
+		for i := range got {
+			got[i] = 429
+			if counters[path] < leaf.RateLimit.RequestsPerUnit {
+				got[i] = 200
+				counters[path] += 112
+			}
+		}
+		requestChanged, doneChanged := !proto.Equal(initialRequest, request), !proto.Equal(initialDone, done)
+		if path != initialPath || requestChanged || doneChanged || got != want {
+			t.Errorf("step %d: path=%s requestChanged=%t streamDoneChanged=%t got %v, want %v",
+				step+1, path, requestChanged, doneChanged, got, want)
+		}
+	}
+	if len(counters) != 1 || counters[initialPath] != 224 {
+		t.Errorf("expected one counter at 224, got %v", counters)
+	}
 }
 
 func TestQuotaHitsAddend(t *testing.T) {
 	ha := quotaHitsAddend()
 	require.NotNil(t, ha)
-	expectedFormat := fmt.Sprintf("%%DYNAMIC_METADATA(%s:%s)%%", aigv1b1.AIGatewayFilterMetadataNamespace, quotaCostMetadataKey)
+	expectedFormat := fmt.Sprintf("%%DYNAMIC_METADATA(%s:quota_cost)%%", aigv1b1.AIGatewayFilterMetadataNamespace)
 	require.Equal(t, expectedFormat, ha.Format)
 }
 
@@ -825,7 +950,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, defaultEntry.Actions, 3)
 		gk := defaultEntry.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
 	})
 
 	t.Run("distinct header generates RequestHeaders action", func(t *testing.T) {
@@ -1186,7 +1311,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, dfl.Actions, 3)
 		gk := dfl.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(2), gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
 
 		// Verify stream-done entry for rule 0 (index 3): base actions + HeaderValueMatch(expect_match=true)
 		sd0 := perRoute.RateLimits[3]
@@ -1214,7 +1339,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, sdDfl.Actions, 3)
 		sdDflGk := sdDfl.Actions[2].GetGenericKey()
 		require.NotNil(t, sdDflGk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(2), sdDflGk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, sdDflGk.DescriptorKey)
 	})
 
 	t.Run("multiple policies same model different backends different selectors", func(t *testing.T) {
@@ -1448,7 +1573,7 @@ func TestBuildBucketRuleLimitEntries(t *testing.T) {
 		{Name: "test-backend"},
 	}
 
-	t.Run("no bucket rules returns nil", func(t *testing.T) {
+	t.Run("no bucket rules or default returns nil", func(t *testing.T) {
 		quota := &aigv1a1.QuotaDefinition{}
 		entries := buildBucketRuleLimitEntries("gpt-4", "default", quota, oneTarget, nil)
 		require.Nil(t, entries)
@@ -1488,8 +1613,8 @@ func TestBuildBucketRuleLimitEntries(t *testing.T) {
 		require.Len(t, defaultEntry.Actions, 3)
 		gk := defaultEntry.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorKey)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorValue)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorValue)
 		require.NotNil(t, defaultEntry.HitsAddend)
 		require.EqualValues(t, 0, defaultEntry.HitsAddend.Number.Value)
 		require.False(t, defaultEntry.ApplyOnStreamDone)
@@ -1634,7 +1759,27 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 			perRoute.RateLimits[0].Actions[0].GetGenericKey().DescriptorValue)
 	})
 
-	t.Run("model with bucket rules and model without are handled correctly", func(t *testing.T) {
+	t.Run("rules-only model cannot inherit another model's dynamic default", func(t *testing.T) {
+		policy := policies[0].DeepCopy()
+		quotas := policy.Spec.PerModelQuotas
+		quotas[0].Quota.DefaultBucket.FromMetadata = &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "a"}
+		quotas[1].Quota = aigv1a1.QuotaDefinition{
+			BucketRules: []aigv1a1.QuotaRule{{Quota: aigv1a1.QuotaValue{Limit: 50, Duration: "1m"}}},
+		}
+		modelInfo := &routeModelInfo{
+			backendModels: map[string][]string{"gateway/bedrock-backend": {"claude-sonnet-4-6", "claude-haiku-4-5"}},
+		}
+		r := &routev3.Route{}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), r, []aigv1a1.QuotaPolicy{*policy}, modelInfo))
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, r.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		require.Len(t, perRoute.RateLimits, 4)
+		require.Equal(t, "a", perRoute.RateLimits[0].Limit.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
+		requireScopedDefaultDebits(t, perRoute, perRoute.RateLimits[0])
+	})
+
+	mixedModelRateLimits := func(t *testing.T, sonnet, haiku *aigv1a1.QuotaLimitFromMetadata) *ratelimitfilterv3.RateLimitPerRoute {
+		t.Helper()
 		route3 := &routev3.Route{Name: "test-route-3"}
 		mixedPolicies := []aigv1a1.QuotaPolicy{
 			{
@@ -1658,13 +1803,13 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 										Quota: aigv1a1.QuotaValue{Limit: 1000, Duration: "1m"},
 									},
 								},
-								DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m"},
+								DefaultBucket: aigv1a1.QuotaValue{Limit: 100, Duration: "1m", FromMetadata: sonnet},
 							},
 						},
 						{
 							ModelName: ptr.To("claude-haiku-4-5"),
 							Quota: aigv1a1.QuotaDefinition{
-								DefaultBucket: aigv1a1.QuotaValue{Limit: 500, Duration: "1m"},
+								DefaultBucket: aigv1a1.QuotaValue{Limit: 500, Duration: "1m", FromMetadata: haiku},
 							},
 						},
 					},
@@ -1681,12 +1826,17 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 
 		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 		require.NoError(t, route3.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		return perRoute
+	}
 
-		// claude-sonnet-4-6 with bucket rules: 2 targets × (1 bucket + 1 default) = 4 req-time
-		// claude-haiku-4-5 simple: 2 targets × 1 = 2 req-time
-		// stream-done: 1 sonnet rule (deduped across targets) + 1 sonnet default + 1 haiku simple = 3
-		// Total: 6 + 3 = 9
-		require.Len(t, perRoute.RateLimits, 9)
+	t.Run("model with bucket rules and model without are handled correctly", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, nil, nil)
+
+		// Six request-time entries across two targets, plus one rule and one shared default at stream end.
+		require.Len(t, perRoute.RateLimits, 8)
+		for _, limit := range perRoute.RateLimits[:6] {
+			require.False(t, limit.ApplyOnStreamDone)
+		}
 
 		// Verify sonnet bucket rule uses policy model name (not ModelNameOverride).
 		sonnetBucketReqTime := perRoute.RateLimits[0]
@@ -1700,11 +1850,40 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 		require.NotNil(t, sdHvm)
 		require.Equal(t, translator.BucketRuleDescriptorKey(0, 0, "x-tier", "premium"), sdHvm.DescriptorKey)
 
-		sonnetDefaultSD := perRoute.RateLimits[7]
-		require.True(t, sonnetDefaultSD.ApplyOnStreamDone)
-		sdGk := sonnetDefaultSD.Actions[2].GetGenericKey()
+		defaultSD := perRoute.RateLimits[7]
+		require.True(t, defaultSD.ApplyOnStreamDone)
+		require.Nil(t, defaultSD.Limit)
+		sdGk := defaultSD.Actions[2].GetGenericKey()
 		require.NotNil(t, sdGk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), sdGk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, sdGk.DescriptorKey)
+	})
+
+	t.Run("models with and without rules share equal dynamic overrides", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "total_limit"},
+			&aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "total_limit"})
+		require.Len(t, perRoute.RateLimits, 8)
+		override := perRoute.RateLimits[5].Limit
+		require.Equal(t, "total_limit", override.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
+
+		defaultSD := perRoute.RateLimits[7]
+		require.True(t, defaultSD.ApplyOnStreamDone)
+		require.True(t, proto.Equal(override, defaultSD.Limit))
+		verifyMetadataAction(t, defaultSD.Actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")
+		require.Equal(t, translator.DefaultBucketDescriptorKey, defaultSD.Actions[2].GetGenericKey().DescriptorKey)
+	})
+
+	t.Run("static default stays static when the other model has metadata", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, nil, &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "total_limit"})
+		require.Nil(t, perRoute.RateLimits[1].Limit)
+		requireScopedDefaultDebits(t, perRoute, perRoute.RateLimits[1], perRoute.RateLimits[5])
+	})
+
+	t.Run("models with and without rules retain distinct dynamic overrides", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "a"},
+			&aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "b"})
+		require.Equal(t, "a", perRoute.RateLimits[1].Limit.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
+		require.Equal(t, "b", perRoute.RateLimits[5].Limit.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
+		requireScopedDefaultDebits(t, perRoute, perRoute.RateLimits[1], perRoute.RateLimits[5])
 	})
 }
 
@@ -1953,7 +2132,7 @@ func descriptorOf(t *testing.T, action *routev3.RateLimit_Action) (kind, key str
 }
 
 func TestBaseDescriptorActions(t *testing.T) {
-	actions := baseDescriptorActions()
+	actions := baseDescriptorActions(aiServiceBackendNameMetadataKey)
 	require.Len(t, actions, 2)
 
 	verifyMetadataAction(t, actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")

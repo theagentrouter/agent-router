@@ -2156,6 +2156,22 @@ func Test_buildDynamicMetadata(t *testing.T) {
 		require.Nil(t, inner.Fields["backend_name"], "emitted in the request headers phase instead")
 	})
 
+	t.Run("quota backend key identifies only the resolved backend and model", func(t *testing.T) {
+		headers := map[string]string{internalapi.ModelNameHeaderKeyDefault: "vendor/model-b"}
+		requestCosts := []filterapi.RuntimeRequestCost{{
+			LLMRequestCost: &filterapi.LLMRequestCost{
+				Type: filterapi.LLMRequestCostTypeTotalToken, MetadataKey: "quota_cost",
+				RouteName: "ns/route", Backend: "ns/be", Model: "vendor/model-b",
+			},
+		}}
+		md, err := buildDynamicMetadataWithBackendIdentity(nil, requestCosts, &metrics.TokenUsage{}, headers,
+			"full-route-ref", "ns/be", "ns/route", "response-model")
+		require.NoError(t, err)
+		fields := md.Fields[internalapi.AIGatewayFilterMetadataNamespace].GetStructValue().Fields
+		require.Equal(t, "ns/be", fields["quota_backend/ns/be/vendor/model-b"].GetStringValue())
+		require.NotContains(t, fields, "quota_backend/ns/be/response-model")
+	})
+
 	t.Run("omits ai_service_backend_name when empty", func(t *testing.T) {
 		costs := &metrics.TokenUsage{}
 		headers := map[string]string{internalapi.ModelNameHeaderKeyDefault: "gpt-4"}
