@@ -210,7 +210,7 @@ func flushQuotaKeys(t *testing.T) {
 }
 
 // getQuotaUsage retrieves the current quota counter value from Redis for the given model.
-// The key pattern is: ai-gateway-quota_backend_name_{backend}_model_name_override_{model}_{timestamp}
+// The default bucket key follows ai-gateway-quota_backend_name_{backend}_model_name_override_{model}_default_default_{timestamp}
 func getQuotaUsage(t *testing.T, modelName string) (int, bool) {
 	t.Helper()
 	pattern := fmt.Sprintf("ai-gateway-quota_backend_name_*_model_name_override_%s_*", modelName)

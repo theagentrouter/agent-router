@@ -7,6 +7,9 @@ package controller
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	stdjson "encoding/json" //nolint: depguard // Match the legacy controller's byte-stable encoding.
 	"fmt"
 	"testing"
 
@@ -1020,13 +1023,25 @@ func TestHashQuotaPolicies(t *testing.T) {
 
 	hash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyB, policyA})
 	require.NoError(t, err)
-	require.Len(t, hash, 16)
+	require.Regexp(t, "^[0-9a-f]{16}$", hash)
 
 	reversedHash, err := hashQuotaPolicies([]*aigv1a1.QuotaPolicy{policyA, policyB})
 	require.NoError(t, err)
 	require.Equal(t, hash, reversedHash)
 	require.Empty(t, policyA.Spec.TargetRefs)
 	require.Empty(t, policyB.Spec.TargetRefs)
+
+	legacy, err := stdjson.Marshal([]struct {
+		Namespace string                  `json:"namespace"`
+		Name      string                  `json:"name"`
+		Spec      aigv1a1.QuotaPolicySpec `json:"spec"`
+	}{
+		{policyA.Namespace, policyA.Name, policyA.Spec},
+		{policyB.Namespace, policyB.Name, policyB.Spec},
+	})
+	require.NoError(t, err)
+	sum := sha256.Sum256(legacy)
+	require.NotEqual(t, hex.EncodeToString(sum[:8]), hash, "upgrades must refresh the HTTPRoute quota-policy-hash annotation")
 }
 
 func TestFetchEffectiveQuotaPoliciesForRoute(t *testing.T) {

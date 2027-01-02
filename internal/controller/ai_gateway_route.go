@@ -37,6 +37,7 @@ import (
 	aigv1a1 "github.com/envoyproxy/ai-gateway/api/v1alpha1"
 	aigv1b1 "github.com/envoyproxy/ai-gateway/api/v1beta1"
 	"github.com/envoyproxy/ai-gateway/internal/internalapi"
+	"github.com/envoyproxy/ai-gateway/internal/ratelimit/translator"
 )
 
 const (
@@ -1024,14 +1025,21 @@ func hashQuotaPolicies(policies []*aigv1a1.QuotaPolicy) (string, error) {
 		}
 		return ordered[i].Name < ordered[j].Name
 	})
+	// Hashing the default bucket descriptor key forces a one-time HTTPRoute re-translation on upgrade even when policies are unchanged.
 	type hashedPolicy struct {
-		Namespace string                  `json:"namespace"`
-		Name      string                  `json:"name"`
-		Spec      aigv1a1.QuotaPolicySpec `json:"spec"`
+		Namespace                  string                  `json:"namespace"`
+		Name                       string                  `json:"name"`
+		Spec                       aigv1a1.QuotaPolicySpec `json:"spec"`
+		DefaultBucketDescriptorKey string                  `json:"defaultBucketDescriptorKey"`
 	}
 	hashed := make([]hashedPolicy, 0, len(ordered))
 	for _, policy := range ordered {
-		hashed = append(hashed, hashedPolicy{Namespace: policy.Namespace, Name: policy.Name, Spec: policy.Spec})
+		hashed = append(hashed, hashedPolicy{
+			Namespace:                  policy.Namespace,
+			Name:                       policy.Name,
+			Spec:                       policy.Spec,
+			DefaultBucketDescriptorKey: translator.DefaultBucketDescriptorKey,
+		})
 	}
 	data, err := stdjson.Marshal(hashed)
 	if err != nil {

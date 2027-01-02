@@ -22,6 +22,7 @@ import (
 	ratelimitfilterv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/http/ratelimit/v3"
 	httpconnectionmanagerv3 "github.com/envoyproxy/go-control-plane/envoy/extensions/filters/network/http_connection_manager/v3"
 	"github.com/envoyproxy/go-control-plane/pkg/wellknown"
+	rlsconfv3 "github.com/envoyproxy/go-control-plane/ratelimit/config/ratelimit/v3"
 	"github.com/go-logr/logr"
 	"github.com/stretchr/testify/require"
 	"google.golang.org/protobuf/proto"
@@ -615,27 +616,117 @@ func TestEnableQuotaRateLimitOnRoute_DescriptorChain(t *testing.T) {
 	perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 	require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
 
-	// Simple case (no bucket rules): 1 request-time + 1 stream-done (appended at end).
+	// The default bucket has the same three levels even without bucket rules.
 	require.Len(t, perRoute.RateLimits, 2)
 
-	// Request-time entry: GenericKey(backend_name) + GenericKey(model_name).
 	reqTime := perRoute.RateLimits[0]
-	require.Len(t, reqTime.Actions, 2)
+	require.Len(t, reqTime.Actions, 3)
 	require.Equal(t, translator.BackendNameDescriptorKey, reqTime.Actions[0].GetGenericKey().DescriptorKey)
 	require.Equal(t, "default/test-backend", reqTime.Actions[0].GetGenericKey().DescriptorValue)
 	require.Equal(t, translator.ModelNameDescriptorKey, reqTime.Actions[1].GetGenericKey().DescriptorKey)
 	require.Equal(t, "gpt-4", reqTime.Actions[1].GetGenericKey().DescriptorValue)
+	require.Equal(t, translator.DefaultBucketDescriptorKey, reqTime.Actions[2].GetGenericKey().DescriptorKey)
+	require.Equal(t, translator.DefaultBucketDescriptorKey, reqTime.Actions[2].GetGenericKey().DescriptorValue)
 	require.NotNil(t, reqTime.HitsAddend)
 	require.EqualValues(t, 0, reqTime.HitsAddend.Number.Value)
 	require.False(t, reqTime.ApplyOnStreamDone)
 
-	// Stream-done entry (appended at end): Metadata(backend_name) + Metadata(model_name).
 	streamDone := perRoute.RateLimits[1]
-	require.Len(t, streamDone.Actions, 2)
+	require.Len(t, streamDone.Actions, 3)
 	verifyMetadataAction(t, streamDone.Actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")
 	verifyMetadataAction(t, streamDone.Actions[1], translator.ModelNameDescriptorKey, "model_name_override")
+	require.True(t, proto.Equal(reqTime.Actions[2], streamDone.Actions[2]))
 	require.True(t, streamDone.ApplyOnStreamDone)
-	require.NotNil(t, streamDone.HitsAddend)
+	require.True(t, proto.Equal(quotaHitsAddend(), streamDone.HitsAddend))
+}
+
+func TestDefaultBucketStableAcrossRuleChanges(t *testing.T) {
+	backend := &aigv1b1.AIServiceBackend{ObjectMeta: metav1.ObjectMeta{Namespace: "ns", Name: "be"}}
+	policy := aigv1a1.QuotaPolicy{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ns"},
+		Spec: aigv1a1.QuotaPolicySpec{
+			TargetRefs: []gwapiv1a2.NamespacedPolicyTargetReference{{Name: "be"}},
+			PerModelQuotas: []aigv1a1.PerModelQuota{{
+				ModelName: ptr.To("gpt-4"),
+				Quota: aigv1a1.QuotaDefinition{
+					DefaultBucket: aigv1a1.QuotaValue{Limit: 200, Duration: "1mo"},
+				},
+			}},
+		},
+	}
+
+	// Rebuild both configs on restart and each edit, retaining only the RLS counters.
+	counters := map[string]uint32{}
+	var initialPath string
+	var initialRequest, initialDone *routev3.RateLimit
+	for step, headers := range [][]string{nil, nil, {"x-a"}, {"x-b"}, {"x-b", "x-c"}, {"x-b"}, nil} {
+		quota := &policy.Spec.PerModelQuotas[0].Quota
+		quota.BucketRules = nil
+		for _, name := range headers {
+			quota.BucketRules = append(quota.BucketRules, aigv1a1.QuotaRule{
+				ClientSelectors: []egv1a1.RateLimitSelectCondition{{Headers: []egv1a1.HeaderMatch{{
+					Name: name, Type: ptr.To(egv1a1.HeaderMatchExact), Value: ptr.To("unused"),
+				}}}},
+				Quota: aigv1a1.QuotaValue{Limit: 10, Duration: "1mo"},
+			})
+		}
+		configs, err := translator.BuildRateLimitConfigs(&policy, []*aigv1b1.AIServiceBackend{backend})
+		require.NoError(t, err)
+		route := &routev3.Route{}
+		require.NoError(t, enableQuotaRateLimitOnRoute(logr.Discard(), route, []aigv1a1.QuotaPolicy{policy}, nil))
+		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
+		require.NoError(t, route.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+
+		// No selector headers are sent. The default is last in each phase.
+		require.Len(t, perRoute.RateLimits, 2*(len(headers)+1))
+		request := perRoute.RateLimits[len(headers)]
+		done := perRoute.RateLimits[len(perRoute.RateLimits)-1]
+		require.Len(t, done.Actions, len(request.Actions))
+		verifyMetadataAction(t, done.Actions[0], translator.BackendNameDescriptorKey, "ai_service_backend_name")
+		verifyMetadataAction(t, done.Actions[1], translator.ModelNameDescriptorKey, "model_name_override")
+
+		// Match the request against the actual RLS tree and charge the same path at stream end.
+		var path string
+		var leaf *rlsconfv3.RateLimitDescriptor
+		children := configs[0].Descriptors
+		for i, action := range request.Actions {
+			key := action.GetGenericKey()
+			require.NotNil(t, key)
+			if i >= 2 {
+				require.True(t, proto.Equal(action, done.Actions[i]))
+			}
+			index := slices.IndexFunc(children, func(d *rlsconfv3.RateLimitDescriptor) bool {
+				return d.Key == key.DescriptorKey && d.Value == key.DescriptorValue
+			})
+			require.NotEqual(t, -1, index, "unmatched descriptor %v", key)
+			leaf = children[index]
+			path += "/" + leaf.Key + "=" + leaf.Value
+			children = leaf.Descriptors
+		}
+		require.Equal(t, uint32(200), leaf.GetRateLimit().GetRequestsPerUnit())
+		require.Equal(t, rlsconfv3.RateLimitUnit_MONTH, leaf.RateLimit.Unit)
+		want := [3]int{429, 429, 429}
+		if step == 0 {
+			initialPath, initialRequest, initialDone = path, request, done
+			want = [3]int{200, 200, 429}
+		}
+		var got [3]int
+		for i := range got {
+			got[i] = 429
+			if counters[path] < leaf.RateLimit.RequestsPerUnit {
+				got[i] = 200
+				counters[path] += 112
+			}
+		}
+		requestChanged, doneChanged := !proto.Equal(initialRequest, request), !proto.Equal(initialDone, done)
+		if path != initialPath || requestChanged || doneChanged || got != want {
+			t.Errorf("step %d: path=%s requestChanged=%t streamDoneChanged=%t got %v, want %v",
+				step+1, path, requestChanged, doneChanged, got, want)
+		}
+	}
+	if len(counters) != 1 || counters[initialPath] != 224 {
+		t.Errorf("expected one counter at 224, got %v", counters)
+	}
 }
 
 func TestQuotaHitsAddend(t *testing.T) {
@@ -825,7 +916,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, defaultEntry.Actions, 3)
 		gk := defaultEntry.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
 	})
 
 	t.Run("distinct header generates RequestHeaders action", func(t *testing.T) {
@@ -1186,7 +1277,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, dfl.Actions, 3)
 		gk := dfl.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(2), gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
 
 		// Verify stream-done entry for rule 0 (index 3): base actions + HeaderValueMatch(expect_match=true)
 		sd0 := perRoute.RateLimits[3]
@@ -1214,7 +1305,7 @@ func TestEnableQuotaRateLimitOnRoute_WithBucketRules(t *testing.T) {
 		require.Len(t, sdDfl.Actions, 3)
 		sdDflGk := sdDfl.Actions[2].GetGenericKey()
 		require.NotNil(t, sdDflGk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(2), sdDflGk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, sdDflGk.DescriptorKey)
 	})
 
 	t.Run("multiple policies same model different backends different selectors", func(t *testing.T) {
@@ -1448,7 +1539,7 @@ func TestBuildBucketRuleLimitEntries(t *testing.T) {
 		{Name: "test-backend"},
 	}
 
-	t.Run("no bucket rules returns nil", func(t *testing.T) {
+	t.Run("no bucket rules or default returns nil", func(t *testing.T) {
 		quota := &aigv1a1.QuotaDefinition{}
 		entries := buildBucketRuleLimitEntries("gpt-4", "default", quota, oneTarget, nil)
 		require.Nil(t, entries)
@@ -1488,8 +1579,8 @@ func TestBuildBucketRuleLimitEntries(t *testing.T) {
 		require.Len(t, defaultEntry.Actions, 3)
 		gk := defaultEntry.Actions[2].GetGenericKey()
 		require.NotNil(t, gk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorKey)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), gk.DescriptorValue)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, gk.DescriptorValue)
 		require.NotNil(t, defaultEntry.HitsAddend)
 		require.EqualValues(t, 0, defaultEntry.HitsAddend.Number.Value)
 		require.False(t, defaultEntry.ApplyOnStreamDone)
@@ -1634,7 +1725,8 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 			perRoute.RateLimits[0].Actions[0].GetGenericKey().DescriptorValue)
 	})
 
-	t.Run("model with bucket rules and model without are handled correctly", func(t *testing.T) {
+	mixedModelRateLimits := func(t *testing.T, haikuDefault aigv1a1.QuotaValue) *ratelimitfilterv3.RateLimitPerRoute {
+		t.Helper()
 		route3 := &routev3.Route{Name: "test-route-3"}
 		mixedPolicies := []aigv1a1.QuotaPolicy{
 			{
@@ -1664,7 +1756,7 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 						{
 							ModelName: ptr.To("claude-haiku-4-5"),
 							Quota: aigv1a1.QuotaDefinition{
-								DefaultBucket: aigv1a1.QuotaValue{Limit: 500, Duration: "1m"},
+								DefaultBucket: haikuDefault,
 							},
 						},
 					},
@@ -1681,12 +1773,17 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 
 		perRoute := &ratelimitfilterv3.RateLimitPerRoute{}
 		require.NoError(t, route3.TypedPerFilterConfig[quotaRateLimitFilterName].UnmarshalTo(perRoute))
+		return perRoute
+	}
 
-		// claude-sonnet-4-6 with bucket rules: 2 targets × (1 bucket + 1 default) = 4 req-time
-		// claude-haiku-4-5 simple: 2 targets × 1 = 2 req-time
-		// stream-done: 1 sonnet rule (deduped across targets) + 1 sonnet default + 1 haiku simple = 3
-		// Total: 6 + 3 = 9
-		require.Len(t, perRoute.RateLimits, 9)
+	t.Run("model with bucket rules and model without are handled correctly", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, aigv1a1.QuotaValue{Limit: 500, Duration: "1m"})
+
+		// Six request-time entries across two targets, plus one rule and one shared default at stream end.
+		require.Len(t, perRoute.RateLimits, 8)
+		for _, limit := range perRoute.RateLimits[:6] {
+			require.False(t, limit.ApplyOnStreamDone)
+		}
 
 		// Verify sonnet bucket rule uses policy model name (not ModelNameOverride).
 		sonnetBucketReqTime := perRoute.RateLimits[0]
@@ -1700,11 +1797,28 @@ func TestEnableQuotaRateLimitOnRoute_MultiplePerModelQuotas(t *testing.T) {
 		require.NotNil(t, sdHvm)
 		require.Equal(t, translator.BucketRuleDescriptorKey(0, 0, "x-tier", "premium"), sdHvm.DescriptorKey)
 
-		sonnetDefaultSD := perRoute.RateLimits[7]
-		require.True(t, sonnetDefaultSD.ApplyOnStreamDone)
-		sdGk := sonnetDefaultSD.Actions[2].GetGenericKey()
+		defaultSD := perRoute.RateLimits[7]
+		require.True(t, defaultSD.ApplyOnStreamDone)
+		require.Nil(t, defaultSD.Limit)
+		sdGk := defaultSD.Actions[2].GetGenericKey()
 		require.NotNil(t, sdGk)
-		require.Equal(t, translator.DefaultBucketDescriptorKey(1), sdGk.DescriptorKey)
+		require.Equal(t, translator.DefaultBucketDescriptorKey, sdGk.DescriptorKey)
+	})
+
+	t.Run("models with and without rules share the dynamic default stream-done override", func(t *testing.T) {
+		perRoute := mixedModelRateLimits(t, aigv1a1.QuotaValue{
+			Limit: 500, Duration: "1m",
+			FromMetadata: &aigv1a1.QuotaLimitFromMetadata{Namespace: "auth", Key: "total_limit"},
+		})
+		require.Len(t, perRoute.RateLimits, 8)
+		require.Nil(t, perRoute.RateLimits[1].Limit)
+		override := perRoute.RateLimits[4].Limit
+		require.Equal(t, "total_limit", override.GetDynamicMetadata().MetadataKey.Path[0].GetKey())
+
+		defaultSD := perRoute.RateLimits[7]
+		require.True(t, defaultSD.ApplyOnStreamDone)
+		require.True(t, proto.Equal(override, defaultSD.Limit))
+		require.Equal(t, translator.DefaultBucketDescriptorKey, defaultSD.Actions[2].GetGenericKey().DescriptorKey)
 	})
 }
 

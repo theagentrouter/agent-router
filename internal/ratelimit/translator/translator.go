@@ -31,6 +31,9 @@ const (
 	// This matches the descriptor key sent by the rate limit MetaData action that reads
 	// the model name from model_name_override in dynamic metadata set by the ext_proc filter.
 	ModelNameDescriptorKey = "model_name_override"
+
+	// DefaultBucketDescriptorKey keeps the same counter when a model's bucket rules change.
+	DefaultBucketDescriptorKey = "default"
 )
 
 // KeyedDescriptor pairs a leaf rate limit descriptor with a comparable key that
@@ -79,13 +82,6 @@ func BucketRuleDescriptorKey(ruleIndex, matchIndex int, headerName, headerValue 
 		return fmt.Sprintf("rule-%d-%s-match-%d", ruleIndex, headerName, matchIndex)
 	}
 	return fmt.Sprintf("rule-%d-%s|%s-match-%d", ruleIndex, headerName, headerValue, matchIndex)
-}
-
-// DefaultBucketDescriptorKey returns the descriptor key for a model's default bucket.
-// Model name is omitted because this descriptor is nested under parent backend_name
-// and model_name_override descriptors that already provide uniqueness.
-func DefaultBucketDescriptorKey(numRules int) string {
-	return fmt.Sprintf("rule-%d-match--1", numRules)
 }
 
 // BuildRateLimitConfigs translates a QuotaPolicy and its resolved target
@@ -148,8 +144,10 @@ func buildBackendDescriptorKeyed(
 		if err != nil {
 			return nil, nil, fmt.Errorf("model %q: %w", modelName, err)
 		}
-		modelDescriptors = append(modelDescriptors, desc)
-		allKeyed = append(allKeyed, keyed...)
+		if desc != nil {
+			modelDescriptors = append(modelDescriptors, desc)
+			allKeyed = append(allKeyed, keyed...)
+		}
 	}
 
 	if policy.Spec.ServiceQuota.Quota.Limit > 0 {
@@ -179,25 +177,7 @@ func buildBackendDescriptorKeyed(
 // descriptorModelName is used as the model_name_override descriptor value (may differ
 // when a ModelNameOverride is set on the AIGatewayRoute backend ref).
 //
-// Simple case (no bucket rules):
-//
-//	key: model_name_override
-//	value: "gpt-4"
-//	rate_limit:
-//	  requests_per_unit: 100
-//	  unit: MINUTE
-//
-// With bucket rules (client selectors, nested and sorted by header name):
-//
-//	key: model_name_override
-//	value: "gpt-4"
-//	descriptors:
-//	  - key: rule-0-match-0                  ← first header (sorted)
-//	    value: rule-0-match-0
-//	    descriptors:
-//	      - key: rule-0-match-1              ← second header (sorted)
-//	        value: rule-0-match-1
-//	        rate_limit: ...                  ← only on leaf
+// The default bucket is always a child of the model, even when it is the only bucket.
 func buildPerModelDescriptor(descriptorModelName string, quota *aigv1a1.QuotaDefinition) (*rlsconfv3.RateLimitDescriptor, error) {
 	desc, _, err := buildPerModelDescriptorKeyed(descriptorModelName, quota, "")
 	return desc, err
@@ -212,24 +192,6 @@ func buildPerModelDescriptorKeyed(descriptorModelName string, quota *aigv1a1.Quo
 	modelPrefix := modelSegment
 	if parentKeyPrefix != "" {
 		modelPrefix = parentKeyPrefix + "/" + modelSegment
-	}
-
-	desc := &rlsconfv3.RateLimitDescriptor{
-		Key:   ModelNameDescriptorKey,
-		Value: descriptorModelName,
-	}
-
-	if len(quota.BucketRules) == 0 {
-		policy, err := quotaValueToPolicy(&quota.DefaultBucket)
-		if err != nil {
-			return nil, nil, err
-		}
-		desc.RateLimit = policy
-		desc.QuotaMode = true
-		return desc, []KeyedDescriptor{{
-			ComparableKey: modelPrefix,
-			Descriptor:    desc,
-		}}, nil
 	}
 
 	var nested []*rlsconfv3.RateLimitDescriptor
@@ -264,10 +226,9 @@ func buildPerModelDescriptorKeyed(descriptorModelName string, quota *aigv1a1.Quo
 		if err != nil {
 			return nil, nil, err
 		}
-		defaultKey := DefaultBucketDescriptorKey(len(quota.BucketRules))
 		defaultDesc := &rlsconfv3.RateLimitDescriptor{
-			Key:       defaultKey,
-			Value:     defaultKey,
+			Key:       DefaultBucketDescriptorKey,
+			Value:     DefaultBucketDescriptorKey,
 			RateLimit: defaultPolicy,
 			QuotaMode: true,
 		}
@@ -278,8 +239,14 @@ func buildPerModelDescriptorKeyed(descriptorModelName string, quota *aigv1a1.Quo
 		})
 	}
 
-	desc.Descriptors = nested
-	return desc, keyed, nil
+	if len(nested) == 0 {
+		return nil, nil, nil
+	}
+	return &rlsconfv3.RateLimitDescriptor{
+		Key:         ModelNameDescriptorKey,
+		Value:       descriptorModelName,
+		Descriptors: nested,
+	}, keyed, nil
 }
 
 // findLeafDescriptor walks a descriptor chain to find the deepest (leaf) descriptor.

@@ -674,87 +674,56 @@ func enableQuotaRateLimitOnRoute(_ logr.Logger, route *routev3.Route, policies [
 				}
 			}
 
-			if len(pmq.Quota.BucketRules) == 0 && pmq.Quota.DefaultBucket.Limit > 0 {
-				entries := buildSimpleModelEntries(modelName, policy.Namespace, policy.Spec.TargetRefs, backendModels, &pmq.Quota.DefaultBucket)
-				rateLimitActions = append(rateLimitActions, entries...)
-				// Simple case: 2-level stream-done (backend_name + model_name_override).
-				const simpleStreamDoneKey = "_simple_"
-				limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
-				if existing := seenStreamDoneActions[simpleStreamDoneKey]; existing != nil {
-					// A static model can share this action with a dynamic model:
-					// missing metadata makes Envoy use the static RLS baseline.
+			bucketActions := buildBucketRuleLimitEntries(modelName, policy.Namespace, &pmq.Quota, policy.Spec.TargetRefs, backendModels)
+			rateLimitActions = append(rateLimitActions, bucketActions...)
+			// Bucket rules: one stream-done per unique rule/header structure.
+			// Stream-done actions read backend/model from dynamic metadata and
+			// hits_addend uses a single quota_cost key. Deduplicate by descriptor
+			// path so a response is charged once. A dynamic override is preferred
+			// over the static baseline when the same path is shared.
+			for rIdx, rule := range pmq.Quota.BucketRules {
+				headers := flattenAndSortClientSelectorHeaders(rule.ClientSelectors)
+				var dupKey string
+				for mIdx, hdr := range headers {
+					dupKey += "|" + translator.BucketRuleDescriptorKey(rIdx, mIdx, hdr.Name, headerMatchKeyValue(hdr))
+				}
+				if len(headers) == 0 {
+					dupKey += "|" + translator.BucketRuleDescriptorKey(rIdx, 0, "", "")
+				}
+				limitOverride := buildQuotaLimitOverride(&rule.Quota)
+				if existing := seenStreamDoneActions[dupKey]; existing != nil {
 					if existing.Limit == nil && limitOverride != nil {
 						existing.Limit = limitOverride
 					}
-					continue
+				} else {
+					clientActions := buildClientSelectorStreamDoneActions(rIdx, rule.ClientSelectors)
+					action := &routev3.RateLimit{
+						Actions:           append(baseDescriptorActions(), clientActions...),
+						HitsAddend:        quotaHitsAddend(),
+						Limit:             limitOverride,
+						ApplyOnStreamDone: true,
+					}
+					seenStreamDoneActions[dupKey] = action
+					streamDoneActions = append(streamDoneActions, action)
 				}
-				action := &routev3.RateLimit{
-					Actions:           baseDescriptorActions(),
-					HitsAddend:        quotaHitsAddend(),
-					Limit:             limitOverride,
-					ApplyOnStreamDone: true,
-				}
-				seenStreamDoneActions[simpleStreamDoneKey] = action
-				streamDoneActions = append(streamDoneActions, action)
-			} else if len(pmq.Quota.BucketRules) > 0 {
-				bucketActions := buildBucketRuleLimitEntries(modelName, policy.Namespace, &pmq.Quota, policy.Spec.TargetRefs, backendModels)
-				rateLimitActions = append(rateLimitActions, bucketActions...)
-				// Bucket rules: one stream-done per unique rule/header structure.
-				// Stream-done actions read backend/model from dynamic metadata and
-				// hits_addend uses a single quota_cost key. Deduplicate by descriptor
-				// path so a response is charged once. A dynamic override is preferred
-				// over the static baseline when the same path is shared.
-				for rIdx, rule := range pmq.Quota.BucketRules {
-					headers := flattenAndSortClientSelectorHeaders(rule.ClientSelectors)
-					var dupKey string
-					for mIdx, hdr := range headers {
-						dupKey += "|" + translator.BucketRuleDescriptorKey(rIdx, mIdx, hdr.Name, headerMatchKeyValue(hdr))
+			}
+			// Default bucket: 3-level stream-done with GenericKey (always fires).
+			if pmq.Quota.DefaultBucket.Limit > 0 {
+				const defaultKey = translator.DefaultBucketDescriptorKey
+				limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
+				if existing := seenStreamDoneActions[defaultKey]; existing != nil {
+					if existing.Limit == nil && limitOverride != nil {
+						existing.Limit = limitOverride
 					}
-					if len(headers) == 0 {
-						dupKey += "|" + translator.BucketRuleDescriptorKey(rIdx, 0, "", "")
+				} else {
+					action := &routev3.RateLimit{
+						Actions:           append(baseDescriptorActions(), defaultBucketAction()),
+						HitsAddend:        quotaHitsAddend(),
+						Limit:             limitOverride,
+						ApplyOnStreamDone: true,
 					}
-					limitOverride := buildQuotaLimitOverride(&rule.Quota)
-					if existing := seenStreamDoneActions[dupKey]; existing != nil {
-						if existing.Limit == nil && limitOverride != nil {
-							existing.Limit = limitOverride
-						}
-					} else {
-						clientActions := buildClientSelectorStreamDoneActions(rIdx, rule.ClientSelectors)
-						action := &routev3.RateLimit{
-							Actions:           append(baseDescriptorActions(), clientActions...),
-							HitsAddend:        quotaHitsAddend(),
-							Limit:             limitOverride,
-							ApplyOnStreamDone: true,
-						}
-						seenStreamDoneActions[dupKey] = action
-						streamDoneActions = append(streamDoneActions, action)
-					}
-				}
-				// Default bucket: 3-level stream-done with GenericKey (always fires).
-				if pmq.Quota.DefaultBucket.Limit > 0 {
-					defaultKey := translator.DefaultBucketDescriptorKey(len(pmq.Quota.BucketRules))
-					limitOverride := buildQuotaLimitOverride(&pmq.Quota.DefaultBucket)
-					if existing := seenStreamDoneActions[defaultKey]; existing != nil {
-						if existing.Limit == nil && limitOverride != nil {
-							existing.Limit = limitOverride
-						}
-					} else {
-						action := &routev3.RateLimit{
-							Actions: append(baseDescriptorActions(), &routev3.RateLimit_Action{
-								ActionSpecifier: &routev3.RateLimit_Action_GenericKey_{
-									GenericKey: &routev3.RateLimit_Action_GenericKey{
-										DescriptorKey:   defaultKey,
-										DescriptorValue: defaultKey,
-									},
-								},
-							}),
-							HitsAddend:        quotaHitsAddend(),
-							Limit:             limitOverride,
-							ApplyOnStreamDone: true,
-						}
-						seenStreamDoneActions[defaultKey] = action
-						streamDoneActions = append(streamDoneActions, action)
-					}
+					seenStreamDoneActions[defaultKey] = action
+					streamDoneActions = append(streamDoneActions, action)
 				}
 			}
 		}
@@ -825,28 +794,15 @@ func baseDescriptorActions() []*routev3.RateLimit_Action {
 	}
 }
 
-// buildSimpleModelEntries creates RateLimit entries for a model with no bucket rules.
-// Produces 2-level descriptors (backend_name, model_name_override) matching the
-// translator's simple case where rate_limit is directly on the model descriptor.
-func buildSimpleModelEntries(modelName, policyNamespace string, targets []gwapiv1a2.NamespacedPolicyTargetReference, routeModelNames map[string][]string, quota *aigv1a1.QuotaValue) []*routev3.RateLimit {
-	entries := make([]*routev3.RateLimit, 0, len(targets))
-	limitOverride := buildQuotaLimitOverride(quota)
-	zeroHits := zeroQuotaHitsAddend()
-
-	// Request-time entries only. Stream-done is added once per model in enableQuotaRateLimitOnRoute.
-	for _, target := range targets {
-		targetKey := controller.NamespacedNameKey(
-			controller.TargetNamespace(target, policyNamespace), string(target.Name))
-		targetNamespace := controller.TargetNamespace(target, policyNamespace)
-		resolvedModel := resolveModelName(targetKey, modelName, routeModelNames)
-		entries = append(entries, &routev3.RateLimit{
-			Actions:    requestTimeBaseActions(targetNamespace, string(target.Name), resolvedModel),
-			HitsAddend: zeroHits,
-			Limit:      limitOverride,
-		})
+func defaultBucketAction() *routev3.RateLimit_Action {
+	return &routev3.RateLimit_Action{
+		ActionSpecifier: &routev3.RateLimit_Action_GenericKey_{
+			GenericKey: &routev3.RateLimit_Action_GenericKey{
+				DescriptorKey:   translator.DefaultBucketDescriptorKey,
+				DescriptorValue: translator.DefaultBucketDescriptorKey,
+			},
+		},
 	}
-
-	return entries
 }
 
 // buildQuotaLimitOverride converts a QuotaPolicy metadata reference into Envoy's
@@ -899,6 +855,9 @@ func zeroQuotaHitsAddend() *routev3.RateLimit_HitsAddend {
 // backend_name (Level 0) → model_name_override (Level 1) → bucket_rule_key (Level 2)
 func buildBucketRuleLimitEntries(modelName, policyNamespace string, quota *aigv1a1.QuotaDefinition, targets []gwapiv1a2.NamespacedPolicyTargetReference, routeModelNames map[string][]string) []*routev3.RateLimit {
 	entryCapacity := len(targets) * len(quota.BucketRules)
+	if quota.DefaultBucket.Limit > 0 {
+		entryCapacity += len(targets)
+	}
 	var entries []*routev3.RateLimit
 	if entryCapacity > 0 {
 		entries = make([]*routev3.RateLimit, 0, entryCapacity)
@@ -928,17 +887,8 @@ func buildBucketRuleLimitEntries(modelName, policyNamespace string, quota *aigv1
 		}
 
 		if quota.DefaultBucket.Limit > 0 {
-			defaultKey := translator.DefaultBucketDescriptorKey(len(quota.BucketRules))
-			defaultAction := &routev3.RateLimit_Action{
-				ActionSpecifier: &routev3.RateLimit_Action_GenericKey_{
-					GenericKey: &routev3.RateLimit_Action_GenericKey{
-						DescriptorKey:   defaultKey,
-						DescriptorValue: defaultKey,
-					},
-				},
-			}
 			actions := requestTimeBaseActions(targetNamespace, string(target.Name), resolvedModel)
-			actions = append(actions, defaultAction)
+			actions = append(actions, defaultBucketAction())
 			entries = append(entries, &routev3.RateLimit{
 				Actions:    actions,
 				HitsAddend: zeroHits,
