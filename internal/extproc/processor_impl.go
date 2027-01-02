@@ -34,6 +34,7 @@ import (
 	"github.com/envoyproxy/ai-gateway/internal/json"
 	"github.com/envoyproxy/ai-gateway/internal/llmcostcel"
 	"github.com/envoyproxy/ai-gateway/internal/metrics"
+	"github.com/envoyproxy/ai-gateway/internal/mutationcel"
 	"github.com/envoyproxy/ai-gateway/internal/tracing/tracingapi"
 	"github.com/envoyproxy/ai-gateway/internal/translator"
 )
@@ -130,6 +131,7 @@ type (
 		modelNameOverride        internalapi.ModelNameOverride
 		headerMutator            *headermutator.HeaderMutator
 		bodyMutator              *bodymutator.BodyMutator
+		conditionalMutators      []*conditionalMutator
 		backendName              string
 		aiServiceBackendName     string
 		bedrockOpenAI            bool
@@ -374,6 +376,38 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) onRetry() bo
 	return u.parent.upstreamFilterCount > 1
 }
 
+// evaluateConditionalMutations evaluates the CEL conditions of the backend's conditional
+// mutations for the current upstream attempt and returns the ones that fired, in list order.
+//
+// The attempt number is 1-based and counts all upstream attempts of the request, including
+// retries to the same priority. This is what the ext_proc already tracks (upstreamFilterCount),
+// so the meaning stays independent of which backend an attempt lands on. The request model is
+// the model name after any override.
+//
+// A condition that errors or does not return a boolean is treated as false so that a bad
+// expression cannot force a mutation onto every attempt, like the MCP authorization
+// expressions treat a failed evaluation as deny.
+func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) evaluateConditionalMutations() []*conditionalMutator {
+	if len(u.conditionalMutators) == 0 {
+		return nil
+	}
+	attempt := u.parent.upstreamFilterCount
+	model := cmp.Or(u.requestHeaders[internalapi.ModelNameHeaderKeyDefault], u.parent.originalModel)
+	var fired []*conditionalMutator
+	for _, cm := range u.conditionalMutators {
+		cond, err := mutationcel.EvaluateProgram(cm.prog, attempt, u.requestHeaders, model)
+		if err != nil {
+			u.logger.Info("skipping conditional mutation due to CEL evaluation error",
+				slog.String("name", cm.name), slog.String("error", err.Error()))
+			continue
+		}
+		if cond {
+			fired = append(fired, cm)
+		}
+	}
+	return fired
+}
+
 // ProcessRequestHeaders implements [Processor.ProcessRequestHeaders].
 //
 // At the upstream filter, we already have the original request body at request headers phase.
@@ -431,6 +465,34 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}
 
+	// Evaluate the conditional mutations of the backend against the current upstream attempt.
+	// The conditions are all evaluated against the same header snapshot before any of them is
+	// applied, so a conditional set in the list does not affect the conditions after it.
+	fired := u.evaluateConditionalMutations()
+
+	// Apply the header mutations of the fired conditions, in list order, after the regular
+	// mutations. A conditional set wins over the removes emitted by the regular mutations,
+	// including the retry cleanup removes, matching the body mutation semantics where set is
+	// applied after remove.
+	for _, cm := range fired {
+		sets, removes := headermutator.Apply(cm.headerMutation, u.requestHeaders)
+		headerMutation.RemoveHeaders = append(headerMutation.RemoveHeaders, removes...)
+		for _, hdr := range sets {
+			headerMutation.SetHeaders = append(headerMutation.SetHeaders, &corev3.HeaderValueOption{
+				AppendAction: corev3.HeaderValueOption_OVERWRITE_IF_EXISTS_OR_ADD,
+				Header: &corev3.HeaderValue{
+					Key:      hdr.Key(),
+					RawValue: []byte(hdr.Value()),
+				},
+			})
+		}
+		if cm.headerMutation != nil {
+			for _, h := range cm.headerMutation.Set {
+				headerMutation.RemoveHeaders = withoutRemoveHeader(headerMutation.RemoveHeaders, h.Name)
+			}
+		}
+	}
+
 	// Decide whether the upstream filter should replace the request body at
 	// all. If the translator emitted no body, no backend HTTPBodyMutation is
 	// configured, and we're not forcing body replay (retry or
@@ -438,11 +500,25 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	// captured original body would clobber any body mutation applied by an
 	// earlier ext_proc filter in the chain.
 	mutatorHasMutations := u.bodyMutator != nil && u.bodyMutator.HasMutations()
-	wantBodyReplace := bodyMutation != nil || forceBodyMutation || mutatorHasMutations
+	conditionalBodyHasMutations := false
+	for _, cm := range fired {
+		if cm.bodyMutator.HasMutations() {
+			conditionalBodyHasMutations = true
+			break
+		}
+	}
+	wantBodyReplace := bodyMutation != nil || forceBodyMutation || mutatorHasMutations || conditionalBodyHasMutations
 
 	if wantBodyReplace {
 		// Apply body mutations from the route and also restore original body on retry.
 		bodyMutation = applyBodyMutation(u.bodyMutator, bodyMutation, u.parent.originalRequestBodyRaw, u.logger)
+		// Then apply the body mutations of the fired conditions, in list order, after the
+		// regular mutations, so "remove on every attempt, set on some attempts" works.
+		for _, cm := range fired {
+			if cm.bodyMutator.HasMutations() {
+				bodyMutation = applyBodyMutation(cm.bodyMutator, bodyMutation, u.parent.originalRequestBodyRaw, u.logger)
+			}
+		}
 	}
 
 	// Ensure bodyMutation is not nil for subsequent processing
@@ -497,6 +573,16 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 		}
 	}
 
+	// Record the names of the conditional mutations that fired for this attempt in the dynamic
+	// metadata, so that the access logs can tell which mutations were in effect for the attempt
+	// that produced the response. When the backend has conditional mutations configured, the
+	// field is written on every attempt, also as an empty list when none fired, so that a retry
+	// that stops applying a mutation overwrites the value from the previous attempt.
+	var conditionalMutationsMetadata *structpb.Struct
+	if len(u.conditionalMutators) > 0 {
+		conditionalMutationsMetadata = buildConditionalMutationsDynamicMetadata(fired)
+	}
+
 	if !wantBodyReplace {
 		// No body change -> no content-length restamp; emit CONTINUE so Envoy
 		// keeps whatever body the previous filter in the chain produced.
@@ -510,8 +596,11 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 				},
 			},
 			DynamicMetadata: mergeDynamicMetadata(
-				buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
-				buildRequestHeaderDynamicMetadata(u.requestHeaders),
+				mergeDynamicMetadata(
+					buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]),
+					buildRequestHeaderDynamicMetadata(u.requestHeaders),
+				),
+				conditionalMutationsMetadata,
 			),
 		}, nil
 	}
@@ -522,6 +611,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) ProcessReque
 	}
 	dm = mergeDynamicMetadata(dm, buildBackendDynamicMetadata(u.backendName, u.requestHeaders[internalapi.ModelNameHeaderKeyDefault]))
 	dm = mergeDynamicMetadata(dm, buildRequestHeaderDynamicMetadata(u.requestHeaders))
+	dm = mergeDynamicMetadata(dm, conditionalMutationsMetadata)
 	return &extprocv3.ProcessingResponse{
 		Response: &extprocv3.ProcessingResponse_RequestHeaders{
 			RequestHeaders: &extprocv3.HeadersResponse{
@@ -814,6 +904,7 @@ func (u *upstreamProcessor[ReqT, RespT, RespChunkT, EndpointSpecT]) SetBackend(c
 	u.handler = backend.Handler
 	u.headerMutator = headermutator.NewHeaderMutator(backend.Backend.HeaderMutation, rp.requestHeaders)
 	u.bodyMutator = bodymutator.NewBodyMutator(backend.Backend.BodyMutation, rp.originalRequestBodyRaw)
+	u.conditionalMutators = newConditionalMutators(backend.ConditionalMutations, rp.originalRequestBodyRaw)
 	// Header-derived labels/CEL must be able to see the overridden request model.
 	if u.modelNameOverride != "" {
 		u.requestHeaders[internalapi.ModelNameHeaderKeyDefault] = u.modelNameOverride

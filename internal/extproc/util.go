@@ -180,6 +180,19 @@ func withoutSetHeader(sets []*corev3.HeaderValueOption, name string) []*corev3.H
 	return out
 }
 
+// withoutRemoveHeader returns the given remove list without the named header. It is used to
+// let a conditional header set win over the removes emitted by the regular mutations, since
+// a later set overrides an earlier remove.
+func withoutRemoveHeader(removes []string, name string) []string {
+	out := removes[:0]
+	for _, r := range removes {
+		if !strings.EqualFold(r, name) {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // authSetsHeader reports whether backend auth returned a value for name, compared case-insensitively.
 func authSetsHeader(authHeaders []internalapi.Header, name string) bool {
 	for _, h := range authHeaders {

@@ -119,6 +119,35 @@ func (h *HeaderMutator) Mutate(headers map[string]string, onRetry bool) (sets []
 	return
 }
 
+// Apply applies the set and remove operations of the given header mutation to the headers,
+// without the retry restoration done by [HeaderMutator.Mutate]. It is used for the
+// conditional header mutations which are evaluated per upstream attempt: the retry
+// restoration for the headers they add is already handled by the regular Mutate that runs
+// before them, so a conditional mutation that stops applying on a retry leaves nothing behind.
+func Apply(headerMutations *filterapi.HTTPHeaderMutation, headers map[string]string) (sets []internalapi.Header, removes []string) {
+	if headerMutations == nil {
+		return nil, nil
+	}
+	for _, key := range headerMutations.Remove {
+		if shouldIgnoreHeader(key) {
+			continue
+		}
+		if _, ok := headers[key]; ok {
+			// Do NOT delete from the local headers map so metrics can still read it.
+			// Instead, always instruct Envoy to remove it before forwarding upstream.
+			removes = append(removes, key)
+		}
+	}
+	for _, h := range headerMutations.Set {
+		if shouldIgnoreHeader(h.Name) {
+			continue
+		}
+		headers[h.Name] = h.Value
+		sets = append(sets, internalapi.Header{h.Name, h.Value})
+	}
+	return sets, removes
+}
+
 // shouldIgnoreHeader returns true if the header key should be ignored for mutation.
 //
 // Skip Envoy AI Gateway headers since some of them are populated after the originalHeaders are captured.

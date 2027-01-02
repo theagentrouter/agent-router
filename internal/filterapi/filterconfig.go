@@ -239,9 +239,28 @@ type Backend struct {
 	HeaderMutation *HTTPHeaderMutation `json:"httpHeaderMutation,omitempty"`
 	// Body mutations to be applied to the request before sending to the backend. Optional.
 	BodyMutation *HTTPBodyMutation `json:"httpBodyMutation,omitempty"`
+	// ConditionalMutations are applied after HeaderMutation and BodyMutation, in list order,
+	// only when the CEL expression of each entry's `when` field evaluates to true for the
+	// current upstream attempt. Optional.
+	ConditionalMutations []ConditionalMutation `json:"conditionalMutations,omitempty"`
 	// HeaderValueFilters filter individual values out of multi-valued request headers before sending
 	// the request to the backend. Optional.
 	HeaderValueFilters []HTTPHeaderValueFilter `json:"headerValueFilters,omitempty"`
+}
+
+// ConditionalMutation defines a header and/or body mutation applied after the regular
+// mutations only when the CEL expression `when` evaluates to true for the current
+// upstream attempt. It corresponds to ConditionalMutation in api/v1beta1/ai_gateway_route.go.
+type ConditionalMutation struct {
+	// Name identifies this conditional mutation. The names of the mutations that applied
+	// to the attempt that produced the response are recorded in the dynamic metadata.
+	Name string `json:"name"`
+	// When is the CEL expression evaluated for each upstream attempt.
+	When string `json:"when"`
+	// HeaderMutation to apply when the condition holds. Optional.
+	HeaderMutation *HTTPHeaderMutation `json:"httpHeaderMutation,omitempty"`
+	// BodyMutation to apply when the condition holds. Optional.
+	BodyMutation *HTTPBodyMutation `json:"httpBodyMutation,omitempty"`
 }
 
 // BackendAuth corresponds partially to BackendSecurityPolicy in api/v1alpha1/api.go.

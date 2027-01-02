@@ -384,6 +384,30 @@ type AIGatewayRouteRuleBackendRef struct {
 	// +optional
 	BodyMutation *HTTPBodyMutation `json:"bodyMutation,omitempty"`
 
+	// ConditionalMutations is an ordered list of header and body mutations that are applied
+	// after HeaderMutation and BodyMutation, only when the CEL expression in their `when`
+	// field evaluates to true for the current upstream attempt.
+	//
+	// This makes it possible to apply a mutation only on some attempts of a request, for
+	// example a cheaper service tier on the first attempts, so that the retries after a
+	// failure are sent without the mutation. Without this, the same effect requires
+	// duplicating every backendRef at another priority, which halves the number of distinct
+	// backends a rule can fall back across due to the 16 backendRefs limit per rule.
+	//
+	// The mutations are applied in list order, so "remove on every attempt, set on some
+	// attempts" can be expressed with BodyMutation.Remove and ConditionalMutations set
+	// operations on the same field. The names of the conditional mutations that applied to
+	// the attempt that produced the response are recorded in the dynamic metadata under the
+	// "io.envoy.ai_gateway/conditional_mutations" key for observability.
+	//
+	// This field is ignored when referencing InferencePool resources.
+	//
+	// +optional
+	// +listType=map
+	// +listMapKey=name
+	// +kubebuilder:validation:MaxItems=16
+	ConditionalMutations []ConditionalMutation `json:"conditionalMutations,omitempty"`
+
 	// Weight is the weight of the backend. This is exactly the same as the weight in
 	// the BackendRef in the Gateway API. See for the details:
 	// https://gateway-api.sigs.k8s.io/reference/spec/#gateway.networking.k8s.io%2fv1.BackendRef
@@ -409,6 +433,58 @@ type AIGatewayRouteRuleBackendRef struct {
 	// +kubebuilder:validation:Maximum=128
 	// +kubebuilder:default=0
 	Priority *uint32 `json:"priority,omitempty"`
+}
+
+// ConditionalMutation defines a header and/or body mutation that is applied on the request
+// only when the CEL expression `when` evaluates to true for the current upstream attempt.
+//
+// It is evaluated per attempt of the request, not per backend, so the same conditional
+// mutation applies to whichever backend the attempt lands on. The mutation is applied after
+// the regular HeaderMutation and BodyMutation of the backendRef, in list order.
+type ConditionalMutation struct {
+	// Name identifies this conditional mutation within the backendRef. The names of the
+	// conditional mutations that applied to the attempt that produced the response are
+	// recorded in the dynamic metadata under the "io.envoy.ai_gateway/conditional_mutations"
+	// key, so that consumers of the access logs can tell which mutations were in effect
+	// (e.g. for usage or billing).
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=253
+	// +kubebuilder:validation:Pattern=`^[a-zA-Z0-9]([-_.a-zA-Z0-9]*[a-zA-Z0-9])?$`
+	Name string `json:"name"`
+
+	// When is the CEL expression evaluated for each upstream attempt of the request. The
+	// mutation is applied only when the expression evaluates to true. An expression that
+	// fails to compile fails the configuration, and an expression that errors or returns a
+	// non-boolean value during evaluation is treated as false (the mutation is skipped).
+	//
+	// The following attributes are available:
+	//
+	//  * `upstream.attempt`: the 1-based attempt number for the request. It counts all
+	//    upstream attempts, including retries to the same backend priority. For example,
+	//    "upstream.attempt <= 2" applies the mutation to the first two attempts only.
+	//  * `request.headers`: the request headers with lowercased header names, for example
+	//    "request.headers['x-foo'] == 'bar'".
+	//  * `request.model`: the model name in the request after any modelNameOverride, for
+	//    example "request.model == 'gpt-4'".
+	//
+	// +kubebuilder:validation:Required
+	// +kubebuilder:validation:MinLength=1
+	// +kubebuilder:validation:MaxLength=2048
+	When string `json:"when"`
+
+	// HeaderMutation defines the request header mutation to be applied when `when`
+	// evaluates to true. It is applied after the regular HeaderMutation.
+	//
+	// +optional
+	HeaderMutation *HTTPHeaderMutation `json:"headerMutation,omitempty"`
+
+	// BodyMutation defines the request body mutation to be applied when `when` evaluates
+	// to true. It is applied after the regular BodyMutation.
+	//
+	// +optional
+	BodyMutation *HTTPBodyMutation `json:"bodyMutation,omitempty"`
 }
 
 type AIGatewayRouteRuleMatch struct {
