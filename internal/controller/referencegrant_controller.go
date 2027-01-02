@@ -257,8 +257,8 @@ func (c *ReferenceGrantController) backendSecurityPolicyReferencesNamespace(bsp 
 	if _, secretNamespace, ok := backendSecurityPolicySecretRef(bsp); ok && secretNamespace == namespace {
 		return true
 	}
-	if oidc := getBackendSecurityPolicyAuthOIDC(&bsp.Spec); oidc != nil && oidc.ClientSecret.Namespace != nil {
-		return string(*oidc.ClientSecret.Namespace) == namespace
+	if oidc := getBackendSecurityPolicyAuthOIDC(&bsp.Spec); oidc != nil && oidc.OIDC.ClientSecret.Namespace != nil {
+		return string(*oidc.OIDC.ClientSecret.Namespace) == namespace
 	}
 	return false
 }

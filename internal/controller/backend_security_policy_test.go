@@ -10,7 +10,9 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -382,7 +384,7 @@ func TestBackendSecurityPolicyController_RotateExpiredCredential(t *testing.T) {
 
 	ctx := oidcv3.InsecureIssuerURLContext(t.Context(), discoveryServer.URL)
 	rotator, err := rotators.NewAWSOIDCRotator(ctx, cl, &mockSTSClient{time.Now().Add(time.Hour)}, fake2.NewClientset(), ctrl.Log, bspNamespace, bsp.Name, DefaultPreRotationWindow,
-		&oidc, "placeholder", "us-east-1", nil)
+		&aigv1b1.BackendSecurityPolicyOIDC{OIDC: oidc}, "placeholder", "us-east-1", nil)
 	require.NoError(t, err)
 
 	// Ensure aws credentials secret do not exist.
@@ -445,13 +447,17 @@ func TestBackendSecurityPolicyController_GetBackendSecurityPolicyAuthOIDC(t *tes
 					OIDC: egv1a1.OIDC{
 						ClientID: ptr.To("some-client-id"),
 					},
+					Aud:       "https://azure.example.com/",
+					GrantType: "client_credentials",
 				},
 			},
 		},
 	})
 
 	require.NotNil(t, oidcAzure)
-	require.Equal(t, "some-client-id", *oidcAzure.ClientID)
+	require.Equal(t, "some-client-id", *oidcAzure.OIDC.ClientID)
+	require.Equal(t, "https://azure.example.com/", oidcAzure.Aud)
+	require.Equal(t, "client_credentials", oidcAzure.GrantType)
 
 	// AWS type supports OIDC type but OIDC needs to be defined.
 	require.Nil(t, getBackendSecurityPolicyAuthOIDC(&aigv1b1.BackendSecurityPolicySpec{
@@ -470,12 +476,16 @@ func TestBackendSecurityPolicyController_GetBackendSecurityPolicyAuthOIDC(t *tes
 					OIDC: egv1a1.OIDC{
 						ClientID: ptr.To("some-client-id"),
 					},
+					Aud:       "https://aws.example.com/",
+					GrantType: "client_credentials",
 				},
 			},
 		},
 	})
 	require.NotNil(t, oidcAWS)
-	require.Equal(t, "some-client-id", *oidcAWS.ClientID)
+	require.Equal(t, "some-client-id", *oidcAWS.OIDC.ClientID)
+	require.Equal(t, "https://aws.example.com/", oidcAWS.Aud)
+	require.Equal(t, "client_credentials", oidcAWS.GrantType)
 
 	// GCP type with OIDC defined.
 	oidcGCP := getBackendSecurityPolicyAuthOIDC(&aigv1b1.BackendSecurityPolicySpec{
@@ -491,6 +501,8 @@ func TestBackendSecurityPolicyController_GetBackendSecurityPolicyAuthOIDC(t *tes
 						OIDC: egv1a1.OIDC{
 							ClientID: ptr.To("some-client-id"),
 						},
+						Aud:       "https://gcp.example.com/",
+						GrantType: "client_credentials",
 					},
 				},
 				WorkloadIdentityPoolName: "fake-workload-identity-pool-name",
@@ -498,7 +510,33 @@ func TestBackendSecurityPolicyController_GetBackendSecurityPolicyAuthOIDC(t *tes
 		},
 	})
 	require.NotNil(t, oidcGCP)
-	require.Equal(t, "some-client-id", *oidcGCP.ClientID)
+	require.Equal(t, "some-client-id", *oidcGCP.OIDC.ClientID)
+	require.Equal(t, "https://gcp.example.com/", oidcGCP.Aud)
+	require.Equal(t, "client_credentials", oidcGCP.GrantType)
+
+	// OpenAI type with OIDC defined.
+	oidcOpenAI := getBackendSecurityPolicyAuthOIDC(&aigv1b1.BackendSecurityPolicySpec{
+		Type: aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
+		OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{
+			WorkloadIdentityFederationConfig: aigv1b1.OpenAIWorkloadIdentityFederationConfig{
+				IdentityProviderID: "idp_123",
+				ServiceAccountID:   "sa_456",
+				SubjectToken: aigv1b1.OpenAISubjectToken{
+					OIDCExchangeToken: &aigv1b1.BackendSecurityPolicyOIDC{
+						OIDC: egv1a1.OIDC{
+							ClientID: ptr.To("some-client-id"),
+						},
+						Aud:       "https://openai.example.com/",
+						GrantType: "client_credentials",
+					},
+				},
+			},
+		},
+	})
+	require.NotNil(t, oidcOpenAI)
+	require.Equal(t, "some-client-id", *oidcOpenAI.OIDC.ClientID)
+	require.Equal(t, "https://openai.example.com/", oidcOpenAI.Aud)
+	require.Equal(t, "client_credentials", oidcOpenAI.GrantType)
 }
 
 func TestNewBackendSecurityPolicyController_ReconcileAzureMissingSecret(t *testing.T) {
@@ -1162,7 +1200,7 @@ func TestBackendSecurityPolicyController_ExecutionRotation(t *testing.T) {
 		ctrl.Log, bspNamespace,
 		bsp.Name,
 		DefaultPreRotationWindow,
-		&oidc,
+		&aigv1b1.BackendSecurityPolicyOIDC{OIDC: oidc},
 		"placeholder",
 		"us-east-1",
 		nil,
@@ -2048,4 +2086,268 @@ func TestBackendSecurityPolicyController_updateBackendSecurityPolicyStatus(t *te
 		require.Equal(t, conditionType, current.Status.Conditions[0].Type)
 		require.Equal(t, int64(1), current.Status.Conditions[0].ObservedGeneration)
 	}
+}
+
+func TestBackendSecurityPolicyController_RotateCredential_OIDCAudAndGrantType(t *testing.T) {
+	var (
+		mu                sync.Mutex
+		gotForm           url.Values
+		discoveryHits     int
+		tokenHits         int
+		failTokenEndpoint bool
+	)
+	resetServer := func(failToken bool) {
+		mu.Lock()
+		defer mu.Unlock()
+		gotForm = nil
+		discoveryHits = 0
+		tokenHits = 0
+		failTokenEndpoint = failToken
+	}
+	readServerState := func() (url.Values, int, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return gotForm, discoveryHits, tokenHits
+	}
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+	mux.HandleFunc("/.well-known/openid-configuration", func(w http.ResponseWriter, _ *http.Request) {
+		mu.Lock()
+		discoveryHits++
+		mu.Unlock()
+		_, _ = fmt.Fprintf(w, `{"issuer": %q, "token_endpoint": %q, "authorization_endpoint": "authorization_endpoint", "jwks_uri": "jwks_uri", "scopes_supported": ["openid"]}`,
+			server.URL, server.URL+"/oidc/token")
+	})
+	mux.HandleFunc("/oidc/token", func(w http.ResponseWriter, r *http.Request) {
+		if err := r.ParseForm(); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		cloned := make(url.Values, len(r.PostForm))
+		for k, v := range r.PostForm {
+			cloned[k] = append([]string(nil), v...)
+		}
+		mu.Lock()
+		tokenHits++
+		gotForm = cloned
+		shouldFail := failTokenEndpoint
+		mu.Unlock()
+		if shouldFail {
+			http.Error(w, `{"error":"stop_before_upstream_sts"}`, http.StatusBadRequest)
+			return
+		}
+		w.Header().Add("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token": "subject-token", "token_type": "Bearer", "expires_in": 3600}`))
+	})
+	mux.HandleFunc("/exchange", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Add("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"access_token": "openai-access-token", "token_type": "Bearer", "expires_in": 3600, "expires_at": %d}`, time.Now().Add(time.Hour).Unix())
+	})
+
+	origTokenURL := tokenprovider.OpenAITokenExchangeURL
+	tokenprovider.OpenAITokenExchangeURL = server.URL + "/exchange"
+	t.Cleanup(func() { tokenprovider.OpenAITokenExchangeURL = origTokenURL })
+
+	const bspNamespace = "default"
+	newOIDC := func(aud, grantType string) aigv1b1.BackendSecurityPolicyOIDC {
+		return aigv1b1.BackendSecurityPolicyOIDC{
+			OIDC: egv1a1.OIDC{
+				Provider: egv1a1.OIDCProvider{Issuer: server.URL},
+				ClientID: ptr.To("my-client"),
+				ClientSecret: gwapiv1.SecretObjectReference{
+					Name:      "my-client-secret",
+					Namespace: ptr.To(gwapiv1.Namespace(bspNamespace)),
+				},
+			},
+			Aud:       aud,
+			GrantType: grantType,
+		}
+	}
+
+	newController := func(t *testing.T, bsp *aigv1b1.BackendSecurityPolicy) *BackendSecurityPolicyController {
+		t.Helper()
+		eventCh := internaltesting.NewControllerEventChan[*aigv1b1.AIServiceBackend]()
+		cl := fake.NewClientBuilder().WithScheme(Scheme).Build()
+		require.NoError(t, cl.Create(t.Context(), &corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "my-client-secret", Namespace: bspNamespace},
+			Data:       map[string][]byte{"client-secret": []byte("client-secret")},
+		}))
+		require.NoError(t, cl.Create(t.Context(), bsp))
+		return NewBackendSecurityPolicyController(cl, fake2.NewClientset(), ctrl.Log, eventCh.Ch, nil, DefaultPreRotationWindow)
+	}
+
+	t.Run("openai forwards audience when aud is set", func(t *testing.T) {
+		resetServer(false)
+		oidcCfg := newOIDC("https://api.example.com/", "client_credentials")
+		bsp := &aigv1b1.BackendSecurityPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "openai-aud", Namespace: bspNamespace},
+			Spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
+				OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{
+					WorkloadIdentityFederationConfig: aigv1b1.OpenAIWorkloadIdentityFederationConfig{
+						IdentityProviderID: "idp_123",
+						ServiceAccountID:   "sa_456",
+						SubjectToken: aigv1b1.OpenAISubjectToken{
+							OIDCExchangeToken: &oidcCfg,
+						},
+					},
+				},
+			},
+		}
+		c := newController(t, bsp)
+		_, err := c.rotateCredential(t.Context(), bsp)
+		require.NoError(t, err)
+		form, _, _ := readServerState()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.Equal(t, "https://api.example.com/", form.Get("audience"))
+	})
+
+	t.Run("openai omits audience when aud is empty", func(t *testing.T) {
+		resetServer(false)
+		oidcCfg := newOIDC("", "")
+		bsp := &aigv1b1.BackendSecurityPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "openai-no-aud", Namespace: bspNamespace},
+			Spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
+				OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{
+					WorkloadIdentityFederationConfig: aigv1b1.OpenAIWorkloadIdentityFederationConfig{
+						IdentityProviderID: "idp_123",
+						ServiceAccountID:   "sa_456",
+						SubjectToken: aigv1b1.OpenAISubjectToken{
+							OIDCExchangeToken: &oidcCfg,
+						},
+					},
+				},
+			},
+		}
+		c := newController(t, bsp)
+		_, err := c.rotateCredential(t.Context(), bsp)
+		require.NoError(t, err)
+		form, _, _ := readServerState()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.False(t, form.Has("audience"))
+	})
+
+	t.Run("gcp forwards audience when aud is set", func(t *testing.T) {
+		resetServer(true)
+		t.Cleanup(func() { resetServer(false) })
+		bsp := &aigv1b1.BackendSecurityPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "gcp-aud", Namespace: bspNamespace},
+			Spec: aigv1b1.BackendSecurityPolicySpec{
+				Type: aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+				GCPCredentials: &aigv1b1.BackendSecurityPolicyGCPCredentials{
+					ProjectName: "my-project",
+					Region:      "us-central1",
+					WorkloadIdentityFederationConfig: &aigv1b1.GCPWorkloadIdentityFederationConfig{
+						ProjectID:                    "123456",
+						WorkloadIdentityPoolName:     "my-pool",
+						WorkloadIdentityProviderName: "my-provider",
+						OIDCExchangeToken: aigv1b1.GCPOIDCExchangeToken{
+							BackendSecurityPolicyOIDC: newOIDC("https://api.example.com/", ""),
+						},
+					},
+				},
+			},
+		}
+		c := newController(t, bsp)
+		_, err := c.rotateCredential(t.Context(), bsp)
+		require.Error(t, err)
+		form, _, _ := readServerState()
+		require.Equal(t, "client_credentials", form.Get("grant_type"))
+		require.Equal(t, "https://api.example.com/", form.Get("audience"))
+	})
+
+	t.Run("unsupported grantType rejected across all providers", func(t *testing.T) {
+		badOIDC := newOIDC("https://api.example.com/", "password")
+		cases := []struct {
+			name string
+			bsp  *aigv1b1.BackendSecurityPolicy
+		}{
+			{
+				name: "OpenAI",
+				bsp: &aigv1b1.BackendSecurityPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "openai-bad-grant", Namespace: bspNamespace},
+					Spec: aigv1b1.BackendSecurityPolicySpec{
+						Type: aigv1b1.BackendSecurityPolicyTypeOpenAICredentials,
+						OpenAICredentials: &aigv1b1.BackendSecurityPolicyOpenAICredentials{
+							WorkloadIdentityFederationConfig: aigv1b1.OpenAIWorkloadIdentityFederationConfig{
+								IdentityProviderID: "idp_123",
+								ServiceAccountID:   "sa_456",
+								SubjectToken: aigv1b1.OpenAISubjectToken{
+									OIDCExchangeToken: &badOIDC,
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "GCP",
+				bsp: &aigv1b1.BackendSecurityPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "gcp-bad-grant", Namespace: bspNamespace},
+					Spec: aigv1b1.BackendSecurityPolicySpec{
+						Type: aigv1b1.BackendSecurityPolicyTypeGCPCredentials,
+						GCPCredentials: &aigv1b1.BackendSecurityPolicyGCPCredentials{
+							ProjectName: "my-project",
+							Region:      "us-central1",
+							WorkloadIdentityFederationConfig: &aigv1b1.GCPWorkloadIdentityFederationConfig{
+								ProjectID:                    "123456",
+								WorkloadIdentityPoolName:     "my-pool",
+								WorkloadIdentityProviderName: "my-provider",
+								OIDCExchangeToken: aigv1b1.GCPOIDCExchangeToken{
+									BackendSecurityPolicyOIDC: badOIDC,
+								},
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "Azure",
+				bsp: &aigv1b1.BackendSecurityPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "azure-bad-grant", Namespace: bspNamespace},
+					Spec: aigv1b1.BackendSecurityPolicySpec{
+						Type: aigv1b1.BackendSecurityPolicyTypeAzureCredentials,
+						AzureCredentials: &aigv1b1.BackendSecurityPolicyAzureCredentials{
+							ClientID: "client-id",
+							TenantID: "tenant-id",
+							OIDCExchangeToken: &aigv1b1.AzureOIDCExchangeToken{
+								BackendSecurityPolicyOIDC: badOIDC,
+							},
+						},
+					},
+				},
+			},
+			{
+				name: "AWS",
+				bsp: &aigv1b1.BackendSecurityPolicy{
+					ObjectMeta: metav1.ObjectMeta{Name: "aws-bad-grant", Namespace: bspNamespace},
+					Spec: aigv1b1.BackendSecurityPolicySpec{
+						Type: aigv1b1.BackendSecurityPolicyTypeAWSCredentials,
+						AWSCredentials: &aigv1b1.BackendSecurityPolicyAWSCredentials{
+							Region: "us-east-1",
+							OIDCExchangeToken: &aigv1b1.AWSOIDCExchangeToken{
+								BackendSecurityPolicyOIDC: badOIDC,
+								AwsRoleArn:                "arn:aws:iam::123456789012:role/test",
+							},
+						},
+					},
+				},
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				resetServer(false)
+				c := newController(t, tc.bsp)
+				_, err := c.rotateCredential(t.Context(), tc.bsp)
+				require.ErrorContains(t, err, `unsupported oidc grantType "password"`)
+				_, gotDiscoveryHits, gotTokenHits := readServerState()
+				require.Zero(t, gotDiscoveryHits)
+				require.Zero(t, gotTokenHits)
+			})
+		}
+	})
 }
